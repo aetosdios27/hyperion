@@ -34,3 +34,10 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Private / internal docs (local-only, never committed to public repo)
+AGENTS.md
+CLAUDE.md
+SPEC.md
+docs/internal/
+*.internal.md

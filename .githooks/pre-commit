@@ -13,7 +13,7 @@ is_forbidden_file() {
   local base="${path##*/}"
 
   case "$path" in
-    .hyperion/*|*/.hyperion/*)
+    .hyperion/*|*/.hyperion/*|docs/internal/*|*/docs/internal/*)
       return 0
       ;;
   esac
@@ -21,6 +21,9 @@ is_forbidden_file() {
   case "$base" in
     .env.example)
       return 1
+      ;;
+    AGENTS.md|CLAUDE.md|SPEC.md|*.internal.md)
+      return 0
       ;;
     .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3)
       return 0
@@ -33,7 +36,7 @@ is_forbidden_file() {
 has_rs=0
 while IFS= read -r -d '' file; do
   if is_forbidden_file "$file"; then
-    echo "error: refusing to commit forbidden secret or runtime state file: $file" >&2
+    echo "error: refusing to commit forbidden secret, runtime state, or internal doc file: $file" >&2
     exit 1
   fi
   case "$file" in
