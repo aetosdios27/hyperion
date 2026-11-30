@@ -2,8 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches:
-      - main
     types:
       - opened
       - edited
@@ -51,7 +49,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Check tracked files for forbidden secrets or runtime state
+      - name: Check tracked files for forbidden secrets, runtime state, or internal docs
         shell: bash
         run: |
           set -euo pipefail
@@ -60,7 +58,7 @@ jobs:
             local base="${path##*/}"
 
             case "$path" in
-              .hyperion/*|*/.hyperion/*)
+              .hyperion/*|*/.hyperion/*|docs/internal/*|*/docs/internal/*)
                 return 0
                 ;;
             esac
@@ -68,6 +66,9 @@ jobs:
             case "$base" in
               .env.example)
                 return 1
+                ;;
+              AGENTS.md|CLAUDE.md|SPEC.md|*.internal.md)
+                return 0
                 ;;
               .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3)
                 return 0
@@ -79,7 +80,7 @@ jobs:
 
           while IFS= read -r -d '' file; do
             if is_forbidden_file "$file"; then
-              echo "error: forbidden secret or runtime state file tracked in git: $file" >&2
+              echo "error: forbidden secret, runtime state, or internal doc file tracked in git: $file" >&2
               exit 1
             fi
           done < <(git ls-files -z)
