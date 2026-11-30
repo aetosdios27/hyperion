@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep ui/node_modules in sync after pulls/merges so editor LSPs (e.g. Zed)
+# never report missing-module errors when UI deps change on main.
+if [ -f "ui/package.json" ] && command -v bun >/dev/null 2>&1; then
+  changed="$(git diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD 2>/dev/null || true)"
+  if [ ! -d "ui/node_modules" ] || printf '%s\n' "$changed" | grep -Eq '^ui/(package\.json|bun\.lock)$'; then
+    echo "hyperion post-merge: syncing ui/node_modules via bun install --frozen-lockfile..."
+    (cd ui && bun install --frozen-lockfile) || echo "warning: bun install in ui/ failed (offline?); run 'cd ui && bun install --frozen-lockfile' manually." >&2
+  fi
+fi

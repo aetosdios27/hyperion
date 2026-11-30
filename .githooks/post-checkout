@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Only run on branch checkouts ($3 == 1), not single-file checkouts.
+if [ "${3:-0}" != "1" ]; then
+  exit 0
+fi
+
+# Keep ui/node_modules in sync after switching branches so editor LSPs (e.g. Zed)
+# never report missing-module errors.
+if [ -f "ui/package.json" ] && command -v bun >/dev/null 2>&1; then
+  prev_head="${1:-}"
+  new_head="${2:-}"
+  changed=""
+  if [ -n "$prev_head" ] && [ -n "$new_head" ] && [ "$prev_head" != "$new_head" ]; then
+    changed="$(git diff --name-only "$prev_head" "$new_head" 2>/dev/null || true)"
+  fi
+  if [ ! -d "ui/node_modules" ] || printf '%s\n' "$changed" | grep -Eq '^ui/(package\.json|bun\.lock)$'; then
+    echo "hyperion post-checkout: syncing ui/node_modules via bun install --frozen-lockfile..."
+    (cd ui && bun install --frozen-lockfile) || echo "warning: bun install in ui/ failed (offline?); run 'cd ui && bun install --frozen-lockfile' manually." >&2
+  fi
+fi

@@ -34,6 +34,7 @@ is_forbidden_file() {
 }
 
 has_rs=0
+has_ui_ts=0
 while IFS= read -r -d '' file; do
   if is_forbidden_file "$file"; then
     echo "error: refusing to commit forbidden secret, runtime state, or internal doc file: $file" >&2
@@ -43,9 +44,19 @@ while IFS= read -r -d '' file; do
     *.rs)
       has_rs=1
       ;;
+    ui/*.ts|ui/*.tsx|ui/**/*.ts|ui/**/*.tsx|ui/tsconfig.json|ui/package.json)
+      has_ui_ts=1
+      ;;
   esac
 done < <(git diff --cached --name-only --diff-filter=ACMR -z)
 
 if [ -f "Cargo.toml" ] && [ "$has_rs" -eq 1 ] && command -v cargo >/dev/null 2>&1; then
   cargo fmt --all -- --check
+fi
+
+if [ -f "ui/package.json" ] && [ "$has_ui_ts" -eq 1 ] && command -v bun >/dev/null 2>&1; then
+  if [ ! -d "ui/node_modules" ]; then
+    (cd ui && bun install --frozen-lockfile)
+  fi
+  (cd ui && bun run typecheck)
 fi
