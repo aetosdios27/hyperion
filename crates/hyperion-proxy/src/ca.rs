@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use hudsucker::certificate_authority::RcgenAuthority;
 use hudsucker::rustls::crypto::aws_lc_rs;
+use hyperion_core::CA_BUNDLE_ENV_VARS;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -95,12 +96,7 @@ impl LocalCa {
     /// Environment variable bindings for child processes to trust this CA.
     pub fn trust_env_vars(&self) -> [(&'static str, &Path); 4] {
         let cert_path = self.cert_pem_path();
-        [
-            ("SSL_CERT_FILE", cert_path),
-            ("NODE_EXTRA_CA_CERTS", cert_path),
-            ("REQUESTS_CA_BUNDLE", cert_path),
-            ("CURL_CA_BUNDLE", cert_path),
-        ]
+        CA_BUNDLE_ENV_VARS.map(|name| (name, cert_path))
     }
 
     /// Builds a `hudsucker::certificate_authority::RcgenAuthority` backed by `rustls`.

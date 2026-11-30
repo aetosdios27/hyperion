@@ -6,12 +6,13 @@ use axum::body::Body as AxumBody;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use hyperion_core::{
     AuditFeedResponse, DecisionRequest, DecisionResponse, EscalationDetail, HealthResponse,
-    WsServerEvent,
+    WsServerEvent, is_relay_allowed_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -153,7 +154,16 @@ pub fn relay_router(state: ControlState, static_fallback: Option<Router>) -> Rou
             .route("/favicon.svg", get(not_found_handler));
     }
 
-    router.fallback(relay_forbidden_handler)
+    router
+        .fallback(relay_forbidden_handler)
+        .layer(middleware::from_fn(relay_path_guard))
+}
+
+async fn relay_path_guard(req: Request<AxumBody>, next: Next) -> Response {
+    if !is_relay_allowed_path(req.uri().path()) {
+        return relay_forbidden_handler().await.into_response();
+    }
+    next.run(req).await
 }
 
 async fn get_health(State(state): State<ControlState>) -> Json<HealthResponse> {

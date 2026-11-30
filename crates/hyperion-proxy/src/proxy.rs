@@ -17,11 +17,11 @@ use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
 use hyperion_core::{
     AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, is_hop_by_hop_header,
+    PolicyEngine, RequestMeta, SecretVault, StreamScrubber, is_hop_by_hop_header,
+    validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
-use zeroize::Zeroizing;
 
 use crate::ca::{DEFAULT_CA_CACHE_SIZE, LocalCa};
 use crate::control::{ControlState, local_router, relay_router};
@@ -400,18 +400,9 @@ impl HyperionProxyHandler {
             }
         }
 
-        // CRITICAL COMPRESSION FIX: Whenever secrets were injected, force
-        // `Accept-Encoding: identity` so upstream does not return compressed bytes
-        // that could conceal reflected secrets.
-        if !substituted.injected.is_empty() {
-            new_headers.remove(header::ACCEPT_ENCODING);
-            new_headers.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("identity"),
-            );
-        }
-
         // Recompute Content-Length cleanly since we buffered/possibly modified the body.
+        // Note: `GhostEngine::substitute_request` already enforces `Accept-Encoding: identity`
+        // whenever secrets are injected.
         new_headers.remove(header::TRANSFER_ENCODING);
         let had_content_length = new_headers.remove(header::CONTENT_LENGTH).is_some();
         if !substituted.body.is_empty() || had_content_length {
@@ -474,12 +465,14 @@ impl HyperionProxyHandler {
             return res;
         }
 
+        let is_streaming = is_streaming_response(res.headers());
+        let (mut parts, body) = res.into_parts();
+        let resp_headers_vec = headers_to_vec(&parts.headers);
+
         // CRITICAL COMPRESSION FIX: If upstream ignored `Accept-Encoding: identity`
         // and returned any non-identity Content-Encoding, fail closed immediately!
-        if has_non_identity_content_encoding(res.headers()) {
-            let msg =
-                "upstream returned compressed response for secret-injected request; failing closed"
-                    .to_owned();
+        if let Err(err) = validate_response_encoding(&resp_headers_vec, true) {
+            let msg = err.to_string();
             warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
             self.record_and_publish(AuditEvent {
                 id: in_flight.request_id,
@@ -498,10 +491,6 @@ impl HyperionProxyHandler {
             });
             return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
         }
-
-        let is_streaming = is_streaming_response(res.headers());
-        let (mut parts, body) = res.into_parts();
-        let resp_headers_vec = headers_to_vec(&parts.headers);
 
         if is_streaming {
             // Scrub response headers using the same rules, then wrap the body in a
@@ -661,43 +650,28 @@ impl HyperionProxyHandler {
     }
 }
 
-struct RedactionRule {
-    needle: Zeroizing<Vec<u8>>,
-    replacement: Vec<u8>,
-}
-
 struct StreamingRedactorState<B> {
     inner: Pin<Box<B>>,
-    rules: Vec<RedactionRule>,
-    max_pattern_len: usize,
-    holdback: usize,
-    pending: Zeroizing<Vec<u8>>,
+    scrubber: Option<StreamScrubber>,
     pending_trailers: Option<Frame<Bytes>>,
     finished: bool,
 }
 
 /// Rolling sliding-window streaming response body redactor.
 ///
-/// Holds back only `max_pattern_len - 1` trailing bytes across chunk boundaries so
-/// secrets split across chunks are scrubbed cleanly while flushing data incrementally.
-/// All secret needles and internal buffers are wrapped in `Zeroizing` and cleared on drop.
+/// Delegates chunk-boundary secret scrubbing to `hyperion_core::StreamScrubber`,
+/// holding back only `max_pattern_len - 1` trailing bytes across chunk boundaries
+/// while flushing data incrementally and zeroizing secret state on drop.
 pub struct StreamingRedactorBody<B = Body> {
     state: Mutex<StreamingRedactorState<B>>,
 }
 
 impl<B> StreamingRedactorBody<B> {
     pub fn new(inner: B, injected: Vec<InjectedSecret>) -> Self {
-        let rules = build_redaction_rules(&injected);
-        let max_pattern_len = rules.iter().map(|r| r.needle.len()).max().unwrap_or(0);
-        let holdback = max_pattern_len.saturating_sub(1);
-
         Self {
             state: Mutex::new(StreamingRedactorState {
                 inner: Box::pin(inner),
-                rules,
-                max_pattern_len,
-                holdback,
-                pending: Zeroizing::new(Vec::new()),
+                scrubber: Some(StreamScrubber::new(&injected)),
                 pending_trailers: None,
                 finished: false,
             }),
@@ -733,7 +707,7 @@ where
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(err))) => {
                     state.finished = true;
-                    state.pending.clear();
+                    state.scrubber = None;
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(Some(Ok(frame))) => {
@@ -744,48 +718,32 @@ where
                         if data.is_empty() {
                             continue;
                         }
-                        if state.rules.is_empty() {
+                        if let Some(scrubber) = state.scrubber.as_mut() {
+                            let out = scrubber.push_chunk(&data);
+                            if !out.is_empty() {
+                                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                            }
+                        } else {
                             return Poll::Ready(Some(Ok(Frame::data(data))));
                         }
-
-                        state.pending.extend_from_slice(&data);
-                        scrub_buffer(
-                            &mut state.pending,
-                            &state.rules,
-                            state.max_pattern_len,
-                            false,
-                        );
-
-                        let emit_len = state.pending.len().saturating_sub(state.holdback);
-                        if emit_len > 0 {
-                            let out: Vec<u8> = state.pending.drain(..emit_len).collect();
-                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                    } else if let Some(scrubber) = state.scrubber.take() {
+                        let tail = scrubber.finish();
+                        if !tail.is_empty() {
+                            state.pending_trailers = Some(frame);
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
                         }
-                    } else if !state.pending.is_empty() {
-                        scrub_buffer(
-                            &mut state.pending,
-                            &state.rules,
-                            state.max_pattern_len,
-                            true,
-                        );
-                        let tail = std::mem::take(&mut *state.pending);
-                        state.pending_trailers = Some(frame);
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                        return Poll::Ready(Some(Ok(frame)));
                     } else {
                         return Poll::Ready(Some(Ok(frame)));
                     }
                 }
                 Poll::Ready(None) => {
                     state.finished = true;
-                    if !state.pending.is_empty() {
-                        scrub_buffer(
-                            &mut state.pending,
-                            &state.rules,
-                            state.max_pattern_len,
-                            true,
-                        );
-                        let tail = std::mem::take(&mut *state.pending);
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                    if let Some(scrubber) = state.scrubber.take() {
+                        let tail = scrubber.finish();
+                        if !tail.is_empty() {
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                        }
                     }
                     return Poll::Ready(None);
                 }
@@ -796,7 +754,7 @@ where
     fn is_end_stream(&self) -> bool {
         self.state
             .lock()
-            .map(|s| s.finished && s.pending.is_empty() && s.pending_trailers.is_none())
+            .map(|s| s.finished && s.scrubber.is_none() && s.pending_trailers.is_none())
             .unwrap_or(true)
     }
 
@@ -1061,22 +1019,6 @@ fn collect_placeholders(headers: &[(String, String)], body: &[u8]) -> Vec<String
     seen.into_iter().collect()
 }
 
-pub(crate) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
-    for val in headers.get_all(header::CONTENT_ENCODING) {
-        let Ok(raw) = val.to_str() else {
-            // Non-ASCII / malformed Content-Encoding fails closed.
-            return true;
-        };
-        for part in raw.split(',') {
-            let token = part.trim();
-            if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
     if let Some(ct) = headers
         .get(header::CONTENT_TYPE)
@@ -1103,125 +1045,6 @@ pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
     }
 
     !headers.contains_key(header::CONTENT_LENGTH)
-}
-
-fn build_redaction_rules(injected: &[InjectedSecret]) -> Vec<RedactionRule> {
-    let mut ordered: Vec<&InjectedSecret> = injected
-        .iter()
-        .filter(|item| !item.secret.is_empty())
-        .collect();
-    ordered.sort_by_key(|a| std::cmp::Reverse(a.secret.expose().len()));
-
-    let mut rules = Vec::new();
-    for item in ordered {
-        let raw = item.secret.expose();
-        let replacement = format!("[REDACTED:{}]", item.placeholder).into_bytes();
-
-        let mut variants: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(3);
-        variants.push(Zeroizing::new(raw.as_bytes().to_vec()));
-
-        let upper_pct = percent_encode(raw.as_bytes(), true);
-        if upper_pct.as_bytes() != raw.as_bytes() {
-            variants.push(Zeroizing::new(upper_pct.into_bytes()));
-            let lower_pct = percent_encode(raw.as_bytes(), false);
-            if lower_pct.as_bytes() != raw.as_bytes() {
-                variants.push(Zeroizing::new(lower_pct.into_bytes()));
-            }
-        }
-
-        for needle in variants {
-            if !needle.is_empty() {
-                rules.push(RedactionRule {
-                    needle,
-                    replacement: replacement.clone(),
-                });
-            }
-        }
-    }
-
-    // Ensure descending needle length order so longer encoded variants are checked first too.
-    rules.sort_by_key(|r| std::cmp::Reverse(r.needle.len()));
-    rules
-}
-
-fn scrub_buffer(
-    buf: &mut Zeroizing<Vec<u8>>,
-    rules: &[RedactionRule],
-    max_pattern_len: usize,
-    is_final: bool,
-) {
-    if rules.is_empty() || buf.is_empty() {
-        return;
-    }
-
-    for rule in rules {
-        let needle = rule.needle.as_slice();
-        if needle.is_empty() || buf.len() < needle.len() {
-            continue;
-        }
-
-        // During streaming (non-final), only replace matches where no longer pattern
-        // starting at the same position could still be incomplete in the trailing window.
-        let safe_start_limit = if is_final || needle.len() >= max_pattern_len {
-            buf.len().saturating_sub(needle.len())
-        } else {
-            match buf.len().checked_sub(max_pattern_len) {
-                Some(limit) => limit,
-                None => continue,
-            }
-        };
-
-        let mut out: Option<Vec<u8>> = None;
-        let mut cursor = 0usize;
-
-        while cursor <= safe_start_limit {
-            let search_end = (safe_start_limit + needle.len()).min(buf.len());
-            if cursor + needle.len() > search_end {
-                break;
-            }
-            if let Some(rel) = find_subslice(&buf[cursor..search_end], needle) {
-                let match_start = cursor + rel;
-                let dest = out.get_or_insert_with(|| Vec::with_capacity(buf.len()));
-                dest.extend_from_slice(&buf[cursor..match_start]);
-                dest.extend_from_slice(&rule.replacement);
-                cursor = match_start + needle.len();
-            } else {
-                break;
-            }
-        }
-
-        if let Some(mut replaced) = out {
-            replaced.extend_from_slice(&buf[cursor..]);
-            **buf = replaced;
-        }
-    }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn percent_encode(input: &[u8], uppercase: bool) -> String {
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    let hex = if uppercase { UPPER } else { LOWER };
-
-    let mut out = String::with_capacity(input.len());
-    for &b in input {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(hex[(b >> 4) as usize] as char);
-            out.push(hex[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
 }
 
 fn elapsed_ms(started_at: Instant) -> u64 {
