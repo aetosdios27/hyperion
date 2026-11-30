@@ -22,7 +22,7 @@ Hyperion enforces credential isolation and human authorization **at the network 
   +--------------------+
   |      AI Agent      |  Env: OPENAI_API_KEY=HYP_GHOST_OPENAI
   | (Claude/Codex/etc) |       HTTP_PROXY / HTTPS_PROXY=http://127.0.0.1:8787
-  +---------+----------+       SSL_CERT_FILE=~/.hyperion/ca.pem
+  +---------+----------+       SSL_CERT_FILE / NODE_EXTRA_CA_CERTS / ...
             |
             |  Outbound HTTP/S with HYP_GHOST_* placeholders
             v
@@ -55,7 +55,7 @@ Hyperion enforces credential isolation and human authorization **at the network 
 Hyperion is built around two composable primitives:
 
 1. **Ghost Credentials**
-   Agents never receive real secrets. Instead, Hyperion injects placeholder tokens matching `HYP_GHOST_*` (for example, `HYP_GHOST_OPENAI`). When an outbound request crosses the local MITM proxy, Hyperion swaps placeholders for real secrets in memory from the OS keyring (or an encrypted local vault) across non-hop-by-hop headers and UTF-8 request bodies. On the way back, Hyperion buffers the response and scrubs every raw and percent-encoded occurrence of any injected secret, replacing it with `[REDACTED:HYP_GHOST_<NAME>]`.
+   Agents never receive real secrets. Instead, Hyperion injects placeholder tokens matching `HYP_GHOST_*` (for example, `HYP_GHOST_OPENAI`). When an outbound request crosses the local MITM proxy, Hyperion swaps placeholders for real secrets in memory from the OS keyring (or an encrypted local vault) across non-hop-by-hop headers and UTF-8 request bodies, and forces `Accept-Encoding: identity` (failing closed on compressed upstream responses). On the way back, Hyperion scrubs every raw and percent-encoded occurrence of any injected secret—including incremental rolling-window scrubbing across streaming `text/event-stream` (SSE) responses—replacing matches with `[REDACTED:HYP_GHOST_<NAME>]`.
 
 2. **Freeze-and-Escalate**
    When an outbound request matches a `freeze` rule in `hyperion.toml`, Hyperion pauses the HTTP/S connection in-flight, mints a cryptographically random, single-use signed capability URL, and broadcasts the escalation over WebSocket to the embedded web console (`127.0.0.1:8788`). You or a teammate can inspect the exact method, URL, headers, and payload, then **Approve**, **Edit**, or **Deny** before the request is released upstream. If the timeout expires or the escalation channel drops, the request is denied automatically.
@@ -102,7 +102,7 @@ timeout_secs = 300
 
 ### 4. Launch your agent behind Hyperion
 
-Hyperion starts the proxy and control plane, injects `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, and `OPENAI_API_KEY=HYP_GHOST_OPENAI`, and runs your agent:
+Hyperion starts the proxy and control plane, injects proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`), multi-runtime CA trust for OpenSSL, Node.js, Python, and curl (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), and `OPENAI_API_KEY=HYP_GHOST_OPENAI`, then runs your agent:
 
 ```bash
 hyperion run --secret OPENAI_API_KEY=OPENAI -- claude
@@ -167,7 +167,9 @@ Supported rule fields: `id`, `description`, `action` (`"allow" | "deny" | "freez
 
 Hyperion is engineered as security infrastructure first:
 
-- **Fail closed by default:** Policy evaluation errors, unknown `HYP_GHOST_*` placeholders, vault read failures, non-UTF-8 request bodies containing `HYP_GHOST_`, oversized bodies, and timed-out or dropped escalations all deny the request.
+- **Fail closed by default:** Policy evaluation errors, unknown `HYP_GHOST_*` placeholders, vault read failures, non-UTF-8 request bodies containing `HYP_GHOST_`, compressed upstream responses when secrets are injected, oversized bodies, and timed-out or dropped escalations all deny the request.
+- **Streaming response scrubbing:** Chunked and `text/event-stream` (SSE) responses are scrubbed incrementally with a rolling sliding window so secrets split across chunk boundaries cannot leak without buffering multi-megabyte streams.
+- **Localhost-only audit & event isolation:** `/api/audit` and `/api/events` remain strictly localhost-only; public escalation relays enforce a strict route allowlist limited to signed `/escalate/*` and `/api/escalations/*` capability endpoints and static assets.
 - **Zero secret logging or persistence:** Real secret values are never written to `tracing` logs, error messages, SQLite audit rows, or child process environments. Only placeholder names (e.g., `HYP_GHOST_OPENAI`) or redacted hashes are recorded.
 - **Zeroized secret memory:** Resolved secret buffers are zeroized in memory when dropped.
 - **Memory safety:** `#![forbid(unsafe_code)]` across all workspace crates, with no `.unwrap()` or `.expect()` in core or proxy request-handling paths.
