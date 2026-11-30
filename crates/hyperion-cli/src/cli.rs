@@ -1,0 +1,149 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
+
+/// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
+#[derive(Debug, Parser)]
+#[command(name = "hyperion", version, about)]
+pub struct Cli {
+    /// Hyperion data directory (defaults to ~/.hyperion).
+    #[arg(long, global = true, env = "HYPERION_HOME", value_name = "PATH")]
+    pub dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Initialize Hyperion data directory, local MITM CA, starter policy, and audit ledger.
+    Init(InitArgs),
+
+    /// Manage Ghost Credential secrets in the encrypted vault.
+    Secret(SecretArgs),
+
+    /// Start the long-running Hyperion proxy and control-plane dashboard.
+    Up(UpArgs),
+
+    /// Run a command inside an ephemeral Hyperion proxy session with Ghost Credentials.
+    Run(RunArgs),
+
+    /// Inspect recorded audit events from the SQLite WAL ledger.
+    Audit(AuditArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Overwrite an existing starter hyperion.toml if present.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecretArgs {
+    #[command(subcommand)]
+    pub command: SecretCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretCommand {
+    /// Store a secret under HYP_GHOST_<NAME>.
+    Set(SecretSetArgs),
+
+    /// List configured secret names and HYP_GHOST_<NAME> placeholders.
+    List,
+
+    /// Remove a secret from the vault.
+    Rm(SecretRmArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SecretSetArgs {
+    /// Secret name (normalized to uppercase, e.g. STRIPE_API_KEY).
+    pub name: String,
+
+    /// Read the secret value from stdin (trailing newline trimmed).
+    #[arg(long, conflicts_with = "value")]
+    pub from_stdin: bool,
+
+    /// Secret value provided directly on the command line (avoid in shared shells).
+    #[arg(long, conflicts_with = "from_stdin", value_name = "VAL")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SecretRmArgs {
+    /// Secret name (e.g. STRIPE_API_KEY or HYP_GHOST_STRIPE_API_KEY).
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    /// Path to hyperion.toml policy configuration.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Address to bind the MITM HTTP/S proxy listener.
+    #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
+    pub proxy_addr: SocketAddr,
+
+    /// Address to bind the localhost control-plane dashboard & API.
+    #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
+    pub control_addr: SocketAddr,
+
+    /// Optional address to bind the isolated public escalation relay server.
+    #[arg(long)]
+    pub relay_addr: Option<SocketAddr>,
+
+    /// Public base URL used when printing escalation capability links (e.g. https://relay.example.com).
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Path to hyperion.toml policy configuration.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Inject a Ghost Credential placeholder as an environment variable (ENV_VAR=SECRET_NAME).
+    #[arg(short = 's', long = "secret", value_name = "ENV_VAR=SECRET_NAME")]
+    pub secrets: Vec<String>,
+
+    /// Address to bind the ephemeral MITM proxy listener.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    pub proxy_addr: SocketAddr,
+
+    /// Address to bind the ephemeral control-plane server.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    pub control_addr: SocketAddr,
+
+    /// Optional address to bind an isolated public escalation relay server.
+    #[arg(long)]
+    pub relay_addr: Option<SocketAddr>,
+
+    /// Public base URL used when printing escalation capability links.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+
+    /// Wrap the target command with `sandbox-agent`.
+    #[arg(long)]
+    pub sandbox_agent: bool,
+
+    /// Command and arguments to execute.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Maximum number of recent audit events to display.
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Output audit events as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}

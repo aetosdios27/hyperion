@@ -1,0 +1,452 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use clap::Parser;
+use http_body_util::BodyExt;
+use hyperion_cli::cli::{Cli, Command as CliCommand, SecretCommand};
+use hyperion_cli::storage::{
+    DISABLE_KEYRING_ENV, STARTER_CONFIG_TOML, normalize_secret_name, parse_secret_binding,
+};
+use hyperion_cli::ui::ui_static_router;
+use hyperion_core::{
+    AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, PROXY_ENV_VARS, PolicyEngine,
+};
+use hyperion_proxy::{ControlState, EscalationCoordinator, relay_router};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+fn hyperion_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hyperion")
+}
+
+fn cli_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(hyperion_bin());
+    cmd.env("HYPERION_HOME", home);
+    cmd.env(DISABLE_KEYRING_ENV, "1");
+    cmd
+}
+
+#[test]
+fn starter_config_toml_parses_cleanly() {
+    PolicyEngine::from_toml(STARTER_CONFIG_TOML).expect("starter hyperion.toml must be valid");
+}
+
+#[test]
+fn secret_name_and_binding_validation() {
+    assert_eq!(
+        normalize_secret_name("stripe_key").expect("valid"),
+        ("STRIPE_KEY".to_owned(), "HYP_GHOST_STRIPE_KEY".to_owned())
+    );
+    assert_eq!(
+        normalize_secret_name("HYP_GHOST_GITHUB_TOKEN").expect("valid"),
+        (
+            "GITHUB_TOKEN".to_owned(),
+            "HYP_GHOST_GITHUB_TOKEN".to_owned()
+        )
+    );
+    assert!(normalize_secret_name("123_BAD").is_err());
+    assert!(normalize_secret_name("BAD-NAME").is_err());
+    assert!(normalize_secret_name("").is_err());
+    assert!(normalize_secret_name("HYP_GHOST_").is_err());
+
+    let (env_var, name, placeholder) =
+        parse_secret_binding("OPENAI_API_KEY=openai_prod").expect("valid binding");
+    assert_eq!(env_var, "OPENAI_API_KEY");
+    assert_eq!(name, "OPENAI_PROD");
+    assert_eq!(placeholder, "HYP_GHOST_OPENAI_PROD");
+
+    assert!(parse_secret_binding("NO_EQUALS").is_err());
+    assert!(parse_secret_binding("=SECRET").is_err());
+    assert!(parse_secret_binding("ENV=123BAD").is_err());
+}
+
+#[test]
+fn cli_parsing_all_subcommands() {
+    let init = Cli::try_parse_from(["hyperion", "--dir", "/tmp/hyp", "init", "--force"])
+        .expect("parse init");
+    assert_eq!(init.dir.as_deref(), Some(std::path::Path::new("/tmp/hyp")));
+    assert!(matches!(
+        init.command,
+        CliCommand::Init(args) if args.force
+    ));
+
+    let set = Cli::try_parse_from(["hyperion", "secret", "set", "STRIPE_KEY", "--from-stdin"])
+        .expect("parse secret set");
+    assert!(matches!(
+        set.command,
+        CliCommand::Secret(s)
+            if matches!(
+                s.command,
+                SecretCommand::Set(ref a) if a.name == "STRIPE_KEY" && a.from_stdin && a.value.is_none()
+            )
+    ));
+
+    let list = Cli::try_parse_from(["hyperion", "secret", "list"]).expect("parse secret list");
+    assert!(matches!(
+        list.command,
+        CliCommand::Secret(s) if matches!(s.command, SecretCommand::List)
+    ));
+
+    let rm =
+        Cli::try_parse_from(["hyperion", "secret", "rm", "STRIPE_KEY"]).expect("parse secret rm");
+    assert!(matches!(
+        rm.command,
+        CliCommand::Secret(s) if matches!(s.command, SecretCommand::Rm(ref a) if a.name == "STRIPE_KEY")
+    ));
+
+    let up = Cli::try_parse_from([
+        "hyperion",
+        "up",
+        "--config",
+        "custom.toml",
+        "--proxy-addr",
+        "127.0.0.1:9001",
+        "--control-addr",
+        "127.0.0.1:9002",
+        "--relay-addr",
+        "127.0.0.1:9003",
+        "--public-url",
+        "https://relay.example.com",
+    ])
+    .expect("parse up");
+    assert!(matches!(
+        up.command,
+        CliCommand::Up(a)
+            if a.proxy_addr.port() == 9001
+                && a.control_addr.port() == 9002
+                && a.relay_addr.map(|r| r.port()) == Some(9003)
+                && a.public_url.as_deref() == Some("https://relay.example.com")
+    ));
+
+    let run = Cli::try_parse_from([
+        "hyperion",
+        "run",
+        "--secret",
+        "STRIPE_KEY=STRIPE_PROD",
+        "--secret",
+        "GH_TOKEN=GITHUB",
+        "--sandbox-agent",
+        "--",
+        "python3",
+        "-m",
+        "agent",
+        "--verbose",
+    ])
+    .expect("parse run");
+    assert!(matches!(
+        run.command,
+        CliCommand::Run(a)
+            if a.secrets == vec!["STRIPE_KEY=STRIPE_PROD", "GH_TOKEN=GITHUB"]
+                && a.sandbox_agent
+                && a.cmd == vec!["python3", "-m", "agent", "--verbose"]
+                && a.proxy_addr.port() == 0
+                && a.control_addr.port() == 0
+    ));
+
+    let audit =
+        Cli::try_parse_from(["hyperion", "audit", "--limit", "25", "--json"]).expect("parse audit");
+    assert!(matches!(
+        audit.command,
+        CliCommand::Audit(a) if a.limit == 25 && a.json
+    ));
+}
+
+#[tokio::test]
+async fn embedded_ui_router_and_relay_isolation() {
+    let ui = ui_static_router();
+
+    // Root serves 200 OK HTML
+    let root_res = ui
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .expect("root response");
+    assert_eq!(root_res.status(), StatusCode::OK);
+    let ct = root_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"), "expected text/html, got {ct}");
+    let body = root_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body)
+            .to_ascii_lowercase()
+            .contains("<html"),
+        "expected HTML document"
+    );
+
+    // Client-side SPA route /escalate/esc_1 serves 200 OK HTML
+    let esc_res = ui
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/escalate/esc_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("escalate response");
+    assert_eq!(esc_res.status(), StatusCode::OK);
+    let esc_ct = esc_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(esc_ct.contains("text/html"));
+
+    // /api/* routes must NOT SPA-fallback to index.html
+    let api_res = ui
+        .oneshot(
+            Request::builder()
+                .uri("/api/unknown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("api response");
+    assert_eq!(api_res.status(), StatusCode::NOT_FOUND);
+
+    // Relay router with embedded UI: /escalate/esc_1 -> 200 OK HTML,
+    // while /api/audit, /api/events, and / -> 403 Forbidden.
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("in-memory ledger"));
+    let tokens = Arc::new(CapabilityTokenService::new([7u8; 32]));
+    let coordinator = Arc::new(EscalationCoordinator::new(ledger, tokens));
+    let state = ControlState::new(coordinator);
+    let relay = relay_router(state, Some(ui_static_router()));
+
+    let relay_esc = relay
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/escalate/esc_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("relay escalate");
+    assert_eq!(relay_esc.status(), StatusCode::OK);
+    let relay_ct = relay_esc
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(relay_ct.contains("text/html"));
+
+    for forbidden_path in ["/api/audit", "/api/events", "/"] {
+        let res = relay
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(forbidden_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("relay forbidden check");
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 Forbidden on relay path {forbidden_path}"
+        );
+    }
+}
+
+#[test]
+fn e2e_init_secret_lifecycle_audit_and_run_env_injection() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path();
+
+    // 1. `hyperion init` creates ca.pem, ca-key.pem, hyperion.toml, audit.db
+    let init_out = cli_cmd(home).arg("init").output().expect("run init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(home.join("ca.pem").is_file(), "ca.pem missing");
+    assert!(home.join("ca-key.pem").is_file(), "ca-key.pem missing");
+    assert!(
+        home.join("hyperion.toml").is_file(),
+        "hyperion.toml missing"
+    );
+    assert!(home.join("audit.db").is_file(), "audit.db missing");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(home).expect("dir meta").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let key_mode = fs::metadata(home.join("ca-key.pem"))
+            .expect("ca key meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+    }
+
+    // 2. `hyperion secret set` via --from-stdin never echoes real secret
+    let real_secret = "sk_live_super_secret_never_leak_987654321";
+    let mut set_child = cli_cmd(home)
+        .args(["secret", "set", "test_api", "--from-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn secret set");
+    set_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(format!("{real_secret}\n").as_bytes())
+        .expect("write secret");
+    let set_out = set_child.wait_with_output().expect("wait secret set");
+    assert!(
+        set_out.status.success(),
+        "secret set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_stdout = String::from_utf8_lossy(&set_out.stdout);
+    let set_stderr = String::from_utf8_lossy(&set_out.stderr);
+    assert_eq!(set_stdout.trim(), "Stored secret as HYP_GHOST_TEST_API");
+    assert!(!set_stdout.contains(real_secret));
+    assert!(!set_stderr.contains(real_secret));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let vault_key_mode = fs::metadata(home.join("vault.key"))
+            .expect("vault.key meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_key_mode, 0o600);
+    }
+
+    // 3. `hyperion secret list` shows placeholder, never real secret
+    let list_out = cli_cmd(home)
+        .args(["secret", "list"])
+        .output()
+        .expect("run secret list");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("TEST_API"));
+    assert!(list_stdout.contains("HYP_GHOST_TEST_API"));
+    assert!(!list_stdout.contains(real_secret));
+
+    // 4. `hyperion run` injects all proxy + CA env vars and Ghost placeholder (NEVER real secret)
+    #[cfg(unix)]
+    {
+        let run_out = cli_cmd(home)
+            .args([
+                "run",
+                "--secret",
+                "TEST_TOKEN=TEST_API",
+                "--",
+                "sh",
+                "-c",
+                "env",
+            ])
+            .output()
+            .expect("run child env");
+        assert!(
+            run_out.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let env_stdout = String::from_utf8_lossy(&run_out.stdout);
+        let env_stderr = String::from_utf8_lossy(&run_out.stderr);
+        let ca_path = home.join("ca.pem").to_string_lossy().into_owned();
+
+        for proxy_var in PROXY_ENV_VARS {
+            let prefix = format!("{proxy_var}=http://127.0.0.1:");
+            assert!(
+                env_stdout.lines().any(|line| line.starts_with(&prefix)),
+                "missing {proxy_var} in child env:\n{env_stdout}"
+            );
+        }
+
+        for ca_var in CA_BUNDLE_ENV_VARS {
+            let expected = format!("{ca_var}={ca_path}");
+            assert!(
+                env_stdout.lines().any(|line| line == expected),
+                "missing {expected} in child env:\n{env_stdout}"
+            );
+        }
+
+        assert!(
+            env_stdout
+                .lines()
+                .any(|line| line == "TEST_TOKEN=HYP_GHOST_TEST_API"),
+            "missing Ghost placeholder binding in child env:\n{env_stdout}"
+        );
+        assert!(
+            !env_stdout.contains(real_secret),
+            "REAL SECRET LEAKED INTO CHILD ENV!"
+        );
+        assert!(
+            !env_stderr.contains(real_secret),
+            "REAL SECRET LEAKED INTO STDERR!"
+        );
+
+        // Child non-zero exit code propagation
+        let exit_out = cli_cmd(home)
+            .args(["run", "--", "sh", "-c", "exit 42"])
+            .output()
+            .expect("run exit 42");
+        assert_eq!(exit_out.status.code(), Some(42));
+    }
+
+    // 5. `hyperion run` fails closed when --secret references a missing vault key
+    let missing_out = cli_cmd(home)
+        .args([
+            "run",
+            "--secret",
+            "MISSING_VAR=DOES_NOT_EXIST",
+            "--",
+            "sh",
+            "-c",
+            "echo should-not-run",
+        ])
+        .output()
+        .expect("run missing secret");
+    assert!(
+        !missing_out.status.success(),
+        "run must fail closed when secret is missing"
+    );
+    assert!(
+        !String::from_utf8_lossy(&missing_out.stdout).contains("should-not-run"),
+        "child command must not execute when secret is missing"
+    );
+
+    // 6. `hyperion audit --json` returns valid JSON array
+    let audit_out = cli_cmd(home)
+        .args(["audit", "--json"])
+        .output()
+        .expect("run audit --json");
+    assert!(audit_out.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&audit_out.stdout).expect("valid JSON audit output");
+    assert!(parsed.is_array());
+
+    // 7. `hyperion secret rm` removes the secret and subsequent list is empty
+    let rm_out = cli_cmd(home)
+        .args(["secret", "rm", "TEST_API"])
+        .output()
+        .expect("run secret rm");
+    assert!(rm_out.status.success());
+    assert!(String::from_utf8_lossy(&rm_out.stdout).contains("Removed HYP_GHOST_TEST_API"));
+
+    let list_after_rm = cli_cmd(home)
+        .args(["secret", "list"])
+        .output()
+        .expect("run secret list after rm");
+    assert!(list_after_rm.status.success());
+    assert!(String::from_utf8_lossy(&list_after_rm.stdout).contains("No secrets stored."));
+}
