@@ -8,4 +8,25 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hudsucker.workspace = true
+hyper.workspace = true
 hyperion-core = { path = "../hyperion-core" }
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

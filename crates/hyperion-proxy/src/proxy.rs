@@ -1,0 +1,1229 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use axum::Router;
+use bytes::Bytes;
+use http::header::{self, HeaderName, HeaderValue};
+use http::{HeaderMap, Request, Response, StatusCode};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
+use http_body_util::combinators::BoxBody;
+use hudsucker::rustls::crypto::aws_lc_rs;
+use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
+use hyperion_core::{
+    AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret, PolicyAction,
+    PolicyEngine, RequestMeta, SecretVault, is_hop_by_hop_header,
+};
+use tokio::net::TcpListener;
+use tracing::{error, warn};
+use zeroize::Zeroizing;
+
+use crate::ca::{DEFAULT_CA_CACHE_SIZE, LocalCa};
+use crate::control::{ControlState, local_router, relay_router};
+use crate::error::ProxyError;
+use crate::escalate::{
+    EscalationCoordinator, FreezeRequest, FreezeResolution, current_time_ms, generate_id,
+};
+
+/// Shared immutable/thread-safe dependencies used by every proxy request handler.
+pub struct ProxyShared {
+    pub policy: Arc<PolicyEngine>,
+    pub vault: Arc<dyn SecretVault>,
+    pub ghost: GhostEngine,
+    pub coordinator: Arc<EscalationCoordinator>,
+    pub ledger: Arc<AuditLedger>,
+}
+
+impl ProxyShared {
+    pub fn new(
+        policy: Arc<PolicyEngine>,
+        vault: Arc<dyn SecretVault>,
+        coordinator: Arc<EscalationCoordinator>,
+        ledger: Arc<AuditLedger>,
+    ) -> Self {
+        Self {
+            policy,
+            vault,
+            ghost: GhostEngine::new(),
+            coordinator,
+            ledger,
+        }
+    }
+}
+
+struct InFlightRequest {
+    request_id: String,
+    started_at: Instant,
+    ts_ms: u64,
+    method: String,
+    host: String,
+    path: String,
+    action: PolicyAction,
+    rule_id: Option<String>,
+    ghost_placeholders: Vec<String>,
+    escalation_id: Option<String>,
+    escalation_status: Option<EscalationStatus>,
+    injected: Vec<InjectedSecret>,
+}
+
+/// Hudsucker MITM HTTP handler implementing policy evaluation, Freeze-and-Escalate,
+/// Ghost credential substitution, compression guards, and streaming response redaction.
+#[derive(Clone)]
+pub struct HyperionProxyHandler {
+    shared: Arc<ProxyShared>,
+    in_flight: Option<Arc<Mutex<Option<InFlightRequest>>>>,
+}
+
+impl HyperionProxyHandler {
+    pub fn new(shared: Arc<ProxyShared>) -> Self {
+        Self {
+            shared,
+            in_flight: None,
+        }
+    }
+
+    fn set_in_flight(&mut self, req: InFlightRequest) {
+        self.in_flight = Some(Arc::new(Mutex::new(Some(req))));
+    }
+
+    fn take_in_flight(&mut self) -> Option<InFlightRequest> {
+        let slot = self.in_flight.take()?;
+        slot.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn record_and_publish(&self, event: AuditEvent) {
+        if let Err(err) = self.shared.ledger.record_audit_event(&event) {
+            error!(error = %err, "failed to record audit event in ledger");
+        }
+        self.shared.coordinator.publish_audit_event(event);
+    }
+}
+
+impl HttpHandler for HyperionProxyHandler {
+    async fn handle_request(
+        &mut self,
+        _ctx: &HttpContext,
+        req: Request<Body>,
+    ) -> RequestOrResponse {
+        self.process_request(req).await
+    }
+
+    async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
+        self.process_response(res).await
+    }
+
+    async fn handle_error(
+        &mut self,
+        _ctx: &HttpContext,
+        err: hudsucker::hyper_util::client::legacy::Error,
+    ) -> Response<Body> {
+        let msg = format!("upstream request failed: {err}");
+        error!(error = %err, "failed to forward upstream request");
+
+        if let Some(in_flight) = self.take_in_flight() {
+            self.record_and_publish(AuditEvent {
+                id: in_flight.request_id,
+                ts_ms: in_flight.ts_ms,
+                method: in_flight.method,
+                host: in_flight.host,
+                path: in_flight.path,
+                action: in_flight.action,
+                rule_id: in_flight.rule_id,
+                ghost_placeholders: in_flight.ghost_placeholders,
+                status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                escalation_id: in_flight.escalation_id,
+                escalation_status: in_flight.escalation_status,
+                latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                error: Some(msg.clone()),
+            });
+        }
+
+        plain_error_response(StatusCode::BAD_GATEWAY, &msg)
+    }
+}
+
+impl HyperionProxyHandler {
+    /// Processes an outbound HTTP request (policy check, freeze/escalate, Ghost substitution,
+    /// `Accept-Encoding: identity` enforcement, and `Content-Length` recomputation).
+    pub async fn process_request(&mut self, req: Request<Body>) -> RequestOrResponse {
+        let request_id = generate_id("req");
+        let started_at = Instant::now();
+        let ts_ms = current_time_ms();
+
+        let (mut parts, body) = req.into_parts();
+        let method = parts.method.as_str().to_owned();
+        let host = extract_request_host(&parts.uri, &parts.headers);
+        let path = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_owned())
+            .unwrap_or_else(|| "/".to_owned());
+
+        let max_request_body_bytes = self.shared.policy.defaults().max_request_body_bytes;
+        let mut body_bytes = match read_body_bounded(body, max_request_body_bytes).await {
+            Ok(bytes) => bytes,
+            Err(BodyReadError::TooLarge { max }) => {
+                let msg = format!("request body exceeds maximum allowed {max} bytes");
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: None,
+                    ghost_placeholders: Vec::new(),
+                    status_code: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+                    escalation_id: None,
+                    escalation_status: None,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::PAYLOAD_TOO_LARGE, &msg).into();
+            }
+            Err(BodyReadError::Stream(err)) => {
+                let msg = format!("failed to read request body: {err}");
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: None,
+                    ghost_placeholders: Vec::new(),
+                    status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
+                    escalation_id: None,
+                    escalation_status: None,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::BAD_REQUEST, &msg).into();
+            }
+        };
+
+        let mut headers_vec = headers_to_vec(&parts.headers);
+        let header_map = headers_to_btreemap(&headers_vec);
+        let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
+
+        let meta = RequestMeta {
+            method: method.clone(),
+            host: host.clone(),
+            path: path.clone(),
+            headers: header_map.clone(),
+            body_text,
+        };
+
+        let policy_match = self.shared.policy.evaluate(&meta);
+        let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
+
+        let mut escalation_id: Option<String> = None;
+        let mut escalation_status: Option<EscalationStatus> = None;
+
+        match policy_match.action {
+            PolicyAction::Deny => {
+                let msg = "request denied by Hyperion policy".to_owned();
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: policy_match.rule_id,
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id: None,
+                    escalation_status: None,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+            }
+            PolicyAction::Freeze => {
+                let freeze_req = FreezeRequest {
+                    method: method.clone(),
+                    host: host.clone(),
+                    path: path.clone(),
+                    rule_id: policy_match.rule_id.clone(),
+                    rule_description: policy_match.rule_description.clone(),
+                    ghost_placeholders: placeholders.clone(),
+                    headers: header_map,
+                    body: body_bytes.clone(),
+                    timeout_secs: policy_match.timeout_secs,
+                };
+
+                let outcome = match self.shared.coordinator.freeze(freeze_req).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let msg = format!("escalation failed closed: {err}");
+                        self.record_and_publish(AuditEvent {
+                            id: request_id,
+                            ts_ms,
+                            method,
+                            host,
+                            path,
+                            action: PolicyAction::Freeze,
+                            rule_id: policy_match.rule_id,
+                            ghost_placeholders: placeholders,
+                            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                            escalation_id: None,
+                            escalation_status: None,
+                            latency_ms: Some(elapsed_ms(started_at)),
+                            error: Some(msg.clone()),
+                        });
+                        return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                    }
+                };
+
+                escalation_id = Some(outcome.escalation_id.clone());
+                escalation_status = Some(outcome.status);
+
+                match outcome.resolution {
+                    FreezeResolution::Approve => {}
+                    FreezeResolution::Edit {
+                        headers: edited_headers,
+                        body: edited_body,
+                    } => {
+                        if let Some(new_headers) = edited_headers {
+                            headers_vec = merge_edited_headers(&headers_vec, &new_headers);
+                        }
+                        if let Some(new_body) = edited_body {
+                            body_bytes = new_body.into_bytes();
+                        }
+                        placeholders = collect_placeholders(&headers_vec, &body_bytes);
+                    }
+                    FreezeResolution::Deny { reason } => {
+                        let msg = reason
+                            .unwrap_or_else(|| "request denied by operator escalation".to_owned());
+                        self.record_and_publish(AuditEvent {
+                            id: request_id,
+                            ts_ms,
+                            method,
+                            host,
+                            path,
+                            action: PolicyAction::Freeze,
+                            rule_id: policy_match.rule_id,
+                            ghost_placeholders: placeholders,
+                            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                            escalation_id,
+                            escalation_status,
+                            latency_ms: Some(elapsed_ms(started_at)),
+                            error: Some(msg.clone()),
+                        });
+                        return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                    }
+                    FreezeResolution::TimedOut | FreezeResolution::Cancelled => {
+                        let msg = outcome
+                            .reason
+                            .unwrap_or_else(|| "escalation did not complete".to_owned());
+                        self.record_and_publish(AuditEvent {
+                            id: request_id,
+                            ts_ms,
+                            method,
+                            host,
+                            path,
+                            action: PolicyAction::Freeze,
+                            rule_id: policy_match.rule_id,
+                            ghost_placeholders: placeholders,
+                            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                            escalation_id,
+                            escalation_status,
+                            latency_ms: Some(elapsed_ms(started_at)),
+                            error: Some(msg.clone()),
+                        });
+                        return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                    }
+                }
+            }
+            PolicyAction::Allow => {}
+        }
+
+        let substituted = match self.shared.ghost.substitute_request(
+            &headers_vec,
+            &body_bytes,
+            max_request_body_bytes,
+            self.shared.vault.as_ref(),
+        ) {
+            Ok(sub) => sub,
+            Err(err) => {
+                let msg = format!("ghost substitution failed closed: {err}");
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: policy_match.action,
+                    rule_id: policy_match.rule_id,
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id,
+                    escalation_status,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+            }
+        };
+
+        let mut new_headers = HeaderMap::new();
+        for (name, value) in &substituted.headers {
+            if let (Ok(hdr_name), Ok(hdr_val)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                new_headers.append(hdr_name, hdr_val);
+            } else {
+                let msg = "invalid header generated during request processing".to_owned();
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: policy_match.action,
+                    rule_id: policy_match.rule_id,
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id,
+                    escalation_status,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+            }
+        }
+
+        // CRITICAL COMPRESSION FIX: Whenever secrets were injected, force
+        // `Accept-Encoding: identity` so upstream does not return compressed bytes
+        // that could conceal reflected secrets.
+        if !substituted.injected.is_empty() {
+            new_headers.remove(header::ACCEPT_ENCODING);
+            new_headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+
+        // Recompute Content-Length cleanly since we buffered/possibly modified the body.
+        new_headers.remove(header::TRANSFER_ENCODING);
+        let had_content_length = new_headers.remove(header::CONTENT_LENGTH).is_some();
+        if !substituted.body.is_empty() || had_content_length {
+            if let Ok(len_val) = HeaderValue::from_str(&substituted.body.len().to_string()) {
+                new_headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+        }
+
+        let injected_placeholders = if substituted.injected.is_empty() {
+            placeholders
+        } else {
+            substituted.injected_placeholders()
+        };
+
+        self.set_in_flight(InFlightRequest {
+            request_id,
+            started_at,
+            ts_ms,
+            method,
+            host,
+            path,
+            action: policy_match.action,
+            rule_id: policy_match.rule_id,
+            ghost_placeholders: injected_placeholders,
+            escalation_id,
+            escalation_status,
+            injected: substituted.injected,
+        });
+
+        parts.headers = new_headers;
+        let outbound_req = Request::from_parts(parts, Body::from(substituted.body));
+        outbound_req.into()
+    }
+
+    /// Processes an inbound HTTP response (compression guard, header scrubbing,
+    /// streaming or fixed-length secret redaction, and audit logging).
+    pub async fn process_response(&mut self, res: Response<Body>) -> Response<Body> {
+        let Some(in_flight) = self.take_in_flight() else {
+            return res;
+        };
+
+        let status_code = res.status().as_u16();
+
+        if in_flight.injected.is_empty() {
+            self.record_and_publish(AuditEvent {
+                id: in_flight.request_id,
+                ts_ms: in_flight.ts_ms,
+                method: in_flight.method,
+                host: in_flight.host,
+                path: in_flight.path,
+                action: in_flight.action,
+                rule_id: in_flight.rule_id,
+                ghost_placeholders: in_flight.ghost_placeholders,
+                status_code: Some(status_code),
+                escalation_id: in_flight.escalation_id,
+                escalation_status: in_flight.escalation_status,
+                latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                error: None,
+            });
+            return res;
+        }
+
+        // CRITICAL COMPRESSION FIX: If upstream ignored `Accept-Encoding: identity`
+        // and returned any non-identity Content-Encoding, fail closed immediately!
+        if has_non_identity_content_encoding(res.headers()) {
+            let msg =
+                "upstream returned compressed response for secret-injected request; failing closed"
+                    .to_owned();
+            warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
+            self.record_and_publish(AuditEvent {
+                id: in_flight.request_id,
+                ts_ms: in_flight.ts_ms,
+                method: in_flight.method,
+                host: in_flight.host,
+                path: in_flight.path,
+                action: in_flight.action,
+                rule_id: in_flight.rule_id,
+                ghost_placeholders: in_flight.ghost_placeholders,
+                status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                escalation_id: in_flight.escalation_id,
+                escalation_status: in_flight.escalation_status,
+                latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                error: Some(msg.clone()),
+            });
+            return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+        }
+
+        let is_streaming = is_streaming_response(res.headers());
+        let (mut parts, body) = res.into_parts();
+        let resp_headers_vec = headers_to_vec(&parts.headers);
+
+        if is_streaming {
+            // Scrub response headers using the same rules, then wrap the body in a
+            // rolling sliding-window streaming redactor without buffering the full stream.
+            let scrubbed_headers = match self.shared.ghost.redact_response(
+                &resp_headers_vec,
+                &[],
+                &in_flight.injected,
+                self.shared.policy.defaults().max_response_body_bytes,
+            ) {
+                Ok(redacted) => redacted.headers,
+                Err(err) => {
+                    let msg = format!("response header redaction failed closed: {err}");
+                    self.record_and_publish(AuditEvent {
+                        id: in_flight.request_id,
+                        ts_ms: in_flight.ts_ms,
+                        method: in_flight.method,
+                        host: in_flight.host,
+                        path: in_flight.path,
+                        action: in_flight.action,
+                        rule_id: in_flight.rule_id,
+                        ghost_placeholders: in_flight.ghost_placeholders,
+                        status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                        escalation_id: in_flight.escalation_id,
+                        escalation_status: in_flight.escalation_status,
+                        latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                        error: Some(msg.clone()),
+                    });
+                    return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+                }
+            };
+
+            let mut new_headers = rebuild_headers(&scrubbed_headers);
+            // Redaction can alter byte length, so never send a stale Content-Length on streams.
+            new_headers.remove(header::CONTENT_LENGTH);
+            parts.headers = new_headers;
+
+            let streaming_body = StreamingRedactorBody::new(body, in_flight.injected);
+
+            self.record_and_publish(AuditEvent {
+                id: in_flight.request_id,
+                ts_ms: in_flight.ts_ms,
+                method: in_flight.method,
+                host: in_flight.host,
+                path: in_flight.path,
+                action: in_flight.action,
+                rule_id: in_flight.rule_id,
+                ghost_placeholders: in_flight.ghost_placeholders,
+                status_code: Some(status_code),
+                escalation_id: in_flight.escalation_id,
+                escalation_status: in_flight.escalation_status,
+                latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                error: None,
+            });
+
+            return Response::from_parts(parts, Body::from(BoxBody::new(streaming_body)));
+        }
+
+        // Fixed-length non-streaming response: buffer up to `max_response_body_bytes` and redact.
+        let max_response_body_bytes = self.shared.policy.defaults().max_response_body_bytes;
+        let body_bytes = match read_body_bounded(body, max_response_body_bytes).await {
+            Ok(bytes) => bytes,
+            Err(BodyReadError::TooLarge { max }) => {
+                let msg = format!(
+                    "response body exceeds maximum allowed {max} bytes for secret scrubbing"
+                );
+                self.record_and_publish(AuditEvent {
+                    id: in_flight.request_id,
+                    ts_ms: in_flight.ts_ms,
+                    method: in_flight.method,
+                    host: in_flight.host,
+                    path: in_flight.path,
+                    action: in_flight.action,
+                    rule_id: in_flight.rule_id,
+                    ghost_placeholders: in_flight.ghost_placeholders,
+                    status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    escalation_id: in_flight.escalation_id,
+                    escalation_status: in_flight.escalation_status,
+                    latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+            }
+            Err(BodyReadError::Stream(err)) => {
+                let msg = format!("failed to read upstream response body: {err}");
+                self.record_and_publish(AuditEvent {
+                    id: in_flight.request_id,
+                    ts_ms: in_flight.ts_ms,
+                    method: in_flight.method,
+                    host: in_flight.host,
+                    path: in_flight.path,
+                    action: in_flight.action,
+                    rule_id: in_flight.rule_id,
+                    ghost_placeholders: in_flight.ghost_placeholders,
+                    status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    escalation_id: in_flight.escalation_id,
+                    escalation_status: in_flight.escalation_status,
+                    latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+            }
+        };
+
+        let redacted = match self.shared.ghost.redact_response(
+            &resp_headers_vec,
+            &body_bytes,
+            &in_flight.injected,
+            max_response_body_bytes,
+        ) {
+            Ok(redacted) => redacted,
+            Err(err) => {
+                let msg = format!("response redaction failed closed: {err}");
+                self.record_and_publish(AuditEvent {
+                    id: in_flight.request_id,
+                    ts_ms: in_flight.ts_ms,
+                    method: in_flight.method,
+                    host: in_flight.host,
+                    path: in_flight.path,
+                    action: in_flight.action,
+                    rule_id: in_flight.rule_id,
+                    ghost_placeholders: in_flight.ghost_placeholders,
+                    status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    escalation_id: in_flight.escalation_id,
+                    escalation_status: in_flight.escalation_status,
+                    latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                    error: Some(msg.clone()),
+                });
+                return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+            }
+        };
+
+        let mut new_headers = rebuild_headers(&redacted.headers);
+        new_headers.remove(header::TRANSFER_ENCODING);
+        if let Ok(len_val) = HeaderValue::from_str(&redacted.body.len().to_string()) {
+            new_headers.insert(header::CONTENT_LENGTH, len_val);
+        }
+        parts.headers = new_headers;
+
+        self.record_and_publish(AuditEvent {
+            id: in_flight.request_id,
+            ts_ms: in_flight.ts_ms,
+            method: in_flight.method,
+            host: in_flight.host,
+            path: in_flight.path,
+            action: in_flight.action,
+            rule_id: in_flight.rule_id,
+            ghost_placeholders: in_flight.ghost_placeholders,
+            status_code: Some(status_code),
+            escalation_id: in_flight.escalation_id,
+            escalation_status: in_flight.escalation_status,
+            latency_ms: Some(elapsed_ms(in_flight.started_at)),
+            error: None,
+        });
+
+        Response::from_parts(parts, Body::from(redacted.body))
+    }
+}
+
+struct RedactionRule {
+    needle: Zeroizing<Vec<u8>>,
+    replacement: Vec<u8>,
+}
+
+struct StreamingRedactorState<B> {
+    inner: Pin<Box<B>>,
+    rules: Vec<RedactionRule>,
+    max_pattern_len: usize,
+    holdback: usize,
+    pending: Zeroizing<Vec<u8>>,
+    pending_trailers: Option<Frame<Bytes>>,
+    finished: bool,
+}
+
+/// Rolling sliding-window streaming response body redactor.
+///
+/// Holds back only `max_pattern_len - 1` trailing bytes across chunk boundaries so
+/// secrets split across chunks are scrubbed cleanly while flushing data incrementally.
+/// All secret needles and internal buffers are wrapped in `Zeroizing` and cleared on drop.
+pub struct StreamingRedactorBody<B = Body> {
+    state: Mutex<StreamingRedactorState<B>>,
+}
+
+impl<B> StreamingRedactorBody<B> {
+    pub fn new(inner: B, injected: Vec<InjectedSecret>) -> Self {
+        let rules = build_redaction_rules(&injected);
+        let max_pattern_len = rules.iter().map(|r| r.needle.len()).max().unwrap_or(0);
+        let holdback = max_pattern_len.saturating_sub(1);
+
+        Self {
+            state: Mutex::new(StreamingRedactorState {
+                inner: Box::pin(inner),
+                rules,
+                max_pattern_len,
+                holdback,
+                pending: Zeroizing::new(Vec::new()),
+                pending_trailers: None,
+                finished: false,
+            }),
+        }
+    }
+}
+
+impl<B> HttpBody for StreamingRedactorBody<B>
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let Ok(state) = self.state.get_mut() else {
+            return Poll::Ready(None);
+        };
+
+        if let Some(trailers) = state.pending_trailers.take() {
+            return Poll::Ready(Some(Ok(trailers)));
+        }
+
+        if state.finished {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match state.inner.as_mut().poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(err))) => {
+                    state.finished = true;
+                    state.pending.clear();
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    if frame.is_data() {
+                        let Ok(data) = frame.into_data() else {
+                            continue;
+                        };
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if state.rules.is_empty() {
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+
+                        state.pending.extend_from_slice(&data);
+                        scrub_buffer(
+                            &mut state.pending,
+                            &state.rules,
+                            state.max_pattern_len,
+                            false,
+                        );
+
+                        let emit_len = state.pending.len().saturating_sub(state.holdback);
+                        if emit_len > 0 {
+                            let out: Vec<u8> = state.pending.drain(..emit_len).collect();
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                        }
+                    } else if !state.pending.is_empty() {
+                        scrub_buffer(
+                            &mut state.pending,
+                            &state.rules,
+                            state.max_pattern_len,
+                            true,
+                        );
+                        let tail = std::mem::take(&mut *state.pending);
+                        state.pending_trailers = Some(frame);
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                    } else {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                }
+                Poll::Ready(None) => {
+                    state.finished = true;
+                    if !state.pending.is_empty() {
+                        scrub_buffer(
+                            &mut state.pending,
+                            &state.rules,
+                            state.max_pattern_len,
+                            true,
+                        );
+                        let tail = std::mem::take(&mut *state.pending);
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.finished && s.pending.is_empty() && s.pending_trailers.is_none())
+            .unwrap_or(true)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+/// Configuration for running the full Hyperion daemon (proxy + control plane + optional relay).
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub proxy_addr: SocketAddr,
+    pub control_addr: SocketAddr,
+    pub relay_addr: Option<SocketAddr>,
+    pub ca_cache_size: u64,
+}
+
+/// Starts the Hudsucker MITM proxy on an already-bound `TcpListener`.
+pub async fn start_proxy<F>(
+    listener: TcpListener,
+    ca: &LocalCa,
+    cache_size: u64,
+    handler: HyperionProxyHandler,
+    shutdown: F,
+) -> Result<(), ProxyError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let authority = ca.build_authority(cache_size)?;
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(authority)
+        .with_rustls_connector(aws_lc_rs::default_provider())
+        .with_http_handler(handler)
+        .with_graceful_shutdown(shutdown)
+        .build()
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+
+    proxy
+        .start()
+        .await
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+}
+
+/// High-level daemon orchestrating the MITM proxy, localhost control plane,
+/// and optional public relay control plane.
+pub struct HyperionDaemon {
+    ca: LocalCa,
+    shared: Arc<ProxyShared>,
+    config: DaemonConfig,
+    static_fallback: Option<Router>,
+}
+
+impl HyperionDaemon {
+    pub fn new(
+        ca: LocalCa,
+        shared: Arc<ProxyShared>,
+        config: DaemonConfig,
+        static_fallback: Option<Router>,
+    ) -> Self {
+        Self {
+            ca,
+            shared,
+            config,
+            static_fallback,
+        }
+    }
+
+    pub fn ca(&self) -> &LocalCa {
+        &self.ca
+    }
+
+    pub fn shared(&self) -> &Arc<ProxyShared> {
+        &self.shared
+    }
+
+    /// Runs the proxy, local control server, and optional relay server until `shutdown` resolves.
+    pub async fn run<F>(self, shutdown: F) -> Result<(), ProxyError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let proxy_listener = TcpListener::bind(self.config.proxy_addr).await?;
+        let control_listener = TcpListener::bind(self.config.control_addr).await?;
+        let relay_listener = match self.config.relay_addr {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
+
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let coordinator_for_shutdown = Arc::clone(&self.shared.coordinator);
+        let shutdown_tx_trigger = shutdown_tx.clone();
+        tokio::spawn(async move {
+            shutdown.await;
+            coordinator_for_shutdown.cancel_all_pending();
+            let _ = shutdown_tx_trigger.send(());
+        });
+
+        let control_state = ControlState::new(Arc::clone(&self.shared.coordinator));
+        let local_app = local_router(control_state.clone(), self.static_fallback.clone());
+
+        let mut control_rx = shutdown_tx.subscribe();
+        let control_fut = async move {
+            axum::serve(control_listener, local_app)
+                .with_graceful_shutdown(async move {
+                    let _ = control_rx.recv().await;
+                })
+                .await
+                .map_err(ProxyError::ControlServer)
+        };
+
+        let mut proxy_rx = shutdown_tx.subscribe();
+        let handler = HyperionProxyHandler::new(Arc::clone(&self.shared));
+        let cache_size = if self.config.ca_cache_size == 0 {
+            DEFAULT_CA_CACHE_SIZE
+        } else {
+            self.config.ca_cache_size
+        };
+        let proxy_fut = start_proxy(proxy_listener, &self.ca, cache_size, handler, async move {
+            let _ = proxy_rx.recv().await;
+        });
+
+        if let Some(relay_listener) = relay_listener {
+            let relay_app = relay_router(control_state, self.static_fallback);
+            let mut relay_rx = shutdown_tx.subscribe();
+            let relay_fut = async move {
+                axum::serve(relay_listener, relay_app)
+                    .with_graceful_shutdown(async move {
+                        let _ = relay_rx.recv().await;
+                    })
+                    .await
+                    .map_err(ProxyError::ControlServer)
+            };
+
+            let (proxy_res, control_res, relay_res) =
+                tokio::join!(proxy_fut, control_fut, relay_fut);
+            proxy_res?;
+            control_res?;
+            relay_res?;
+        } else {
+            let (proxy_res, control_res) = tokio::join!(proxy_fut, control_fut);
+            proxy_res?;
+            control_res?;
+        }
+
+        Ok(())
+    }
+}
+
+enum BodyReadError {
+    TooLarge { max: usize },
+    Stream(String),
+}
+
+async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Vec<u8>, BodyReadError> {
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| BodyReadError::Stream(err.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len().saturating_add(data.len()) > max_bytes {
+                return Err(BodyReadError::TooLarge { max: max_bytes });
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf)
+}
+
+fn plain_error_response(status: StatusCode, message: &str) -> Response<Body> {
+    let bytes = message.as_bytes().to_vec();
+    let len = bytes.len();
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+        res.headers_mut().insert(header::CONTENT_LENGTH, val);
+    }
+    res
+}
+
+fn extract_request_host(uri: &http::Uri, headers: &HeaderMap) -> String {
+    if let Some(authority) = uri.authority() {
+        return authority.as_str().to_owned();
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let val = value
+                .to_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|_| String::from_utf8_lossy(value.as_bytes()).into_owned());
+            (name.as_str().to_owned(), val)
+        })
+        .collect()
+}
+
+fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (name, value) in headers {
+        map.insert(name.to_ascii_lowercase(), value.clone());
+    }
+    map
+}
+
+fn merge_edited_headers(
+    original: &[(String, String)],
+    edited: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(original.len() + edited.len());
+    for (name, value) in original {
+        if is_hop_by_hop_header(name) {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    for (name, value) in edited {
+        if !is_hop_by_hop_header(name) {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    out
+}
+
+fn rebuild_headers(headers: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        if let (Ok(hdr_name), Ok(hdr_val)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.append(hdr_name, hdr_val);
+        }
+    }
+    map
+}
+
+fn collect_placeholders(headers: &[(String, String)], body: &[u8]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    for (name, value) in headers {
+        if is_hop_by_hop_header(name) {
+            continue;
+        }
+        for ph in GhostEngine::find_placeholders(value) {
+            seen.insert(ph);
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        for ph in GhostEngine::find_placeholders(text) {
+            seen.insert(ph);
+        }
+    }
+    seen.into_iter().collect()
+}
+
+pub(crate) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
+    for val in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            // Non-ASCII / malformed Content-Encoding fails closed.
+            return true;
+        };
+        for part in raw.split(',') {
+            let token = part.trim();
+            if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if ct
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("text/event-stream")
+        {
+            return true;
+        }
+    }
+
+    for te in headers.get_all(header::TRANSFER_ENCODING) {
+        if let Ok(raw) = te.to_str() {
+            if raw
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+            {
+                return true;
+            }
+        }
+    }
+
+    !headers.contains_key(header::CONTENT_LENGTH)
+}
+
+fn build_redaction_rules(injected: &[InjectedSecret]) -> Vec<RedactionRule> {
+    let mut ordered: Vec<&InjectedSecret> = injected
+        .iter()
+        .filter(|item| !item.secret.is_empty())
+        .collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.secret.expose().len()));
+
+    let mut rules = Vec::new();
+    for item in ordered {
+        let raw = item.secret.expose();
+        let replacement = format!("[REDACTED:{}]", item.placeholder).into_bytes();
+
+        let mut variants: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(3);
+        variants.push(Zeroizing::new(raw.as_bytes().to_vec()));
+
+        let upper_pct = percent_encode(raw.as_bytes(), true);
+        if upper_pct.as_bytes() != raw.as_bytes() {
+            variants.push(Zeroizing::new(upper_pct.into_bytes()));
+            let lower_pct = percent_encode(raw.as_bytes(), false);
+            if lower_pct.as_bytes() != raw.as_bytes() {
+                variants.push(Zeroizing::new(lower_pct.into_bytes()));
+            }
+        }
+
+        for needle in variants {
+            if !needle.is_empty() {
+                rules.push(RedactionRule {
+                    needle,
+                    replacement: replacement.clone(),
+                });
+            }
+        }
+    }
+
+    // Ensure descending needle length order so longer encoded variants are checked first too.
+    rules.sort_by_key(|r| std::cmp::Reverse(r.needle.len()));
+    rules
+}
+
+fn scrub_buffer(
+    buf: &mut Zeroizing<Vec<u8>>,
+    rules: &[RedactionRule],
+    max_pattern_len: usize,
+    is_final: bool,
+) {
+    if rules.is_empty() || buf.is_empty() {
+        return;
+    }
+
+    for rule in rules {
+        let needle = rule.needle.as_slice();
+        if needle.is_empty() || buf.len() < needle.len() {
+            continue;
+        }
+
+        // During streaming (non-final), only replace matches where no longer pattern
+        // starting at the same position could still be incomplete in the trailing window.
+        let safe_start_limit = if is_final || needle.len() >= max_pattern_len {
+            buf.len().saturating_sub(needle.len())
+        } else {
+            match buf.len().checked_sub(max_pattern_len) {
+                Some(limit) => limit,
+                None => continue,
+            }
+        };
+
+        let mut out: Option<Vec<u8>> = None;
+        let mut cursor = 0usize;
+
+        while cursor <= safe_start_limit {
+            let search_end = (safe_start_limit + needle.len()).min(buf.len());
+            if cursor + needle.len() > search_end {
+                break;
+            }
+            if let Some(rel) = find_subslice(&buf[cursor..search_end], needle) {
+                let match_start = cursor + rel;
+                let dest = out.get_or_insert_with(|| Vec::with_capacity(buf.len()));
+                dest.extend_from_slice(&buf[cursor..match_start]);
+                dest.extend_from_slice(&rule.replacement);
+                cursor = match_start + needle.len();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(mut replaced) = out {
+            replaced.extend_from_slice(&buf[cursor..]);
+            **buf = replaced;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn percent_encode(input: &[u8], uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+
+    let mut out = String::with_capacity(input.len());
+    for &b in input {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn elapsed_ms(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
