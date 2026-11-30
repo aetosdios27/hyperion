@@ -502,13 +502,17 @@ async fn relay_router_strictly_blocks_dashboard_and_allows_token_gated_escalatio
 
     let relay = relay_router(ControlState::new(Arc::clone(&coord)), Some(static_ui));
 
-    // All non-escalation routes MUST return 403 Forbidden so relay users cannot scrape tokens.
+    // All non-escalation routes and traversal/encoded-separator paths MUST return 403 Forbidden
+    // so relay users cannot scrape tokens or escape the allowlist.
     for forbidden_path in [
         "/api/audit",
         "/api/events",
         "/api/health",
         "/",
         "/unknown/path",
+        "/assets/../secret.txt",
+        "/assets/%2e%2e/secret.txt",
+        "/escalate/esc_1%2fdecide",
     ] {
         let res = relay
             .clone()
@@ -632,13 +636,16 @@ async fn proxy_forces_accept_encoding_identity_and_blocks_compressed_responses()
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer sk-live-openai/secret+42")
         );
+        let accept_encodings: Vec<&str> = outbound
+            .headers()
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
         assert_eq!(
-            outbound
-                .headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok()),
-            Some("identity"),
-            "must force Accept-Encoding: identity when secrets are injected"
+            accept_encodings,
+            vec!["identity"],
+            "must force Accept-Encoding: identity exactly once when secrets are injected"
         );
 
         let compressed_res = Response::builder()
