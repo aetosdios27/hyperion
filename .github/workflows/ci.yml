@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for hook in .githooks/pre-commit .githooks/pre-push; do
+          for hook in .githooks/pre-commit .githooks/pre-push .githooks/post-merge .githooks/post-checkout; do
             test -x "$hook"
             bash -n "$hook"
           done
@@ -162,6 +162,11 @@ jobs:
         if: steps.detect.outputs.exists == 'true'
         working-directory: ui
         run: bun install --frozen-lockfile
+
+      - name: Typecheck UI
+        if: steps.detect.outputs.exists == 'true'
+        working-directory: ui
+        run: bun run typecheck
 
       - name: Build UI
         if: steps.detect.outputs.exists == 'true'
