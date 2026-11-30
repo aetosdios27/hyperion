@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+while IFS=' ' read -r _local_ref _local_sha remote_ref _remote_sha; do
+  if [ "${remote_ref:-}" = "refs/heads/main" ]; then
+    echo "error: direct pushes to 'main' are forbidden." >&2
+    echo "Push your feature branch and open a pull request targeting 'main'." >&2
+    exit 1
+  fi
+done
