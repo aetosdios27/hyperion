@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ]; then
+  echo "error: direct commits to 'main' are forbidden." >&2
+  echo "Create a feature branch first: git checkout -b <type>/<short-slug>" >&2
+  exit 1
+fi
+
+is_forbidden_file() {
+  local path="$1"
+  local base="${path##*/}"
+
+  case "$path" in
+    .hyperion/*|*/.hyperion/*)
+      return 0
+      ;;
+  esac
+
+  case "$base" in
+    .env.example)
+      return 1
+      ;;
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3)
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+has_rs=0
+while IFS= read -r -d '' file; do
+  if is_forbidden_file "$file"; then
+    echo "error: refusing to commit forbidden secret or runtime state file: $file" >&2
+    exit 1
+  fi
+  case "$file" in
+    *.rs)
+      has_rs=1
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [ -f "Cargo.toml" ] && [ "$has_rs" -eq 1 ] && command -v cargo >/dev/null 2>&1; then
+  cargo fmt --all -- --check
+fi

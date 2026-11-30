@@ -1,0 +1,36 @@
+# Rust (keep Cargo.lock tracked for binary workspace reproducibility)
+/target/
+**/*.rs.bk
+
+# UI / JS / Bun
+ui/node_modules/
+ui/dist/
+ui/.vite/
+*.log
+*.tsbuildinfo
+
+# SQLite, local runtime state, keys, and secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.hyperion/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json

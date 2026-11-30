@@ -1,0 +1,203 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-title:
+    name: PR Title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - name: Enforce Conventional Commit PR title
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PR_TITLE" == *$'\n'* ]] || [[ "$PR_TITLE" == *$'\r'* ]]; then
+            echo "error: PR title must be a single line." >&2
+            exit 1
+          fi
+          pattern='^(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)(\([a-z0-9_-]+\))?!?: .{3,}$'
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "error: PR title '$PR_TITLE' must match Conventional Commits: <type>(<optional-scope>): <description>" >&2
+            echo "Valid types: feat, fix, chore, docs, refactor, test, perf, ci, build, style, revert" >&2
+            exit 1
+          fi
+          echo "PR title valid: $PR_TITLE"
+
+  hygiene:
+    name: Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check tracked files for forbidden secrets or runtime state
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_forbidden_file() {
+            local path="$1"
+            local base="${path##*/}"
+
+            case "$path" in
+              .hyperion/*|*/.hyperion/*)
+                return 0
+                ;;
+            esac
+
+            case "$base" in
+              .env.example)
+                return 1
+                ;;
+              .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3)
+                return 0
+                ;;
+            esac
+
+            return 1
+          }
+
+          while IFS= read -r -d '' file; do
+            if is_forbidden_file "$file"; then
+              echo "error: forbidden secret or runtime state file tracked in git: $file" >&2
+              exit 1
+            fi
+          done < <(git ls-files -z)
+
+      - name: Validate tracked git hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for hook in .githooks/pre-commit .githooks/pre-push; do
+            test -x "$hook"
+            bash -n "$hook"
+          done
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect Rust workspace
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f Cargo.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml yet — skipping Rust checks until workspace is scaffolded."
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.detect.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Rust cache
+        if: steps.detect.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.detect.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        if: steps.detect.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        if: steps.detect.outputs.exists == 'true'
+        run: cargo test --workspace
+
+  ui:
+    name: UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect UI package
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f ui/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No ui/package.json yet — skipping UI build until frontend is scaffolded."
+          fi
+
+      - name: Setup Bun
+        if: steps.detect.outputs.exists == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install UI dependencies
+        if: steps.detect.outputs.exists == 'true'
+        working-directory: ui
+        run: bun install --frozen-lockfile
+
+      - name: Build UI
+        if: steps.detect.outputs.exists == 'true'
+        working-directory: ui
+        run: bun run build
+
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    needs: [pr-title, hygiene, rust, ui]
+    if: always()
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      PR_TITLE_RESULT: ${{ needs.pr-title.result }}
+      HYGIENE_RESULT: ${{ needs.hygiene.result }}
+      RUST_RESULT: ${{ needs.rust.result }}
+      UI_RESULT: ${{ needs.ui.result }}
+    steps:
+      - name: Verify all required checks passed
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT"
+
+          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ]; then
+            echo "error: one or more required jobs failed or did not succeed." >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PR_TITLE_RESULT" != "success" ]; then
+              echo "error: pr-title check did not succeed ($PR_TITLE_RESULT)." >&2
+              exit 1
+            fi
+          else
+            if [ "$PR_TITLE_RESULT" != "success" ] && [ "$PR_TITLE_RESULT" != "skipped" ]; then
+              echo "error: unexpected pr-title result ($PR_TITLE_RESULT)." >&2
+              exit 1
+            fi
+          fi
