@@ -405,10 +405,10 @@ impl HyperionProxyHandler {
         // whenever secrets are injected.
         new_headers.remove(header::TRANSFER_ENCODING);
         let had_content_length = new_headers.remove(header::CONTENT_LENGTH).is_some();
-        if !substituted.body.is_empty() || had_content_length {
-            if let Ok(len_val) = HeaderValue::from_str(&substituted.body.len().to_string()) {
-                new_headers.insert(header::CONTENT_LENGTH, len_val);
-            }
+        if (!substituted.body.is_empty() || had_content_length)
+            && let Ok(len_val) = HeaderValue::from_str(&substituted.body.len().to_string())
+        {
+            new_headers.insert(header::CONTENT_LENGTH, len_val);
         }
 
         let injected_placeholders = if substituted.injected.is_empty() {
@@ -1023,24 +1023,21 @@ pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
     if let Some(ct) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-    {
-        if ct
+        && ct
             .trim()
             .to_ascii_lowercase()
             .starts_with("text/event-stream")
-        {
-            return true;
-        }
+    {
+        return true;
     }
 
     for te in headers.get_all(header::TRANSFER_ENCODING) {
-        if let Ok(raw) = te.to_str() {
-            if raw
+        if let Ok(raw) = te.to_str()
+            && raw
                 .split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
 
