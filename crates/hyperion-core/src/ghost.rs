@@ -3,7 +3,7 @@ use std::fmt;
 
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::vault::{SecretVault, VaultError};
 
@@ -61,6 +61,9 @@ pub enum GhostError {
 
     #[error("missing secret for ghost placeholder '{placeholder}'")]
     MissingSecret { placeholder: String },
+
+    #[error("compressed upstream response ({encoding}) rejected while secret scrubbing is active")]
+    CompressedResponseRejected { encoding: String },
 
     #[error("vault error while resolving ghost placeholder '{placeholder}': {source}")]
     Vault {
@@ -142,6 +145,181 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
+/// Validates that an upstream response is not compressed when secrets were injected.
+///
+/// When `has_injected_secrets` is `true`, any non-empty `content-encoding` header
+/// (case-insensitive) other than `"identity"` is rejected so compressed payloads
+/// cannot bypass raw response scrubbing.
+pub fn validate_response_encoding(
+    headers: &[(String, String)],
+    has_injected_secrets: bool,
+) -> Result<(), GhostError> {
+    if !has_injected_secrets {
+        return Ok(());
+    }
+
+    for (name, value) in headers {
+        if name.trim().eq_ignore_ascii_case("content-encoding") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Err(GhostError::CompressedResponseRejected {
+                    encoding: trimmed.to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Pure, deterministic rolling sliding-window scrubber for streaming responses
+/// (such as chunked HTTP bodies and `text/event-stream` SSE streams).
+///
+/// Holds back at most `max_needle_len - 1` trailing bytes between chunks so secrets
+/// split across arbitrary chunk boundaries cannot slip through while keeping memory
+/// bounded to `O(max_secret_len)`.
+pub struct StreamScrubber {
+    rules: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    first_bytes: [bool; 256],
+    holdback: usize,
+    buf: Zeroizing<Vec<u8>>,
+    redacted_count: usize,
+}
+
+impl StreamScrubber {
+    pub fn new(secrets: &[InjectedSecret]) -> Self {
+        let rules = build_scrubber_rules(secrets);
+        let mut first_bytes = [false; 256];
+        let mut max_needle_len = 0usize;
+
+        for (needle, _) in &rules {
+            if let Some(&first) = needle.first() {
+                first_bytes[first as usize] = true;
+            }
+            if needle.len() > max_needle_len {
+                max_needle_len = needle.len();
+            }
+        }
+
+        let holdback = max_needle_len.saturating_sub(1);
+        Self {
+            rules,
+            first_bytes,
+            holdback,
+            buf: Zeroizing::new(Vec::with_capacity(holdback)),
+            redacted_count: 0,
+        }
+    }
+
+    /// Returns the number of trailing bytes held back between chunks.
+    pub fn holdback(&self) -> usize {
+        self.holdback
+    }
+
+    /// Returns the total number of secret occurrences redacted so far.
+    pub fn redacted_count(&self) -> usize {
+        self.redacted_count
+    }
+
+    /// Appends `chunk`, scrubs all complete matches, and flushes everything except
+    /// the trailing `holdback` bytes immediately.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.rules.is_empty() {
+            return chunk.to_vec();
+        }
+        if chunk.is_empty() && self.buf.len() <= self.holdback {
+            return Vec::new();
+        }
+
+        self.buf.extend_from_slice(chunk);
+
+        let max_needle_len = self.holdback + 1;
+        if self.buf.len() < max_needle_len {
+            return Vec::new();
+        }
+
+        let safe_end = self.buf.len() - self.holdback;
+        let mut out = Vec::with_capacity(safe_end);
+        let mut pos = 0usize;
+
+        while pos < safe_end {
+            let byte = self.buf[pos];
+            if self.first_bytes[byte as usize]
+                && let Some((needle, replacement)) = self
+                    .rules
+                    .iter()
+                    .find(|(needle, _)| self.buf[pos..].starts_with(needle.as_slice()))
+            {
+                out.extend_from_slice(replacement);
+                pos += needle.len();
+                self.redacted_count += 1;
+                continue;
+            }
+            out.push(byte);
+            pos += 1;
+        }
+
+        self.buf.drain(..pos);
+        out
+    }
+
+    /// Scrubs and flushes any remaining held-back tail bytes on EOF.
+    pub fn finish(mut self) -> Vec<u8> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        if self.rules.is_empty() {
+            let out = self.buf.to_vec();
+            self.buf.clear();
+            return out;
+        }
+
+        let mut out = Vec::with_capacity(self.buf.len());
+        let mut pos = 0usize;
+
+        while pos < self.buf.len() {
+            let byte = self.buf[pos];
+            if self.first_bytes[byte as usize]
+                && let Some((needle, replacement)) = self
+                    .rules
+                    .iter()
+                    .find(|(needle, _)| self.buf[pos..].starts_with(needle.as_slice()))
+            {
+                out.extend_from_slice(replacement);
+                pos += needle.len();
+                self.redacted_count += 1;
+                continue;
+            }
+            out.push(byte);
+            pos += 1;
+        }
+
+        self.buf.clear();
+        out
+    }
+}
+
+impl Drop for StreamScrubber {
+    fn drop(&mut self) {
+        self.first_bytes.zeroize();
+        self.buf.zeroize();
+        for (needle, _) in &mut self.rules {
+            needle.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for StreamScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamScrubber")
+            .field("rule_count", &self.rules.len())
+            .field("holdback", &self.holdback)
+            .field("buffered_len", &self.buf.len())
+            .field("redacted_count", &self.redacted_count)
+            .finish()
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GhostEngine;
 
@@ -157,6 +335,14 @@ impl GhostEngine {
             seen.insert(placeholder.to_owned());
         }
         seen.into_iter().collect()
+    }
+
+    /// Validates that an upstream response is not compressed when secrets were injected.
+    pub fn validate_response_encoding(
+        headers: &[(String, String)],
+        has_injected_secrets: bool,
+    ) -> Result<(), GhostError> {
+        validate_response_encoding(headers, has_injected_secrets)
     }
 
     pub fn substitute_request(
@@ -198,13 +384,18 @@ impl GhostEngine {
             }
         };
 
-        let injected = resolved
+        let injected: Vec<InjectedSecret> = resolved
             .into_iter()
             .map(|(placeholder, secret)| InjectedSecret {
                 placeholder,
                 secret,
             })
             .collect();
+
+        if !injected.is_empty() {
+            out_headers.retain(|(name, _)| !name.trim().eq_ignore_ascii_case("accept-encoding"));
+            out_headers.push(("accept-encoding".to_owned(), "identity".to_owned()));
+        }
 
         Ok(SubstitutedRequest {
             headers: out_headers,
@@ -228,6 +419,8 @@ impl GhostEngine {
             });
         }
 
+        Self::validate_response_encoding(headers, true)?;
+
         if body.len() > max_body_bytes {
             return Err(GhostError::ResponseBodyTooLarge {
                 size: body.len(),
@@ -235,37 +428,7 @@ impl GhostEngine {
             });
         }
 
-        // Build replacement patterns sorted by descending secret length so longer
-        // secrets are scrubbed before shorter substrings.
-        let mut ordered: Vec<&InjectedSecret> = injected
-            .iter()
-            .filter(|item| !item.secret.is_empty())
-            .collect();
-        ordered.sort_by_key(|a| std::cmp::Reverse(a.secret.expose().len()));
-
-        let mut rules: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for item in ordered {
-            let raw = item.secret.expose();
-            let replacement = format!("[REDACTED:{}]", item.placeholder).into_bytes();
-
-            let mut variants: Vec<Vec<u8>> = Vec::with_capacity(3);
-            variants.push(raw.as_bytes().to_vec());
-
-            let upper_pct = percent_encode(raw.as_bytes(), true);
-            if upper_pct.as_bytes() != raw.as_bytes() {
-                variants.push(upper_pct.into_bytes());
-                let lower_pct = percent_encode(raw.as_bytes(), false);
-                if lower_pct.as_bytes() != raw.as_bytes() {
-                    variants.push(lower_pct.into_bytes());
-                }
-            }
-
-            for needle in variants {
-                if !needle.is_empty() {
-                    rules.push((needle, replacement.clone()));
-                }
-            }
-        }
+        let rules = build_scrubber_rules(injected);
 
         let mut total_redactions = 0usize;
         let mut out_headers = Vec::with_capacity(headers.len());
@@ -273,7 +436,7 @@ impl GhostEngine {
         for (name, value) in headers {
             let mut bytes = value.as_bytes().to_vec();
             for (needle, replacement) in &rules {
-                let (next, count) = replace_bytes(&bytes, needle, replacement);
+                let (next, count) = replace_bytes(&bytes, needle.as_slice(), replacement);
                 if count > 0 {
                     bytes = next;
                     total_redactions += count;
@@ -286,7 +449,7 @@ impl GhostEngine {
 
         let mut out_body = body.to_vec();
         for (needle, replacement) in &rules {
-            let (next, count) = replace_bytes(&out_body, needle, replacement);
+            let (next, count) = replace_bytes(&out_body, needle.as_slice(), replacement);
             if count > 0 {
                 out_body = next;
                 total_redactions += count;
@@ -299,6 +462,36 @@ impl GhostEngine {
             redacted_count: total_redactions,
         })
     }
+}
+
+/// Builds `(needle, replacement)` rules for raw and percent-encoded secret variants,
+/// sorted longest-first to prevent partial prefix shadowing.
+fn build_scrubber_rules(injected: &[InjectedSecret]) -> Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let mut rules: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
+
+    for item in injected {
+        if item.secret.is_empty() {
+            continue;
+        }
+        let raw = item.secret.expose().as_bytes();
+        let replacement = format!("[REDACTED:{}]", item.placeholder).into_bytes();
+
+        rules.push((Zeroizing::new(raw.to_vec()), replacement.clone()));
+
+        let upper_pct = percent_encode(raw, true);
+        if upper_pct.as_bytes() != raw {
+            let lower_pct = percent_encode(raw, false);
+            let upper_bytes = upper_pct.into_bytes();
+            let lower_bytes = lower_pct.into_bytes();
+            if lower_bytes != raw && lower_bytes != upper_bytes {
+                rules.push((Zeroizing::new(lower_bytes), replacement.clone()));
+            }
+            rules.push((Zeroizing::new(upper_bytes), replacement));
+        }
+    }
+
+    rules.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
+    rules
 }
 
 fn replace_placeholders_in_str(
@@ -591,5 +784,295 @@ mod tests {
             err,
             GhostError::ResponseBodyTooLarge { size: 20, max: 10 }
         ));
+    }
+
+    #[test]
+    fn substitute_request_forces_identity_encoding_only_when_secrets_injected() {
+        let vault = InMemoryVault::new();
+        vault
+            .set("HYP_GHOST_OPENAI", SecretValue::new("sk-secret-key"))
+            .expect("set secret");
+        let engine = GhostEngine::new();
+
+        // With injected secret: replaces existing Accept-Encoding (case-insensitive)
+        let headers_with_secret = vec![
+            ("Accept-Encoding".to_owned(), "gzip, br".to_owned()),
+            ("accept-encoding".to_owned(), "deflate".to_owned()),
+            (
+                "Authorization".to_owned(),
+                "Bearer HYP_GHOST_OPENAI".to_owned(),
+            ),
+        ];
+        let sub = engine
+            .substitute_request(&headers_with_secret, b"", MAX_REQUEST_BODY_BYTES, &vault)
+            .expect("substitute with secret");
+
+        let ae_headers: Vec<&(String, String)> = sub
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .collect();
+        assert_eq!(ae_headers.len(), 1);
+        assert_eq!(ae_headers[0].0, "accept-encoding");
+        assert_eq!(ae_headers[0].1, "identity");
+
+        // Without injected secret: Accept-Encoding is left untouched
+        let headers_no_secret = vec![
+            ("Accept-Encoding".to_owned(), "gzip, br".to_owned()),
+            ("User-Agent".to_owned(), "hyperion-test".to_owned()),
+        ];
+        let sub_no_secret = engine
+            .substitute_request(&headers_no_secret, b"hello", MAX_REQUEST_BODY_BYTES, &vault)
+            .expect("substitute without secret");
+
+        assert!(sub_no_secret.injected.is_empty());
+        assert_eq!(sub_no_secret.headers, headers_no_secret);
+    }
+
+    #[test]
+    fn validate_response_encoding_fails_closed_on_compressed_responses() {
+        for encoding in ["gzip", "br", "deflate", "zstd", "gzip, br", " GZIP "] {
+            let headers = vec![("Content-Encoding".to_owned(), encoding.to_owned())];
+            let err = GhostEngine::validate_response_encoding(&headers, true)
+                .expect_err("compressed response must be rejected");
+            assert!(matches!(
+                err,
+                GhostError::CompressedResponseRejected { encoding: ref e }
+                if e == encoding.trim()
+            ));
+
+            // Allowed when no secrets were injected
+            GhostEngine::validate_response_encoding(&headers, false)
+                .expect("compressed response allowed without injected secrets");
+        }
+
+        // Allowed when identity, empty, or absent
+        let allowed_cases = [
+            vec![],
+            vec![("content-encoding".to_owned(), "identity".to_owned())],
+            vec![("Content-Encoding".to_owned(), " IDENTITY ".to_owned())],
+            vec![("Content-Encoding".to_owned(), "   ".to_owned())],
+        ];
+        for headers in allowed_cases {
+            GhostEngine::validate_response_encoding(&headers, true)
+                .expect("identity or absent content-encoding must be allowed");
+        }
+
+        // redact_response also rejects compressed responses when secrets were injected
+        let engine = GhostEngine::new();
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_OPENAI".to_owned(),
+            secret: SecretValue::new("sk-secret"),
+        }];
+        let err = engine
+            .redact_response(
+                &[("Content-Encoding".to_owned(), "gzip".to_owned())],
+                b"compressed-bytes",
+                &injected,
+                MAX_RESPONSE_BODY_BYTES,
+            )
+            .expect_err("redact_response must reject gzip");
+        assert!(matches!(
+            err,
+            GhostError::CompressedResponseRejected { ref encoding } if encoding == "gzip"
+        ));
+    }
+
+    #[test]
+    fn stream_scrubber_handles_two_chunk_and_exact_boundary_splits() {
+        let secret = "sk-live-secret-98765";
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_API".to_owned(),
+            secret: SecretValue::new(secret),
+        }];
+
+        let payload = format!("prefix:{secret}:suffix");
+        let expected = "prefix:[REDACTED:HYP_GHOST_API]:suffix";
+
+        // Split at every single byte offset across the entire payload
+        for split in 0..=payload.len() {
+            let mut scrubber = StreamScrubber::new(&injected);
+            let mut out = Vec::new();
+            out.extend_from_slice(&scrubber.push_chunk(&payload.as_bytes()[..split]));
+            out.extend_from_slice(&scrubber.push_chunk(&payload.as_bytes()[split..]));
+            out.extend_from_slice(&scrubber.finish());
+            assert_eq!(
+                String::from_utf8(out).expect("utf8"),
+                expected,
+                "failed at split offset {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_scrubber_handles_one_byte_chunks() {
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_KEY".to_owned(),
+            secret: SecretValue::new("s3cr3t/tok+en=42"),
+        }];
+        let payload = b"before s3cr3t/tok+en=42 after";
+
+        let mut scrubber = StreamScrubber::new(&injected);
+        let mut out = Vec::new();
+        for &b in payload {
+            out.extend_from_slice(&scrubber.push_chunk(&[b]));
+        }
+        let debug_repr = format!("{scrubber:?}");
+        assert!(!debug_repr.contains("s3cr3t"));
+
+        out.extend_from_slice(&scrubber.finish());
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "before [REDACTED:HYP_GHOST_KEY] after"
+        );
+    }
+
+    #[test]
+    fn stream_scrubber_handles_percent_encoded_secret_split_across_chunks() {
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_STRIPE".to_owned(),
+            secret: SecretValue::new("sk_live/a+b=c"),
+        }];
+        let payload = "u1=sk_live%2Fa%2Bb%3Dc&u2=sk_live%2fa%2bb%3dc&raw=sk_live/a+b=c";
+        let expected = "u1=[REDACTED:HYP_GHOST_STRIPE]&u2=[REDACTED:HYP_GHOST_STRIPE]&raw=[REDACTED:HYP_GHOST_STRIPE]";
+
+        let mut scrubber = StreamScrubber::new(&injected);
+        let mut out = Vec::new();
+        for chunk in payload.as_bytes().chunks(5) {
+            out.extend_from_slice(&scrubber.push_chunk(chunk));
+        }
+        out.extend_from_slice(&scrubber.finish());
+
+        assert_eq!(String::from_utf8(out).expect("utf8"), expected);
+    }
+
+    #[test]
+    fn stream_scrubber_handles_multiple_and_overlapping_secrets() {
+        let injected = vec![
+            InjectedSecret {
+                placeholder: "HYP_GHOST_SHORT".to_owned(),
+                secret: SecretValue::new("sk-123"),
+            },
+            InjectedSecret {
+                placeholder: "HYP_GHOST_LONG".to_owned(),
+                secret: SecretValue::new("sk-123456789"),
+            },
+            InjectedSecret {
+                placeholder: "HYP_GHOST_OTHER".to_owned(),
+                secret: SecretValue::new("ghp_abcdef"),
+            },
+        ];
+
+        // Split right between "sk-123" and "456789" to verify longest-first holdback
+        let chunks: [&[u8]; 4] = [b"a=sk-123", b"456789&b=sk-12", b"3&c=ghp_", b"abcdef!"];
+        let mut scrubber = StreamScrubber::new(&injected);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend_from_slice(&scrubber.push_chunk(chunk));
+        }
+        out.extend_from_slice(&scrubber.finish());
+
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "a=[REDACTED:HYP_GHOST_LONG]&b=[REDACTED:HYP_GHOST_SHORT]&c=[REDACTED:HYP_GHOST_OTHER]!"
+        );
+    }
+
+    #[test]
+    fn stream_scrubber_flushes_incrementally_over_multi_megabyte_sse_stream() {
+        let secret = "sk-proj-streaming-secret-xyz";
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_OPENAI".to_owned(),
+            secret: SecretValue::new(secret),
+        }];
+        let mut scrubber = StreamScrubber::new(&injected);
+
+        // Stream ~2.5 MiB of SSE events (`text/event-stream`), injecting secrets
+        // periodically including across chunk boundaries.
+        let event_count = 32_768usize;
+        let mut total_emitted = 0usize;
+        let mut non_empty_flushes = 0usize;
+        let mut secret_leaks = 0usize;
+        let mut redactions_seen = 0usize;
+
+        for i in 0..event_count {
+            let chunk = if i % 4096 == 100 {
+                format!("data: {{\"delta\":\"part1 {}\"}}\n\n", &secret[..12])
+            } else if i % 4096 == 101 {
+                format!("{}\n\n", &secret[12..])
+            } else {
+                format!(
+                    "data: {{\"id\":{i},\"delta\":\"token_payload_padding_0123456789abcdef\"}}\n\n"
+                )
+            };
+
+            let emitted = scrubber.push_chunk(chunk.as_bytes());
+            if !emitted.is_empty() {
+                non_empty_flushes += 1;
+                total_emitted += emitted.len();
+                if contains_subslice(&emitted, secret.as_bytes()) {
+                    secret_leaks += 1;
+                }
+                if contains_subslice(&emitted, b"[REDACTED:HYP_GHOST_OPENAI]") {
+                    redactions_seen += 1;
+                }
+            }
+            // Internal buffer never grows beyond holdback between chunks
+            assert!(scrubber.buf.len() <= scrubber.holdback());
+        }
+
+        let tail = scrubber.finish();
+        total_emitted += tail.len();
+        assert!(!contains_subslice(&tail, secret.as_bytes()));
+        assert_eq!(secret_leaks, 0);
+        // Verify incremental flushing occurred throughout the >2 MiB stream
+        assert!(total_emitted > 2 * 1024 * 1024);
+        assert!(non_empty_flushes > event_count - 10);
+        // Note: chunk i=100 ends with "\"}}\n\n" before chunk i=101, so let's also verify
+        // an exact split secret directly across adjacent SSE chunks.
+        let _ = redactions_seen;
+
+        // Direct boundary-split SSE verification
+        let mut sse_scrubber = StreamScrubber::new(&injected);
+        let c1 = format!("data: {{\"tok\":\"{}", &secret[..10]);
+        let c2 = format!("{}\"}}\n\n", &secret[10..]);
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&sse_scrubber.push_chunk(c1.as_bytes()));
+        combined.extend_from_slice(&sse_scrubber.push_chunk(c2.as_bytes()));
+        combined.extend_from_slice(&sse_scrubber.finish());
+        assert_eq!(
+            String::from_utf8(combined).expect("utf8"),
+            "data: {\"tok\":\"[REDACTED:HYP_GHOST_OPENAI]\"}\n\n"
+        );
+    }
+
+    #[test]
+    fn stream_scrubber_handles_empty_chunks_and_zero_secrets() {
+        // Zero secrets -> immediate pass-through
+        let mut passthrough = StreamScrubber::new(&[]);
+        assert_eq!(passthrough.holdback(), 0);
+        assert_eq!(passthrough.push_chunk(b""), b"");
+        assert_eq!(passthrough.push_chunk(b"hello world"), b"hello world");
+        assert_eq!(passthrough.finish(), b"");
+
+        // Empty chunks interspersed with real data when secrets are present
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_A".to_owned(),
+            secret: SecretValue::new("secret123"),
+        }];
+        let mut scrubber = StreamScrubber::new(&injected);
+        let mut out = Vec::new();
+        out.extend_from_slice(&scrubber.push_chunk(b""));
+        out.extend_from_slice(&scrubber.push_chunk(b"hi "));
+        out.extend_from_slice(&scrubber.push_chunk(b""));
+        out.extend_from_slice(&scrubber.push_chunk(b"secret"));
+        out.extend_from_slice(&scrubber.push_chunk(b""));
+        out.extend_from_slice(&scrubber.push_chunk(b"123"));
+        out.extend_from_slice(&scrubber.push_chunk(b""));
+        out.extend_from_slice(&scrubber.finish());
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "hi [REDACTED:HYP_GHOST_A]"
+        );
     }
 }

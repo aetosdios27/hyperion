@@ -31,6 +31,60 @@ pub const DEFAULT_PROXY_ADDR: &str = "127.0.0.1:8787";
 /// Default local bind address for the HTTP/WS control-plane server.
 pub const DEFAULT_CONTROL_ADDR: &str = "127.0.0.1:8788";
 
+/// Environment variables injected into child processes to trust the Hyperion MITM CA
+/// across OpenSSL, Node.js, Python (`requests`), and `curl`.
+pub const CA_BUNDLE_ENV_VARS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+/// Environment variables injected into child processes to route HTTP/S traffic through Hyperion.
+pub const PROXY_ENV_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+
+/// Returns `true` only for control-plane paths permitted over a public escalation relay.
+///
+/// Localhost-only endpoints (`/api/audit`, `/api/events`, `/api/health`, `/`) and any
+/// path-traversal or encoded-separator sequences are rejected.
+pub fn is_relay_allowed_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    let lower = path.to_ascii_lowercase();
+
+    if lower.contains("..")
+        || lower.contains('\\')
+        || lower.contains('\0')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return false;
+    }
+
+    if matches!(path, "/favicon.ico" | "/favicon.svg") {
+        return true;
+    }
+
+    if let Some(id) = path.strip_prefix("/escalate/") {
+        return !id.is_empty() && !id.contains('/');
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/escalations/") {
+        if let Some(id) = rest.strip_suffix("/decide") {
+            return !id.is_empty() && !id.contains('/');
+        }
+        return !rest.is_empty() && !rest.contains('/');
+    }
+
+    if let Some(asset_path) = path.strip_prefix("/assets/") {
+        return !asset_path.is_empty()
+            && !asset_path.starts_with('/')
+            && !asset_path.contains("//");
+    }
+
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAction {
@@ -273,5 +327,72 @@ mod tests {
         let lagged_val = serde_json::to_value(&lagged).expect("to value");
         assert_eq!(lagged_val["type"], "lagged");
         assert_eq!(lagged_val["skipped"], 5);
+    }
+
+    #[test]
+    fn relay_allowed_paths_enforce_strict_allowlist_and_block_traversal() {
+        let allowed = [
+            "/escalate/esc_123",
+            "/escalate/esc_123?token=abc.def",
+            "/api/escalations/esc_123",
+            "/api/escalations/esc_123?token=xyz",
+            "/api/escalations/esc_123/decide",
+            "/api/escalations/esc_123/decide?token=xyz",
+            "/assets/app.js",
+            "/assets/chunks/main-1234.css",
+            "/assets/logo.svg?v=1",
+            "/favicon.ico",
+            "/favicon.svg",
+        ];
+        for path in allowed {
+            assert!(is_relay_allowed_path(path), "expected allowed: {path}");
+        }
+
+        let denied = [
+            "/",
+            "/api/audit",
+            "/api/audit?limit=10",
+            "/api/events",
+            "/api/health",
+            "/escalate",
+            "/escalate/",
+            "/escalate/esc_1/extra",
+            "/escalate/../api/audit",
+            "/escalate/%2e%2e/api/audit",
+            "/escalate/%2E%2E/api/audit",
+            "/escalate/esc_1%2fdecide",
+            "/escalate/esc_1%2Fdecide",
+            "/escalate/esc_1\\audit",
+            "/api/escalations",
+            "/api/escalations/",
+            "/api/escalations//decide",
+            "/api/escalations/esc_1/other",
+            "/api/escalations/esc_1/decide/extra",
+            "/api/escalations/esc_1/../../audit",
+            "/assets/",
+            "/assets//app.js",
+            "/assets/../secret.txt",
+            "/unknown",
+        ];
+        for path in denied {
+            assert!(!is_relay_allowed_path(path), "expected denied: {path}");
+        }
+    }
+
+    #[test]
+    fn env_var_constants_include_all_expected_runtimes() {
+        assert_eq!(
+            CA_BUNDLE_ENV_VARS,
+            [
+                "SSL_CERT_FILE",
+                "NODE_EXTRA_CA_CERTS",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+            ]
+        );
+        assert_eq!(
+            PROXY_ENV_VARS,
+            ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+        );
     }
 }
