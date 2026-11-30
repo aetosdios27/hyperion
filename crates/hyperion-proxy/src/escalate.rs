@@ -1,0 +1,519 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use http::header::{HeaderName, HeaderValue};
+use hyperion_core::{
+    AuditEvent, AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest,
+    DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail, EscalationStatus,
+    EscalationSummary, LedgerError, MAX_BODY_PREVIEW_BYTES, MAX_PENDING_ESCALATIONS,
+    MAX_REQUEST_BODY_BYTES, WsServerEvent, is_hop_by_hop_header,
+};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::error::ProxyError;
+
+const MAX_EDIT_HEADERS: usize = 256;
+const MAX_EDIT_HEADER_VALUE_BYTES: usize = 8_192;
+const MAX_DECISION_REASON_BYTES: usize = 2_048;
+
+/// Input to [`EscalationCoordinator::freeze`].
+///
+/// Must contain only pre-substitution headers and body (placeholder names, never real secrets).
+#[derive(Debug, Clone)]
+pub struct FreezeRequest {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub rule_id: Option<String>,
+    pub rule_description: Option<String>,
+    pub ghost_placeholders: Vec<String>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+    pub timeout_secs: u64,
+}
+
+/// Decision delivered from the control plane to a parked request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreezeDecision {
+    Approve,
+    Edit {
+        headers: Option<BTreeMap<String, String>>,
+        body: Option<String>,
+    },
+    Deny {
+        reason: Option<String>,
+    },
+}
+
+/// Final resolution of a frozen request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreezeResolution {
+    Approve,
+    Edit {
+        headers: Option<BTreeMap<String, String>>,
+        body: Option<String>,
+    },
+    Deny {
+        reason: Option<String>,
+    },
+    TimedOut,
+    Cancelled,
+}
+
+/// Outcome returned by [`EscalationCoordinator::freeze`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreezeOutcome {
+    pub escalation_id: String,
+    pub status: EscalationStatus,
+    pub resolution: FreezeResolution,
+    pub decided_at_ms: u64,
+    pub reason: Option<String>,
+}
+
+impl FreezeOutcome {
+    pub const fn is_allowed(&self) -> bool {
+        matches!(
+            self.resolution,
+            FreezeResolution::Approve | FreezeResolution::Edit { .. }
+        )
+    }
+}
+
+#[derive(Debug)]
+struct PendingEntry {
+    tx: oneshot::Sender<FreezeDecision>,
+}
+
+/// Coordinates Freeze-and-Escalate requests, pending queues, capability tokens,
+/// persistent ledger updates, and live WebSocket broadcasts.
+pub struct EscalationCoordinator {
+    ledger: Arc<AuditLedger>,
+    token_service: Arc<CapabilityTokenService>,
+    events_tx: broadcast::Sender<WsServerEvent>,
+    pending: Mutex<HashMap<String, PendingEntry>>,
+    max_pending: usize,
+    max_edit_body_bytes: usize,
+}
+
+impl EscalationCoordinator {
+    pub fn new(ledger: Arc<AuditLedger>, token_service: Arc<CapabilityTokenService>) -> Self {
+        Self::with_limits(
+            ledger,
+            token_service,
+            MAX_PENDING_ESCALATIONS,
+            MAX_REQUEST_BODY_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        ledger: Arc<AuditLedger>,
+        token_service: Arc<CapabilityTokenService>,
+        max_pending: usize,
+        max_edit_body_bytes: usize,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        Self {
+            ledger,
+            token_service,
+            events_tx,
+            pending: Mutex::new(HashMap::new()),
+            max_pending: max_pending.max(1),
+            max_edit_body_bytes: max_edit_body_bytes.max(1),
+        }
+    }
+
+    pub fn ledger(&self) -> &Arc<AuditLedger> {
+        &self.ledger
+    }
+
+    pub fn token_service(&self) -> &Arc<CapabilityTokenService> {
+        &self.token_service
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<WsServerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn publish_audit_event(&self, event: AuditEvent) {
+        let _ = self.events_tx.send(WsServerEvent::AuditEvent { event });
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Cancels all currently parked escalations by dropping their senders.
+    pub fn cancel_all_pending(&self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Parks a request until an operator approves, edits, or denies it, or until timeout/shutdown.
+    pub async fn freeze(&self, req: FreezeRequest) -> Result<FreezeOutcome, ProxyError> {
+        let id = generate_id("esc");
+        let created_at_ms = current_time_ms();
+        let timeout_ms = req.timeout_secs.saturating_mul(1_000);
+        let expires_at_ms = created_at_ms.saturating_add(timeout_ms);
+
+        let token = self.token_service.mint(&id, expires_at_ms)?;
+        let capability_path = format!("/escalate/{id}?token={token}");
+
+        let (body_preview, body_truncated) = build_body_preview(&req.body);
+
+        let detail = EscalationDetail {
+            id: id.clone(),
+            created_at_ms,
+            expires_at_ms,
+            status: EscalationStatus::Pending,
+            method: req.method.clone(),
+            host: req.host.clone(),
+            path: req.path.clone(),
+            rule_id: req.rule_id.clone(),
+            rule_description: req.rule_description.clone(),
+            ghost_placeholders: req.ghost_placeholders.clone(),
+            headers: req.headers,
+            body_preview,
+            body_truncated,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+
+        let summary = EscalationSummary {
+            id: id.clone(),
+            created_at_ms,
+            expires_at_ms,
+            method: req.method,
+            host: req.host,
+            path: req.path,
+            rule_id: req.rule_id,
+            rule_description: req.rule_description,
+            ghost_placeholders: req.ghost_placeholders,
+            status: EscalationStatus::Pending,
+            capability_path: Some(capability_path.clone()),
+        };
+
+        let (tx, mut rx) = oneshot::channel::<FreezeDecision>();
+
+        {
+            let mut guard = self.pending.lock().map_err(|_| ProxyError::LockPoisoned)?;
+            if guard.len() >= self.max_pending {
+                return Err(ProxyError::EscalationQueueFull {
+                    max: self.max_pending,
+                });
+            }
+            guard.insert(id.clone(), PendingEntry { tx });
+        }
+
+        if let Err(err) = self
+            .ledger
+            .upsert_escalation(&detail, Some(&capability_path))
+        {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&id);
+            }
+            return Err(ProxyError::Ledger(err));
+        }
+
+        let _ = self.events_tx.send(WsServerEvent::EscalationCreated {
+            escalation: summary,
+        });
+
+        let wait_duration = Duration::from_secs(req.timeout_secs);
+        match tokio::time::timeout(wait_duration, &mut rx).await {
+            Ok(Ok(decision)) => Ok(outcome_from_decision(id, decision, current_time_ms())),
+            Ok(Err(_closed)) => {
+                self.remove_pending(&id);
+                let decided_at_ms = current_time_ms();
+                let reason = Some("escalation cancelled".to_owned());
+                self.finalize_terminal_status(
+                    &id,
+                    EscalationStatus::Cancelled,
+                    decided_at_ms,
+                    reason.as_deref(),
+                )?;
+                Ok(FreezeOutcome {
+                    escalation_id: id,
+                    status: EscalationStatus::Cancelled,
+                    resolution: FreezeResolution::Cancelled,
+                    decided_at_ms,
+                    reason,
+                })
+            }
+            Err(_elapsed) => {
+                let removed = self.remove_pending(&id);
+                if removed.is_none() {
+                    // `decide()` raced with the timeout and already took the sender.
+                    if let Ok(decision) = rx.try_recv() {
+                        return Ok(outcome_from_decision(id, decision, current_time_ms()));
+                    }
+                }
+                let decided_at_ms = current_time_ms();
+                let reason = Some("escalation timed out".to_owned());
+                self.finalize_terminal_status(
+                    &id,
+                    EscalationStatus::TimedOut,
+                    decided_at_ms,
+                    reason.as_deref(),
+                )?;
+                Ok(FreezeOutcome {
+                    escalation_id: id,
+                    status: EscalationStatus::TimedOut,
+                    resolution: FreezeResolution::TimedOut,
+                    decided_at_ms,
+                    reason,
+                })
+            }
+        }
+    }
+
+    /// Fetches escalation details after verifying a capability token (non-consuming).
+    pub fn get_detail(
+        &self,
+        id: &str,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<EscalationDetail, ProxyError> {
+        self.token_service.verify_view(token, id, now_ms)?;
+        self.ledger
+            .get_escalation(id)?
+            .ok_or_else(|| ProxyError::EscalationNotFound(id.to_owned()))
+    }
+
+    /// Verifies and consumes a single-use capability token, validates any edit payload,
+    /// atomically transitions the escalation state, and resumes the parked request.
+    pub fn decide(
+        &self,
+        id: &str,
+        token: &str,
+        req: DecisionRequest,
+        now_ms: u64,
+    ) -> Result<DecisionResponse, ProxyError> {
+        // Single-use HMAC verification and nonce consumption.
+        self.token_service.verify_and_consume(token, id, now_ms)?;
+
+        // Validate decision payload bounds before mutating ledger state.
+        validate_decision_request(&req, self.max_edit_body_bytes)?;
+
+        let (new_status, decision) = match req.action {
+            DecisionAction::Approve => (EscalationStatus::Approved, FreezeDecision::Approve),
+            DecisionAction::Deny => (
+                EscalationStatus::Denied,
+                FreezeDecision::Deny {
+                    reason: req.reason.clone(),
+                },
+            ),
+            DecisionAction::Edit => (
+                EscalationStatus::EditedAndApproved,
+                FreezeDecision::Edit {
+                    headers: req.edited_headers,
+                    body: req.edited_body,
+                },
+            ),
+        };
+
+        self.ledger
+            .update_escalation_status(id, new_status, now_ms, req.reason.as_deref())
+            .map_err(|err| match err {
+                LedgerError::EscalationNotFound(missing) => ProxyError::EscalationNotFound(missing),
+                LedgerError::InvalidTransition { id, current, .. } => {
+                    ProxyError::EscalationAlreadyResolved {
+                        id,
+                        status: current,
+                    }
+                }
+                other => ProxyError::Ledger(other),
+            })?;
+
+        if let Some(entry) = self.remove_pending(id) {
+            let _ = entry.tx.send(decision);
+        }
+
+        let _ = self.events_tx.send(WsServerEvent::EscalationResolved {
+            id: id.to_owned(),
+            status: new_status,
+            decided_at_ms: now_ms,
+            reason: req.reason,
+        });
+
+        Ok(DecisionResponse {
+            id: id.to_owned(),
+            status: new_status,
+            decided_at_ms: now_ms,
+        })
+    }
+
+    fn remove_pending(&self, id: &str) -> Option<PendingEntry> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(id))
+    }
+
+    fn finalize_terminal_status(
+        &self,
+        id: &str,
+        status: EscalationStatus,
+        decided_at_ms: u64,
+        reason: Option<&str>,
+    ) -> Result<(), ProxyError> {
+        match self
+            .ledger
+            .update_escalation_status(id, status, decided_at_ms, reason)
+        {
+            Ok(()) => {
+                let _ = self.events_tx.send(WsServerEvent::EscalationResolved {
+                    id: id.to_owned(),
+                    status,
+                    decided_at_ms,
+                    reason: reason.map(ToOwned::to_owned),
+                });
+                Ok(())
+            }
+            Err(LedgerError::InvalidTransition { .. }) => Ok(()),
+            Err(err) => Err(ProxyError::Ledger(err)),
+        }
+    }
+}
+
+fn outcome_from_decision(
+    escalation_id: String,
+    decision: FreezeDecision,
+    decided_at_ms: u64,
+) -> FreezeOutcome {
+    match decision {
+        FreezeDecision::Approve => FreezeOutcome {
+            escalation_id,
+            status: EscalationStatus::Approved,
+            resolution: FreezeResolution::Approve,
+            decided_at_ms,
+            reason: None,
+        },
+        FreezeDecision::Edit { headers, body } => FreezeOutcome {
+            escalation_id,
+            status: EscalationStatus::EditedAndApproved,
+            resolution: FreezeResolution::Edit { headers, body },
+            decided_at_ms,
+            reason: None,
+        },
+        FreezeDecision::Deny { reason } => FreezeOutcome {
+            escalation_id,
+            status: EscalationStatus::Denied,
+            resolution: FreezeResolution::Deny {
+                reason: reason.clone(),
+            },
+            decided_at_ms,
+            reason,
+        },
+    }
+}
+
+fn validate_decision_request(
+    req: &DecisionRequest,
+    max_edit_body_bytes: usize,
+) -> Result<(), ProxyError> {
+    if let Some(reason) = &req.reason
+        && reason.len() > MAX_DECISION_REASON_BYTES
+    {
+        return Err(ProxyError::InvalidDecision(format!(
+            "decision reason exceeds maximum length of {MAX_DECISION_REASON_BYTES} bytes"
+        )));
+    }
+
+    if req.action == DecisionAction::Edit {
+        if req.edited_headers.is_none() && req.edited_body.is_none() {
+            return Err(ProxyError::InvalidDecision(
+                "edit decision must include edited_headers or edited_body".to_owned(),
+            ));
+        }
+
+        if let Some(headers) = &req.edited_headers {
+            if headers.len() > MAX_EDIT_HEADERS {
+                return Err(ProxyError::InvalidDecision(format!(
+                    "edited_headers exceeds maximum of {MAX_EDIT_HEADERS} entries"
+                )));
+            }
+            for (name, value) in headers {
+                if name.trim().is_empty() || HeaderName::from_bytes(name.as_bytes()).is_err() {
+                    return Err(ProxyError::InvalidDecision(format!(
+                        "invalid header name '{name}'"
+                    )));
+                }
+                if is_hop_by_hop_header(name) {
+                    return Err(ProxyError::InvalidDecision(format!(
+                        "hop-by-hop header '{name}' cannot be edited"
+                    )));
+                }
+                if value.len() > MAX_EDIT_HEADER_VALUE_BYTES {
+                    return Err(ProxyError::InvalidDecision(format!(
+                        "header '{name}' value exceeds maximum length of {MAX_EDIT_HEADER_VALUE_BYTES} bytes"
+                    )));
+                }
+                if HeaderValue::from_str(value).is_err() {
+                    return Err(ProxyError::InvalidDecision(format!(
+                        "invalid header value for '{name}'"
+                    )));
+                }
+            }
+        }
+
+        if let Some(body) = &req.edited_body
+            && body.len() > max_edit_body_bytes
+        {
+            return Err(ProxyError::InvalidDecision(format!(
+                "edited_body size {} exceeds maximum of {max_edit_body_bytes} bytes",
+                body.len()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn build_body_preview(body: &[u8]) -> (Option<String>, bool) {
+    if body.is_empty() {
+        return (None, false);
+    }
+
+    match std::str::from_utf8(body) {
+        Ok(text) => {
+            if text.len() <= MAX_BODY_PREVIEW_BYTES {
+                (Some(text.to_owned()), false)
+            } else {
+                let mut end = MAX_BODY_PREVIEW_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (Some(text[..end].to_owned()), true)
+            }
+        }
+        Err(_) => (
+            Some(format!("<non-UTF-8 binary body: {} bytes>", body.len())),
+            true,
+        ),
+    }
+}
+
+pub(crate) fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(crate) fn generate_id(prefix: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(prefix.len() + 1 + 32);
+    out.push_str(prefix);
+    out.push('_');
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

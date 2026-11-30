@@ -1,0 +1,900 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body as AxumBody;
+use axum::routing::get;
+use bytes::Bytes;
+use http::header::{self, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hudsucker::futures::channel::mpsc;
+use hudsucker::{Body, RequestOrResponse};
+use hyperion_core::{
+    AuditFeedResponse, AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest,
+    DecisionResponse, EscalationDetail, EscalationStatus, HealthResponse, InMemoryVault,
+    PolicyAction, PolicyEngine, SecretValue, SecretVault, WsServerEvent,
+};
+use hyperion_proxy::{
+    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, FreezeRequest, FreezeResolution,
+    HyperionProxyHandler, LocalCa, ProxyError, ProxyShared, local_router, relay_router,
+};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64
+}
+
+fn sample_freeze_request(timeout_secs: u64) -> FreezeRequest {
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "authorization".to_owned(),
+        "Bearer HYP_GHOST_STRIPE".to_owned(),
+    );
+    FreezeRequest {
+        method: "POST".to_owned(),
+        host: "api.stripe.com".to_owned(),
+        path: "/v1/charges".to_owned(),
+        rule_id: Some("freeze-stripe".to_owned()),
+        rule_description: Some("Require approval for Stripe charges".to_owned()),
+        ghost_placeholders: vec!["HYP_GHOST_STRIPE".to_owned()],
+        headers,
+        body: br#"{"amount":5000}"#.to_vec(),
+        timeout_secs,
+    }
+}
+
+fn extract_token_from_path(capability_path: &str) -> String {
+    capability_path
+        .split_once("token=")
+        .expect("capability path must include token=")
+        .1
+        .to_owned()
+}
+
+fn make_shared(policy_toml: &str, secrets: &[(&str, &str)]) -> Arc<ProxyShared> {
+    let policy = Arc::new(PolicyEngine::from_toml(policy_toml).expect("valid policy"));
+    let vault = Arc::new(InMemoryVault::new());
+    for (k, v) in secrets {
+        vault.set(k, SecretValue::new(*v)).expect("set secret");
+    }
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("open ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
+    Arc::new(ProxyShared::new(policy, vault, coordinator, ledger))
+}
+
+#[test]
+fn local_ca_generates_persists_reloads_and_builds_authority() {
+    let dir = tempdir().expect("tempdir");
+    let ca1 = LocalCa::load_or_generate(dir.path()).expect("generate CA");
+    assert!(ca1.cert_pem_path().exists());
+    assert!(ca1.key_pem_path().exists());
+    assert!(ca1.cert_pem().contains("BEGIN CERTIFICATE"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(ca1.key_pem_path())
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "CA private key must have 0600 permissions");
+    }
+
+    // Debug output must never leak private key material.
+    let dbg = format!("{ca1:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("PRIVATE KEY"));
+
+    // Trust env vars point to cert_pem_path.
+    let env_vars = ca1.trust_env_vars();
+    assert_eq!(env_vars.len(), 4);
+    for (_, path) in env_vars {
+        assert_eq!(path, ca1.cert_pem_path());
+    }
+
+    // Reloading from same dir preserves identical cert.
+    let ca2 = LocalCa::load_or_generate(dir.path()).expect("reload CA");
+    assert_eq!(ca1.cert_pem(), ca2.cert_pem());
+
+    // Building Hudsucker RcgenAuthority succeeds.
+    let _authority = ca2
+        .build_authority(DEFAULT_CA_CACHE_SIZE)
+        .expect("build RcgenAuthority");
+}
+
+#[tokio::test]
+async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coord = Arc::new(EscalationCoordinator::with_limits(
+        Arc::clone(&ledger),
+        Arc::clone(&tokens),
+        2,
+        1024,
+    ));
+    let mut events_rx = coord.subscribe();
+
+    // 1. Approve flow
+    let c1 = Arc::clone(&coord);
+    let freeze_handle = tokio::spawn(async move { c1.freeze(sample_freeze_request(30)).await });
+
+    let created = match tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .expect("recv timeout")
+        .expect("event")
+    {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("expected EscalationCreated, got {other:?}"),
+    };
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+
+    let resp = coord
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("looks good".to_owned()),
+            },
+            now_ms(),
+        )
+        .expect("approve");
+    assert_eq!(resp.status, EscalationStatus::Approved);
+
+    let outcome = freeze_handle.await.expect("join").expect("freeze approve");
+    assert_eq!(outcome.status, EscalationStatus::Approved);
+    assert!(outcome.is_allowed());
+    assert_eq!(outcome.resolution, FreezeResolution::Approve);
+
+    let resolved = events_rx.recv().await.expect("resolved event");
+    assert!(matches!(
+        resolved,
+        WsServerEvent::EscalationResolved {
+            status: EscalationStatus::Approved,
+            ..
+        }
+    ));
+
+    // 2. Edit flow
+    let c2 = Arc::clone(&coord);
+    let edit_handle = tokio::spawn(async move { c2.freeze(sample_freeze_request(30)).await });
+    let created_edit = match events_rx.recv().await.expect("created") {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("expected EscalationCreated, got {other:?}"),
+    };
+    let edit_token = extract_token_from_path(
+        created_edit
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    let mut new_headers = BTreeMap::new();
+    new_headers.insert("x-reviewed-by".to_owned(), "operator".to_owned());
+    coord
+        .decide(
+            &created_edit.id,
+            &edit_token,
+            DecisionRequest {
+                action: DecisionAction::Edit,
+                edited_headers: Some(new_headers.clone()),
+                edited_body: Some(r#"{"amount":1000}"#.to_owned()),
+                reason: Some("lowered amount".to_owned()),
+            },
+            now_ms(),
+        )
+        .expect("edit");
+    let edit_outcome = edit_handle.await.expect("join").expect("freeze edit");
+    assert_eq!(edit_outcome.status, EscalationStatus::EditedAndApproved);
+    assert!(edit_outcome.is_allowed());
+    assert_eq!(
+        edit_outcome.resolution,
+        FreezeResolution::Edit {
+            headers: Some(new_headers),
+            body: Some(r#"{"amount":1000}"#.to_owned()),
+        }
+    );
+    let _ = events_rx.recv().await.expect("resolved");
+
+    // 3. Deny flow
+    let c3 = Arc::clone(&coord);
+    let deny_handle = tokio::spawn(async move { c3.freeze(sample_freeze_request(30)).await });
+    let created_deny = match events_rx.recv().await.expect("created") {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("expected EscalationCreated, got {other:?}"),
+    };
+    let deny_token = extract_token_from_path(
+        created_deny
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    coord
+        .decide(
+            &created_deny.id,
+            &deny_token,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("too risky".to_owned()),
+            },
+            now_ms(),
+        )
+        .expect("deny");
+    let deny_outcome = deny_handle.await.expect("join").expect("freeze deny");
+    assert_eq!(deny_outcome.status, EscalationStatus::Denied);
+    assert!(!deny_outcome.is_allowed());
+    let _ = events_rx.recv().await.expect("resolved");
+
+    // 4. Timeout flow (fails closed)
+    let timeout_outcome = coord
+        .freeze(sample_freeze_request(1))
+        .await
+        .expect("timeout outcome");
+    assert_eq!(timeout_outcome.status, EscalationStatus::TimedOut);
+    assert!(!timeout_outcome.is_allowed());
+    let persisted = ledger
+        .get_escalation(&timeout_outcome.escalation_id)
+        .expect("get")
+        .expect("present");
+    assert_eq!(persisted.status, EscalationStatus::TimedOut);
+
+    // 5. Queue full flow (max_pending = 2 -> 3rd fails closed with EscalationQueueFull)
+    let cq1 = Arc::clone(&coord);
+    let cq2 = Arc::clone(&coord);
+    let h1 = tokio::spawn(async move { cq1.freeze(sample_freeze_request(30)).await });
+    let h2 = tokio::spawn(async move { cq2.freeze(sample_freeze_request(30)).await });
+
+    // Wait until both are parked.
+    for _ in 0..50 {
+        if coord.pending_count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(coord.pending_count(), 2);
+
+    let err = coord
+        .freeze(sample_freeze_request(30))
+        .await
+        .expect_err("3rd escalation must fail closed when queue is full");
+    assert!(matches!(err, ProxyError::EscalationQueueFull { max: 2 }));
+
+    // Cancel remaining pending escalations cleanly.
+    coord.cancel_all_pending();
+    let r1 = h1.await.expect("join 1").expect("cancel 1");
+    let r2 = h2.await.expect("join 2").expect("cancel 2");
+    assert_eq!(r1.status, EscalationStatus::Cancelled);
+    assert_eq!(r2.status, EscalationStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn control_plane_local_router_endpoints_and_token_enforcement() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coord = Arc::new(EscalationCoordinator::new(
+        Arc::clone(&ledger),
+        Arc::clone(&tokens),
+    ));
+    let app = local_router(ControlState::new(Arc::clone(&coord)), None);
+
+    // GET /api/health
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("health");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let health: HealthResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.pending_escalations, 0);
+
+    // Park a frozen request so we have a real pending escalation.
+    let mut rx = coord.subscribe();
+    let c_spawn = Arc::clone(&coord);
+    let freeze_task = tokio::spawn(async move { c_spawn.freeze(sample_freeze_request(60)).await });
+    let created = match rx.recv().await.expect("event") {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("unexpected event {other:?}"),
+    };
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+
+    // GET /api/audit includes pending escalation with capability_path
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit?limit=50")
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("audit");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let feed: AuditFeedResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(feed.pending_escalations.len(), 1);
+    assert_eq!(feed.pending_escalations[0].id, created.id);
+    assert!(feed.pending_escalations[0].capability_path.is_some());
+
+    // GET /api/escalations/{id} without token -> 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/escalations/{}", created.id))
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("missing token");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // GET /api/escalations/{id} with wrong token -> 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/escalations/{}?token=bad.token", created.id))
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad token");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // GET /api/escalations/{id} with expired token -> 401
+    let expired_token = tokens.mint(&created.id, 1).expect("mint expired");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/escalations/{}?token={}",
+                    created.id, expired_token
+                ))
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("expired token");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // GET /api/escalations/{id} with valid token -> 200
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/escalations/{}?token={}", created.id, token))
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("valid get");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let detail: EscalationDetail = serde_json::from_slice(&body).expect("json");
+    assert_eq!(detail.id, created.id);
+    assert_eq!(detail.status, EscalationStatus::Pending);
+
+    // POST /api/escalations/{id}/decide with valid Bearer token -> 200 Approved
+    let approve_body = serde_json::to_vec(&DecisionRequest {
+        action: DecisionAction::Approve,
+        edited_headers: None,
+        edited_body: None,
+        reason: Some("ok".to_owned()),
+    })
+    .expect("json");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/escalations/{}/decide", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(AxumBody::from(approve_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("decide approve");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let decided: DecisionResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(decided.status, EscalationStatus::Approved);
+
+    let outcome = freeze_task.await.expect("join").expect("outcome");
+    assert_eq!(outcome.status, EscalationStatus::Approved);
+
+    // Replay same token -> 401 Unauthorized
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/escalations/{}/decide", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(AxumBody::from(approve_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("replay");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Fresh valid token on already-resolved escalation -> 409 Conflict
+    let second_token = tokens
+        .mint(&created.id, now_ms() + 60_000)
+        .expect("mint second");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/escalations/{}/decide", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {second_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(AxumBody::from(approve_body))
+                .expect("req"),
+        )
+        .await
+        .expect("conflict");
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    // Invalid edit (empty edited_headers and edited_body) -> 400 Bad Request
+    let third_token = tokens
+        .mint(&created.id, now_ms() + 60_000)
+        .expect("mint third");
+    let bad_edit = serde_json::to_vec(&DecisionRequest {
+        action: DecisionAction::Edit,
+        edited_headers: None,
+        edited_body: None,
+        reason: None,
+    })
+    .expect("json");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/escalations/{}/decide", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {third_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(AxumBody::from(bad_edit))
+                .expect("req"),
+        )
+        .await
+        .expect("bad edit");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn relay_router_strictly_blocks_dashboard_and_allows_token_gated_escalations() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coord = Arc::new(EscalationCoordinator::new(
+        Arc::clone(&ledger),
+        Arc::clone(&tokens),
+    ));
+
+    let static_ui = Router::new()
+        .route("/escalate/{id}", get(|| async { "escalate-ui" }))
+        .route("/assets/{*path}", get(|| async { "asset-js" }))
+        .route("/favicon.ico", get(|| async { "icon" }))
+        .route("/favicon.svg", get(|| async { "svg" }));
+
+    let relay = relay_router(ControlState::new(Arc::clone(&coord)), Some(static_ui));
+
+    // All non-escalation routes MUST return 403 Forbidden so relay users cannot scrape tokens.
+    for forbidden_path in [
+        "/api/audit",
+        "/api/events",
+        "/api/health",
+        "/",
+        "/unknown/path",
+    ] {
+        let res = relay
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(forbidden_path)
+                    .body(AxumBody::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("relay response");
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "relay must forbid {forbidden_path}"
+        );
+    }
+
+    // Static escalation UI routes are delegated cleanly.
+    for allowed_static in [
+        "/escalate/esc_1",
+        "/assets/app.js",
+        "/favicon.ico",
+        "/favicon.svg",
+    ] {
+        let res = relay
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(allowed_static)
+                    .body(AxumBody::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("static response");
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "relay should serve {allowed_static}"
+        );
+    }
+
+    // Park a frozen request and verify GET + POST work on relay with valid token.
+    let mut rx = coord.subscribe();
+    let c_spawn = Arc::clone(&coord);
+    let freeze_task = tokio::spawn(async move { c_spawn.freeze(sample_freeze_request(60)).await });
+    let created = match rx.recv().await.expect("event") {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("unexpected event {other:?}"),
+    };
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+
+    let res = relay
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/escalations/{}?token={}", created.id, token))
+                .body(AxumBody::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("relay get escalation");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let decide_body = serde_json::to_vec(&DecisionRequest {
+        action: DecisionAction::Deny,
+        edited_headers: None,
+        edited_body: None,
+        reason: Some("denied from phone".to_owned()),
+    })
+    .expect("json");
+    let res = relay
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/escalations/{}/decide", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(AxumBody::from(decide_body))
+                .expect("req"),
+        )
+        .await
+        .expect("relay decide");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let outcome = freeze_task.await.expect("join").expect("outcome");
+    assert_eq!(outcome.status, EscalationStatus::Denied);
+}
+
+#[tokio::test]
+async fn proxy_forces_accept_encoding_identity_and_blocks_compressed_responses() {
+    let shared = make_shared(
+        "version = 1",
+        &[("HYP_GHOST_OPENAI", "sk-live-openai/secret+42")],
+    );
+
+    // Test 1: Outbound request with injected secret strips gzip/br and forces Accept-Encoding: identity.
+    // Upstream response with Content-Encoding: gzip fails closed with 502 Bad Gateway.
+    for encoding in ["gzip", "br"] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://api.openai.com/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer HYP_GHOST_OPENAI")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .body(Body::from(r#"{"key":"HYP_GHOST_OPENAI"}"#))
+            .expect("req");
+
+        let outbound = match handler.process_request(req).await {
+            RequestOrResponse::Request(r) => r,
+            RequestOrResponse::Response(resp) => {
+                panic!("expected forwarded request, got status {}", resp.status())
+            }
+        };
+
+        assert_eq!(
+            outbound
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-live-openai/secret+42")
+        );
+        assert_eq!(
+            outbound
+                .headers()
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("identity"),
+            "must force Accept-Encoding: identity when secrets are injected"
+        );
+
+        let compressed_res = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_ENCODING, encoding)
+            .header(header::CONTENT_LENGTH, "16")
+            .body(Body::from("fake-compressed!"))
+            .expect("res");
+
+        let final_res = handler.process_response(compressed_res).await;
+        assert_eq!(
+            final_res.status(),
+            StatusCode::BAD_GATEWAY,
+            "upstream {encoding} response on secret-injected request must fail closed with 502"
+        );
+        let body = final_res
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains("fake-compressed!"));
+    }
+
+    // Verify audit ledger recorded placeholder names only, never real secret values.
+    let events = shared.ledger.list_audit_events(10).expect("events");
+    assert_eq!(events.len(), 2);
+    for ev in &events {
+        assert_eq!(ev.status_code, Some(502));
+        assert_eq!(ev.ghost_placeholders, vec!["HYP_GHOST_OPENAI"]);
+        let json = serde_json::to_string(ev).expect("json");
+        assert!(!json.contains("sk-live-openai"));
+    }
+}
+
+#[tokio::test]
+async fn proxy_streaming_sse_redactor_scrubs_across_chunk_boundaries_incrementally() {
+    let secret = "sk_stripe_live/sec+ret=99";
+    let shared = make_shared("version = 1", &[("HYP_GHOST_STRIPE", secret)]);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.stripe.com/v1/stream")
+        .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+        .body(Body::empty())
+        .expect("req");
+
+    assert!(matches!(
+        handler.process_request(req).await,
+        RequestOrResponse::Request(_)
+    ));
+
+    // Create a channel-backed streaming SSE body so we can verify incremental flushing
+    // BEFORE the upstream stream closes.
+    let (tx, rx) = mpsc::unbounded::<Result<Bytes, hudsucker::Error>>();
+    let stream_body = Body::from_stream(rx);
+
+    let sse_res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header("x-echo-secret", format!("leaked {secret}"))
+        .body(stream_body)
+        .expect("sse res");
+
+    let mut out_res = handler.process_response(sse_res).await;
+    assert_eq!(out_res.status(), StatusCode::OK);
+    // Response headers are scrubbed too.
+    assert_eq!(
+        out_res
+            .headers()
+            .get("x-echo-secret")
+            .and_then(|v| v.to_str().ok()),
+        Some("leaked [REDACTED:HYP_GHOST_STRIPE]")
+    );
+
+    // Chunk 1: long enough that prefix MUST flush immediately while holding back the split secret tail!
+    let chunk1 = b"data: hello streaming world 012345678901234567890123456789 sk_stripe_li";
+    tx.unbounded_send(Ok(Bytes::from_static(chunk1)))
+        .expect("send chunk 1");
+
+    // Read the first emitted frame BEFORE sending chunk 2 or closing the stream!
+    let first_frame = tokio::time::timeout(Duration::from_secs(2), out_res.body_mut().frame())
+        .await
+        .expect("streaming body must flush incrementally without waiting for EOF")
+        .expect("frame option")
+        .expect("frame ok");
+    let first_bytes = first_frame.into_data().expect("data frame");
+    let first_str = std::str::from_utf8(&first_bytes).expect("utf8");
+    assert!(
+        first_str.starts_with("data: hello streaming world"),
+        "expected incremental prefix flush, got: {first_str:?}"
+    );
+    assert!(
+        !first_str.contains("sk_stripe_li"),
+        "partial secret tail must remain in holdback window"
+    );
+
+    // Chunk 2 completes the raw secret and starts a percent-encoded secret split across chunks 2 and 3.
+    let chunk2 = b"ve/sec+ret=99 and pct=sk_stripe_live%2Fsec%2B";
+    tx.unbounded_send(Ok(Bytes::from_static(chunk2)))
+        .expect("send chunk 2");
+
+    // Chunk 3 completes the percent-encoded secret and finishes the SSE event.
+    let chunk3 = b"ret%3D99 done\n\n";
+    tx.unbounded_send(Ok(Bytes::from_static(chunk3)))
+        .expect("send chunk 3");
+    drop(tx); // EOF
+
+    let mut full_output = first_bytes.to_vec();
+    while let Some(frame_res) = out_res.body_mut().frame().await {
+        let frame = frame_res.expect("frame ok");
+        if let Ok(data) = frame.into_data() {
+            full_output.extend_from_slice(&data);
+        }
+    }
+
+    let full_text = String::from_utf8(full_output).expect("utf8");
+    assert_eq!(
+        full_text,
+        "data: hello streaming world 012345678901234567890123456789 [REDACTED:HYP_GHOST_STRIPE] and pct=[REDACTED:HYP_GHOST_STRIPE] done\n\n"
+    );
+    assert!(!full_text.contains(secret));
+    assert!(!full_text.contains("sk_stripe_live%2F"));
+}
+
+#[tokio::test]
+async fn proxy_freeze_edit_applies_before_ghost_substitution_and_redacts_fixed_response() {
+    let policy_toml = r#"
+        version = 1
+
+        [[rules]]
+        id = "freeze-stripe"
+        action = "freeze"
+        hosts = ["api.stripe.com"]
+        methods = ["POST"]
+        timeout_secs = 30
+    "#;
+    let shared = make_shared(policy_toml, &[("HYP_GHOST_STRIPE", "sk_live_999")]);
+    let mut rx = shared.coordinator.subscribe();
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.stripe.com/v1/charges")
+        .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+        .header("x-orig", "1")
+        .body(Body::from(r#"{"amount":9999}"#))
+        .expect("req");
+
+    let req_task = tokio::spawn(async move {
+        let out = handler.process_request(req).await;
+        (handler, out)
+    });
+
+    let created = match rx.recv().await.expect("event") {
+        WsServerEvent::EscalationCreated { escalation } => escalation,
+        other => panic!("unexpected {other:?}"),
+    };
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+
+    // Operator edits body (including a Ghost placeholder) and headers.
+    let mut edited_headers = BTreeMap::new();
+    edited_headers.insert(
+        "authorization".to_owned(),
+        "Bearer HYP_GHOST_STRIPE".to_owned(),
+    );
+    edited_headers.insert("x-edited".to_owned(), "yes".to_owned());
+
+    shared
+        .coordinator
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Edit,
+                edited_headers: Some(edited_headers),
+                edited_body: Some(r#"{"amount":100,"k":"HYP_GHOST_STRIPE"}"#.to_owned()),
+                reason: Some("capped amount".to_owned()),
+            },
+            now_ms(),
+        )
+        .expect("decide edit");
+
+    let (mut handler, result) = req_task.await.expect("join");
+    let outbound = match result {
+        RequestOrResponse::Request(r) => r,
+        RequestOrResponse::Response(resp) => panic!("unexpected response {}", resp.status()),
+    };
+
+    assert_eq!(
+        outbound
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer sk_live_999")
+    );
+    assert_eq!(
+        outbound
+            .headers()
+            .get("x-edited")
+            .and_then(|v| v.to_str().ok()),
+        Some("yes")
+    );
+    let out_body = outbound
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&out_body).expect("utf8"),
+        r#"{"amount":100,"k":"sk_live_999"}"#
+    );
+
+    // Fixed-length response reflecting the secret gets redacted and Content-Length updated.
+    let reflected = r#"{"echo":"sk_live_999"}"#;
+    let res = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&reflected.len().to_string()).expect("len"),
+        )
+        .body(Body::from(reflected))
+        .expect("res");
+
+    let final_res = handler.process_response(res).await;
+    assert_eq!(final_res.status(), StatusCode::OK);
+    let expected = r#"{"echo":"[REDACTED:HYP_GHOST_STRIPE]"}"#;
+    assert_eq!(
+        final_res
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(expected.len().to_string().as_str())
+    );
+    let body = final_res
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(std::str::from_utf8(&body).expect("utf8"), expected);
+
+    // Check audit event recorded escalation metadata and no real secret.
+    let events = shared.ledger.list_audit_events(5).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, PolicyAction::Freeze);
+    assert_eq!(
+        events[0].escalation_id.as_deref(),
+        Some(created.id.as_str())
+    );
+    assert_eq!(
+        events[0].escalation_status,
+        Some(EscalationStatus::EditedAndApproved)
+    );
+    assert_eq!(events[0].ghost_placeholders, vec!["HYP_GHOST_STRIPE"]);
+}
