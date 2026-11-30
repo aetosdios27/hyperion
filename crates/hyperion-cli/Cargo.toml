@@ -1,0 +1,13 @@
+[package]
+name = "hyperion-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hyperion-core = { path = "../hyperion-core" }
+hyperion-proxy = { path = "../hyperion-proxy" }

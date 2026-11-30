@@ -1,0 +1,570 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::ghost::{SecretValue, is_valid_placeholder};
+
+const FILE_MAGIC: &[u8; 8] = b"HYPV1\0\0\0";
+const NONCE_LEN: usize = 12;
+const KEYRING_INDEX_KEY: &str = "__hyperion_secret_index__";
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("invalid ghost placeholder name '{0}'")]
+    InvalidPlaceholder(String),
+
+    #[error("secret not found for placeholder '{0}'")]
+    NotFound(String),
+
+    #[error("vault backend unavailable: {0}")]
+    BackendUnavailable(String),
+
+    #[error("vault I/O error: {0}")]
+    Io(String),
+
+    #[error("vault cryptographic error: {0}")]
+    Crypto(String),
+
+    #[error("vault store corrupted: {0}")]
+    CorruptedStore(String),
+
+    #[error("vault lock poisoned")]
+    LockPoisoned,
+}
+
+pub trait SecretVault: Send + Sync {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError>;
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError>;
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError>;
+    fn list(&self) -> Result<Vec<String>, VaultError>;
+}
+
+fn validate_placeholder(placeholder: &str) -> Result<(), VaultError> {
+    if is_valid_placeholder(placeholder) {
+        Ok(())
+    } else {
+        Err(VaultError::InvalidPlaceholder(placeholder.to_owned()))
+    }
+}
+
+#[derive(Default)]
+pub struct InMemoryVault {
+    entries: RwLock<BTreeMap<String, SecretValue>>,
+}
+
+impl fmt::Debug for InMemoryVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.entries.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("InMemoryVault")
+            .field("entry_count", &count)
+            .finish()
+    }
+}
+
+impl InMemoryVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretVault for InMemoryVault {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        validate_placeholder(placeholder)?;
+        let guard = self.entries.read().map_err(|_| VaultError::LockPoisoned)?;
+        guard
+            .get(placeholder)
+            .cloned()
+            .ok_or_else(|| VaultError::NotFound(placeholder.to_owned()))
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        validate_placeholder(placeholder)?;
+        let mut guard = self.entries.write().map_err(|_| VaultError::LockPoisoned)?;
+        guard.insert(placeholder.to_owned(), value);
+        Ok(())
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        validate_placeholder(placeholder)?;
+        let mut guard = self.entries.write().map_err(|_| VaultError::LockPoisoned)?;
+        Ok(guard.remove(placeholder).is_some())
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        let guard = self.entries.read().map_err(|_| VaultError::LockPoisoned)?;
+        Ok(guard.keys().cloned().collect())
+    }
+}
+
+pub struct EncryptedFileVault {
+    path: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+    io_lock: Mutex<()>,
+}
+
+impl fmt::Debug for EncryptedFileVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedFileVault")
+            .field("path", &self.path)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl EncryptedFileVault {
+    pub fn new(path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
+        Self {
+            path: path.into(),
+            key: Zeroizing::new(key),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn load_map(&self) -> Result<BTreeMap<String, String>, VaultError> {
+        if !self.path.exists() {
+            return Ok(BTreeMap::new());
+        }
+
+        let raw = fs::read(&self.path).map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        if raw.len() < FILE_MAGIC.len() + NONCE_LEN + 16 {
+            return Err(VaultError::CorruptedStore(
+                "encrypted vault file is truncated".to_owned(),
+            ));
+        }
+        if &raw[..FILE_MAGIC.len()] != FILE_MAGIC {
+            return Err(VaultError::CorruptedStore(
+                "invalid encrypted vault file header".to_owned(),
+            ));
+        }
+
+        let nonce_start = FILE_MAGIC.len();
+        let ciphertext_start = nonce_start + NONCE_LEN;
+        let nonce = Nonce::from_slice(&raw[nonce_start..ciphertext_start]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.key.as_slice()));
+
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(nonce, &raw[ciphertext_start..])
+                .map_err(|_| VaultError::Crypto("authentication failed".to_owned()))?,
+        );
+
+        let map: BTreeMap<String, String> = serde_json::from_slice(plaintext.as_slice())
+            .map_err(|_| VaultError::CorruptedStore("invalid vault payload".to_owned()))?;
+        Ok(map)
+    }
+
+    fn save_map(&self, map: &BTreeMap<String, String>) -> Result<(), VaultError> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        }
+
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(map)
+                .map_err(|_| VaultError::CorruptedStore("failed to encode vault".to_owned()))?,
+        );
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.key.as_slice()));
+
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext.as_slice())
+            .map_err(|_| VaultError::Crypto("encryption failed".to_owned()))?;
+
+        let mut blob = Vec::with_capacity(FILE_MAGIC.len() + NONCE_LEN + ciphertext.len());
+        blob.extend_from_slice(FILE_MAGIC);
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+
+        let mut tmp_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault")
+            .to_owned();
+        let mut suffix_bytes = [0u8; 6];
+        OsRng.fill_bytes(&mut suffix_bytes);
+        tmp_name.push('.');
+        for b in suffix_bytes {
+            tmp_name.push_str(&format!("{b:02x}"));
+        }
+        tmp_name.push_str(".tmp");
+
+        let tmp_path = match self.path.parent() {
+            Some(parent) => parent.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+
+        let mut file = open_restricted_file(&tmp_path)?;
+        file.write_all(&blob)
+            .map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        file.sync_all()
+            .map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        drop(file);
+
+        fs::rename(&tmp_path, &self.path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            VaultError::Io(e.kind().to_string())
+        })?;
+        set_restricted_permissions(&self.path)?;
+        Ok(())
+    }
+}
+
+impl SecretVault for EncryptedFileVault {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        validate_placeholder(placeholder)?;
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let mut map = self.load_map()?;
+        map.remove(placeholder)
+            .map(SecretValue::new)
+            .ok_or_else(|| VaultError::NotFound(placeholder.to_owned()))
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        validate_placeholder(placeholder)?;
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let mut map = self.load_map()?;
+        map.insert(placeholder.to_owned(), value.expose().to_owned());
+        self.save_map(&map)
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        validate_placeholder(placeholder)?;
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let mut map = self.load_map()?;
+        let removed = map.remove(placeholder).is_some();
+        if removed {
+            self.save_map(&map)?;
+        }
+        Ok(removed)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let map = self.load_map()?;
+        Ok(map.into_keys().collect())
+    }
+}
+
+#[cfg(unix)]
+fn open_restricted_file(path: &Path) -> Result<fs::File, VaultError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| VaultError::Io(e.kind().to_string()))
+}
+
+#[cfg(not(unix))]
+fn open_restricted_file(path: &Path) -> Result<fs::File, VaultError> {
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| VaultError::Io(e.kind().to_string()))
+}
+
+#[cfg(unix)]
+fn set_restricted_permissions(path: &Path) -> Result<(), VaultError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| VaultError::Io(e.kind().to_string()))
+}
+
+#[cfg(not(unix))]
+fn set_restricted_permissions(_path: &Path) -> Result<(), VaultError> {
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyringVault {
+    service: String,
+}
+
+impl KeyringVault {
+    pub fn new(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+
+    fn map_keyring_error(placeholder: &str, err: keyring::Error) -> VaultError {
+        match err {
+            keyring::Error::NoEntry => VaultError::NotFound(placeholder.to_owned()),
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+                VaultError::BackendUnavailable("OS keyring backend unavailable".to_owned())
+            }
+            keyring::Error::Ambiguous(_)
+            | keyring::Error::BadEncoding(_)
+            | keyring::Error::TooLong(_, _)
+            | keyring::Error::Invalid(_, _) => {
+                VaultError::CorruptedStore("keyring entry invalid".to_owned())
+            }
+            _ => VaultError::BackendUnavailable("OS keyring error".to_owned()),
+        }
+    }
+
+    fn read_index(&self) -> Result<Vec<String>, VaultError> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_INDEX_KEY)
+            .map_err(|e| Self::map_keyring_error(KEYRING_INDEX_KEY, e))?;
+        match entry.get_password() {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|_| VaultError::CorruptedStore("invalid keyring index".to_owned())),
+            Err(keyring::Error::NoEntry) => Ok(Vec::new()),
+            Err(other) => Err(Self::map_keyring_error(KEYRING_INDEX_KEY, other)),
+        }
+    }
+
+    fn write_index(&self, keys: &[String]) -> Result<(), VaultError> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_INDEX_KEY)
+            .map_err(|e| Self::map_keyring_error(KEYRING_INDEX_KEY, e))?;
+        let serialized = serde_json::to_string(keys)
+            .map_err(|_| VaultError::CorruptedStore("failed to encode keyring index".to_owned()))?;
+        entry
+            .set_password(&serialized)
+            .map_err(|e| Self::map_keyring_error(KEYRING_INDEX_KEY, e))
+    }
+}
+
+impl SecretVault for KeyringVault {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        validate_placeholder(placeholder)?;
+        let entry = keyring::Entry::new(&self.service, placeholder)
+            .map_err(|e| Self::map_keyring_error(placeholder, e))?;
+        let password = entry
+            .get_password()
+            .map_err(|e| Self::map_keyring_error(placeholder, e))?;
+        Ok(SecretValue::new(password))
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        validate_placeholder(placeholder)?;
+        let entry = keyring::Entry::new(&self.service, placeholder)
+            .map_err(|e| Self::map_keyring_error(placeholder, e))?;
+        entry
+            .set_password(value.expose())
+            .map_err(|e| Self::map_keyring_error(placeholder, e))?;
+
+        let mut index = self.read_index()?;
+        if !index.iter().any(|k| k == placeholder) {
+            index.push(placeholder.to_owned());
+            index.sort();
+            self.write_index(&index)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        validate_placeholder(placeholder)?;
+        let entry = keyring::Entry::new(&self.service, placeholder)
+            .map_err(|e| Self::map_keyring_error(placeholder, e))?;
+        let removed = match entry.delete_credential() {
+            Ok(()) => true,
+            Err(keyring::Error::NoEntry) => false,
+            Err(other) => return Err(Self::map_keyring_error(placeholder, other)),
+        };
+
+        if removed {
+            let mut index = self.read_index()?;
+            index.retain(|k| k != placeholder);
+            self.write_index(&index)?;
+        }
+        Ok(removed)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        self.read_index()
+    }
+}
+
+pub struct FallbackVault {
+    primary: Box<dyn SecretVault>,
+    fallback: Box<dyn SecretVault>,
+}
+
+impl fmt::Debug for FallbackVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FallbackVault").finish_non_exhaustive()
+    }
+}
+
+impl FallbackVault {
+    pub fn new(primary: Box<dyn SecretVault>, fallback: Box<dyn SecretVault>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl SecretVault for FallbackVault {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        match self.primary.get(placeholder) {
+            Err(VaultError::BackendUnavailable(_)) => self.fallback.get(placeholder),
+            other => other,
+        }
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        match self.primary.set(placeholder, value.clone()) {
+            Err(VaultError::BackendUnavailable(_)) => self.fallback.set(placeholder, value),
+            other => other,
+        }
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        match self.primary.remove(placeholder) {
+            Err(VaultError::BackendUnavailable(_)) => self.fallback.remove(placeholder),
+            other => other,
+        }
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        match self.primary.list() {
+            Err(VaultError::BackendUnavailable(_)) => self.fallback.list(),
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    struct UnavailableVault;
+
+    impl SecretVault for UnavailableVault {
+        fn get(&self, _placeholder: &str) -> Result<SecretValue, VaultError> {
+            Err(VaultError::BackendUnavailable("no dbus".to_owned()))
+        }
+
+        fn set(&self, _placeholder: &str, _value: SecretValue) -> Result<(), VaultError> {
+            Err(VaultError::BackendUnavailable("no dbus".to_owned()))
+        }
+
+        fn remove(&self, _placeholder: &str) -> Result<bool, VaultError> {
+            Err(VaultError::BackendUnavailable("no dbus".to_owned()))
+        }
+
+        fn list(&self) -> Result<Vec<String>, VaultError> {
+            Err(VaultError::BackendUnavailable("no dbus".to_owned()))
+        }
+    }
+
+    #[test]
+    fn in_memory_vault_crud_and_validation() {
+        let vault = InMemoryVault::new();
+        assert!(matches!(
+            vault.set("BAD_NAME", SecretValue::new("x")),
+            Err(VaultError::InvalidPlaceholder(_))
+        ));
+
+        vault
+            .set("HYP_GHOST_OPENAI", SecretValue::new("sk-123"))
+            .expect("set");
+        assert_eq!(
+            vault.get("HYP_GHOST_OPENAI").expect("get").expose(),
+            "sk-123"
+        );
+        assert_eq!(vault.list().expect("list"), vec!["HYP_GHOST_OPENAI"]);
+        assert!(vault.remove("HYP_GHOST_OPENAI").expect("remove"));
+        assert!(!vault.remove("HYP_GHOST_OPENAI").expect("remove again"));
+        assert!(matches!(
+            vault.get("HYP_GHOST_OPENAI"),
+            Err(VaultError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn encrypted_file_vault_roundtrip_tamper_wrong_key_and_permissions() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("vault.enc");
+        let key = [11u8; 32];
+
+        let vault = EncryptedFileVault::new(&path, key);
+        vault
+            .set("HYP_GHOST_STRIPE", SecretValue::new("sk_live_secret_value"))
+            .expect("set");
+
+        // Verify file on disk does not contain plaintext secret
+        let raw = fs::read(&path).expect("read raw");
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("sk_live_secret_value"),
+            "plaintext secret must never appear on disk"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reopen with same key
+        let reopened = EncryptedFileVault::new(&path, key);
+        assert_eq!(
+            reopened.get("HYP_GHOST_STRIPE").expect("get").expose(),
+            "sk_live_secret_value"
+        );
+        assert_eq!(reopened.list().expect("list"), vec!["HYP_GHOST_STRIPE"]);
+
+        // Wrong key fails authentication
+        let wrong = EncryptedFileVault::new(&path, [99u8; 32]);
+        assert!(matches!(
+            wrong.get("HYP_GHOST_STRIPE"),
+            Err(VaultError::Crypto(_))
+        ));
+
+        // Tampered ciphertext fails authentication
+        let mut tampered = fs::read(&path).expect("read");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        fs::write(&path, &tampered).expect("write tampered");
+        assert!(matches!(
+            reopened.get("HYP_GHOST_STRIPE"),
+            Err(VaultError::Crypto(_))
+        ));
+
+        // Corrupted / truncated file fails cleanly
+        fs::write(&path, b"short").expect("write short");
+        assert!(matches!(
+            reopened.get("HYP_GHOST_STRIPE"),
+            Err(VaultError::CorruptedStore(_))
+        ));
+    }
+
+    #[test]
+    fn fallback_vault_falls_back_when_primary_unavailable() {
+        let fallback =
+            FallbackVault::new(Box::new(UnavailableVault), Box::new(InMemoryVault::new()));
+        fallback
+            .set("HYP_GHOST_GITHUB", SecretValue::new("ghp_abc"))
+            .expect("set via fallback");
+        assert_eq!(
+            fallback.get("HYP_GHOST_GITHUB").expect("get").expose(),
+            "ghp_abc"
+        );
+        assert_eq!(fallback.list().expect("list"), vec!["HYP_GHOST_GITHUB"]);
+        assert!(fallback.remove("HYP_GHOST_GITHUB").expect("remove"));
+    }
+}
