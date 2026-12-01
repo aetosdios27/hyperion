@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import NumberFlow from "@number-flow/react";
+import { Button } from "@/components/ui/button";
 import { DOCS_URL, REPO_URL } from "./links";
 import { Mark } from "./Mark";
 import { Star } from "./Star";
@@ -56,24 +57,30 @@ export function Header() {
   const stars = useStars();
 
   return (
-    <header className="flex h-16 items-center justify-between">
+    <header className="wrap flex h-16 items-center justify-between">
       <span className="flex items-center gap-2.5">
         <Mark size={18} />
         <span className="font-pixel text-[26.32px] leading-none">hyperion</span>
       </span>
-      <nav aria-label="Primary" className="flex items-center gap-5 text-sm text-muted">
+      <nav aria-label="Primary" className="flex items-center gap-3 text-sm text-muted sm:gap-5">
         <a href={DOCS_URL} className="inline-flex h-9 items-center">
           Docs
         </a>
         <a href={REPO_URL} className="inline-flex h-9 items-center gap-1.5">
           GitHub
+          {/* Phones have room for the links but not the count. */}
           {stars !== null && stars >= MIN_STARS && (
-            <span className="inline-flex items-center gap-1 tabular-nums">
+            <span className="hidden items-center gap-1 tabular-nums sm:inline-flex">
               <Star size={12} />
               <NumberFlow value={stars} format={{ notation: "compact", maximumFractionDigits: 1 }} />
             </span>
           )}
         </a>
+        <Button asChild className="px-3">
+          <a href="#install" className="no-underline">
+            Install
+          </a>
+        </Button>
       </nav>
     </header>
   );
