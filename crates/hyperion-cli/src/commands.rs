@@ -28,8 +28,9 @@ use crate::cli::{
     SecretSetArgs, UpArgs,
 };
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_policy_engine,
-    normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_env_file_vault,
+    load_policy_engine_with_presets, normalize_secret_name, open_vault, parse_secret_binding,
+    resolve_data_dir,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -388,6 +389,7 @@ impl RunningDaemon {
 struct DaemonStartParams<'a> {
     data_dir: &'a Path,
     config_path: Option<&'a Path>,
+    presets: &'a [String],
     proxy_addr: SocketAddr,
     control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
@@ -404,7 +406,8 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
 
     ensure_data_dir(params.data_dir)?;
 
-    let (policy, loaded_config) = load_policy_engine(params.config_path, params.data_dir)?;
+    let (policy, loaded_config) =
+        load_policy_engine_with_presets(params.config_path, params.data_dir, params.presets)?;
     let policy_info = PolicyInfo {
         path: loaded_config,
         rule_count: policy.rule_count(),
@@ -570,10 +573,12 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
 }
 
 async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
-    let vault: Arc<dyn SecretVault> = Arc::from(open_vault(data_dir)?);
+    let base_vault = open_vault(data_dir)?;
+    let (vault, env_bindings) = load_env_file_vault(&args.env_files, base_vault)?;
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
+        presets: &args.presets,
         proxy_addr: args.proxy_addr,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
@@ -584,7 +589,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     })
     .await?;
 
-    daemon.print_banner(&paint(OK, "ready"), &[]);
+    daemon.print_banner(&paint(OK, "ready"), &env_bindings);
     if let Some(public_url) = &args.public_url {
         anstream::eprintln!(
             "{}",
@@ -638,10 +643,10 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .into());
     }
 
-    let vault: Arc<dyn SecretVault> = Arc::from(open_vault(data_dir)?);
+    let base_vault = open_vault(data_dir)?;
+    let (vault, mut secret_env_bindings) = load_env_file_vault(&args.env_files, base_vault)?;
 
-    // Parse and verify every --secret binding exists in the vault BEFORE spawning.
-    let mut secret_env_bindings: Vec<(String, String)> = Vec::with_capacity(args.secrets.len());
+    // Parse and verify every explicit --secret binding exists in the vault BEFORE spawning.
     for spec in &args.secrets {
         let (env_var, _name, placeholder) = parse_secret_binding(spec)?;
         let name = term::ghost_name(&placeholder).to_owned();
@@ -651,12 +656,17 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 format!("store it first: hyperion secret set {name}"),
             ))
         })?;
-        secret_env_bindings.push((env_var, placeholder));
+        if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
+            existing.1 = placeholder;
+        } else {
+            secret_env_bindings.push((env_var, placeholder));
+        }
     }
 
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
+        presets: &args.presets,
         proxy_addr: args.proxy_addr,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,

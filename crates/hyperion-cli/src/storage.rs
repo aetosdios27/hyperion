@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX, HyperionConfig,
-    KeyringVault, PolicyEngine, SecretVault, is_valid_placeholder,
+    CompositeVault, DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX,
+    HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretVault,
+    env_key_to_ghost_placeholder, is_valid_placeholder, parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -210,43 +211,113 @@ fn enforce_file_0600(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Environment variable name to `HYP_GHOST_*` placeholder bindings.
+pub type GhostEnvBindings = Vec<(String, String)>;
+
+/// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
+///
+/// Secrets read from `--env-file` stay strictly in zeroized RAM for the session and are
+/// never written to disk. Returns `(composite_vault, env_var_to_placeholder_bindings)`.
+pub fn load_env_file_vault(
+    env_files: &[PathBuf],
+    base_vault: Box<dyn SecretVault>,
+) -> Result<(std::sync::Arc<dyn SecretVault>, GhostEnvBindings)> {
+    if env_files.is_empty() {
+        return Ok((std::sync::Arc::from(base_vault), Vec::new()));
+    }
+
+    let ephemeral = InMemoryVault::new();
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for path in env_files {
+        let raw = Zeroizing::new(
+            fs::read_to_string(path)
+                .with_context(|| format!("failed to read --env-file {}", path.display()))?,
+        );
+        let parsed = parse_dotenv(&raw)
+            .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
+
+        for (env_key, secret) in parsed {
+            let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
+                format!(
+                    "cannot map env key '{env_key}' from {} to a valid HYP_GHOST_* placeholder",
+                    path.display()
+                )
+            })?;
+            ephemeral
+                .set(&placeholder, secret)
+                .with_context(|| format!("failed to stage ghost placeholder {placeholder}"))?;
+            if let Some(&idx) = seen.get(&env_key) {
+                bindings[idx].1 = placeholder;
+            } else {
+                seen.insert(env_key.clone(), bindings.len());
+                bindings.push((env_key, placeholder));
+            }
+        }
+    }
+
+    let composite = CompositeVault::new(ephemeral, base_vault);
+    Ok((std::sync::Arc::new(composite), bindings))
+}
+
 /// Loads `PolicyEngine` from an explicit `--config` path, or auto-discovers
 /// `./hyperion.toml` then `<dir>/hyperion.toml`, falling back to default `version = 1` config.
 pub fn load_policy_engine(
     explicit_config: Option<&Path>,
     data_dir: &Path,
 ) -> Result<(PolicyEngine, Option<PathBuf>)> {
-    if let Some(path) = explicit_config {
+    load_policy_engine_with_presets(explicit_config, data_dir, &[])
+}
+
+/// Like [`load_policy_engine`], appending any built-in `--preset` rules after user rules.
+pub fn load_policy_engine_with_presets(
+    explicit_config: Option<&Path>,
+    data_dir: &Path,
+    preset_names: &[String],
+) -> Result<(PolicyEngine, Option<PathBuf>)> {
+    let mut presets = Vec::with_capacity(preset_names.len());
+    for name in preset_names {
+        let preset = PolicyPreset::parse(name).with_context(|| {
+            format!(
+                "unknown --preset '{name}' (valid presets: default, stripe, github, cloud, messaging, demo)"
+            )
+        })?;
+        presets.push(preset);
+    }
+
+    let (base_config, loaded_path) = if let Some(path) = explicit_config {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read policy config {}", path.display()))?;
-        let engine = PolicyEngine::from_toml(&raw)
+        let cfg: HyperionConfig = toml::from_str(&raw)
             .with_context(|| format!("failed to parse policy config {}", path.display()))?;
-        return Ok((engine, Some(path.to_path_buf())));
-    }
-
-    let cwd_config = PathBuf::from(CONFIG_FILENAME);
-    if cwd_config.is_file() {
+        (cfg, Some(path.to_path_buf()))
+    } else if PathBuf::from(CONFIG_FILENAME).is_file() {
+        let cwd_config = PathBuf::from(CONFIG_FILENAME);
         let raw = fs::read_to_string(&cwd_config)
             .with_context(|| format!("failed to read policy config {}", cwd_config.display()))?;
-        let engine = PolicyEngine::from_toml(&raw)
+        let cfg: HyperionConfig = toml::from_str(&raw)
             .with_context(|| format!("failed to parse policy config {}", cwd_config.display()))?;
-        return Ok((engine, Some(cwd_config)));
-    }
-
-    let dir_config = data_dir.join(CONFIG_FILENAME);
-    if dir_config.is_file() {
+        (cfg, Some(cwd_config))
+    } else if data_dir.join(CONFIG_FILENAME).is_file() {
+        let dir_config = data_dir.join(CONFIG_FILENAME);
         let raw = fs::read_to_string(&dir_config)
             .with_context(|| format!("failed to read policy config {}", dir_config.display()))?;
-        let engine = PolicyEngine::from_toml(&raw)
+        let cfg: HyperionConfig = toml::from_str(&raw)
             .with_context(|| format!("failed to parse policy config {}", dir_config.display()))?;
-        return Ok((engine, Some(dir_config)));
-    }
+        (cfg, Some(dir_config))
+    } else {
+        (
+            HyperionConfig {
+                version: 1,
+                defaults: DefaultsConfig::default(),
+                rules: Vec::new(),
+            },
+            None,
+        )
+    };
 
-    let default_engine = PolicyEngine::from_config(HyperionConfig {
-        version: 1,
-        defaults: DefaultsConfig::default(),
-        rules: Vec::new(),
-    })
-    .context("failed to construct default policy engine")?;
-    Ok((default_engine, None))
+    let engine = PolicyEngine::from_config_with_presets(base_config, &presets)
+        .context("failed to build policy engine")?;
+    Ok((engine, loaded_path))
 }
