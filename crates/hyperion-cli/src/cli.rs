@@ -292,7 +292,8 @@ pub struct RunArgs {
     #[arg(long = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
     pub lease_scopes: Vec<CapabilityScope>,
 
-    /// Lifetime of the session lease, e.g. 15m, 1h, 24h (default 30m, max 7d).
+    /// Lifetime of the session lease, e.g. 15m, 1h, 24h (default 8h, max 7d). The lease is
+    /// revoked when the command exits; the TTL bounds a crash of `hyp` itself.
     #[arg(
         long = "lease-ttl",
         value_name = "DURATION",

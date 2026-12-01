@@ -18,8 +18,13 @@ use crate::cli::{LeaseArgs, LeaseCommand, LeaseListArgs, LeaseMintArgs, LeaseRev
 use crate::storage::{AUDIT_DB_FILENAME, ensure_data_dir};
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, paint};
 
-/// Lease lifetime used when `--ttl` / `--lease-ttl` is not given.
+/// Lease lifetime used when `hyp lease mint --ttl` is not given.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Session lease lifetime used when `hyp run --lease-ttl` is not given. A session lease is
+/// revoked as soon as the child exits, so this TTL only bounds the case where `hyp` itself is
+/// killed outright; it is long enough that a normal agent session never hits it mid-work.
+pub const DEFAULT_SESSION_LEASE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
 /// Longest lease lifetime `hyperion` will mint.
 pub const MAX_LEASE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);

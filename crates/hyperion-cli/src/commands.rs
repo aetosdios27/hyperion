@@ -31,7 +31,7 @@ use crate::cli::{
     UpArgs,
 };
 use crate::env_cmd::cmd_env;
-use crate::lease_cmd::{DEFAULT_LEASE_TTL, SessionLease, cmd_lease};
+use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
 use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
@@ -948,7 +948,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             data_dir,
             program,
             args.lease_scopes.clone(),
-            args.lease_ttl.unwrap_or(DEFAULT_LEASE_TTL),
+            args.lease_ttl.unwrap_or(DEFAULT_SESSION_LEASE_TTL),
         )?)
     };
 
