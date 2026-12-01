@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -1082,25 +1082,53 @@ pub enum PromptOutcome {
     Expired,
 }
 
-struct AlternateRawGuard {
-    active: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptDisplayMode {
+    /// Full-window alternate screen (used by `tmux display-popup` and floating mini-terminals).
+    Standalone,
+    /// Bottom-docked inline drawer on the main screen (used by `hyperion run` PTY overlay so
+    /// the wrapped agent's conversation stays visible above without a full-screen switch).
+    InlineDrawer,
 }
 
-impl AlternateRawGuard {
-    fn enter() -> Result<Self> {
+struct TerminalPromptGuard {
+    mode: PromptDisplayMode,
+    active: bool,
+    drawn_rows: u16,
+}
+
+impl TerminalPromptGuard {
+    fn enter(mode: PromptDisplayMode) -> Result<Self> {
         enable_raw_mode().context("failed to enable terminal raw mode")?;
         let mut out = io::stderr();
-        if let Err(err) = execute!(out, EnterAlternateScreen, Hide) {
+        let res = match mode {
+            PromptDisplayMode::Standalone => execute!(out, EnterAlternateScreen, Hide),
+            PromptDisplayMode::InlineDrawer => execute!(out, SavePosition, Hide),
+        };
+        if let Err(err) = res {
             let _ = disable_raw_mode();
-            return Err(err).context("failed to enter alternate screen");
+            return Err(err).context("failed to initialize terminal prompt surface");
         }
-        Ok(Self { active: true })
+        Ok(Self {
+            mode,
+            active: true,
+            drawn_rows: 0,
+        })
     }
 
     fn suspend(&mut self) {
         if self.active {
             let mut out = io::stderr();
-            let _ = execute!(out, Show, LeaveAlternateScreen);
+            match self.mode {
+                PromptDisplayMode::Standalone => {
+                    let _ = execute!(out, Show, LeaveAlternateScreen);
+                }
+                PromptDisplayMode::InlineDrawer => {
+                    clear_bottom_rows(&mut out, self.drawn_rows);
+                    self.drawn_rows = 0;
+                    let _ = execute!(out, RestorePosition, Show);
+                }
+            }
             let _ = disable_raw_mode();
             self.active = false;
         }
@@ -1110,9 +1138,13 @@ impl AlternateRawGuard {
         if !self.active {
             enable_raw_mode().context("failed to re-enable terminal raw mode")?;
             let mut out = io::stderr();
-            if let Err(err) = execute!(out, EnterAlternateScreen, Hide) {
+            let res = match self.mode {
+                PromptDisplayMode::Standalone => execute!(out, EnterAlternateScreen, Hide),
+                PromptDisplayMode::InlineDrawer => execute!(out, SavePosition, Hide),
+            };
+            if let Err(err) = res {
                 let _ = disable_raw_mode();
-                return Err(err).context("failed to re-enter alternate screen");
+                return Err(err).context("failed to re-initialize terminal prompt surface");
             }
             self.active = true;
         }
@@ -1120,10 +1152,22 @@ impl AlternateRawGuard {
     }
 }
 
-impl Drop for AlternateRawGuard {
+impl Drop for TerminalPromptGuard {
     fn drop(&mut self) {
         self.suspend();
     }
+}
+
+fn clear_bottom_rows(out: &mut impl Write, count: u16) {
+    if count == 0 {
+        return;
+    }
+    let rows = terminal_size().map(|(_, r)| r).unwrap_or(24);
+    let start = rows.saturating_sub(count);
+    for row in start..rows {
+        let _ = execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine));
+    }
+    let _ = out.flush();
 }
 
 enum DecisionBackend {
@@ -1207,10 +1251,13 @@ pub async fn run_prompt_standalone(
         id: escalation_id.to_owned(),
         token,
     };
-    run_interactive_loop(detail, backend).await
+    run_interactive_loop(detail, backend, PromptDisplayMode::Standalone).await
 }
 
 /// Runs the native terminal permission card in-process (used by `hyperion run`'s PTY overlay).
+///
+/// Renders as a compact bottom-docked inline drawer on the main screen so the wrapped agent's
+/// conversation remains visible above without switching to an alternate screen.
 pub async fn run_prompt_in_process(
     detail: EscalationDetail,
     coordinator: Arc<EscalationCoordinator>,
@@ -1228,18 +1275,19 @@ pub async fn run_prompt_in_process(
         token,
         events_rx,
     };
-    run_interactive_loop(detail, backend).await
+    run_interactive_loop(detail, backend, PromptDisplayMode::InlineDrawer).await
 }
 
 async fn run_interactive_loop(
     detail: EscalationDetail,
     mut backend: DecisionBackend,
+    mode: PromptDisplayMode,
 ) -> Result<PromptOutcome> {
-    let mut guard = AlternateRawGuard::enter()?;
+    let mut guard = TerminalPromptGuard::enter(mode)?;
     let mut state = PromptViewState::default();
     let mut tick_count: u64 = 0;
 
-    draw_card(&detail, &state)?;
+    draw_prompt(&detail, &state, &mut guard)?;
 
     loop {
         let now = term::now_ms();
@@ -1371,24 +1419,164 @@ async fn run_interactive_loop(
         }
 
         if needs_redraw {
-            draw_card(&detail, &state)?;
+            draw_prompt(&detail, &state, &mut guard)?;
         }
     }
 }
 
-fn draw_card(detail: &EscalationDetail, state: &PromptViewState) -> Result<()> {
-    let width = terminal_size()
-        .map(|(cols, _)| usize::from(cols))
-        .unwrap_or(72);
-    let rendered = render_card(detail, state, term::now_ms(), width);
-    let crlf = rendered.replace('\n', "\r\n");
+/// Renders a compact bottom-docked inline drawer (styled to sit seamlessly below an active
+/// terminal agent without switching to an alternate screen).
+pub fn render_inline_drawer(
+    detail: &EscalationDetail,
+    state: &PromptViewState,
+    now_ms: u64,
+    term_width: usize,
+) -> Vec<String> {
+    let width = term_width.clamp(48, 100);
+    let rule_line = paint(DIM, "─".repeat(width));
 
+    let remaining_secs = detail.expires_at_ms.saturating_sub(now_ms) / 1000;
+    let ttl_text = format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60);
+    let ttl_styled = if remaining_secs <= 30 {
+        paint(ERR_BOLD, &ttl_text)
+    } else {
+        paint(WARN, &ttl_text)
+    };
+
+    let intent = decode_intent(
+        &detail.method,
+        &detail.host,
+        &detail.path,
+        state
+            .edited_body
+            .as_deref()
+            .or(detail.body_preview.as_deref()),
+    );
+
+    let safe_headline = sanitize_terminal_line(&intent.headline);
+    let safe_method = sanitize_terminal_line(&detail.method);
+    let safe_host = sanitize_terminal_line(&detail.host);
+    let safe_path = sanitize_terminal_line(&detail.path);
+    let safe_rule = sanitize_terminal_line(detail.rule_id.as_deref().unwrap_or("policy"));
+
+    let mut lines = Vec::with_capacity(14);
+    lines.push(rule_line.clone());
+    lines.push(format!(
+        "  {} {} {}  {}",
+        term::brand_mark(true),
+        paint(BOLD, "hyperion"),
+        paint(WARN, "· frozen"),
+        paint(DIM, format!("({ttl_styled})")),
+    ));
+    lines.push(format!("  {}", paint(BOLD, &safe_headline)));
+
+    let mut target_meta = format!("{safe_method} https://{safe_host}{safe_path}  ·  {safe_rule}");
+    if !detail.ghost_placeholders.is_empty() {
+        let ghosts = detail
+            .ghost_placeholders
+            .iter()
+            .map(|g| sanitize_terminal_line(g))
+            .collect::<Vec<_>>()
+            .join(", ");
+        target_meta.push_str(&format!("  ·  {}", paint(GHOST, &ghosts)));
+    }
+    lines.push(format!("  {}", paint(DIM, &target_meta)));
+
+    if let Some(sub) = intent.detail_line {
+        lines.push(format!("  {}", paint(DIM, sanitize_terminal_line(&sub))));
+    }
+
+    if state.show_payload {
+        let body_src = state
+            .edited_body
+            .as_deref()
+            .or(detail.body_preview.as_deref())
+            .unwrap_or("<empty body>");
+        let preview = sanitize_terminal_line(body_src);
+        let max_preview = width.saturating_sub(10).max(24);
+        let truncated: String = preview.chars().take(max_preview).collect();
+        let suffix = if preview.chars().count() > max_preview {
+            "…"
+        } else {
+            ""
+        };
+        lines.push(format!("  {} {truncated}{suffix}", paint(DIM, "body:")));
+    }
+
+    if let Some(msg) = state.status_message.as_deref() {
+        let styled = if state.status_is_error {
+            paint(ERR_BOLD, sanitize_terminal_line(msg))
+        } else {
+            paint(WARN, sanitize_terminal_line(msg))
+        };
+        lines.push(format!("  {styled}"));
+    }
+
+    let details_label = if state.show_payload {
+        "Hide"
+    } else {
+        "Details"
+    };
+    lines.push(format!(
+        "  {} Approve   {} Deny   {} Edit   {} {details_label}   {} Dismiss",
+        paint(OK, "[a]"),
+        paint(ERR_BOLD, "[d]"),
+        paint(WARN, "[e]"),
+        paint(DIM, "[v]"),
+        paint(DIM, "[Esc]"),
+    ));
+    lines.push(rule_line);
+    lines
+}
+
+fn draw_prompt(
+    detail: &EscalationDetail,
+    state: &PromptViewState,
+    guard: &mut TerminalPromptGuard,
+) -> Result<()> {
+    let (cols, rows) = terminal_size().unwrap_or((80, 24));
+    let width = usize::from(cols);
     let mut out = io::stderr();
-    execute!(out, Clear(ClearType::All), MoveTo(0, 0))
-        .context("failed to clear terminal for permission card")?;
-    out.write_all(crlf.as_bytes())
-        .context("failed to render permission card")?;
-    out.flush().context("failed to flush permission card")?;
+
+    match guard.mode {
+        PromptDisplayMode::Standalone => {
+            let rendered = render_card(detail, state, term::now_ms(), width);
+            let crlf = rendered.replace('\n', "\r\n");
+            execute!(out, Clear(ClearType::All), MoveTo(0, 0))
+                .context("failed to clear terminal for permission card")?;
+            out.write_all(crlf.as_bytes())
+                .context("failed to render permission card")?;
+            out.flush().context("failed to flush permission card")?;
+        }
+        PromptDisplayMode::InlineDrawer => {
+            let mut lines = render_inline_drawer(detail, state, term::now_ms(), width);
+            let max_drawer_rows = usize::from(rows.saturating_sub(2)).max(1);
+            if lines.len() > max_drawer_rows {
+                lines.truncate(max_drawer_rows);
+            }
+            let new_count = u16::try_from(lines.len()).unwrap_or(rows);
+            let start_row = rows.saturating_sub(new_count);
+
+            // If the drawer shrank (e.g. details toggled off), clear the freed rows above it.
+            if guard.drawn_rows > new_count {
+                let prev_start = rows.saturating_sub(guard.drawn_rows);
+                for row in prev_start..start_row {
+                    execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))
+                        .context("failed to clear shrunken drawer row")?;
+                }
+            }
+
+            for (idx, line) in lines.iter().enumerate() {
+                let row = start_row.saturating_add(u16::try_from(idx).unwrap_or(0));
+                execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))
+                    .context("failed to position inline drawer row")?;
+                out.write_all(line.as_bytes())
+                    .context("failed to write inline drawer row")?;
+            }
+            out.flush().context("failed to flush inline drawer")?;
+            guard.drawn_rows = new_count;
+        }
+    }
     Ok(())
 }
 

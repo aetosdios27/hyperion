@@ -255,6 +255,21 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 
                             let _ = enable_raw_mode();
                             gate.resume();
+
+                            // Nudge a lightweight SIGWINCH so full-screen/inline TUIs (e.g. Claude
+                            // Code / Ink) immediately repaint their bottom input line cleanly where
+                            // the inline drawer sat.
+                            let current = current_pty_size();
+                            if current.rows > 2
+                                && let Ok(master) = master_for_resize.lock()
+                            {
+                                let nudge = PtySize {
+                                    rows: current.rows - 1,
+                                    ..current
+                                };
+                                let _ = master.resize(nudge);
+                                let _ = master.resize(current);
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
