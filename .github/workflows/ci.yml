@@ -173,10 +173,23 @@ jobs:
         working-directory: ui
         run: bun run build
 
+  formal-verification:
+    name: Formal Verification (Kani)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run Kani proofs on hyperion-core
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: "0.68.0"
+          args: "-p hyperion-core --output-format terse"
+
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [pr-title, hygiene, rust, ui]
+    needs: [pr-title, hygiene, rust, ui, formal-verification]
     if: always()
     env:
       EVENT_NAME: ${{ github.event_name }}
@@ -184,14 +197,15 @@ jobs:
       HYGIENE_RESULT: ${{ needs.hygiene.result }}
       RUST_RESULT: ${{ needs.rust.result }}
       UI_RESULT: ${{ needs.ui.result }}
+      KANI_RESULT: ${{ needs.formal-verification.result }}
     steps:
       - name: Verify all required checks passed
         shell: bash
         run: |
           set -euo pipefail
-          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT"
+          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT"
 
-          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ]; then
+          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ] || [ "$KANI_RESULT" != "success" ]; then
             echo "error: one or more required jobs failed or did not succeed." >&2
             exit 1
           fi

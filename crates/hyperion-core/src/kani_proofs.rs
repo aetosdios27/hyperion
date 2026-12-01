@@ -1,0 +1,206 @@
+//! Bounded formal verification harnesses for `hyperion-core` state-machine invariants.
+//!
+//! Run with:
+//! ```bash
+//! cargo kani -p hyperion-core
+//! ```
+//!
+//! Scope of these 4 harnesses:
+//! - `proof_escalation_terminal_status_partition`: exhaustive over all 6 `EscalationStatus` variants.
+//! - `proof_lease_status_precedence_and_boundary`: exhaustive over all 64-bit `created_at_ms`,
+//!   `expires_at_ms`, `now_ms`, and `Option<u64>` `revoked_at_ms`.
+//! - `proof_lease_revoked_and_expired_always_fail_closed`: exhaustive over all 64-bit timestamps,
+//!   revocation states, and all 8 built-in `CapabilityScope` variants (single-scope lease) against
+//!   a fixed `GET api.github.com/repos/org/repo` request.
+//! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
+//!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
+//!   request.
+//!
+//! String/byte-stream invariants (streaming redaction, `.env` parsing, host matching, relay path
+//! isolation, compressed-response fail-closed, and read-only scope write rejection) are tested via
+//! adversarial `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
+
+use std::collections::BTreeMap;
+
+use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
+use crate::policy::RequestMeta;
+use crate::protocol::EscalationStatus;
+
+fn symbolic_escalation_status() -> EscalationStatus {
+    match kani::any::<u8>() % 6 {
+        0 => EscalationStatus::Pending,
+        1 => EscalationStatus::Approved,
+        2 => EscalationStatus::EditedAndApproved,
+        3 => EscalationStatus::Denied,
+        4 => EscalationStatus::TimedOut,
+        _ => EscalationStatus::Cancelled,
+    }
+}
+
+fn symbolic_builtin_scope() -> CapabilityScope {
+    match kani::any::<u8>() % 8 {
+        0 => CapabilityScope::GithubRead,
+        1 => CapabilityScope::GithubPr,
+        2 => CapabilityScope::StripeRead,
+        3 => CapabilityScope::StripeWrite,
+        4 => CapabilityScope::VercelPreview,
+        5 => CapabilityScope::VercelProd,
+        6 => CapabilityScope::CloudflareRead,
+        _ => CapabilityScope::ResendSend,
+    }
+}
+
+/// Theorem 1: `EscalationStatus::is_terminal` partitions `Pending` from all decided/terminal
+/// states without overlap or omission.
+#[kani::proof]
+fn proof_escalation_terminal_status_partition() {
+    let status = symbolic_escalation_status();
+    let expected_terminal = !matches!(status, EscalationStatus::Pending);
+    assert_eq!(status.is_terminal(), expected_terminal);
+}
+
+/// Theorem 2: For ALL 64-bit timestamps and a single-scope `Lease` holding any of the 8 built-in
+/// capability scopes, a revoked or expired `Lease` MUST fail closed (`Deny`), never `Allow`,
+/// when evaluating the fixed `GET api.github.com/repos/org/repo` request.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_lease_revoked_and_expired_always_fail_closed() {
+    let created_at_ms: u64 = kani::any();
+    let expires_at_ms: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    let is_revoked: bool = kani::any();
+    let revoked_at_ms = if is_revoked {
+        Some(kani::any::<u64>())
+    } else {
+        None
+    };
+
+    let lease = Lease {
+        id: String::new(),
+        subject: String::new(),
+        scopes: vec![symbolic_builtin_scope()],
+        created_at_ms,
+        expires_at_ms,
+        revoked_at_ms,
+        token_hash: String::new(),
+    };
+
+    let req = RequestMeta {
+        method: String::from("GET"),
+        host: String::from("api.github.com"),
+        path: String::from("/repos/org/repo"),
+        headers: BTreeMap::new(),
+        body_text: None,
+    };
+
+    if is_revoked {
+        assert_eq!(lease.status_at(now_ms), LeaseStatus::Revoked);
+        assert_eq!(
+            lease.evaluate(&req, now_ms),
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::Revoked
+            }
+        );
+    } else if now_ms >= expires_at_ms {
+        assert_eq!(lease.status_at(now_ms), LeaseStatus::Expired);
+        assert_eq!(
+            lease.evaluate(&req, now_ms),
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::Expired
+            }
+        );
+    } else {
+        assert_eq!(lease.status_at(now_ms), LeaseStatus::Active);
+    }
+}
+
+/// Theorem 3: A `Lease` with no granted scopes ALWAYS fails closed across all 64-bit
+/// timestamps and revocation states (`Revoked` > `Expired` > `ScopeMismatch`) when evaluating
+/// the fixed `GET api.github.com/repos/org/repo` request.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_lease_empty_scopes_always_fail_closed() {
+    let created_at_ms: u64 = kani::any();
+    let expires_at_ms: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    let revoked_at_ms: Option<u64> = if kani::any() {
+        Some(kani::any::<u64>())
+    } else {
+        None
+    };
+
+    let lease = Lease {
+        id: String::new(),
+        subject: String::new(),
+        scopes: Vec::new(),
+        created_at_ms,
+        expires_at_ms,
+        revoked_at_ms,
+        token_hash: String::new(),
+    };
+
+    let req = RequestMeta {
+        method: String::from("GET"),
+        host: String::from("api.github.com"),
+        path: String::from("/repos/org/repo"),
+        headers: BTreeMap::new(),
+        body_text: None,
+    };
+
+    let decision = lease.evaluate(&req, now_ms);
+    if revoked_at_ms.is_some() {
+        assert_eq!(
+            decision,
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::Revoked
+            }
+        );
+    } else if now_ms >= expires_at_ms {
+        assert_eq!(
+            decision,
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::Expired
+            }
+        );
+    } else {
+        assert_eq!(
+            decision,
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::ScopeMismatch
+            }
+        );
+    }
+}
+
+/// Theorem 4: `Lease::status_at` enforces strict precedence: `Revoked` beats `Expired`,
+/// and `Expired` triggers at the exact boundary `now_ms == expires_at_ms` for all `u64`.
+#[kani::proof]
+fn proof_lease_status_precedence_and_boundary() {
+    let created_at_ms: u64 = kani::any();
+    let expires_at_ms: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    let revoked_at_ms: Option<u64> = if kani::any() {
+        Some(kani::any::<u64>())
+    } else {
+        None
+    };
+
+    let lease = Lease {
+        id: String::new(),
+        subject: String::new(),
+        scopes: Vec::new(),
+        created_at_ms,
+        expires_at_ms,
+        revoked_at_ms,
+        token_hash: String::new(),
+    };
+
+    let status = lease.status_at(now_ms);
+    if revoked_at_ms.is_some() {
+        assert_eq!(status, LeaseStatus::Revoked);
+    } else if now_ms >= expires_at_ms {
+        assert_eq!(status, LeaseStatus::Expired);
+    } else {
+        assert_eq!(status, LeaseStatus::Active);
+    }
+}
