@@ -32,10 +32,16 @@ spell out `-light` / `-dark`.
 | Ink | `#ECEAE4` | `#0B0C0E` |
 | Off-dot | `#4A4D55` | `#C9C6BF` |
 | Muted text | `#8B909A` | `#5C6169` |
+| Phosphor (accent) | `#C8FF3D` | `#C8FF3D` fill · `#4A6600` as text |
 | Signal (amber) | `#F59E0B` | `#F59E0B` |
 
-Amber means *a human is needed*. It appears only in the paused state (the centre dot of
-the mark) and the frozen-request chip, never as decoration.
+**Phosphor** is the brand accent: calls to action, links, focus rings, highlights. On light
+backgrounds use `#C8FF3D` only as a fill (with ink text on it) and `#4A6600` for accent
+text, which keeps text contrast above 4.5:1.
+
+**Amber** means *a human is needed*. It appears only in the paused state (the centre dot of
+the mark) and the frozen-request chip, never as decoration. Phosphor and amber never
+stand in for each other.
 
 ## Rules
 
