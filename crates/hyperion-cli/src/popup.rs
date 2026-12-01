@@ -255,7 +255,7 @@ where
                     "-h".to_owned(),
                     "18".to_owned(),
                     "-T".to_owned(),
-                    " ●·● ●●● ●·● hyperion ".to_owned(),
+                    " hyperion ".to_owned(),
                     input.hyperion_bin.to_owned(),
                     "prompt".to_owned(),
                     input.escalation_id.to_owned(),

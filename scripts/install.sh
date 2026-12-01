@@ -96,8 +96,11 @@ main() {
   mkdir -p "$INSTALL_DIR"
   cp "${tmpdir}/hyperion" "${INSTALL_DIR}/hyperion"
   chmod 0755 "${INSTALL_DIR}/hyperion"
+  if [ ! -e "${INSTALL_DIR}/hyp" ] || [ -L "${INSTALL_DIR}/hyp" ]; then
+    ln -sf hyperion "${INSTALL_DIR}/hyp"
+  fi
 
-  echo "Installed hyperion ${version} to ${INSTALL_DIR}/hyperion"
+  echo "Installed hyperion ${version} to ${INSTALL_DIR}/hyperion (alias: hyp)"
 
   case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;

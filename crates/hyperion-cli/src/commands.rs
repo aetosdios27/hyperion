@@ -126,6 +126,50 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Prompt(args) => cmd_prompt(args).await,
+        Command::External(cmd) => {
+            if cmd.is_empty() {
+                bail!("missing command to execute");
+            }
+            let default_addr: SocketAddr = "127.0.0.1:0".parse()?;
+            let args = RunArgs {
+                config: None,
+                presets: Vec::new(),
+                no_default_preset: false,
+                env_files: Vec::new(),
+                no_env_file: std::env::var("HYPERION_NO_ENV_FILE")
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    }),
+                secrets: Vec::new(),
+                proxy_addr: default_addr,
+                control_addr: default_addr,
+                relay_addr: None,
+                public_url: None,
+                tunnel: false,
+                sandbox_agent: false,
+                no_pty: false,
+                surface: std::env::var("HYPERION_SURFACE")
+                    .ok()
+                    .and_then(|v| clap::ValueEnum::from_str(&v, true).ok())
+                    .unwrap_or(crate::popup::ApprovalSurface::Auto),
+                no_popup: std::env::var("HYPERION_NO_POPUP")
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    }),
+                cmd,
+            };
+            cmd_run(&data_dir, args).await
+        }
     }
 }
 
