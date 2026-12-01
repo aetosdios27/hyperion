@@ -154,6 +154,19 @@ impl EscalationCoordinator {
 
     /// Parks a request until an operator approves, edits, or denies it, or until timeout/shutdown.
     pub async fn freeze(&self, req: FreezeRequest) -> Result<FreezeOutcome, ProxyError> {
+        self.freeze_with_abandon_hook(req, None).await
+    }
+
+    /// Like [`Self::freeze`], but if the returned future is dropped before resolving (for
+    /// example because the agent's connection closed while the request was parked), the
+    /// escalation is still finalized as `Cancelled`, its pending slot is released, and
+    /// `on_abandon` is invoked with the escalation id so the caller can audit the outcome.
+    /// Once cancelled, the capability link can no longer approve the request.
+    pub async fn freeze_with_abandon_hook(
+        &self,
+        req: FreezeRequest,
+        on_abandon: Option<AbandonHook>,
+    ) -> Result<FreezeOutcome, ProxyError> {
         let id = generate_id("esc");
         let created_at_ms = current_time_ms();
         let timeout_ms = req.timeout_secs.saturating_mul(1_000);
@@ -222,8 +235,27 @@ impl EscalationCoordinator {
             escalation: summary,
         });
 
+        // From here on, dropping this future (client disconnect, shutdown) must not leave the
+        // escalation pending forever with a live approval link and a leaked pending slot.
+        let mut guard = AbandonGuard {
+            coordinator: self,
+            id: id.clone(),
+            on_abandon,
+        };
+
         let wait_duration = Duration::from_secs(req.timeout_secs);
-        match tokio::time::timeout(wait_duration, &mut rx).await {
+        let result = self.await_decision(id, wait_duration, &mut rx).await;
+        guard.disarm();
+        result
+    }
+
+    async fn await_decision(
+        &self,
+        id: String,
+        wait_duration: Duration,
+        rx: &mut oneshot::Receiver<FreezeDecision>,
+    ) -> Result<FreezeOutcome, ProxyError> {
+        match tokio::time::timeout(wait_duration, &mut *rx).await {
             Ok(Ok(decision)) => Ok(outcome_from_decision(id, decision, current_time_ms())),
             Ok(Err(_closed)) => {
                 self.remove_pending(&id);
@@ -375,6 +407,48 @@ impl EscalationCoordinator {
             }
             Err(LedgerError::InvalidTransition { .. }) => Ok(()),
             Err(err) => Err(ProxyError::Ledger(err)),
+        }
+    }
+}
+
+/// Callback invoked with the escalation id when a parked request's future is dropped
+/// before the escalation resolved.
+pub type AbandonHook = Box<dyn FnOnce(&str) + Send>;
+
+/// Reason recorded when a parked request is abandoned before a decision arrives.
+pub const ABANDONED_REASON: &str = "client disconnected before escalation was decided";
+
+/// Finalizes an escalation as `Cancelled` if the owning `freeze` future is dropped while
+/// still waiting on a decision.
+struct AbandonGuard<'a> {
+    coordinator: &'a EscalationCoordinator,
+    id: String,
+    on_abandon: Option<AbandonHook>,
+}
+
+impl AbandonGuard<'_> {
+    fn disarm(&mut self) {
+        self.on_abandon = None;
+        self.id.clear();
+    }
+}
+
+impl Drop for AbandonGuard<'_> {
+    fn drop(&mut self) {
+        if self.id.is_empty() {
+            return;
+        }
+        self.coordinator.remove_pending(&self.id);
+        if let Err(err) = self.coordinator.finalize_terminal_status(
+            &self.id,
+            EscalationStatus::Cancelled,
+            current_time_ms(),
+            Some(ABANDONED_REASON),
+        ) {
+            tracing::error!(escalation_id = %self.id, error = %err, "failed to finalize abandoned escalation");
+        }
+        if let Some(hook) = self.on_abandon.take() {
+            hook(&self.id);
         }
     }
 }

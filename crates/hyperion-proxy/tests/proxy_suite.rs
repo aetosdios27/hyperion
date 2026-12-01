@@ -905,3 +905,202 @@ async fn proxy_freeze_edit_applies_before_ghost_substitution_and_redacts_fixed_r
     );
     assert_eq!(events[0].ghost_placeholders, vec!["HYP_GHOST_STRIPE"]);
 }
+
+async fn recv_created(
+    rx: &mut tokio::sync::broadcast::Receiver<WsServerEvent>,
+) -> hyperion_core::EscalationSummary {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for EscalationCreated")
+            .expect("event channel")
+        {
+            WsServerEvent::EscalationCreated { escalation } => return escalation,
+            _ => continue,
+        }
+    }
+}
+
+/// Waits (bounded) until the abort of a parked future has been fully processed.
+async fn wait_until_no_pending(coord: &EscalationCoordinator) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while coord.pending_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending slot must be released after abandonment");
+}
+
+#[tokio::test]
+async fn freeze_future_dropped_mid_wait_cancels_escalation_and_kills_capability_link() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coord = Arc::new(EscalationCoordinator::with_limits(
+        Arc::clone(&ledger),
+        tokens,
+        1,
+        1024,
+    ));
+    let mut events_rx = coord.subscribe();
+
+    let hook_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hook_sink = Arc::clone(&hook_calls);
+    let c1 = Arc::clone(&coord);
+    let parked = tokio::spawn(async move {
+        c1.freeze_with_abandon_hook(
+            sample_freeze_request(300),
+            Some(Box::new(move |id: &str| {
+                hook_sink.lock().expect("hook sink").push(id.to_owned());
+            })),
+        )
+        .await
+    });
+
+    let created = recv_created(&mut events_rx).await;
+    assert_eq!(coord.pending_count(), 1);
+
+    // Simulates the agent disconnecting: hyper drops the handler future mid-await.
+    parked.abort();
+    let _ = parked.await;
+    wait_until_no_pending(&coord).await;
+
+    // Hook fired exactly once with the escalation id.
+    assert_eq!(
+        *hook_calls.lock().expect("hook calls"),
+        vec![created.id.clone()]
+    );
+
+    // Ledger no longer shows it as pending forever.
+    let detail = ledger
+        .get_escalation(&created.id)
+        .expect("get escalation")
+        .expect("escalation exists");
+    assert_eq!(detail.status, EscalationStatus::Cancelled);
+    assert_eq!(
+        detail.decision_reason.as_deref(),
+        Some(hyperion_proxy::ABANDONED_REASON)
+    );
+    assert!(
+        ledger
+            .list_pending_escalations()
+            .expect("list pending")
+            .is_empty()
+    );
+
+    // Dashboards learn about the cancellation.
+    let resolved = loop {
+        match tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("resolved event timeout")
+            .expect("event")
+        {
+            WsServerEvent::EscalationResolved { id, status, .. } if id == created.id => {
+                break status;
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(resolved, EscalationStatus::Cancelled);
+
+    // The capability link can no longer approve a request whose client is gone.
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+    let err = coord
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+            },
+            now_ms(),
+        )
+        .expect_err("approving an abandoned escalation must fail");
+    assert!(
+        matches!(err, ProxyError::EscalationAlreadyResolved { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    // The slot was released: with max_pending = 1, a new freeze is accepted, not QueueFull.
+    let c2 = Arc::clone(&coord);
+    let next = tokio::spawn(async move { c2.freeze(sample_freeze_request(1)).await });
+    let outcome = next.await.expect("join").expect("second freeze accepted");
+    assert_eq!(outcome.status, EscalationStatus::TimedOut);
+}
+
+#[tokio::test]
+async fn freeze_future_resolved_normally_does_not_fire_abandon_hook() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coord = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&fired);
+    let outcome = coord
+        .freeze_with_abandon_hook(
+            sample_freeze_request(1),
+            Some(Box::new(move |_id: &str| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        )
+        .await
+        .expect("freeze times out normally");
+    assert_eq!(outcome.status, EscalationStatus::TimedOut);
+    assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
+    let detail = ledger
+        .get_escalation(&outcome.escalation_id)
+        .expect("get")
+        .expect("exists");
+    assert_eq!(detail.status, EscalationStatus::TimedOut);
+}
+
+#[tokio::test]
+async fn proxy_request_dropped_while_frozen_is_audited_as_cancelled() {
+    let policy_toml = r#"
+        version = 1
+
+        [[rules]]
+        id = "freeze-stripe"
+        action = "freeze"
+        hosts = ["api.stripe.com"]
+        methods = ["POST"]
+        timeout_secs = 300
+    "#;
+    let shared = make_shared(policy_toml, &[("HYP_GHOST_STRIPE", "sk_live_999")]);
+    let mut rx = shared.coordinator.subscribe();
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.stripe.com/v1/charges")
+        .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+        .body(Body::from(r#"{"amount":9999}"#))
+        .expect("req");
+    let req_task = tokio::spawn(async move { handler.process_request(req).await });
+
+    let created = recv_created(&mut rx).await;
+    req_task.abort();
+    let _ = req_task.await;
+    wait_until_no_pending(&shared.coordinator).await;
+
+    let events = shared.ledger.list_audit_events(10).expect("audit events");
+    let row = events
+        .iter()
+        .find(|e| e.escalation_id.as_deref() == Some(created.id.as_str()))
+        .unwrap_or_else(|| panic!("abandoned freeze must be audited: {events:?}"));
+    assert_eq!(row.action, PolicyAction::Freeze);
+    assert_eq!(row.method, "POST");
+    assert_eq!(row.path, "/v1/charges");
+    assert_eq!(row.rule_id.as_deref(), Some("freeze-stripe"));
+    assert_eq!(row.escalation_status, Some(EscalationStatus::Cancelled));
+    assert_eq!(row.status_code, None, "no response was ever sent");
+    assert_eq!(row.ghost_placeholders, vec!["HYP_GHOST_STRIPE".to_owned()]);
+    let serialized = serde_json::to_string(row).expect("serialize");
+    assert!(
+        !serialized.contains("sk_live_999"),
+        "real secret leaked: {serialized}"
+    );
+}
