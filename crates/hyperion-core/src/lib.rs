@@ -2,6 +2,8 @@
 
 pub mod envfile;
 pub mod ghost;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod lease;
 pub mod ledger;
 pub mod policy;
