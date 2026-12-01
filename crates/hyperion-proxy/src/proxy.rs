@@ -29,6 +29,7 @@ use crate::error::ProxyError;
 use crate::escalate::{
     EscalationCoordinator, FreezeRequest, FreezeResolution, current_time_ms, generate_id,
 };
+use crate::tls::CustomRustlsConnector;
 
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
 pub struct ProxyShared {
@@ -151,6 +152,13 @@ impl HyperionProxyHandler {
     /// Processes an outbound HTTP request (policy check, freeze/escalate, Ghost substitution,
     /// `Accept-Encoding: identity` enforcement, and `Content-Length` recomputation).
     pub async fn process_request(&mut self, req: Request<Body>) -> RequestOrResponse {
+        // Pass HTTP CONNECT tunnels directly to Hudsucker's TLS MITM upgrade path.
+        // Policy evaluation, Freeze-and-Escalate, and Ghost substitution run on each
+        // decrypted inner HTTP request once the TLS tunnel is established.
+        if req.method() == http::Method::CONNECT {
+            return req.into();
+        }
+
         let request_id = generate_id("req");
         let started_at = Instant::now();
         let ts_ms = current_time_ms();
@@ -772,7 +780,8 @@ pub struct DaemonConfig {
     pub ca_cache_size: u64,
 }
 
-/// Starts the Hudsucker MITM proxy on an already-bound `TcpListener`.
+/// Starts the Hudsucker MITM proxy on an already-bound `TcpListener` using the default
+/// webpki root certificate store for upstream HTTPS connections.
 pub async fn start_proxy<F>(
     listener: TcpListener,
     ca: &LocalCa,
@@ -783,20 +792,54 @@ pub async fn start_proxy<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let authority = ca.build_authority(cache_size)?;
-    let proxy = Proxy::builder()
-        .with_listener(listener)
-        .with_ca(authority)
-        .with_rustls_connector(aws_lc_rs::default_provider())
-        .with_http_handler(handler)
-        .with_graceful_shutdown(shutdown)
-        .build()
-        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+    start_proxy_with_tls_config(listener, ca, cache_size, handler, None, shutdown).await
+}
 
-    proxy
-        .start()
-        .await
-        .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+/// Starts the Hudsucker MITM proxy on an already-bound `TcpListener` with an optional
+/// custom upstream `rustls::ClientConfig`. When `upstream_tls_config` is `None`, the
+/// default webpki root store is used.
+pub async fn start_proxy_with_tls_config<F>(
+    listener: TcpListener,
+    ca: &LocalCa,
+    cache_size: u64,
+    handler: HyperionProxyHandler,
+    upstream_tls_config: Option<Arc<hudsucker::rustls::ClientConfig>>,
+    shutdown: F,
+) -> Result<(), ProxyError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let authority = ca.build_authority(cache_size)?;
+
+    if let Some(tls_config) = upstream_tls_config {
+        let proxy = Proxy::builder()
+            .with_listener(listener)
+            .with_ca(authority)
+            .with_http_connector(CustomRustlsConnector::new(tls_config))
+            .with_http_handler(handler)
+            .with_graceful_shutdown(shutdown)
+            .build()
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+
+        proxy
+            .start()
+            .await
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+    } else {
+        let proxy = Proxy::builder()
+            .with_listener(listener)
+            .with_ca(authority)
+            .with_rustls_connector(aws_lc_rs::default_provider())
+            .with_http_handler(handler)
+            .with_graceful_shutdown(shutdown)
+            .build()
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+
+        proxy
+            .start()
+            .await
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+    }
 }
 
 /// High-level daemon orchestrating the MITM proxy, localhost control plane,
@@ -806,6 +849,7 @@ pub struct HyperionDaemon {
     shared: Arc<ProxyShared>,
     config: DaemonConfig,
     static_fallback: Option<Router>,
+    upstream_tls_config: Option<Arc<hudsucker::rustls::ClientConfig>>,
 }
 
 impl HyperionDaemon {
@@ -820,7 +864,18 @@ impl HyperionDaemon {
             shared,
             config,
             static_fallback,
+            upstream_tls_config: None,
         }
+    }
+
+    /// Configures a custom upstream `rustls::ClientConfig` (for example, trusting a
+    /// local test root CA). When unset, the default webpki root store is used.
+    pub fn with_upstream_tls_config(
+        mut self,
+        tls_config: Arc<hudsucker::rustls::ClientConfig>,
+    ) -> Self {
+        self.upstream_tls_config = Some(tls_config);
+        self
     }
 
     pub fn ca(&self) -> &LocalCa {
@@ -843,6 +898,21 @@ impl HyperionDaemon {
             None => None,
         };
 
+        self.run_with_listeners(proxy_listener, control_listener, relay_listener, shutdown)
+            .await
+    }
+
+    /// Runs the daemon on pre-bound TCP listeners until `shutdown` resolves.
+    pub async fn run_with_listeners<F>(
+        self,
+        proxy_listener: TcpListener,
+        control_listener: TcpListener,
+        relay_listener: Option<TcpListener>,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
         let coordinator_for_shutdown = Arc::clone(&self.shared.coordinator);
         let shutdown_tx_trigger = shutdown_tx.clone();
@@ -872,9 +942,16 @@ impl HyperionDaemon {
         } else {
             self.config.ca_cache_size
         };
-        let proxy_fut = start_proxy(proxy_listener, &self.ca, cache_size, handler, async move {
-            let _ = proxy_rx.recv().await;
-        });
+        let proxy_fut = start_proxy_with_tls_config(
+            proxy_listener,
+            &self.ca,
+            cache_size,
+            handler,
+            self.upstream_tls_config,
+            async move {
+                let _ = proxy_rx.recv().await;
+            },
+        );
 
         if let Some(relay_listener) = relay_listener {
             let relay_app = relay_router(control_state, self.static_fallback);

@@ -5,6 +5,7 @@ pub mod control;
 pub mod error;
 pub mod escalate;
 pub mod proxy;
+mod tls;
 
 pub use ca::{CA_CERT_FILENAME, CA_KEY_FILENAME, DEFAULT_CA_CACHE_SIZE, LocalCa};
 pub use control::{ControlState, local_router, relay_router};
@@ -15,5 +16,5 @@ pub use escalate::{
 pub use hyperion_core as core;
 pub use proxy::{
     DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
-    start_proxy,
+    start_proxy, start_proxy_with_tls_config,
 };
