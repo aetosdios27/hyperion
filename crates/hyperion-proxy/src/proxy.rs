@@ -117,6 +117,25 @@ impl HttpHandler for HyperionProxyHandler {
         self.process_response(res).await
     }
 
+    /// Fail closed: a CONNECT tunnel that is neither TLS nor HTTP/1 cannot be inspected
+    /// by policy, so it is closed and recorded as denied instead of being tunneled.
+    async fn should_tunnel_unknown(
+        &mut self,
+        _ctx: &HttpContext,
+        req: &Request<Body>,
+        _prefix: &[u8],
+    ) -> bool {
+        let msg = "CONNECT tunnel payload is neither TLS nor HTTP/1; closed";
+        warn!(host = %req.uri(), "{msg}");
+        self.record_and_publish(connect_audit_event(
+            req,
+            PolicyAction::Deny,
+            None,
+            Some(msg.to_owned()),
+        ));
+        false
+    }
+
     async fn handle_error(
         &mut self,
         _ctx: &HttpContext,
@@ -151,10 +170,12 @@ impl HyperionProxyHandler {
     /// Processes an outbound HTTP request (policy check, freeze/escalate, Ghost substitution,
     /// `Accept-Encoding: identity` enforcement, and `Content-Length` recomputation).
     pub async fn process_request(&mut self, req: Request<Body>) -> RequestOrResponse {
-        // Pass HTTP CONNECT tunnels directly to Hudsucker's TLS MITM upgrade path.
-        // Policy evaluation, Freeze-and-Escalate, and Ghost substitution run on each
-        // decrypted inner HTTP request once the TLS tunnel is established.
+        // Pass HTTP CONNECT tunnels to Hudsucker's upgrade path. Policy evaluation,
+        // Freeze-and-Escalate, and Ghost substitution run on each inner HTTP request
+        // (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
+        // by `should_tunnel_unknown`, so nothing is ever blindly forwarded.
         if req.method() == http::Method::CONNECT {
+            self.record_and_publish(connect_audit_event(&req, PolicyAction::Allow, None, None));
             return req.into();
         }
 
@@ -1017,6 +1038,31 @@ fn plain_error_response(status: StatusCode, message: &str) -> Response<Body> {
         res.headers_mut().insert(header::CONTENT_LENGTH, val);
     }
     res
+}
+
+/// Builds the audit row for a CONNECT tunnel (opened or refused). Only the target
+/// authority is recorded; tunnel payload bytes are never logged.
+fn connect_audit_event(
+    req: &Request<Body>,
+    action: PolicyAction,
+    status_code: Option<u16>,
+    error: Option<String>,
+) -> AuditEvent {
+    AuditEvent {
+        id: generate_id("req"),
+        ts_ms: current_time_ms(),
+        method: http::Method::CONNECT.as_str().to_owned(),
+        host: extract_request_host(req.uri(), req.headers()),
+        path: String::new(),
+        action,
+        rule_id: None,
+        ghost_placeholders: Vec::new(),
+        status_code,
+        escalation_id: None,
+        escalation_status: None,
+        latency_ms: None,
+        error,
+    }
 }
 
 fn extract_request_host(uri: &http::Uri, headers: &HeaderMap) -> String {

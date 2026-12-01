@@ -5,6 +5,7 @@ members = [
     "crates/hyperion-proxy",
     "crates/hyperion-cli",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -52,3 +53,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Vendored hudsucker with a fail-closed CONNECT tunnel path. See vendor/hudsucker/HYPERION_PATCHES.md.
+[patch.crates-io]
+hudsucker = { path = "vendor/hudsucker" }

@@ -19,7 +19,8 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyperion_core::{
     AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest, DecisionResponse,
-    EscalationStatus, InMemoryVault, PolicyEngine, SecretValue, SecretVault, WsServerEvent,
+    EscalationStatus, InMemoryVault, PolicyAction, PolicyEngine, SecretValue, SecretVault,
+    WsServerEvent,
 };
 use hyperion_proxy::{
     DEFAULT_CA_CACHE_SIZE, DaemonConfig, EscalationCoordinator, HyperionDaemon, LocalCa,
@@ -377,25 +378,15 @@ impl RunningDaemon {
     }
 }
 
-/// Opens a real HTTP/1.1 `CONNECT localhost:<upstream_port>` tunnel through the MITM proxy,
-/// performs a TLS handshake trusting ONLY `ca_cert_pem_path`, and returns a `hyper` HTTP/1.1
-/// client sender over the MITM-intercepted TLS connection.
-async fn connect_https_via_mitm_proxy(
-    proxy_addr: SocketAddr,
-    upstream_port: u16,
-    ca_cert_pem_path: &Path,
-) -> (
-    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-    tokio::task::JoinHandle<()>,
-) {
+/// Sends `CONNECT <target>` to the proxy and returns the raw tunnel stream once the proxy
+/// has answered `200`.
+async fn open_connect_tunnel(proxy_addr: SocketAddr, target: &str) -> TcpStream {
     let mut tcp = TcpStream::connect(proxy_addr)
         .await
         .expect("connect to proxy");
     let _ = tcp.set_nodelay(true);
 
-    let connect_req = format!(
-        "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\n\r\n"
-    );
+    let connect_req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
     tcp.write_all(connect_req.as_bytes())
         .await
         .expect("write CONNECT");
@@ -415,6 +406,21 @@ async fn connect_https_via_mitm_proxy(
         response_head.starts_with("HTTP/1.1 200"),
         "expected 200 Connection Established, got: {response_head:?}"
     );
+    tcp
+}
+
+/// Opens a real HTTP/1.1 `CONNECT localhost:<upstream_port>` tunnel through the MITM proxy,
+/// performs a TLS handshake trusting ONLY `ca_cert_pem_path`, and returns a `hyper` HTTP/1.1
+/// client sender over the MITM-intercepted TLS connection.
+async fn connect_https_via_mitm_proxy(
+    proxy_addr: SocketAddr,
+    upstream_port: u16,
+    ca_cert_pem_path: &Path,
+) -> (
+    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let tcp = open_connect_tunnel(proxy_addr, &format!("localhost:{upstream_port}")).await;
 
     // Upgrade the CONNECT tunnel to TLS, trusting ONLY Hyperion's LocalCa certificate.
     let client_tls_cfg = client_tls_config_trusting_only_pem(ca_cert_pem_path);
@@ -697,12 +703,20 @@ async fn https_mitm_streaming_sse_freeze_relay_and_fail_closed_gzip_e2e() {
         let _ = driver.await;
     }
 
-    // Verify audit ledger recorded all three HTTPS requests and never stored the real secret.
+    // Verify audit ledger recorded the CONNECT tunnel plus all three HTTPS requests and
+    // never stored the real secret.
     let events = daemon
         .shared
         .ledger
         .list_audit_events(20)
         .expect("list audit events");
+    let (connects, events): (Vec<_>, Vec<_>) =
+        events.into_iter().partition(|e| e.method == "CONNECT");
+    assert_eq!(connects.len(), 3, "each of the three tunnels is audited");
+    for connect in &connects {
+        assert_eq!(connect.action, PolicyAction::Allow);
+        assert_eq!(connect.host, format!("localhost:{}", upstream.port));
+    }
     assert_eq!(events.len(), 3);
     for event in &events {
         let serialized = serde_json::to_string(event).expect("serialize audit event");
@@ -774,4 +788,170 @@ async fn https_mitm_connect_passes_through_under_default_deny_policy() {
 
     daemon.shutdown().await;
     upstream.shutdown().await;
+}
+
+const DEFAULT_DENY_POLICY: &str = r#"
+    version = 1
+
+    [defaults]
+    unmatched_action = "deny"
+"#;
+
+/// A raw TCP "upstream" that counts accepted connections, so tests can prove the proxy
+/// never opened a blind tunnel to it.
+struct CountingUpstream {
+    addr: SocketAddr,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CountingUpstream {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting upstream");
+        let addr = listener.local_addr().expect("counting upstream addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        Self {
+            addr,
+            accepted,
+            task,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Reads until the proxy closes the tunnel (EOF or reset, bounded), returning everything
+/// it sent back. A reset is expected when the proxy closes with client bytes unread.
+async fn read_to_eof(tcp: &mut TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(15), tcp.read_to_end(&mut out))
+        .await
+        .expect("proxy must close the tunnel, not hang")
+    {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+        Err(err) => panic!("unexpected tunnel read error: {err}"),
+    }
+    out
+}
+
+#[tokio::test]
+async fn connect_tunnel_with_unknown_protocol_is_closed_and_audited() {
+    let upstream = CountingUpstream::start().await;
+    let (_, client_tls) = generate_localhost_tls_configs();
+    let daemon = RunningDaemon::start(DEFAULT_DENY_POLICY, client_tls).await;
+
+    let target = upstream.addr.to_string();
+    let mut tcp = open_connect_tunnel(daemon.proxy_addr, &target).await;
+    tcp.write_all(b"SSH-2.0-OpenSSH_9.9\r\nexfiltrated-payload")
+        .await
+        .expect("write non-HTTP payload");
+
+    let echoed = read_to_eof(&mut tcp).await;
+    assert!(
+        echoed.is_empty(),
+        "nothing may come back through a refused tunnel"
+    );
+    assert_eq!(upstream.accepted(), 0, "proxy must not open a blind tunnel");
+
+    let events = daemon
+        .shared
+        .ledger
+        .list_audit_events(20)
+        .expect("list audit events");
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|e| e.method == "CONNECT" && e.action == PolicyAction::Deny)
+        .collect();
+    assert_eq!(
+        denied.len(),
+        1,
+        "refused tunnel must be audited: {events:?}"
+    );
+    assert_eq!(denied[0].host, target);
+    for event in &events {
+        let serialized = serde_json::to_string(event).expect("serialize audit event");
+        assert!(
+            !serialized.contains("exfiltrated-payload"),
+            "tunnel payload must never be logged: {serialized}"
+        );
+    }
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_tunnel_plaintext_post_split_across_reads_is_policy_evaluated() {
+    let upstream = CountingUpstream::start().await;
+    let (_, client_tls) = generate_localhost_tls_configs();
+    let daemon = RunningDaemon::start(DEFAULT_DENY_POLICY, client_tls).await;
+
+    let target = upstream.addr.to_string();
+    let mut tcp = open_connect_tunnel(daemon.proxy_addr, &target).await;
+
+    // Split the method token so the proxy's first read sees only "PO". Upstream hudsucker
+    // would classify that as an unknown protocol and blindly tunnel it.
+    tcp.write_all(b"PO").await.expect("write split prefix");
+    tcp.flush().await.expect("flush split prefix");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rest = format!(
+        "ST /exfil HTTP/1.1\r\nHost: {target}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+    );
+    tcp.write_all(rest.as_bytes()).await.expect("write rest");
+
+    let response = read_to_eof(&mut tcp).await;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "plaintext POST in a tunnel must hit policy (default deny), got: {response:?}"
+    );
+    assert_eq!(
+        upstream.accepted(),
+        0,
+        "denied request must not reach upstream"
+    );
+
+    let events = daemon
+        .shared
+        .ledger
+        .list_audit_events(20)
+        .expect("list audit events");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.method == "POST" && e.path == "/exfil" && e.action == PolicyAction::Deny),
+        "inner POST must be audited as denied: {events:?}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_tunnel_closed_by_client_before_sending_bytes_is_handled() {
+    let upstream = CountingUpstream::start().await;
+    let (_, client_tls) = generate_localhost_tls_configs();
+    let daemon = RunningDaemon::start(DEFAULT_DENY_POLICY, client_tls).await;
+
+    let tcp = open_connect_tunnel(daemon.proxy_addr, &upstream.addr.to_string()).await;
+    drop(tcp);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(upstream.accepted(), 0, "empty tunnel must not be forwarded");
+
+    daemon.shutdown().await;
 }
