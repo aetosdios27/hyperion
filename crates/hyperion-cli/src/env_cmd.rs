@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -56,6 +56,21 @@ pub fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
 }
 
 fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
+    // Reject symlinks before touching the vault or rewriting, so we never replace a symlink
+    // with a regular file while leaving its target plaintext on disk.
+    if let Ok(meta) = fs::symlink_metadata(&args.path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Hint::new(
+            format!(
+                "refusing to ghost symlink '{}': pass the target file directly",
+                args.path.display()
+            ),
+            "resolve the symlink target and run `hyp env ghost <target>` so no plaintext copy remains",
+        )
+        .into());
+    }
+
     let raw = read_env_file(&args.path)?;
     let plan = plan_ghost_dotenv(&raw).with_context(|| {
         format!(
@@ -80,11 +95,40 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Silently initialize ~/.hyperion if needed before touching the vault.
-    ensure_initialized(data_dir, false)?;
-
     if !plan.secrets_to_store.is_empty() {
+        // Silently initialize ~/.hyperion only when there are real secrets to store.
+        ensure_initialized(data_dir, false)?;
+
+        // Hold an exclusive cross-process flock across the compare-and-store critical section
+        // so concurrent `hyp env ghost` and `hyp secret set` processes cannot race.
+        let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
         let vault = open_vault(data_dir)?;
+
+        // Fail closed before mutating the vault or file if any placeholder already holds a
+        // different secret value (e.g. ghosting .env.staging then .env.production with the same key).
+        for (placeholder, secret) in &plan.secrets_to_store {
+            match vault.get(placeholder) {
+                Ok(existing) if &existing != secret => {
+                    return Err(Hint::new(
+                        format!(
+                            "refusing to overwrite existing vault secret {placeholder} with a different value"
+                        ),
+                        format!(
+                            "update it explicitly with `hyp secret set {}` or use a distinct env key name",
+                            term::ghost_name(placeholder)
+                        ),
+                    )
+                    .into());
+                }
+                Ok(_) | Err(hyperion_core::VaultError::NotFound { .. }) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to check existing secret {placeholder} in vault")
+                    });
+                }
+            }
+        }
+
         for (placeholder, secret) in plan.secrets_to_store {
             vault
                 .set(&placeholder, secret)
@@ -173,18 +217,27 @@ pub fn plan_ghost_dotenv(content: &str) -> Result<GhostPlan> {
                     parsed.key
                 )
             })?;
-            secrets_to_store.push((placeholder.clone(), secret));
+            // Reject conflicting plaintext values for the same placeholder within one file.
+            if let Some((_, existing)) = secrets_to_store.iter().find(|(p, _)| p == &placeholder) {
+                if existing != &secret {
+                    bail!(
+                        "conflicting plaintext values for {placeholder} at line {line_no}; resolve duplicates before ghosting"
+                    );
+                }
+            } else {
+                secrets_to_store.push((placeholder.clone(), secret));
+            }
             actions.push(GhostLineAction::Ghosted {
                 key: parsed.key.to_owned(),
                 placeholder: placeholder.clone(),
             });
 
+            // Replace ONLY the inner value span so surrounding quotes, spacing around `=`,
+            // trailing comments, and trailing whitespace remain byte-for-byte intact.
             rewritten.push_str(bom);
-            rewritten.push_str(parsed.prefix_before_key);
-            rewritten.push_str(parsed.key);
-            rewritten.push('=');
+            rewritten.push_str(&body_without_bom[..parsed.value_span.start]);
             rewritten.push_str(&placeholder);
-            rewritten.push_str(parsed.trailing_comment);
+            rewritten.push_str(&body_without_bom[parsed.value_span.end..]);
             rewritten.push_str(line_ending);
             changed = true;
         }
@@ -198,9 +251,10 @@ pub fn plan_ghost_dotenv(content: &str) -> Result<GhostPlan> {
     })
 }
 
-/// Inspects each non-empty assignment in a `.env` file against `vault`.
+/// Inspects every non-empty assignment line in a `.env` file against `vault`.
 ///
-/// Preserves first-seen key order with last-occurrence-wins semantics (matching `parse_dotenv`).
+/// Reports every line (including overridden duplicate assignments) so plaintext secrets earlier
+/// in the file are never hidden by a later ghosted line.
 pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<Vec<EnvKeyStatus>> {
     let stored: HashSet<String> = vault
         .list()
@@ -209,7 +263,6 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
         .collect();
 
     let mut statuses: Vec<EnvKeyStatus> = Vec::new();
-    let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
     for (idx, segment) in split_lines_preserving_endings(content).enumerate() {
         let line_no = idx + 1;
@@ -234,27 +287,15 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
         let status = if is_valid_placeholder(secret.expose()) {
             let placeholder = secret.expose().to_owned();
             if stored.contains(&placeholder) {
-                EnvKeyStatus::GhostedReady {
-                    key: key.clone(),
-                    placeholder,
-                }
+                EnvKeyStatus::GhostedReady { key, placeholder }
             } else {
-                EnvKeyStatus::GhostedMissing {
-                    key: key.clone(),
-                    placeholder,
-                }
+                EnvKeyStatus::GhostedMissing { key, placeholder }
             }
         } else {
-            EnvKeyStatus::PlaintextExposed { key: key.clone() }
+            EnvKeyStatus::PlaintextExposed { key }
         };
 
-        if let Some(&existing_idx) = index_by_key.get(&key) {
-            statuses[existing_idx] = status;
-        } else {
-            let pos = statuses.len();
-            index_by_key.insert(key, pos);
-            statuses.push(status);
-        }
+        statuses.push(status);
     }
 
     Ok(statuses)
@@ -430,7 +471,7 @@ fn print_ghost_applied(
         anstream::println!(
             "{}",
             term::success(format!(
-                "ghosted {ghosted_count} secret(s) into vault ({already_count} already ghosted) · {} is now safe to commit",
+                "ghosted {ghosted_count} assignment(s) into vault ({already_count} already ghosted) · updated {}",
                 path.display()
             ))
         );
@@ -512,12 +553,11 @@ fn print_status_table(path: &Path, entries: &[EnvKeyStatus]) {
 }
 
 struct ParsedAssignmentLine<'a> {
-    /// Leading whitespace plus optional `export ` / `export\t` prefix.
-    prefix_before_key: &'a str,
     key: &'a str,
     value: Option<SecretValue>,
-    /// Preserved trailing inline comment (including preceding whitespace), or empty.
-    trailing_comment: &'a str,
+    /// Byte span within the original line covering ONLY the value characters to replace
+    /// (inside quotes for quoted values; trimmed value bytes for unquoted values).
+    value_span: std::ops::Range<usize>,
 }
 
 fn parse_assignment_line(line: &str, line_no: usize) -> Result<ParsedAssignmentLine<'_>> {
@@ -535,24 +575,25 @@ fn parse_assignment_line(line: &str, line_no: usize) -> Result<ParsedAssignmentL
     };
 
     let prefix_len = leading_ws_len + export_len;
-    let prefix_before_key = &line[..prefix_len];
     let assignment = &line[prefix_len..];
 
-    let Some((raw_key, raw_value)) = assignment.split_once('=') else {
+    let Some(eq_rel) = assignment.find('=') else {
         bail!("{}", EnvFileError::MissingEquals { line: line_no });
     };
+    let raw_key = &assignment[..eq_rel];
+    let raw_value_offset = prefix_len + eq_rel + 1;
+    let raw_value = &line[raw_value_offset..];
 
     let key = raw_key.trim();
     if !is_valid_env_key(key) {
         bail!("{}", EnvFileError::InvalidKey { line: line_no });
     }
 
-    let (value, trailing_comment) = parse_value_with_comment(raw_value, line_no)?;
+    let (value, rel_span) = parse_value_with_span(raw_value, line_no)?;
     Ok(ParsedAssignmentLine {
-        prefix_before_key,
         key,
         value,
-        trailing_comment,
+        value_span: (raw_value_offset + rel_span.start)..(raw_value_offset + rel_span.end),
     })
 }
 
@@ -569,13 +610,14 @@ fn is_valid_env_key(key: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-fn parse_value_with_comment(
+fn parse_value_with_span(
     raw_value: &str,
     line_no: usize,
-) -> Result<(Option<SecretValue>, &str)> {
-    let val = raw_value.trim_start();
+) -> Result<(Option<SecretValue>, std::ops::Range<usize>)> {
+    let ws_prefix = raw_value.len() - raw_value.trim_start().len();
+    let val = &raw_value[ws_prefix..];
     if val.is_empty() {
-        return Ok((None, ""));
+        return Ok((None, ws_prefix..ws_prefix));
     }
 
     if let Some(rest) = val.strip_prefix('\'') {
@@ -597,21 +639,17 @@ fn parse_value_with_comment(
                 EnvFileError::TrailingCharactersAfterQuote { line: line_no }
             );
         }
-        let comment = if trailing.starts_with('#') {
-            after_quote.trim_end()
-        } else {
-            ""
-        };
+        let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
         if inner.is_empty() {
-            return Ok((None, comment));
+            return Ok((None, span));
         }
-        return Ok((Some(SecretValue::new(inner)), comment));
+        return Ok((Some(SecretValue::new(inner)), span));
     }
 
     if let Some(rest) = val.strip_prefix('"') {
         let mut out = Zeroizing::new(String::with_capacity(rest.len()));
         let mut chars = rest.char_indices();
-        let mut closed_after: Option<usize> = None;
+        let mut close_pos: Option<usize> = None;
 
         while let Some((pos, ch)) = chars.next() {
             match ch {
@@ -636,14 +674,14 @@ fn parse_value_with_comment(
                     }
                 },
                 '"' => {
-                    closed_after = Some(pos + ch.len_utf8());
+                    close_pos = Some(pos);
                     break;
                 }
                 other => out.push(other),
             }
         }
 
-        let Some(end_idx) = closed_after else {
+        let Some(close_idx) = close_pos else {
             bail!(
                 "{}",
                 EnvFileError::UnterminatedQuote {
@@ -653,7 +691,7 @@ fn parse_value_with_comment(
             );
         };
 
-        let after_quote = &rest[end_idx..];
+        let after_quote = &rest[close_idx + 1..];
         let trailing = after_quote.trim();
         if !trailing.is_empty() && !trailing.starts_with('#') {
             bail!(
@@ -661,20 +699,15 @@ fn parse_value_with_comment(
                 EnvFileError::TrailingCharactersAfterQuote { line: line_no }
             );
         }
-        let comment = if trailing.starts_with('#') {
-            after_quote.trim_end()
-        } else {
-            ""
-        };
-
+        let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
         if out.is_empty() {
-            return Ok((None, comment));
+            return Ok((None, span));
         }
-        return Ok((Some(SecretValue::new(std::mem::take(&mut *out))), comment));
+        return Ok((Some(SecretValue::new(std::mem::take(&mut *out))), span));
     }
 
     if val.starts_with('#') {
-        return Ok((None, val.trim_end()));
+        return Ok((None, ws_prefix..ws_prefix));
     }
 
     // Strip inline ` #...` or `\t#...` comment while keeping `#` inside values (e.g. passwords).
@@ -691,17 +724,18 @@ fn parse_value_with_comment(
         }
     }
 
-    let (value_part, comment) = match comment_start {
-        Some(idx) => (&val[..idx], val[idx..].trim_end()),
-        None => (val.trim_end(), ""),
+    let value_part = match comment_start {
+        Some(idx) => &val[..idx],
+        None => val,
     };
 
     let unquoted = value_part.trim_end();
+    let span = ws_prefix..(ws_prefix + unquoted.len());
     if unquoted.is_empty() {
-        return Ok((None, comment));
+        return Ok((None, span));
     }
 
-    Ok((Some(SecretValue::new(unquoted)), comment))
+    Ok((Some(SecretValue::new(unquoted)), span))
 }
 
 /// Iterates over lines while preserving their original line endings (`\n`, `\r\n`, or none on EOF).
@@ -746,7 +780,7 @@ ALREADY_GHOSTED=HYP_GHOST_ALREADY_GHOSTED
 export STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 
 # GitHub token with inline comment
-GITHUB_TOKEN=HYP_GHOST_GITHUB_TOKEN # team token
+GITHUB_TOKEN=\"HYP_GHOST_GITHUB_TOKEN\" # team token
 EMPTY_VAL=
 ALREADY_GHOSTED=HYP_GHOST_ALREADY_GHOSTED
 "

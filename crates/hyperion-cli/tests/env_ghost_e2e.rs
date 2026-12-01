@@ -142,7 +142,7 @@ GITHUB_TOKEN=\"{github_secret}\" # ci token
 export STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 
 # GitHub automation token
-GITHUB_TOKEN=HYP_GHOST_GITHUB_TOKEN # ci token
+GITHUB_TOKEN=\"HYP_GHOST_GITHUB_TOKEN\" # ci token
 ";
     let after_first = fs::read_to_string(&dotenv_path).expect("read ghosted .env");
     assert_eq!(after_first, expected_ghost_dotenv);

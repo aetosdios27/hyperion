@@ -346,6 +346,7 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
         .into());
     }
 
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let vault = open_vault(data_dir)?;
     vault
         .set(&placeholder, SecretValue::new(raw_secret.as_str()))
@@ -409,6 +410,7 @@ fn cmd_secret_list(data_dir: &Path) -> Result<()> {
 
 fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
     let (_name, placeholder) = normalize_secret_name(&args.name)?;
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let vault = open_vault(data_dir)?;
     let removed = vault
         .remove(&placeholder)

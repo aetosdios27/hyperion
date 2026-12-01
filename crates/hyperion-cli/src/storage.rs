@@ -116,6 +116,69 @@ pub fn parse_secret_binding(spec: &str) -> Result<(String, String, String)> {
     Ok((env_var.to_owned(), normalized_name, placeholder))
 }
 
+/// RAII guard holding exclusive cross-process advisory lock(s) over the vault.
+///
+/// Serializes `hyp env ghost` and `hyp secret set` across both per-`data_dir` encrypted
+/// fallback vaults and the per-user OS keyring backend.
+pub struct VaultLock {
+    _files: Vec<fs::File>,
+}
+
+/// Acquires exclusive cross-process lock(s) for mutating the Hyperion vault.
+///
+/// Always locks `<dir>/vault.lock`, and when the OS keyring backend is active (i.e.
+/// `HYPERION_NO_KEYRING` is unset), also locks the shared per-user `~/.hyperion/keyring.lock`
+/// in deterministic path order so processes using different `--dir` flags still serialize
+/// writes to the shared OS keyring without deadlock.
+#[cfg(unix)]
+pub fn acquire_vault_lock(dir: &Path) -> Result<VaultLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    ensure_data_dir(dir)?;
+    let mut paths: Vec<PathBuf> = vec![dir.join("vault.lock")];
+
+    if std::env::var_os(DISABLE_KEYRING_ENV).is_none() {
+        let uid = rustix::process::getuid().as_raw();
+        // Fixed OS path keyed strictly by UID (independent of $HOME, $TMPDIR, and --dir).
+        let run_user_dir = PathBuf::from(format!("/run/user/{uid}"));
+        let keyring_lock = if run_user_dir.is_dir() {
+            run_user_dir.join("hyperion-keyring.lock")
+        } else {
+            PathBuf::from(format!("/tmp/hyperion-keyring-{uid}.lock"))
+        };
+        if keyring_lock != paths[0] {
+            paths.push(keyring_lock);
+        }
+    }
+    paths.sort();
+
+    let mut files = Vec::with_capacity(paths.len());
+    for lock_path in paths {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open vault lock {}", lock_path.display()))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).with_context(|| {
+            format!(
+                "failed to acquire exclusive lock on {}",
+                lock_path.display()
+            )
+        })?;
+        files.push(file);
+    }
+
+    Ok(VaultLock { _files: files })
+}
+
+#[cfg(not(unix))]
+pub fn acquire_vault_lock(_dir: &Path) -> Result<VaultLock> {
+    bail!("atomic cross-process vault locking is only supported on Unix platforms");
+}
+
 /// Opens the configured secret vault (`FallbackVault`: OS keyring with `EncryptedFileVault`
 /// fallback under `<dir>/vault.enc` keyed by `<dir>/vault.key`).
 ///
@@ -302,9 +365,17 @@ pub fn load_env_file_vault_with_auto(
 }
 
 fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBindings)> {
-    let ephemeral = InMemoryVault::new();
-    let mut bindings: Vec<(String, String)> = Vec::new();
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    enum StagedEntry {
+        Ghost(String),
+        Plaintext {
+            placeholder: String,
+            secret: hyperion_core::SecretValue,
+        },
+    }
+
+    let mut ordered_keys: Vec<String> = Vec::new();
+    let mut final_entries: std::collections::HashMap<String, StagedEntry> =
+        std::collections::HashMap::new();
 
     for path in env_files {
         let raw = Zeroizing::new(
@@ -315,14 +386,8 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
             .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
 
         for (env_key, secret) in parsed {
-            let placeholder = if is_valid_placeholder(secret.expose()) {
-                // Value is already a valid HYP_GHOST_* placeholder (e.g. from `hyp env ghost`).
-                // Never stage the placeholder string itself as the "real secret" in the ephemeral
-                // vault; remove any earlier ephemeral override and let CompositeVault resolve the
-                // real secret from the persistent Hyperion vault.
-                let ghost = secret.expose().to_owned();
-                let _ = ephemeral.remove(&ghost);
-                ghost
+            let entry = if is_valid_placeholder(secret.expose()) {
+                StagedEntry::Ghost(secret.expose().to_owned())
             } else {
                 let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
                     format!(
@@ -330,15 +395,65 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
                         path.display()
                     )
                 })?;
+                StagedEntry::Plaintext {
+                    placeholder,
+                    secret,
+                }
+            };
+            if !final_entries.contains_key(&env_key) {
+                ordered_keys.push(env_key.clone());
+            }
+            final_entries.insert(env_key, entry);
+        }
+    }
+
+    // Detect placeholder collisions across the final bindings before populating the ephemeral vault:
+    // a plaintext binding and a ghost binding (or two plaintext bindings with different values)
+    // must never silently shadow or delete each other.
+    let mut ghost_placeholders: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for entry in final_entries.values() {
+        if let StagedEntry::Ghost(ph) = entry {
+            ghost_placeholders.insert(ph.clone());
+        }
+    }
+
+    let ephemeral = InMemoryVault::new();
+    let mut bindings: Vec<(String, String)> = Vec::with_capacity(ordered_keys.len());
+
+    for env_key in ordered_keys {
+        let Some(entry) = final_entries.remove(&env_key) else {
+            continue;
+        };
+        match entry {
+            StagedEntry::Ghost(ph) => {
+                bindings.push((env_key, ph));
+            }
+            StagedEntry::Plaintext {
+                placeholder,
+                secret,
+            } => {
+                if ghost_placeholders.contains(&placeholder) {
+                    bail!(
+                        "placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"
+                    );
+                }
+                match ephemeral.get(&placeholder) {
+                    Ok(existing) if existing != secret => {
+                        bail!(
+                            "placeholder conflict for {placeholder}: multiple env keys map to {placeholder} with different values"
+                        );
+                    }
+                    Ok(_) | Err(hyperion_core::VaultError::NotFound { .. }) => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("failed to check staged placeholder {placeholder}")
+                        });
+                    }
+                }
                 ephemeral
                     .set(&placeholder, secret)
                     .with_context(|| format!("failed to stage ghost placeholder {placeholder}"))?;
-                placeholder
-            };
-            if let Some(&idx) = seen.get(&env_key) {
-                bindings[idx].1 = placeholder;
-            } else {
-                seen.insert(env_key.clone(), bindings.len());
                 bindings.push((env_key, placeholder));
             }
         }
