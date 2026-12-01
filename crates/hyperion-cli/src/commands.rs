@@ -30,6 +30,7 @@ use crate::cli::{
     InitArgs, McpArgs, PromptArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs,
     UpArgs,
 };
+use crate::env_cmd::cmd_env;
 use crate::mcp::run_stdio_mcp_server;
 use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
@@ -106,6 +107,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Command::Secret(args) => {
             cmd_secret(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Env(args) => {
+            cmd_env(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Up(args) => {
@@ -185,14 +190,14 @@ async fn cmd_prompt(args: PromptArgs) -> Result<ExitCode> {
     }
 }
 
-struct InitOutcome {
+pub(crate) struct InitOutcome {
     ca: LocalCa,
     config_path: PathBuf,
     config_written: bool,
     db_path: PathBuf,
 }
 
-fn ensure_initialized(data_dir: &Path, overwrite_config: bool) -> Result<InitOutcome> {
+pub(crate) fn ensure_initialized(data_dir: &Path, overwrite_config: bool) -> Result<InitOutcome> {
     ensure_data_dir(data_dir)?;
 
     let ca = LocalCa::load_or_generate(data_dir)

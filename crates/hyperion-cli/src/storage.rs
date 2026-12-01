@@ -315,15 +315,26 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
             .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
 
         for (env_key, secret) in parsed {
-            let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
-                format!(
-                    "cannot map env key '{env_key}' from {} to a valid HYP_GHOST_* placeholder",
-                    path.display()
-                )
-            })?;
-            ephemeral
-                .set(&placeholder, secret)
-                .with_context(|| format!("failed to stage ghost placeholder {placeholder}"))?;
+            let placeholder = if is_valid_placeholder(secret.expose()) {
+                // Value is already a valid HYP_GHOST_* placeholder (e.g. from `hyp env ghost`).
+                // Never stage the placeholder string itself as the "real secret" in the ephemeral
+                // vault; remove any earlier ephemeral override and let CompositeVault resolve the
+                // real secret from the persistent Hyperion vault.
+                let ghost = secret.expose().to_owned();
+                let _ = ephemeral.remove(&ghost);
+                ghost
+            } else {
+                let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
+                    format!(
+                        "cannot map env key '{env_key}' from {} to a valid HYP_GHOST_* placeholder",
+                        path.display()
+                    )
+                })?;
+                ephemeral
+                    .set(&placeholder, secret)
+                    .with_context(|| format!("failed to stage ghost placeholder {placeholder}"))?;
+                placeholder
+            };
             if let Some(&idx) = seen.get(&env_key) {
                 bindings[idx].1 = placeholder;
             } else {
