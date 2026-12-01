@@ -811,8 +811,7 @@ pub fn render_card(
     let mut lines: Vec<String> = Vec::with_capacity(24);
     lines.push(String::new());
     lines.push(format!(
-        "  {} {}  {}   {}",
-        term::brand_mark(true),
+        "  {}  {}   {}",
         paint(BOLD, "hyperion"),
         paint(WARN_BOLD, "FROZEN"),
         ttl_text
@@ -1507,8 +1506,7 @@ pub fn render_inline_drawer(
     let mut lines = Vec::with_capacity(14);
     lines.push(rule_line.clone());
     lines.push(format!(
-        "  {} {} {}  {}",
-        term::brand_mark(true),
+        "  {} {}  {}",
         paint(BOLD, "hyperion"),
         paint(WARN, "· frozen"),
         paint(DIM, format!("({ttl_styled})")),

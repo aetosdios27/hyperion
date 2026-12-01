@@ -49,29 +49,9 @@ const SYM_DENY: &str = "✗";
 const SYM_FROZEN: &str = "⏸";
 const SYM_WARN: &str = "!";
 
-/// Renders the 3×3 dot-grid `H` brand mark (`●·● ●●● ●·●`).
-///
-/// `●` dots are styled in `ACCENT` (bold magenta) and `·` spacers in `DIM`.
-/// When `frozen` is `true`, the center dot glows in amber (`WARN_BOLD`).
-pub fn brand_mark(frozen: bool) -> String {
-    let dot = paint(ACCENT, "●");
-    let gap = paint(DIM, "·");
-    let center = if frozen {
-        paint(WARN_BOLD, "●")
-    } else {
-        dot.clone()
-    };
-    format!("{dot}{gap}{dot} {dot}{center}{dot} {dot}{gap}{dot}")
-}
-
-/// `●·● ●●● ●·● hyperion  <title>` header line.
+/// `hyperion  <title>` header line.
 pub fn header(title: &str) -> String {
-    format!(
-        "  {} {}  {}",
-        brand_mark(false),
-        paint(BOLD, "hyperion"),
-        title
-    )
+    format!("  {}  {}", paint(BOLD, "hyperion"), title)
 }
 
 /// Aligned `key  value` row used in banners.
@@ -753,7 +733,7 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
         .saturating_sub(esc.created_at_ms)
         .div_ceil(1_000);
     format!(
-        "{}  {}{}\n               {} {} {}  {}\n               {}",
+        "{}  {}{}\n               {} {}  {}\n               {}",
         line_prefix_with_width(
             esc.created_at_ms,
             paint(WARN_BOLD, SYM_FROZEN),
@@ -765,7 +745,6 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
         paint(WARN_BOLD, "FROZEN"),
         paint(WARN, rule),
         paint(WARN, "↳"),
-        brand_mark(true),
         paint(BOLD, "awaiting your decision"),
         paint(DIM, format!("expires in {}", duration_secs(expires))),
         paint(LINK, url),
@@ -798,9 +777,8 @@ pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
         SessionEnd::Daemon { elapsed } => ("stopped", String::new(), *elapsed),
     };
     let mut out = format!(
-        "{}\n  {} {}  {}{}\n",
+        "{}\n  {}  {}{}\n",
         rule(),
-        brand_mark(false),
         paint(BOLD, title),
         if status.is_empty() {
             String::new()
@@ -1032,23 +1010,11 @@ mod tests {
     }
 
     #[test]
-    fn brand_mark_renders_dot_grid_h_and_amber_center_when_frozen() {
-        let normal = brand_mark(false);
-        let frozen = brand_mark(true);
-
-        // Normal brand mark uses ACCENT for all dots and DIM for spacers, never WARN_BOLD.
-        assert!(normal.contains(&paint(ACCENT, "●")));
-        assert!(normal.contains(&paint(DIM, "·")));
-        assert!(!normal.contains(&paint(WARN_BOLD, "●")));
-
-        // Frozen brand mark highlights the center dot in amber (WARN_BOLD).
-        assert!(frozen.contains(&paint(WARN_BOLD, "●")));
-        assert!(frozen.contains(&paint(DIM, "·")));
-
-        // Header and render_frozen incorporate the brand mark.
+    fn header_and_frozen_stay_clean_without_dot_grid_noise() {
         let hdr = header("ready");
-        assert!(hdr.contains(&normal));
         assert!(hdr.contains("hyperion"));
+        assert!(hdr.contains("ready"));
+        assert!(!hdr.contains("●·●"));
 
         let esc = EscalationSummary {
             id: "esc_1".to_owned(),
@@ -1064,7 +1030,7 @@ mod tests {
             capability_path: Some("/escalate/esc_1?token=test".to_owned()),
         };
         let frozen_line = render_frozen(&esc, "http://127.0.0.1:43120/escalate/esc_1?token=test");
-        assert!(frozen_line.contains(&frozen));
+        assert!(!frozen_line.contains("●·●"));
         assert!(frozen_line.contains("FROZEN"));
         assert!(frozen_line.contains("awaiting your decision"));
     }

@@ -44,6 +44,10 @@ pub enum Command {
 
     /// Open a native terminal permission card for a frozen escalation.
     Prompt(PromptArgs),
+
+    /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyperion claude` or `hyp claude`).
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Debug, Args)]
