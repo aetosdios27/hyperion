@@ -92,6 +92,7 @@ export const DecideRequestSchema = Schema.Struct({
   edited_headers: Schema.optional(Schema.NullOr(HeadersRecordSchema)),
   edited_body: Schema.optional(Schema.NullOr(Schema.String)),
   reason: Schema.optional(Schema.NullOr(Schema.String)),
+  remember_session: Schema.optional(Schema.Boolean),
 });
 export type DecideRequest = typeof DecideRequestSchema.Type;
 

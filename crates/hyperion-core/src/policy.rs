@@ -167,6 +167,8 @@ pub struct DefaultsConfig {
     pub max_request_body_bytes: usize,
     #[serde(default = "default_max_response_body_bytes")]
     pub max_response_body_bytes: usize,
+    #[serde(default = "default_tofu_pin_unscoped_secrets")]
+    pub tofu_pin_unscoped_secrets: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -176,6 +178,7 @@ impl Default for DefaultsConfig {
             escalation_timeout_secs: default_escalation_timeout_secs(),
             max_request_body_bytes: default_max_request_body_bytes(),
             max_response_body_bytes: default_max_response_body_bytes(),
+            tofu_pin_unscoped_secrets: default_tofu_pin_unscoped_secrets(),
         }
     }
 }
@@ -194,6 +197,10 @@ const fn default_max_request_body_bytes() -> usize {
 
 const fn default_max_response_body_bytes() -> usize {
     MAX_RESPONSE_BODY_BYTES
+}
+
+const fn default_tofu_pin_unscoped_secrets() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,7 +580,7 @@ impl PolicyEngine {
     }
 }
 
-pub(crate) fn normalize_host(raw: &str) -> String {
+pub fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.starts_with('[') {
         // IPv6 literal with optional port: `[::1]:8080` -> `[::1]`
@@ -796,5 +803,21 @@ mod tests {
 
         let empty_method = engine.evaluate(&req("  ", "example.com", "/"));
         assert_eq!(empty_method.action, PolicyAction::Deny);
+    }
+
+    #[test]
+    fn tofu_pin_unscoped_secrets_defaults_true_and_can_be_disabled() {
+        let default_engine = PolicyEngine::from_toml("version = 1").expect("valid");
+        assert!(default_engine.defaults().tofu_pin_unscoped_secrets);
+
+        let disabled_engine = PolicyEngine::from_toml(
+            r#"
+                version = 1
+                [defaults]
+                tofu_pin_unscoped_secrets = false
+            "#,
+        )
+        .expect("valid");
+        assert!(!disabled_engine.defaults().tofu_pin_unscoped_secrets);
     }
 }

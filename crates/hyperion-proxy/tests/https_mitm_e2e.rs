@@ -478,6 +478,9 @@ async fn https_mitm_streaming_sse_freeze_relay_and_fail_closed_gzip_e2e() {
     let policy_toml = r#"
         version = 1
 
+        [defaults]
+        tofu_pin_unscoped_secrets = false
+
         [[rules]]
         id = "freeze-https-charge"
         description = "Require operator approval for HTTPS charges"
@@ -624,6 +627,7 @@ async fn https_mitm_streaming_sse_freeze_relay_and_fail_closed_gzip_e2e() {
             edited_headers: None,
             edited_body: None,
             reason: Some("approved over relay".to_owned()),
+            remember_session: false,
         })
         .expect("serialize decision");
 
@@ -738,6 +742,7 @@ async fn https_mitm_connect_passes_through_under_default_deny_policy() {
 
         [defaults]
         unmatched_action = "deny"
+        tofu_pin_unscoped_secrets = false
 
         [[rules]]
         id = "allow-sse-only"

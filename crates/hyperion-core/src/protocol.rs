@@ -253,6 +253,8 @@ pub struct DecisionRequest {
     pub edited_body: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub remember_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,5 +396,18 @@ mod tests {
             PROXY_ENV_VARS,
             ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
         );
+    }
+
+    #[test]
+    fn decision_request_remember_session_defaults_false_and_deserializes_true() {
+        let legacy: DecisionRequest =
+            serde_json::from_str(r#"{"action":"approve"}"#).expect("legacy json");
+        assert_eq!(legacy.action, DecisionAction::Approve);
+        assert!(!legacy.remember_session);
+
+        let with_session: DecisionRequest =
+            serde_json::from_str(r#"{"action":"approve","remember_session":true}"#)
+                .expect("session json");
+        assert!(with_session.remember_session);
     }
 }

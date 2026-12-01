@@ -98,8 +98,9 @@ const AppMessage = UiSchema.TaggedEnum({
   ToggledRawBody: {},
   ToggledDetails: {},
   ClickedCloseWindow: {},
-  PressedShortcut: { key: Schema.Literals(["a", "d", "e", "escape"]) },
+  PressedShortcut: { key: Schema.Literals(["a", "s", "d", "e", "escape"]) },
   ClickedApprove: {},
+  ClickedApproveSession: {},
   ClickedDeny: {},
   ClickedEditApprove: {},
   SucceededDecide: {
@@ -167,9 +168,10 @@ const SubmitDecision = Command.make(
       reason: Schema.NullOr(Schema.String),
       editedHeaders: Schema.NullOr(HeadersRecordSchema),
       editedBody: Schema.NullOr(Schema.String),
+      rememberSession: Schema.Boolean,
     },
   },
-  ({ id, token, mock, action, reason, editedHeaders, editedBody }) =>
+  ({ id, token, mock, action, reason, editedHeaders, editedBody, rememberSession }) =>
     Effect.promise(() =>
       decideEscalation(
         id,
@@ -180,10 +182,12 @@ const SubmitDecision = Command.make(
               edited_headers: editedHeaders,
               edited_body: editedBody,
               reason,
+              ...(rememberSession ? { remember_session: true } : {}),
             }
           : {
               action,
               reason,
+              ...(rememberSession ? { remember_session: true } : {}),
             },
         mock
       )
@@ -232,7 +236,7 @@ function keydownStream(): Stream.Stream<typeof AppMessage.Type, never, never> {
         if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
         if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
         const lower = event.key.toLowerCase();
-        if (lower === "a" || lower === "d" || lower === "e" || lower === "escape") {
+        if (lower === "a" || lower === "s" || lower === "d" || lower === "e" || lower === "escape") {
           Effect.runSync(Queue.offer(queue, AppMessage.PressedShortcut({ key: lower })));
         }
       };
@@ -567,7 +571,8 @@ export const App = Html.component({
         if (token === null) return $.model;
 
         const trimmedReason = $.model.reason.trim();
-        const action = message.key === "a" ? "approve" : "deny";
+        const action = message.key === "a" || message.key === "s" ? "approve" : "deny";
+        const rememberSession = message.key === "s";
         return $.evolve({ submitting: true, submitError: null }).run(
           SubmitDecision.make({
             id: $.model.route.id,
@@ -577,6 +582,7 @@ export const App = Html.component({
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: null,
             editedBody: null,
+            rememberSession,
           })
         );
       }
@@ -595,6 +601,26 @@ export const App = Html.component({
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: null,
             editedBody: null,
+            rememberSession: false,
+          })
+        );
+      }
+
+      case "ClickedApproveSession": {
+        if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
+          return $.model;
+        }
+        const trimmedReason = $.model.reason.trim();
+        return $.evolve({ submitting: true, submitError: null }).run(
+          SubmitDecision.make({
+            id: $.model.route.id,
+            token: $.model.route.token,
+            mock: $.model.route.mock,
+            action: "approve",
+            reason: trimmedReason.length > 0 ? trimmedReason : null,
+            editedHeaders: null,
+            editedBody: null,
+            rememberSession: true,
           })
         );
       }
@@ -613,6 +639,7 @@ export const App = Html.component({
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: null,
             editedBody: null,
+            rememberSession: false,
           })
         );
       }
@@ -641,6 +668,7 @@ export const App = Html.component({
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: parsedHeaders.headers,
             editedBody: $.model.editedBodyText,
+            rememberSession: false,
           })
         );
       }
@@ -699,6 +727,7 @@ export const App = Html.component({
         onToggleDetails: AppMessage.ToggledDetails(),
         onCloseWindow: AppMessage.ClickedCloseWindow(),
         onApprove: AppMessage.ClickedApprove(),
+        onApproveSession: AppMessage.ClickedApproveSession(),
         onDeny: AppMessage.ClickedDeny(),
         onEditApprove: AppMessage.ClickedEditApprove(),
       });

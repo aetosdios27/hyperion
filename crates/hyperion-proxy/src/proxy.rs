@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -17,8 +17,8 @@ use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
 use hyperion_core::{
     AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, StreamScrubber, is_hop_by_hop_header,
-    validate_response_encoding,
+    PolicyEngine, RequestMeta, SecretVault, StreamScrubber, is_hop_by_hop_header, is_llm_api_host,
+    is_unscoped_custom_placeholder, normalize_host, validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -31,6 +31,17 @@ use crate::escalate::{
     current_time_ms, generate_id,
 };
 
+/// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
+/// via an operator's session-scoped approval.
+pub const SESSION_ALLOW_RULE_ID: &str = "session-allow";
+
+/// Synthetic rule ID used when Trust-On-First-Use (TOFU) freezes a request carrying an
+/// unscoped custom ghost credential to an unpinned host.
+pub const TOFU_SECRET_HOST_PIN_RULE_ID: &str = "tofu-secret-host-pin";
+
+const MAX_SESSION_ALLOWS: usize = 256;
+const MAX_TOFU_PINS: usize = 256;
+
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
 pub struct ProxyShared {
     pub policy: Arc<PolicyEngine>,
@@ -38,6 +49,8 @@ pub struct ProxyShared {
     pub ghost: GhostEngine,
     pub coordinator: Arc<EscalationCoordinator>,
     pub ledger: Arc<AuditLedger>,
+    session_allows: RwLock<BTreeSet<(String, String, String)>>,
+    tofu_pins: RwLock<BTreeSet<(String, String)>>,
 }
 
 impl ProxyShared {
@@ -53,7 +66,67 @@ impl ProxyShared {
             ghost: GhostEngine::new(),
             coordinator,
             ledger,
+            session_allows: RwLock::new(BTreeSet::new()),
+            tofu_pins: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    pub fn is_session_allowed(&self, method: &str, host: &str, path: &str) -> bool {
+        let key = session_allow_key(method, host, path);
+        self.session_allows
+            .read()
+            .map(|guard| guard.contains(&key))
+            .unwrap_or(false)
+    }
+
+    pub fn record_session_allow(&self, method: &str, host: &str, path: &str) {
+        let key = session_allow_key(method, host, path);
+        if let Ok(mut guard) = self.session_allows.write()
+            && guard.len() < MAX_SESSION_ALLOWS
+        {
+            guard.insert(key);
+        }
+    }
+
+    pub fn is_tofu_pinned(&self, placeholder: &str, host: &str) -> bool {
+        let key = tofu_pin_key(placeholder, host);
+        self.tofu_pins
+            .read()
+            .map(|guard| guard.contains(&key))
+            .unwrap_or(false)
+    }
+
+    pub fn record_tofu_pin(&self, placeholder: &str, host: &str) {
+        let key = tofu_pin_key(placeholder, host);
+        if let Ok(mut guard) = self.tofu_pins.write()
+            && guard.len() < MAX_TOFU_PINS
+        {
+            guard.insert(key);
+        }
+    }
+}
+
+fn session_allow_key(method: &str, host: &str, path: &str) -> (String, String, String) {
+    let method_upper = method.trim().to_ascii_uppercase();
+    let normalized_host = normalize_host(host);
+    let path_prefix = strip_query_and_fragment(path).to_owned();
+    (method_upper, normalized_host, path_prefix)
+}
+
+fn tofu_pin_key(placeholder: &str, host: &str) -> (String, String) {
+    (placeholder.to_owned(), normalize_host(host))
+}
+
+fn strip_query_and_fragment(path: &str) -> &str {
+    let without_fragment = path.split('#').next().unwrap_or(path);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    if without_query.is_empty() {
+        "/"
+    } else {
+        without_query
     }
 }
 
@@ -251,10 +324,41 @@ impl HyperionProxyHandler {
         let policy_match = self.shared.policy.evaluate(&meta);
         let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
 
+        let mut effective_action = policy_match.action;
+        let mut effective_rule_id = policy_match.rule_id;
+        let mut effective_rule_description = policy_match.rule_description;
+
+        if effective_action == PolicyAction::Freeze
+            && self.shared.is_session_allowed(&method, &host, &path)
+        {
+            effective_action = PolicyAction::Allow;
+            effective_rule_id = Some(SESSION_ALLOW_RULE_ID.to_owned());
+            effective_rule_description = None;
+        }
+
+        if effective_action == PolicyAction::Allow
+            && self.shared.policy.defaults().tofu_pin_unscoped_secrets
+            && !is_llm_api_host(&host)
+        {
+            let secret_scopes = self.shared.policy.secret_scopes();
+            let has_unpinned_custom = placeholders.iter().any(|ph| {
+                is_unscoped_custom_placeholder(ph, secret_scopes)
+                    && !self.shared.is_tofu_pinned(ph, &host)
+            });
+            if has_unpinned_custom {
+                let normalized_host = normalize_host(&host);
+                effective_action = PolicyAction::Freeze;
+                effective_rule_id = Some(TOFU_SECRET_HOST_PIN_RULE_ID.to_owned());
+                effective_rule_description = Some(format!(
+                    "First time sending unscoped secret to {normalized_host}"
+                ));
+            }
+        }
+
         let mut escalation_id: Option<String> = None;
         let mut escalation_status: Option<EscalationStatus> = None;
 
-        match policy_match.action {
+        match effective_action {
             PolicyAction::Deny => {
                 let msg = "request denied by Hyperion policy".to_owned();
                 self.record_and_publish(AuditEvent {
@@ -264,7 +368,7 @@ impl HyperionProxyHandler {
                     host,
                     path,
                     action: PolicyAction::Deny,
-                    rule_id: policy_match.rule_id,
+                    rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
                     status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                     escalation_id: None,
@@ -279,8 +383,8 @@ impl HyperionProxyHandler {
                     method: method.clone(),
                     host: host.clone(),
                     path: path.clone(),
-                    rule_id: policy_match.rule_id.clone(),
-                    rule_description: policy_match.rule_description.clone(),
+                    rule_id: effective_rule_id.clone(),
+                    rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
                     headers: header_map,
                     body: body_bytes.clone(),
@@ -297,7 +401,7 @@ impl HyperionProxyHandler {
                     host: host.clone(),
                     path: path.clone(),
                     action: PolicyAction::Freeze,
-                    rule_id: policy_match.rule_id.clone(),
+                    rule_id: effective_rule_id.clone(),
                     ghost_placeholders: placeholders.clone(),
                     status_code: None,
                     escalation_id: None,
@@ -333,7 +437,7 @@ impl HyperionProxyHandler {
                             host,
                             path,
                             action: PolicyAction::Freeze,
-                            rule_id: policy_match.rule_id,
+                            rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
                             status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                             escalation_id: None,
@@ -349,7 +453,19 @@ impl HyperionProxyHandler {
                 escalation_status = Some(outcome.status);
 
                 match outcome.resolution {
-                    FreezeResolution::Approve => {}
+                    FreezeResolution::Approve => {
+                        if outcome.remember_session {
+                            self.shared.record_session_allow(&method, &host, &path);
+                        }
+                        if !is_llm_api_host(&host) {
+                            let secret_scopes = self.shared.policy.secret_scopes();
+                            for ph in &placeholders {
+                                if is_unscoped_custom_placeholder(ph, secret_scopes) {
+                                    self.shared.record_tofu_pin(ph, &host);
+                                }
+                            }
+                        }
+                    }
                     FreezeResolution::Edit {
                         headers: edited_headers,
                         body: edited_body,
@@ -361,6 +477,17 @@ impl HyperionProxyHandler {
                             body_bytes = new_body.into_bytes();
                         }
                         placeholders = collect_placeholders(&headers_vec, &body_bytes);
+                        if outcome.remember_session {
+                            self.shared.record_session_allow(&method, &host, &path);
+                        }
+                        if !is_llm_api_host(&host) {
+                            let secret_scopes = self.shared.policy.secret_scopes();
+                            for ph in &placeholders {
+                                if is_unscoped_custom_placeholder(ph, secret_scopes) {
+                                    self.shared.record_tofu_pin(ph, &host);
+                                }
+                            }
+                        }
                     }
                     FreezeResolution::Deny { reason } => {
                         let msg = reason
@@ -372,7 +499,7 @@ impl HyperionProxyHandler {
                             host,
                             path,
                             action: PolicyAction::Freeze,
-                            rule_id: policy_match.rule_id,
+                            rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
                             status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                             escalation_id,
@@ -393,7 +520,7 @@ impl HyperionProxyHandler {
                             host,
                             path,
                             action: PolicyAction::Freeze,
-                            rule_id: policy_match.rule_id,
+                            rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
                             status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                             escalation_id,
@@ -425,8 +552,8 @@ impl HyperionProxyHandler {
                     method,
                     host,
                     path,
-                    action: policy_match.action,
-                    rule_id: policy_match.rule_id,
+                    action: effective_action,
+                    rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
                     status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                     escalation_id,
@@ -453,8 +580,8 @@ impl HyperionProxyHandler {
                     method,
                     host,
                     path,
-                    action: policy_match.action,
-                    rule_id: policy_match.rule_id,
+                    action: effective_action,
+                    rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
                     status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                     escalation_id,
@@ -486,8 +613,8 @@ impl HyperionProxyHandler {
             method,
             host,
             path,
-            action: policy_match.action,
-            rule_id: policy_match.rule_id,
+            action: effective_action,
+            rule_id: effective_rule_id,
             ghost_placeholders: injected_placeholders,
             escalation_id,
             escalation_status,

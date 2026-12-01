@@ -14,13 +14,13 @@ pub use ghost::{
     GHOST_PLACEHOLDER_PREFIX, GhostEngine, GhostError, InjectedSecret, KNOWN_LLM_API_HOSTS,
     RedactedResponse, SecretValue, StreamScrubber, SubstitutedRequest,
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_hop_by_hop_header,
-    is_llm_api_host, is_placeholder_allowed_for_host, is_valid_placeholder,
-    validate_response_encoding,
+    is_llm_api_host, is_placeholder_allowed_for_host, is_unscoped_custom_placeholder,
+    is_valid_placeholder, validate_response_encoding,
 };
 pub use ledger::{AuditLedger, LedgerError};
 pub use policy::{
     DefaultsConfig, HyperionConfig, PolicyEngine, PolicyError, PolicyMatch, PolicyRule,
-    RequestMeta, SecretScopeConfig, normalize_secret_scope_key,
+    RequestMeta, SecretScopeConfig, normalize_host, normalize_secret_scope_key,
 };
 pub use presets::PolicyPreset;
 pub use protocol::{

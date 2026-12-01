@@ -71,6 +71,7 @@ pub struct FreezeOutcome {
     pub resolution: FreezeResolution,
     pub decided_at_ms: u64,
     pub reason: Option<String>,
+    pub remember_session: bool,
 }
 
 impl FreezeOutcome {
@@ -83,8 +84,14 @@ impl FreezeOutcome {
 }
 
 #[derive(Debug)]
+struct DeliveredDecision {
+    decision: FreezeDecision,
+    remember_session: bool,
+}
+
+#[derive(Debug)]
 struct PendingEntry {
-    tx: oneshot::Sender<FreezeDecision>,
+    tx: oneshot::Sender<DeliveredDecision>,
 }
 
 /// Coordinates Freeze-and-Escalate requests, pending queues, capability tokens,
@@ -209,7 +216,7 @@ impl EscalationCoordinator {
             capability_path: Some(capability_path.clone()),
         };
 
-        let (tx, mut rx) = oneshot::channel::<FreezeDecision>();
+        let (tx, mut rx) = oneshot::channel::<DeliveredDecision>();
 
         {
             let mut guard = self.pending.lock().map_err(|_| ProxyError::LockPoisoned)?;
@@ -253,10 +260,10 @@ impl EscalationCoordinator {
         &self,
         id: String,
         wait_duration: Duration,
-        rx: &mut oneshot::Receiver<FreezeDecision>,
+        rx: &mut oneshot::Receiver<DeliveredDecision>,
     ) -> Result<FreezeOutcome, ProxyError> {
         match tokio::time::timeout(wait_duration, &mut *rx).await {
-            Ok(Ok(decision)) => Ok(outcome_from_decision(id, decision, current_time_ms())),
+            Ok(Ok(delivered)) => Ok(outcome_from_decision(id, delivered, current_time_ms())),
             Ok(Err(_closed)) => {
                 self.remove_pending(&id);
                 let decided_at_ms = current_time_ms();
@@ -273,14 +280,15 @@ impl EscalationCoordinator {
                     resolution: FreezeResolution::Cancelled,
                     decided_at_ms,
                     reason,
+                    remember_session: false,
                 })
             }
             Err(_elapsed) => {
                 let removed = self.remove_pending(&id);
                 if removed.is_none() {
                     // `decide()` raced with the timeout and already took the sender.
-                    if let Ok(decision) = rx.try_recv() {
-                        return Ok(outcome_from_decision(id, decision, current_time_ms()));
+                    if let Ok(delivered) = rx.try_recv() {
+                        return Ok(outcome_from_decision(id, delivered, current_time_ms()));
                     }
                 }
                 let decided_at_ms = current_time_ms();
@@ -297,6 +305,7 @@ impl EscalationCoordinator {
                     resolution: FreezeResolution::TimedOut,
                     decided_at_ms,
                     reason,
+                    remember_session: false,
                 })
             }
         }
@@ -330,13 +339,18 @@ impl EscalationCoordinator {
         // Validate decision payload bounds before mutating ledger state.
         validate_decision_request(&req, self.max_edit_body_bytes)?;
 
-        let (new_status, decision) = match req.action {
-            DecisionAction::Approve => (EscalationStatus::Approved, FreezeDecision::Approve),
+        let (new_status, decision, remember_session) = match req.action {
+            DecisionAction::Approve => (
+                EscalationStatus::Approved,
+                FreezeDecision::Approve,
+                req.remember_session,
+            ),
             DecisionAction::Deny => (
                 EscalationStatus::Denied,
                 FreezeDecision::Deny {
                     reason: req.reason.clone(),
                 },
+                false,
             ),
             DecisionAction::Edit => (
                 EscalationStatus::EditedAndApproved,
@@ -344,6 +358,7 @@ impl EscalationCoordinator {
                     headers: req.edited_headers,
                     body: req.edited_body,
                 },
+                req.remember_session,
             ),
         };
 
@@ -361,7 +376,10 @@ impl EscalationCoordinator {
             })?;
 
         if let Some(entry) = self.remove_pending(id) {
-            let _ = entry.tx.send(decision);
+            let _ = entry.tx.send(DeliveredDecision {
+                decision,
+                remember_session,
+            });
         }
 
         let _ = self.events_tx.send(WsServerEvent::EscalationResolved {
@@ -459,16 +477,17 @@ impl Drop for AbandonGuard<'_> {
 
 fn outcome_from_decision(
     escalation_id: String,
-    decision: FreezeDecision,
+    delivered: DeliveredDecision,
     decided_at_ms: u64,
 ) -> FreezeOutcome {
-    match decision {
+    match delivered.decision {
         FreezeDecision::Approve => FreezeOutcome {
             escalation_id,
             status: EscalationStatus::Approved,
             resolution: FreezeResolution::Approve,
             decided_at_ms,
             reason: None,
+            remember_session: delivered.remember_session,
         },
         FreezeDecision::Edit { headers, body } => FreezeOutcome {
             escalation_id,
@@ -476,6 +495,7 @@ fn outcome_from_decision(
             resolution: FreezeResolution::Edit { headers, body },
             decided_at_ms,
             reason: None,
+            remember_session: delivered.remember_session,
         },
         FreezeDecision::Deny { reason } => FreezeOutcome {
             escalation_id,
@@ -485,6 +505,7 @@ fn outcome_from_decision(
             },
             decided_at_ms,
             reason,
+            remember_session: false,
         },
     }
 }
@@ -654,6 +675,7 @@ mod tests {
                     edited_headers: None,
                     edited_body: None,
                     reason: None,
+                    remember_session: false,
                 },
                 now + 10,
             )

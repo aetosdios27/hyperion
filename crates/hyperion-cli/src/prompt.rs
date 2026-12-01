@@ -754,6 +754,36 @@ fn sanitize_terminal_multiline(input: &str) -> String {
         .collect()
 }
 
+fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> RequestIntent {
+    if detail.rule_id.as_deref() == Some("tofu-secret-host-pin")
+        && !detail.ghost_placeholders.is_empty()
+    {
+        let host = clean_host(if detail.host.trim().is_empty() {
+            "unknown"
+        } else {
+            &detail.host
+        });
+        let names: Vec<&str> = detail
+            .ghost_placeholders
+            .iter()
+            .map(|p| term::ghost_name(p))
+            .collect();
+        return RequestIntent {
+            headline: format!("Send {} to {host} for the first time?", names.join(", ")),
+            detail_line: Some(
+                "Approving pins this secret to this host for the rest of the session".to_owned(),
+            ),
+        };
+    }
+
+    decode_intent(
+        &detail.method,
+        &detail.host,
+        &detail.path,
+        edited_body.or(detail.body_preview.as_deref()),
+    )
+}
+
 /// Renders the native terminal permission card as a string with `\n` line separators.
 pub fn render_card(
     detail: &EscalationDetail,
@@ -776,15 +806,7 @@ pub fn render_card(
         paint(DIM, format!("{} left", term::duration_secs(remaining_secs)))
     };
 
-    let intent = decode_intent(
-        &detail.method,
-        &detail.host,
-        &detail.path,
-        state
-            .edited_body
-            .as_deref()
-            .or(detail.body_preview.as_deref()),
-    );
+    let intent = intent_for_detail(detail, state.edited_body.as_deref());
 
     let mut lines: Vec<String> = Vec::with_capacity(24);
     lines.push(String::new());
@@ -950,8 +972,9 @@ pub fn render_card(
         "Approve"
     };
     lines.push(format!(
-        "  {} {approve_label}   {} Deny   {} Edit   {} {toggle_label}   {} Dismiss",
+        "  {} {approve_label}   {} Session   {} Deny   {} Edit   {} {toggle_label}   {} Dismiss",
         paint(OK, "[a]"),
+        paint(OK, "[s]"),
         paint(ERR_BOLD, "[d]"),
         paint(WARN_BOLD, "[e]"),
         paint(BOLD, "[v]"),
@@ -1351,6 +1374,7 @@ async fn run_interactive_loop(
                                     edited_headers: None,
                                     edited_body: Some(edited),
                                     reason: None,
+                                    remember_session: false,
                                 }
                             } else {
                                 DecisionRequest {
@@ -1358,6 +1382,34 @@ async fn run_interactive_loop(
                                     edited_headers: None,
                                     edited_body: None,
                                     reason: None,
+                                    remember_session: false,
+                                }
+                            };
+                            match backend.decide(req).await {
+                                Ok(resp) => return Ok(PromptOutcome::Decided(resp.status)),
+                                Err(err) => {
+                                    state.status_message = Some(format!("failed: {err}"));
+                                    state.status_is_error = true;
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                        KeyCode::Char('s' | 'S') => {
+                            let req = if let Some(edited) = state.edited_body.clone() {
+                                DecisionRequest {
+                                    action: DecisionAction::Edit,
+                                    edited_headers: None,
+                                    edited_body: Some(edited),
+                                    reason: None,
+                                    remember_session: true,
+                                }
+                            } else {
+                                DecisionRequest {
+                                    action: DecisionAction::Approve,
+                                    edited_headers: None,
+                                    edited_body: None,
+                                    reason: None,
+                                    remember_session: true,
                                 }
                             };
                             match backend.decide(req).await {
@@ -1375,6 +1427,7 @@ async fn run_interactive_loop(
                                 edited_headers: None,
                                 edited_body: None,
                                 reason: Some("denied from terminal prompt".to_owned()),
+                                remember_session: false,
                             };
                             match backend.decide(req).await {
                                 Ok(resp) => return Ok(PromptOutcome::Decided(resp.status)),
@@ -1443,15 +1496,7 @@ pub fn render_inline_drawer(
         paint(WARN, &ttl_text)
     };
 
-    let intent = decode_intent(
-        &detail.method,
-        &detail.host,
-        &detail.path,
-        state
-            .edited_body
-            .as_deref()
-            .or(detail.body_preview.as_deref()),
-    );
+    let intent = intent_for_detail(detail, state.edited_body.as_deref());
 
     let safe_headline = sanitize_terminal_line(&intent.headline);
     let safe_method = sanitize_terminal_line(&detail.method);
@@ -1518,8 +1563,9 @@ pub fn render_inline_drawer(
         "Details"
     };
     lines.push(format!(
-        "  {} Approve   {} Deny   {} Edit   {} {details_label}   {} Dismiss",
+        "  {} Approve   {} Session   {} Deny   {} Edit   {} {details_label}   {} Dismiss",
         paint(OK, "[a]"),
+        paint(OK, "[s]"),
         paint(ERR_BOLD, "[d]"),
         paint(WARN, "[e]"),
         paint(DIM, "[v]"),
@@ -1838,5 +1884,39 @@ mod tests {
         assert!(expanded.contains("Charge $10.00 USD on Stripe"));
         assert!(expanded.contains("Approve edited"));
         assert!(expanded.contains("Hide"));
+        assert!(compact.contains("[s]"));
+        assert!(compact.contains("Session"));
+    }
+
+    #[test]
+    fn render_card_and_inline_drawer_show_tofu_headline_and_session_key() {
+        let detail = EscalationDetail {
+            id: "esc_tofu".to_owned(),
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            status: EscalationStatus::Pending,
+            method: "GET".to_owned(),
+            host: "httpbin.org:443".to_owned(),
+            path: "/anything".to_owned(),
+            rule_id: Some("tofu-secret-host-pin".to_owned()),
+            rule_description: Some("First time sending unscoped secret to httpbin.org".to_owned()),
+            ghost_placeholders: vec!["HYP_GHOST_DEMO_API_KEY".to_owned()],
+            headers: BTreeMap::new(),
+            body_preview: None,
+            body_truncated: false,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+
+        let card = render_card(&detail, &PromptViewState::default(), 11_000, 80);
+        assert!(card.contains("Send DEMO_API_KEY to httpbin.org for the first time?"));
+        assert!(card.contains("[s]"));
+        assert!(card.contains("Session"));
+
+        let drawer =
+            render_inline_drawer(&detail, &PromptViewState::default(), 11_000, 80).join("\n");
+        assert!(drawer.contains("Send DEMO_API_KEY to httpbin.org for the first time?"));
+        assert!(drawer.contains("[s]"));
+        assert!(drawer.contains("Session"));
     }
 }
