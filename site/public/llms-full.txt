@@ -1,0 +1,147 @@
+# Hyperion — Complete Reference for AI Agents (`llms-full.txt`)
+
+> Single-binary, local-first Rust MITM proxy giving AI coding agents Ghost Credentials (`HYP_GHOST_*`) and Freeze-and-Escalate human-in-the-loop approvals.
+
+- Repository: https://github.com/aetosdios27/hyperion
+- Latest Release: https://github.com/aetosdios27/hyperion/releases/latest
+- License: Apache-2.0
+- Language / Architecture: Rust (2024 edition), `#![forbid(unsafe_code)]`, Tokio, `hudsucker` + `rcgen` + `rustls`, `axum`, SQLite WAL (`rusqlite`), embedded Vite + Tailwind web UI (`rust-embed`).
+
+---
+
+## 1. Installation
+
+### Prebuilt Binary (Linux `x86_64`/`aarch64`, macOS `aarch64`/`x86_64`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+```
+
+Installs `hyperion` (and the `hyp` symlink) to `~/.local/bin` and verifies the SHA-256 checksum against `SHA256SUMS.txt`.
+
+### From Source (Rust 1.88+)
+
+```bash
+git clone https://github.com/aetosdios27/hyperion.git
+cd hyperion
+cargo build --release --bin hyperion
+```
+
+---
+
+## 2. Quickstart
+
+### Zero-Flag Run (Recommended)
+
+```bash
+hyp claude
+# or: hyp codex / hyp opencode / hyperion run -- <cmd>
+```
+
+On first run, Hyperion automatically:
+1. Initializes `~/.hyperion` (local MITM CA, starter `hyperion.toml`, SQLite WAL `audit.db`).
+2. Loads `./.env` ephemerally into memory as `HYP_GHOST_*` placeholders (disable with `--no-env-file` or `HYPERION_NO_ENV_FILE=1`).
+3. Applies the built-in `default` dangerous-write policy preset when no custom rules exist (disable with `--no-default-preset`).
+4. Injects `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `DENO_CERT`.
+
+### Safe 10-Second Demo (No Real Credentials Needed)
+
+```bash
+printf 'DEMO_API_KEY=sk_live_demo_only_999\n' > /tmp/demo.env
+hyperion run --preset demo --env-file /tmp/demo.env -- sh -c \
+  'curl -sS -X POST https://httpbin.org/post -H "Authorization: Bearer $DEMO_API_KEY" -d "{\"ok\":true}"'
+```
+
+The request freezes on `POST https://httpbin.org/post`. Pressing `a` approves it, swaps the real secret on the wire, and returns `"Authorization": "Bearer [REDACTED:HYP_GHOST_DEMO_API_KEY]"`.
+
+---
+
+## 3. CLI Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `hyp <CMD>...` / `hyperion <CMD>...` | Shorthand for `hyperion run -- <CMD>...` |
+| `hyperion run [OPTIONS] -- <CMD>...` | Run a command inside an ephemeral proxy session |
+| `hyperion up [OPTIONS]` | Start a long-running local proxy + control plane (default `127.0.0.1:8788`) |
+| `hyperion init [--force]` | Explicitly initialize `~/.hyperion` |
+| `hyperion secret set\|ls\|rm` | Manage secrets in the OS keyring / encrypted fallback vault |
+| `hyperion audit [--limit N] [--json]` | Inspect the local SQLite WAL audit ledger |
+| `hyperion mcp [--control-url URL]` | Run Hyperion's stdio MCP server (`elicitation/create`) |
+| `hyperion adapter detect\|show\|install` | Auto-detect and configure Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code |
+| `hyperion prompt <ID> --url <URL>` | Standalone native terminal permission card |
+
+### Key `run` / `up` Flags
+
+- `--preset <NAME>`: Merge built-in dangerous-write presets (`default`, `stripe`, `github`, `cloud`, `messaging`, `demo`). Repeatable.
+- `--env-file <PATH>`: Ephemerally load secrets from `.env` file(s) as `HYP_GHOST_*` placeholders without writing them to disk.
+- `-s, --secret <ENV_VAR=SECRET_NAME>`: Inject a vault secret as a Ghost placeholder.
+- `--surface <auto|terminal|tmux|floating|browser|none>`: Control the approval surface (env: `HYPERION_SURFACE`).
+- `--tunnel`: Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`) for mobile approvals.
+- `--no-default-preset`, `--no-env-file`, `--no-pty`, `--no-popup`: Opt-out flags.
+
+---
+
+## 4. Security Architecture
+
+- **Ghost Credentials Isolation:** Agents only ever see `HYP_GHOST_<NAME>` in environment variables and tool outputs. Decrypted secret values are zeroized in memory (`zeroize`) and never written to disk, logs, or SQLite audit rows.
+- **Host Scoping & LLM Body Protection:**
+  - Known secret prefixes (`STRIPE_*`, `GITHUB_*`, `GH_TOKEN`, `OPENAI_*`, `ANTHROPIC_*`, `GEMINI_*`, `SLACK_*`, `VERCEL_*`, `CLOUDFLARE_*`, `FLY_*`, `RESEND_*`, `SENDGRID_*`) are bound by default to their real API hosts.
+  - Custom scopes can be configured in `hyperion.toml` under `[secrets.<NAME>]` with `hosts = ["api.example.com", "*.example.com"]`.
+  - On known LLM inference hosts (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`, `api.groq.com`, etc.), request **bodies** are never substituted (preventing tool outputs from leaking real keys into LLM prompts), and non-LLM secrets are never substituted at all.
+  - `[REDACTED:HYP_GHOST_*]` markers are never re-substituted.
+- **Trust-On-First-Use (TOFU) Host Pinning:** Unscoped custom `.env` secrets automatically freeze on first contact with an unseen host before being pinned for the session on approval.
+- **Streaming Response Scrubbing:** Rolling-window `StreamScrubber` redacts real secrets across chunk boundaries in SSE/chunked responses. When secrets are injected, Hyperion forces `Accept-Encoding: identity` and fails closed if an upstream still returns compressed content.
+- **Fail-Closed Everywhere:** Policy errors, dropped client connections, expired escalations, unknown `CONNECT` protocols, and declined MCP elicitations all fail closed (deny).
+- **Relay Isolation:** When `--tunnel` or `--relay-addr` is enabled, the public relay router serves only token-gated escalation endpoints and strictly blocks `/api/audit` and `/api/events` (`403 Forbidden`). Capability tokens are HMAC-SHA256 signed, single-use, short-lived, and never passed on process `argv`.
+
+---
+
+## 5. Approval Surfaces & MCP Integration
+
+Hyperion adapts to the host environment automatically (`--surface auto`):
+- **Terminal CLI (`claude`, `codex`, `opencode`):** Bottom-docked inline PTY drawer (`[a]` Approve, `[s]` Allow for session, `[d]` Deny, `[e]` Edit body/headers, `[v]` Toggle details, `[Esc]` Dismiss).
+- **tmux:** `tmux display-popup` running `hyperion prompt` with a `0600` ephemeral token file unlinked immediately on read.
+- **ADE / MCP Harnesses (T3 Code, Claude Code, Cursor, VS Code, Codex, OpenCode):** `hyperion mcp` exposes `hyperion_list_pending`, `hyperion_request_approval` (sending MCP `elicitation/create` with a T3-compatible minimal boolean schema and native composer handoff fallback), and `hyperion_resolve_escalation` (with `remember_session` support).
+- **Detached / Mobile:** Centered floating mini-terminal on Hyprland, or the embedded graphite/amber web card over `--tunnel`.
+
+---
+
+## 6. Policy Configuration (`~/.hyperion/hyperion.toml`)
+
+```toml
+[defaults]
+unmatched = "allow" # or "deny"
+max_request_body_bytes = 2097152
+escalation_ttl_secs = 300
+tofu_pin_unscoped_secrets = true
+
+[secrets.CUSTOM_API_KEY]
+hosts = ["api.example.com"]
+
+[[rules]]
+id = "freeze-stripe-charges"
+description = "Require human approval for Stripe charges"
+action = "freeze"
+methods = ["POST"]
+hosts = ["api.stripe.com"]
+path_prefix = "/v1/charges"
+```
+
+---
+
+## 7. Measured Benchmarks
+
+Measured on release build (`hyperion 0.1.0`), Linux x86_64 loopback:
+- **Startup:** 4 ms median (15 starts)
+- **Idle memory:** 13.3 MB RSS
+- **Added latency:** 0.23 ms median per request (500 direct requests at 0.575 ms vs. 500 proxied requests at 0.802 ms, including policy evaluation and SQLite WAL audit write)
+
+---
+
+## 8. Known Limits
+
+- **Request signing (e.g. AWS SigV4):** Signing happens inside the client before the proxy sees the request, so Ghost placeholder substitution invalidates the signature.
+- **Raw TCP:** Non-HTTP/HTTPS protocols inside `CONNECT` tunnels are rejected fail-closed.
+- **Proxy-ignoring tools:** Binaries that bypass `HTTP_PROXY` / `HTTPS_PROXY` are not intercepted.
+- **Certificate pinning:** Clients that pin upstream TLS certificates reject the local MITM CA.
+- **Windows:** Linux and macOS only in v0.1.0.
