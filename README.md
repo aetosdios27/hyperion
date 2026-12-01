@@ -190,9 +190,6 @@ Hyperion is engineered as security infrastructure first:
 
 ---
 
-## Status & Community
+## Security
 
-Hyperion is in active **pre-1.0** development. APIs, policy schema fields, and CLI flags may evolve as we harden the core proxy and control plane.
-
-- **Contributing:** See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for local setup, PR conventions, and pre-PR verification checks.
-- **Security:** See [`SECURITY.md`](./SECURITY.md) for private vulnerability disclosure and core security invariants.
+Report security vulnerabilities privately—see [`SECURITY.md`](./SECURITY.md).
