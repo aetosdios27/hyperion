@@ -2,17 +2,13 @@ import { useEffect, useRef } from "react";
 import { useReducedMotion } from "motion/react";
 
 // A slow interference field, ordered-dithered (4x4 Bayer) into a glyph ramp, with the
-// brand mark emerging on the right. Pre-rendered glyph atlases keep it to one drawImage
+// brand mark emerging in the corner. Pre-rendered glyph atlases keep it to one drawImage
 // per cell.
 const RAMP = [" ", ".", "·", ":", "-", "=", "+", "*", "#", "%"];
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16);
 const CW = 10;
 const CH = 15;
 const FRAME_MS = 1000 / 30;
-const COLUMN = 640;
-const WIDE = 720;
-// Below this size the mark has too few cells to read as the mark.
-const MIN_MARK = 150;
 const POINTER_RADIUS = 150;
 
 // The 3x3 H on the brand grid; the top and bottom centre dots are dimmer off-dots.
@@ -59,12 +55,10 @@ export function Dither() {
       const style = getComputedStyle(document.documentElement);
       const light = style.colorScheme === "light";
       const t = (i: number) => i / RAMP.length;
-      // Narrow screens have no left fade, so the text sits on the field: keep it fainter.
-      const field = width < WIDE ? 0.55 : 1;
       atlases = {
         field: makeAtlas(
           style.getPropertyValue("--muted").trim(),
-          (i) => field * ((light ? 0.1 : 0.08) + t(i) * (light ? 0.34 : 0.28)),
+          (i) => (light ? 0.1 : 0.08) + t(i) * (light ? 0.34 : 0.28),
         ),
         mark: makeAtlas(style.getPropertyValue("--fg").trim(), (i) => 0.18 + t(i) * 0.5),
       };
@@ -87,12 +81,10 @@ export function Dither() {
       if (!canvas || !ctx || !atlases) return;
       const time = now / 1000;
 
-      // The mark sits in the gutter right of the text column, and only where it fits.
-      const gutter = (width - Math.min(width, COLUMN)) / 2;
-      const size = Math.min(height * 0.62, gutter * 1.1);
-      const showMark = width >= WIDE && size >= MIN_MARK;
-      const cx = width - gutter / 2;
-      const cy = height * 0.45;
+      // The mark runs off the pane's right and bottom edges.
+      const size = height * 0.95;
+      const cx = width * 0.7;
+      const cy = height * 0.68;
       const unit = size / 24;
       const radius = 2.35 * unit * 1.25;
 
@@ -115,7 +107,7 @@ export function Dither() {
             0.2 * Math.sin(py * 0.0075 - time * 0.24 + Math.sin(px * 0.0031 + time * 0.18) * 2.2) +
             0.12 * Math.sin((px + py) * 0.004 + time * 0.5);
           f = Math.min(1, Math.max(0, (f - 0.42) / 0.5));
-          let v = f * f * (3 - 2 * f) * 0.72;
+          let v = f * f * (3 - 2 * f) * 0.5;
           let atlas = atlases.field;
 
           // The pointer gently raises the field's brightness nearby.
@@ -126,25 +118,24 @@ export function Dither() {
             if (g > 0.08) v = Math.min(1, v + g * 0.5);
           }
 
-          if (showMark) {
-            let m = 0;
-            for (let i = 0; i < DOTS.length; i++) {
-              const d = DOTS[i];
-              if (!d) continue;
-              const dx = px - (cx + (d.c - 1) * 7 * unit);
-              const dy = py - (cy + (d.r - 1) * 7 * unit);
-              const dist = Math.sqrt(dx * dx + dy * dy);
-              if (dist < radius) {
-                const edge = 1 - dist / radius;
-                const breathe = 0.85 + 0.15 * Math.sin(time * 0.9 + i * 0.7);
-                const level = (d.off ? 0.42 : 1) * breathe * Math.min(1, edge * 2.4);
-                if (level > m) m = level;
-              }
+          // Inside a dot the mark owns the cell, so each dot reads as a disc cut out of the field.
+          let m = -1;
+          for (let i = 0; i < DOTS.length; i++) {
+            const d = DOTS[i];
+            if (!d) continue;
+            const dx = px - (cx + (d.c - 1) * 7 * unit);
+            const dy = py - (cy + (d.r - 1) * 7 * unit);
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist < radius) {
+              const edge = 1 - dist / radius;
+              const breathe = 0.85 + 0.15 * Math.sin(time * 0.9 + i * 0.7);
+              const level = (d.off ? 0.42 : 1) * breathe * Math.min(1, edge * 2.4);
+              if (level > m) m = level;
             }
-            if (m > v) {
-              v = m;
-              atlas = atlases.mark;
-            }
+          }
+          if (m >= 0) {
+            v = m;
+            atlas = atlases.mark;
           }
 
           let idx = Math.floor(v * (RAMP.length - 1) + (BAYER[(row & 3) * 4 + (col & 3)] ?? 0));
@@ -195,13 +186,15 @@ export function Dither() {
     };
     scheme.addEventListener("change", onScheme);
     document.addEventListener("visibilitychange", sync);
+    // Only the pane the art sits in brightens it.
+    const pane = canvas.parentElement;
     const onPointer = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       pointer.x = e.clientX - rect.left;
       pointer.y = e.clientY - rect.top;
       pointer.energy = Math.min(1, pointer.energy + 0.35);
     };
-    if (!reduce) window.addEventListener("pointermove", onPointer, { passive: true });
+    if (!reduce) pane?.addEventListener("pointermove", onPointer, { passive: true });
     // Glyphs drawn before Geist Mono loads use the fallback face; redraw once it has.
     let alive = true;
     document.fonts.ready.then(() => {
@@ -215,7 +208,7 @@ export function Dither() {
       ro.disconnect();
       scheme.removeEventListener("change", onScheme);
       document.removeEventListener("visibilitychange", sync);
-      window.removeEventListener("pointermove", onPointer);
+      pane?.removeEventListener("pointermove", onPointer);
     };
   }, [reduce]);
 
@@ -223,7 +216,7 @@ export function Dither() {
     <canvas
       ref={ref}
       aria-hidden="true"
-      className="masthead pointer-events-none absolute inset-x-0 top-0 -z-10 block w-full"
+      className="corner-art pointer-events-none absolute right-0 bottom-0 block h-[200px] w-[300px] lg:h-[300px] lg:w-[360px]"
     />
   );
 }

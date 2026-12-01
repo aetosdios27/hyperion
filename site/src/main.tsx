@@ -2,14 +2,14 @@ import { StrictMode, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { Closing } from "./Closing";
 import { Demo } from "./Demo";
-import { Dither } from "./Dither";
+import { Features } from "./Features";
 import { Footer } from "./Footer";
-import { Guarantees } from "./Guarantees";
 import { Header } from "./Header";
 import { Hero } from "./Hero";
-import { HowItWorks } from "./HowItWorks";
-import { Policy } from "./Policy";
+import { Limits } from "./Limits";
+import { Numbers } from "./Numbers";
 import "./index.css";
 
 // The inline script in index.html sets data-theme from ?theme=; otherwise follow the system.
@@ -30,18 +30,18 @@ if (!root) throw new Error("#root is missing from index.html");
 createRoot(root).render(
   <StrictMode>
     <TooltipProvider>
-      <Dither />
-      <div className="mx-auto w-full max-w-[672px] px-4">
-        <Header />
-        <main className="flex flex-col gap-[72px] pt-14">
+      <Header />
+      <main className="flex flex-col gap-24 sm:gap-32">
+        <div className="flex flex-col gap-12 sm:gap-14">
           <Hero />
           <Demo />
-          <HowItWorks />
-          <Guarantees />
-          <Policy />
-        </main>
-        <Footer />
-      </div>
+        </div>
+        <Features />
+        <Numbers />
+        <Limits />
+        <Closing />
+      </main>
+      <Footer />
       <Toaster
         position="bottom-center"
         theme={toastTheme}

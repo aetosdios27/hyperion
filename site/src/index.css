@@ -40,7 +40,10 @@
   --focus: #c8ff3d;
   /* The brand mark's two off-dots. */
   --off: #4a4d55;
-  --window-shadow: 0 0 0 1px var(--border);
+  --window-bg: rgb(255 255 255 / 0.025);
+  --window-shadow: none;
+  --card-from: rgb(255 255 255 / 0.035);
+  --card-to: rgb(255 255 255 / 0.01);
   color-scheme: dark;
 }
 
@@ -57,7 +60,10 @@
     --ghost: #1d6fa5;
     --focus: #4a6600;
     --off: #c9c6bf;
-    --window-shadow: 0 0 0 1px var(--border), 0 12px 32px -12px rgb(0 0 0 / 0.12);
+    --window-bg: #ffffff;
+    --window-shadow: 0 12px 32px -12px rgb(0 0 0 / 0.12);
+    --card-from: #ffffff;
+    --card-to: #fbfaf7;
     color-scheme: light;
   }
 }
@@ -74,7 +80,10 @@
   --ghost: #1d6fa5;
   --focus: #4a6600;
   --off: #c9c6bf;
-  --window-shadow: 0 0 0 1px var(--border), 0 12px 32px -12px rgb(0 0 0 / 0.12);
+  --window-bg: #ffffff;
+  --window-shadow: 0 12px 32px -12px rgb(0 0 0 / 0.12);
+  --card-from: #ffffff;
+  --card-to: #fbfaf7;
   color-scheme: light;
 }
 
@@ -119,11 +128,17 @@
   }
   h1,
   h2 {
+    font-weight: 400;
+    letter-spacing: -0.045em;
+    line-height: 0.95;
     text-wrap: balance;
   }
+  h1 {
+    font-size: clamp(48px, 8vw, 96px);
+  }
   h2 {
-    font-weight: 600;
-    margin-bottom: 16px;
+    font-size: clamp(36px, 5vw, 56px);
+    letter-spacing: -0.04em;
   }
   p {
     text-wrap: pretty;
@@ -169,17 +184,28 @@
   --sh-comment: var(--muted);
 }
 
-.masthead {
-  height: clamp(300px, 52vh, 520px);
-  mask-image: linear-gradient(to bottom, #000 35%, transparent);
+/* The page column: 1040px of content, 24px gutters below 1088px. */
+@utility wrap {
+  width: 100%;
+  max-width: 1088px;
+  margin-inline: auto;
+  padding-inline: 24px;
 }
-@media (min-width: 720px) {
-  .masthead {
-    mask-image:
-      linear-gradient(to bottom, #000 35%, transparent),
-      linear-gradient(to right, transparent 25%, #000 60%);
-    mask-composite: intersect;
-  }
+
+@utility bg-window {
+  background: linear-gradient(var(--window-bg), var(--window-bg)) var(--bg);
+}
+
+@utility bg-card {
+  background: linear-gradient(var(--card-from), var(--card-to)) var(--bg);
+}
+
+/* Fades the corner art in from the left and the top, so it never reaches the pane's text. */
+.corner-art {
+  mask-image:
+    linear-gradient(to right, transparent, #000 45%),
+    linear-gradient(to bottom, transparent 15%, #000 55%);
+  mask-composite: intersect;
 }
 
 .tooltip[data-state="delayed-open"],
