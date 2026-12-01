@@ -528,6 +528,17 @@ pub fn verify_lease_token(presented: &str, stored_hash: &str) -> bool {
             == 1
 }
 
+/// Returns `true` if `token` has the exact shape [`mint_lease`] produces:
+/// `hyp_lease_` followed by 64 lowercase hex characters.
+///
+/// This is a cheap syntactic pre-check only; it never proves the token is known.
+pub fn is_well_formed_lease_token(token: &str) -> bool {
+    token.strip_prefix(LEASE_TOKEN_PREFIX).is_some_and(|rest| {
+        rest.len() == LEASE_TOKEN_RANDOM_BYTES * 2
+            && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == SHA256_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -1061,6 +1072,23 @@ mod tests {
         assert!(!verify_lease_token(&tampered, &minted.lease.token_hash));
         assert!(!verify_lease_token("", &minted.lease.token_hash));
         assert!(!verify_lease_token(minted.token.expose(), "not-a-sha256"));
+
+        // Syntactic shape check accepts minted tokens and nothing else
+        assert!(is_well_formed_lease_token(minted.token.expose()));
+        assert!(is_well_formed_lease_token(&tampered));
+        assert!(!is_well_formed_lease_token(""));
+        assert!(!is_well_formed_lease_token(LEASE_TOKEN_PREFIX));
+        assert!(!is_well_formed_lease_token(
+            &minted.token.expose().to_ascii_uppercase()
+        ));
+        assert!(!is_well_formed_lease_token(&format!(
+            "{}0",
+            minted.token.expose()
+        )));
+        assert!(!is_well_formed_lease_token(&format!(
+            " {}",
+            minted.token.expose()
+        )));
 
         // Active lease allows matching scope and denies mismatch
         let gh_req = req("GET", "api.github.com", "/repos/org/repo");

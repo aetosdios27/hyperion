@@ -14,6 +14,7 @@ use hyperion_core::{
     AuditEvent, EscalationStatus, EscalationSummary, GHOST_PLACEHOLDER_PREFIX, PolicyAction,
     WsServerEvent,
 };
+use hyperion_proxy::{LEASE_AUDIT_RULE_ID, LeaseRejectReason};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -595,6 +596,30 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         ghosts_cell(&ev.ghost_placeholders)
     );
 
+    // Before the escalation branch: a lease revoked mid-freeze denies an approved request.
+    if ev.action == PolicyAction::Deny && ev.rule_id.as_deref() == Some(LEASE_AUDIT_RULE_ID) {
+        s.denied += 1;
+        let reason = ev
+            .error
+            .as_deref()
+            .and_then(LeaseRejectReason::from_audit_message)
+            .map_or("denied", LeaseRejectReason::message);
+        return Some(format!(
+            "{}  {}  {}{}",
+            line_prefix_with_width(
+                ev.ts_ms,
+                paint(ERR, SYM_DENY),
+                &ev.method,
+                &ev.host,
+                &ev.path,
+                cols
+            ),
+            status_cell(ev.status_code),
+            paint(ERR, format!("lease · {reason}")),
+            ghosts_cell(&ev.ghost_placeholders)
+        ));
+    }
+
     if let Some(esc) = ev.escalation_status {
         let (sym, verdict) = match esc {
             EscalationStatus::Approved | EscalationStatus::EditedAndApproved => {
@@ -866,6 +891,7 @@ mod tests {
             escalation_status: None,
             latency_ms: Some(1_234),
             error: None,
+            lease_id: None,
         }
     }
 
@@ -930,6 +956,31 @@ mod tests {
                 .expect("rendered narrow");
         assert!(narrow.contains("⇄ DEMO"));
         assert!(narrow.contains('…'));
+    }
+
+    #[test]
+    fn lease_denials_render_as_lease_even_after_an_approved_freeze() {
+        let mut s = SessionStats::default();
+        let mut ev = audit(PolicyAction::Deny, "POST", Some(403));
+        ev.rule_id = Some(LEASE_AUDIT_RULE_ID.to_owned());
+        ev.error = Some(
+            hyperion_proxy::LeaseRejection {
+                lease_id: Some("lease_1".to_owned()),
+                reason: LeaseRejectReason::ScopeMismatch,
+            }
+            .audit_message(),
+        );
+        ev.lease_id = Some("lease_1".to_owned());
+        let line = render_audit_with_width(&ev, &mut s, 100).expect("rendered");
+        assert!(line.contains("lease · request is outside the capability lease's scopes"));
+        assert!(!line.contains("denied by policy"));
+
+        ev.escalation_status = Some(EscalationStatus::Approved);
+        let line = render_audit_with_width(&ev, &mut s, 100).expect("rendered");
+        assert!(line.contains("lease ·"), "{line}");
+        assert!(!line.contains("approved"), "{line}");
+        assert_eq!(s.denied, 2);
+        assert_eq!(s.approved, 0);
     }
 
     #[test]

@@ -13,8 +13,8 @@ use hyperion_core::{
     GHOST_PLACEHOLDER_PREFIX, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault,
 };
 use hyperion_proxy::{
-    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler, LocalCa,
-    ProxyShared, local_router, relay_router, start_proxy,
+    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler,
+    LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, local_router, relay_router, start_proxy,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -31,6 +31,7 @@ use crate::cli::{
     UpArgs,
 };
 use crate::env_cmd::cmd_env;
+use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
 use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
@@ -122,6 +123,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             cmd_audit(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Lease(args) => cmd_lease(&data_dir, args),
         Command::Mcp(args) => {
             cmd_mcp(args).await?;
             Ok(ExitCode::SUCCESS)
@@ -158,6 +160,8 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 tunnel: false,
                 sandbox_agent: false,
                 no_pty: false,
+                lease_scopes: Vec::new(),
+                lease_ttl: None,
                 surface: std::env::var("HYPERION_SURFACE")
                     .ok()
                     .and_then(|v| clap::ValueEnum::from_str(&v, true).ok())
@@ -497,8 +501,14 @@ impl RunningDaemon {
         parts.join(&format!(" {} ", paint(DIM, "·")))
     }
 
-    /// Prints the session banner (addresses, policy, optional ghost bindings).
-    fn print_banner(&self, title: &str, ghosts: &[(String, String)], auto_env_loaded: bool) {
+    /// Prints the session banner (addresses, policy, optional ghost bindings and lease).
+    fn print_banner(
+        &self,
+        title: &str,
+        ghosts: &[(String, String)],
+        auto_env_loaded: bool,
+        lease: Option<&SessionLease>,
+    ) {
         anstream::eprintln!();
         anstream::eprintln!("{}", term::header(title));
         anstream::eprintln!();
@@ -565,6 +575,9 @@ impl RunningDaemon {
                 )
             );
         }
+        if let Some(lease) = lease {
+            anstream::eprintln!("{}", term::kv("lease", lease.banner()));
+        }
         anstream::eprintln!();
     }
 }
@@ -581,6 +594,8 @@ struct DaemonStartParams<'a> {
     tunnel: bool,
     surface: ResolvedSurface,
     vault: Arc<dyn SecretVault>,
+    /// Capability Lease every proxied request must satisfy (`hyperion run --lease-scope`).
+    session_lease_id: Option<&'a str>,
 }
 
 async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
@@ -626,12 +641,16 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         token_service,
     ));
 
-    let shared = Arc::new(ProxyShared::new(
+    let mut shared = ProxyShared::new(
         Arc::new(policy),
         params.vault,
         Arc::clone(&coordinator),
         ledger,
-    ));
+    );
+    if let Some(lease_id) = params.session_lease_id {
+        shared = shared.with_session_lease(lease_id);
+    }
+    let shared = Arc::new(shared);
 
     let proxy_listener = TcpListener::bind(params.proxy_addr)
         .await
@@ -809,6 +828,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         tunnel: args.tunnel,
         surface,
         vault: loaded_env.vault,
+        session_lease_id: None,
     })
     .await?;
 
@@ -816,6 +836,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         &paint(OK, "ready"),
         &loaded_env.bindings,
         loaded_env.auto_loaded_dotenv,
+        None,
     );
     if let Some(public_url) = &args.public_url {
         anstream::eprintln!(
@@ -913,6 +934,24 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let surface_ctx = SurfaceContext::detect(args.no_popup, supports_pty_overlay);
     let surface = resolve_surface(args.surface, &surface_ctx);
 
+    // Minted before the proxy starts so the very first request is already bound to it.
+    // `SessionLease` revokes on drop, so every early return below revokes it too.
+    let session_lease = if args.lease_scopes.is_empty() {
+        None
+    } else {
+        let program = if args.sandbox_agent {
+            "sandbox-agent"
+        } else {
+            args.cmd[0].as_str()
+        };
+        Some(SessionLease::mint(
+            data_dir,
+            program,
+            args.lease_scopes.clone(),
+            args.lease_ttl.unwrap_or(DEFAULT_SESSION_LEASE_TTL),
+        )?)
+    };
+
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
@@ -925,11 +964,17 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         tunnel: args.tunnel,
         surface,
         vault,
+        session_lease_id: session_lease.as_ref().map(SessionLease::id),
     })
     .await?;
 
     let title = daemon.run_summary_title(&secret_env_bindings, auto_env_loaded);
-    daemon.print_banner(&title, &secret_env_bindings, auto_env_loaded);
+    daemon.print_banner(
+        &title,
+        &secret_env_bindings,
+        auto_env_loaded,
+        session_lease.as_ref(),
+    );
     anstream::eprintln!(
         "  {} {}",
         paint(ACCENT, "▸"),
@@ -1018,6 +1063,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
     };
 
+    // Revoke before tearing the proxy down, so anything the child left running is denied
+    // from this moment on rather than until shutdown completes.
+    let lease_revoked = session_lease.map(|lease| {
+        let id = lease.id().to_owned();
+        (id, lease.revoke())
+    });
+
     let stats = daemon.shutdown().await?;
     anstream::eprint!(
         "{}",
@@ -1029,6 +1081,26 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             }
         )
     );
+    match lease_revoked {
+        Some((id, Ok(()))) => {
+            anstream::eprintln!("    {} lease {id} revoked", paint(DIM, "·"));
+        }
+        Some((id, Err(err))) => {
+            anstream::eprintln!(
+                "  {} {} {}",
+                paint(WARN, "!"),
+                paint(
+                    BOLD,
+                    format!("could not revoke session lease {id}: {err:#}")
+                ),
+                paint(
+                    DIM,
+                    "· it still expires on its TTL; run `hyperion lease revoke` to retry"
+                )
+            );
+        }
+        None => {}
+    }
     Ok(exit_code)
 }
 
@@ -1120,6 +1192,10 @@ fn print_audit_table(events: &[AuditEvent]) {
 
 /// Human verdict for an audit row, plus its color.
 fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
+    // Checked first: a lease revoked during a freeze denies even an approved escalation.
+    if ev.action == PolicyAction::Deny && ev.rule_id.as_deref() == Some(LEASE_AUDIT_RULE_ID) {
+        return ("✗ lease denied".to_owned(), ERR);
+    }
     if let Some(esc) = ev.escalation_status {
         return match esc {
             EscalationStatus::Approved => ("⏸ frozen → approved".to_owned(), OK),

@@ -1358,3 +1358,557 @@ fn e2e_run_malformed_auto_dotenv_warns_while_explicit_env_file_fails_hard() {
         String::from_utf8_lossy(&explicit_out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Capability Leases: `hyperion lease mint|list|revoke` and `hyperion run --lease-scope`.
+// ---------------------------------------------------------------------------------------
+
+fn lease_list_json(home: &std::path::Path, all: bool) -> Vec<serde_json::Value> {
+    let mut args = vec!["lease", "list", "--json"];
+    if all {
+        args.push("--all");
+    }
+    let out = cli_cmd(home).args(&args).output().expect("lease list");
+    assert!(
+        out.status.success(),
+        "lease list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).expect("lease list JSON")
+}
+
+/// Every file of the SQLite ledger (main DB, WAL, shared memory) as lossy text.
+fn ledger_bytes(home: &std::path::Path) -> String {
+    ["audit.db", "audit.db-wal", "audit.db-shm"]
+        .iter()
+        .filter_map(|f| fs::read(home.join(f)).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect()
+}
+
+#[test]
+fn cli_parsing_lease_subcommands_and_run_lease_flags() {
+    use hyperion_cli::cli::LeaseCommand;
+    use hyperion_core::CapabilityScope;
+
+    let mint = Cli::try_parse_from([
+        "hyperion",
+        "lease",
+        "mint",
+        "--subject",
+        "ci-bot",
+        "--scope",
+        "github:read",
+        "--scope",
+        "custom:api.example.com:GET,POST:/v1",
+        "--ttl",
+        "1h30m",
+        "--json",
+    ])
+    .expect("parse lease mint");
+    let CliCommand::Lease(lease) = mint.command else {
+        panic!("expected lease command");
+    };
+    let LeaseCommand::Mint(args) = lease.command else {
+        panic!("expected lease mint");
+    };
+    assert_eq!(args.subject, "ci-bot");
+    assert_eq!(args.scopes.len(), 2);
+    assert_eq!(args.scopes[0], CapabilityScope::GithubRead);
+    assert_eq!(args.ttl, Duration::from_secs(5_400));
+    assert!(args.json);
+
+    let default_ttl = Cli::try_parse_from([
+        "hyperion",
+        "lease",
+        "mint",
+        "--subject",
+        "x",
+        "--scope",
+        "stripe:read",
+    ])
+    .expect("parse mint with default ttl");
+    assert!(matches!(
+        default_ttl.command,
+        CliCommand::Lease(l)
+            if matches!(l.command, LeaseCommand::Mint(ref a) if a.ttl == Duration::from_secs(1_800))
+    ));
+
+    let list = Cli::try_parse_from(["hyperion", "lease", "list", "--all", "--json"])
+        .expect("parse lease list");
+    assert!(matches!(
+        list.command,
+        CliCommand::Lease(l) if matches!(l.command, LeaseCommand::List(ref a) if a.all && a.json)
+    ));
+
+    let revoke = Cli::try_parse_from(["hyperion", "lease", "revoke", "lease_abc"])
+        .expect("parse lease revoke");
+    assert!(matches!(
+        revoke.command,
+        CliCommand::Lease(l)
+            if matches!(l.command, LeaseCommand::Revoke(ref a) if a.lease_id == "lease_abc")
+    ));
+
+    let run = Cli::try_parse_from([
+        "hyperion",
+        "run",
+        "--lease-scope",
+        "github:read",
+        "--lease-scope",
+        "stripe:read",
+        "--lease-ttl",
+        "2h",
+        "--",
+        "agent",
+    ])
+    .expect("parse run with lease flags");
+    let CliCommand::Run(run) = run.command else {
+        panic!("expected run");
+    };
+    assert_eq!(
+        run.lease_scopes,
+        vec![CapabilityScope::GithubRead, CapabilityScope::StripeRead]
+    );
+    assert_eq!(run.lease_ttl, Some(Duration::from_secs(7_200)));
+
+    // Rejections: bad scope, bad ttl, ttl without scope, mint without scope.
+    for argv in [
+        vec![
+            "hyperion",
+            "lease",
+            "mint",
+            "--subject",
+            "x",
+            "--scope",
+            "github:admin",
+        ],
+        vec![
+            "hyperion",
+            "lease",
+            "mint",
+            "--subject",
+            "x",
+            "--scope",
+            "github:read",
+            "--ttl",
+            "0",
+        ],
+        vec![
+            "hyperion",
+            "lease",
+            "mint",
+            "--subject",
+            "x",
+            "--scope",
+            "github:read",
+            "--ttl",
+            "8d",
+        ],
+        vec![
+            "hyperion",
+            "lease",
+            "mint",
+            "--subject",
+            "x",
+            "--scope",
+            "github:read",
+            "--ttl",
+            "30",
+        ],
+        vec!["hyperion", "lease", "mint", "--subject", "x"],
+        vec!["hyperion", "run", "--lease-ttl", "1h", "--", "agent"],
+        vec!["hyperion", "run", "--lease-scope", "nope", "--", "agent"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&argv).is_err(),
+            "expected parse failure for {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_lease_mint_list_revoke_lifecycle() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path();
+
+    // Human mint: the token alone on stdout, details on stderr, token never on stderr.
+    let out = cli_cmd(home)
+        .args([
+            "lease",
+            "mint",
+            "--subject",
+            "ci-bot",
+            "--scope",
+            "github:read",
+            "--scope",
+            "github:read",
+            "--ttl",
+            "15m",
+        ])
+        .output()
+        .expect("lease mint");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "mint failed: {stderr}");
+    let human_token = stdout.trim().to_owned();
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "stdout must be just the token: {stdout:?}"
+    );
+    assert!(human_token.starts_with("hyp_lease_"), "{human_token}");
+    assert!(!stderr.contains(&human_token), "token leaked to stderr");
+    assert!(
+        stderr.contains("ci-bot") && stderr.contains("lease_"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("github:read"), "{stderr}");
+
+    // JSON mint: includes the one-time token and lifecycle fields.
+    let out = cli_cmd(home)
+        .args([
+            "lease",
+            "mint",
+            "--subject",
+            "vps-1",
+            "--scope",
+            "stripe:read",
+            "--ttl",
+            "1h",
+            "--json",
+        ])
+        .output()
+        .expect("lease mint --json");
+    assert!(
+        out.status.success(),
+        "mint --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let minted: serde_json::Value = serde_json::from_slice(&out.stdout).expect("mint JSON");
+    let json_token = minted["token"].as_str().expect("token").to_owned();
+    let json_id = minted["id"].as_str().expect("id").to_owned();
+    assert!(json_token.starts_with("hyp_lease_"));
+    assert!(json_id.starts_with("lease_"));
+    assert_eq!(minted["subject"], "vps-1");
+    assert_eq!(minted["scopes"], serde_json::json!(["stripe:read"]));
+    assert_eq!(minted["status"], "active");
+    assert_eq!(
+        minted["expires_at_ms"].as_u64().expect("expires")
+            - minted["created_at_ms"].as_u64().expect("created"),
+        3_600_000
+    );
+    assert!(minted.get("token_hash").is_none());
+
+    // Tokens are never persisted, only their hashes.
+    let on_disk = ledger_bytes(home);
+    assert!(!on_disk.is_empty(), "ledger files must exist");
+    assert!(!on_disk.contains(&human_token) && !on_disk.contains(&json_token));
+
+    // List: both active, duplicate scope collapsed, no secrets in output.
+    let listed = lease_list_json(home, false);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let ci = listed
+        .iter()
+        .find(|l| l["subject"] == "ci-bot")
+        .expect("ci-bot lease");
+    let ci_id = ci["id"].as_str().expect("id").to_owned();
+    assert_eq!(ci["scopes"], serde_json::json!(["github:read"]));
+    for lease in &listed {
+        assert_eq!(lease["status"], "active");
+        assert!(lease.get("token").is_none() && lease.get("token_hash").is_none());
+    }
+
+    let table = cli_cmd(home)
+        .args(["lease", "list"])
+        .output()
+        .expect("lease list");
+    let table_out = String::from_utf8_lossy(&table.stdout);
+    assert!(table.status.success());
+    for column in ["ID", "SUBJECT", "SCOPES", "STATUS", "EXPIRES"] {
+        assert!(
+            table_out.contains(column),
+            "missing {column} column:\n{table_out}"
+        );
+    }
+    assert!(
+        table_out.contains(&ci_id) && table_out.contains(&json_id),
+        "{table_out}"
+    );
+    assert!(
+        table_out.contains("active") && table_out.contains("in "),
+        "{table_out}"
+    );
+    assert!(!table_out.contains("hyp_lease_"), "{table_out}");
+
+    // Revoke, revoke again (idempotent), and an unknown ID.
+    let out = cli_cmd(home)
+        .args(["lease", "revoke", &ci_id])
+        .output()
+        .expect("lease revoke");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("revoked"));
+
+    let out = cli_cmd(home)
+        .args(["lease", "revoke", &ci_id])
+        .output()
+        .expect("lease revoke again");
+    assert!(out.status.success(), "re-revoking must be idempotent");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already revoked"));
+
+    let out = cli_cmd(home)
+        .args(["lease", "revoke", "lease_doesnotexist"])
+        .output()
+        .expect("lease revoke unknown");
+    assert!(!out.status.success(), "unknown lease must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no lease with id lease_doesnotexist"), "{err}");
+    assert!(err.contains("hyperion lease list --all"), "{err}");
+
+    // Default list hides the revoked lease; --all shows it as revoked.
+    let active = lease_list_json(home, false);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], json_id.as_str());
+    let all = lease_list_json(home, true);
+    assert_eq!(all.len(), 2);
+    let revoked = all
+        .iter()
+        .find(|l| l["id"] == ci_id.as_str())
+        .expect("revoked");
+    assert_eq!(revoked["status"], "revoked");
+    assert!(revoked["revoked_at_ms"].as_u64().is_some());
+
+    // The revocation is visible to any other ledger reader (e.g. a running proxy).
+    let ledger = AuditLedger::open(home.join("audit.db")).expect("open ledger");
+    let row = ledger.get_lease(&ci_id).expect("get").expect("present");
+    assert!(row.revoked_at_ms.is_some());
+}
+
+#[test]
+fn e2e_lease_mint_rejects_invalid_input_without_storing_anything() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path();
+
+    for (args, expected) in [
+        (
+            vec!["--subject", "x", "--scope", "github:read", "--ttl", "0"],
+            "greater than zero",
+        ),
+        (
+            vec!["--subject", "x", "--scope", "github:read", "--ttl", "8d"],
+            "maximum of 7d",
+        ),
+        (
+            vec!["--subject", "x", "--scope", "github:read", "--ttl", "15"],
+            "missing unit",
+        ),
+        (
+            vec!["--subject", "x", "--scope", "github:admin"],
+            "unknown capability scope",
+        ),
+        (
+            vec!["--subject", "x", "--scope", "custom:bad host:GET"],
+            "invalid capability scope",
+        ),
+        (
+            vec!["--subject", "   ", "--scope", "github:read"],
+            "subject must not be empty",
+        ),
+    ] {
+        let out = cli_cmd(home)
+            .args(["lease", "mint"])
+            .args(&args)
+            .output()
+            .expect("lease mint");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} must fail");
+        assert!(
+            stderr.contains(expected),
+            "{args:?}: expected {expected:?} in:\n{stderr}"
+        );
+        assert!(out.stdout.is_empty(), "no token may be printed on failure");
+    }
+    assert!(
+        lease_list_json(home, true).is_empty(),
+        "failed mints must store nothing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_lease_scope_binds_session_lease_and_revokes_after_child_exits() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let during = temp.path().join("during.json");
+    let child_env = temp.path().join("child-env.txt");
+
+    // The child inspects the ledger mid-session, dumps its env, then fails with code 3.
+    let run_out = cli_cmd(&home)
+        .env("LEASE_TEST_BIN", hyperion_bin())
+        .env("LEASE_DURING", &during)
+        .env("LEASE_CHILD_ENV", &child_env)
+        .args([
+            "run",
+            "--lease-scope",
+            "github:read",
+            "--lease-scope",
+            "stripe:read",
+            "--lease-ttl",
+            "10m",
+            "--",
+            "sh",
+            "-c",
+            r#""$LEASE_TEST_BIN" lease list --json > "$LEASE_DURING"; env > "$LEASE_CHILD_ENV"; exit 3"#,
+        ])
+        .output()
+        .expect("run with lease scope");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert_eq!(
+        run_out.status.code(),
+        Some(3),
+        "child exit code must propagate: {stderr}"
+    );
+
+    let during: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(&during).expect("during listing")).expect("JSON");
+    assert_eq!(
+        during.len(),
+        1,
+        "exactly one session lease while running: {during:?}"
+    );
+    let lease_id = during[0]["id"].as_str().expect("id").to_owned();
+    assert_eq!(during[0]["status"], "active");
+    assert_eq!(during[0]["subject"], "run:sh");
+    assert_eq!(
+        during[0]["scopes"],
+        serde_json::json!(["github:read", "stripe:read"])
+    );
+    assert_eq!(
+        during[0]["expires_at_ms"].as_u64().expect("expires")
+            - during[0]["created_at_ms"].as_u64().expect("created"),
+        600_000
+    );
+
+    // The child needs no header and never sees a lease token.
+    let env_dump = fs::read_to_string(&child_env).expect("child env");
+    assert!(
+        !env_dump.contains("hyp_lease_"),
+        "child env must not carry a lease token"
+    );
+
+    assert!(
+        banner_value(&stderr, "lease").is_some_and(|row| row.contains(&lease_id)),
+        "banner must show the session lease:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("lease {lease_id} revoked")),
+        "{stderr}"
+    );
+
+    // After the child exited (with a failure code), the lease is revoked.
+    assert!(lease_list_json(&home, false).is_empty());
+    let all = lease_list_json(&home, true);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["id"], lease_id.as_str());
+    assert_eq!(all[0]["status"], "revoked");
+
+    // A child that cannot even be spawned still leaves no active lease behind.
+    let failed = cli_cmd(&home)
+        .args([
+            "run",
+            "--lease-scope",
+            "github:read",
+            "--",
+            "hyperion-test-no-such-binary-xyz",
+        ])
+        .output()
+        .expect("run with missing binary");
+    assert!(!failed.status.success());
+    let all = lease_list_json(&home, true);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(
+        all.iter().all(|l| l["status"] == "revoked"),
+        "spawn failure must revoke the session lease: {all:?}"
+    );
+}
+
+#[test]
+fn e2e_run_lease_scope_denies_out_of_scope_requests_through_the_proxy() {
+    let python_available = Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !python_available {
+        return;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+
+    // Requests go through the session proxy as plain HTTP. Both are outside `github:read`,
+    // so the proxy answers 403 itself before any DNS lookup or upstream connection.
+    let py_script = r#"import json, os, urllib.request, urllib.error
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": os.environ["HTTP_PROXY"]}))
+out = {}
+for name, method, url in [
+    ("wrong_host", "GET", "http://lease-check.invalid/v1/things"),
+    ("wrong_method", "POST", "http://api.github.com/repos/org/repo/issues"),
+]:
+    req = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None)
+    try:
+        resp = opener.open(req, timeout=20)
+        out[name] = {"status": resp.status}
+    except urllib.error.HTTPError as err:
+        out[name] = {"status": err.code, "body": json.loads(err.read())}
+print(json.dumps(out))
+"#;
+
+    let run_out = cli_cmd(&home)
+        .args([
+            "run",
+            "--no-default-preset",
+            "--lease-scope",
+            "github:read",
+            "--",
+            "python3",
+            "-c",
+            py_script,
+        ])
+        .output()
+        .expect("run python3 through leased proxy");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(run_out.status.success(), "python child failed: {stderr}");
+
+    let results: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("python JSON output");
+    let lease_id = lease_list_json(&home, true)[0]["id"]
+        .as_str()
+        .expect("lease id")
+        .to_owned();
+    for name in ["wrong_host", "wrong_method"] {
+        assert_eq!(results[name]["status"], 403, "{name}: {results}");
+        assert_eq!(results[name]["body"]["error"], "capability_lease_denied");
+        assert_eq!(results[name]["body"]["reason"], "scope_mismatch");
+        assert_eq!(results[name]["body"]["lease_id"], lease_id.as_str());
+    }
+
+    // Both denials are audited against the session lease.
+    let ledger = AuditLedger::open(home.join("audit.db")).expect("open ledger");
+    let denied: Vec<_> = ledger
+        .list_audit_events(50)
+        .expect("audit events")
+        .into_iter()
+        .filter(|e| e.rule_id.as_deref() == Some("capability-lease"))
+        .collect();
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    assert!(
+        denied
+            .iter()
+            .all(|e| e.lease_id.as_deref() == Some(lease_id.as_str()))
+    );
+
+    // `hyperion audit` labels them as lease denials.
+    let audit = cli_cmd(&home).arg("audit").output().expect("audit");
+    assert!(String::from_utf8_lossy(&audit.stdout).contains("lease denied"));
+}

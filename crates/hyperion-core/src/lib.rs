@@ -23,7 +23,7 @@ pub use ghost::{
 pub use lease::{
     CapabilityScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision, LeaseDenyReason,
     LeaseError, LeaseMintResult, LeaseStatus, MAX_SCOPES_PER_LEASE, MAX_SUBJECT_LEN,
-    hash_lease_token, mint_lease, verify_lease_token,
+    hash_lease_token, is_well_formed_lease_token, mint_lease, verify_lease_token,
 };
 pub use ledger::{AuditLedger, LedgerError};
 pub use policy::{
