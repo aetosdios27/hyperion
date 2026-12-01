@@ -1,11 +1,7 @@
-use std::future::poll_fn;
-use std::io::{self, Read as _, Write as _};
+use std::io;
 use std::net::SocketAddr;
-use std::ops::DerefMut;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,10 +14,7 @@ use hudsucker::hyper_util::rt::TokioIo;
 use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::rustls::pki_types::pem::PemObject;
 use hudsucker::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use hudsucker::rustls::{
-    ClientConfig, ClientConnection, ConnectionCommon, RootCertStore, ServerConfig,
-    ServerConnection, SideData,
-};
+use hudsucker::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyperion_core::{
@@ -37,307 +30,13 @@ use rcgen::{
     KeyUsagePurpose, SanType, string::Ia5String,
 };
 use tempfile::tempdir;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const DEMO_PLACEHOLDER: &str = "HYP_GHOST_HTTPS_DEMO";
 const DEMO_SECRET: &str = "sk-live-https-secret-split-42";
-
-struct SyncAdapter<'a, 'b, T> {
-    io: &'a mut T,
-    cx: &'a mut Context<'b>,
-}
-
-impl<T: AsyncRead + Unpin> io::Read for SyncAdapter<'_, '_, T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut read_buf = ReadBuf::new(buf);
-        match Pin::new(&mut *self.io).poll_read(self.cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
-            Poll::Ready(Err(err)) => Err(err),
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-}
-
-impl<T: AsyncWrite + Unpin> io::Write for SyncAdapter<'_, '_, T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match Pin::new(&mut *self.io).poll_write(self.cx, buf) {
-            Poll::Ready(res) => res,
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match Pin::new(&mut *self.io).poll_flush(self.cx) {
-            Poll::Ready(res) => res,
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-}
-
-struct TestTlsStream<T, C> {
-    io: T,
-    conn: C,
-    shutdown_sent: bool,
-}
-
-impl<T, C, S> TestTlsStream<T, C>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-    C: DerefMut<Target = ConnectionCommon<S>> + Unpin,
-    S: SideData,
-{
-    fn new(io: T, conn: C) -> Self {
-        Self {
-            io,
-            conn,
-            shutdown_sent: false,
-        }
-    }
-
-    async fn handshake(&mut self) -> io::Result<()> {
-        poll_fn(|cx| self.poll_handshake(cx)).await
-    }
-
-    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.conn.is_handshaking() {
-            let mut progressed = false;
-            while self.conn.wants_write() {
-                let mut adapter = SyncAdapter {
-                    io: &mut self.io,
-                    cx,
-                };
-                match self.conn.write_tls(&mut adapter) {
-                    Ok(0) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "tls write zero during handshake",
-                        )));
-                    }
-                    Ok(_) => progressed = true,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => return Poll::Ready(Err(err)),
-                }
-            }
-
-            if !self.conn.is_handshaking() {
-                break;
-            }
-
-            if self.conn.wants_read() {
-                let mut adapter = SyncAdapter {
-                    io: &mut self.io,
-                    cx,
-                };
-                match self.conn.read_tls(&mut adapter) {
-                    Ok(0) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF during tls handshake",
-                        )));
-                    }
-                    Ok(_) => {
-                        if let Err(err) = self.conn.process_new_packets() {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                err,
-                            )));
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        if !progressed {
-                            return Poll::Pending;
-                        }
-                    }
-                    Err(err) => return Poll::Ready(Err(err)),
-                }
-            } else if !progressed {
-                return Poll::Pending;
-            }
-        }
-
-        while self.conn.wants_write() {
-            let mut adapter = SyncAdapter {
-                io: &mut self.io,
-                cx,
-            };
-            match self.conn.write_tls(&mut adapter) {
-                Ok(0) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "tls write zero flushing handshake",
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-}
-
-impl<T, C, S> AsyncRead for TestTlsStream<T, C>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-    C: DerefMut<Target = ConnectionCommon<S>> + Unpin,
-    S: SideData,
-{
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        let this = self.get_mut();
-        loop {
-            match this.conn.reader().read(buf.initialize_unfilled()) {
-                Ok(0) => return Poll::Ready(Ok(())),
-                Ok(n) => {
-                    buf.advance(n);
-                    return Poll::Ready(Ok(()));
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-
-            while this.conn.wants_write() {
-                let mut adapter = SyncAdapter {
-                    io: &mut this.io,
-                    cx,
-                };
-                match this.conn.write_tls(&mut adapter) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => return Poll::Ready(Err(err)),
-                }
-            }
-
-            let mut adapter = SyncAdapter {
-                io: &mut this.io,
-                cx,
-            };
-            match this.conn.read_tls(&mut adapter) {
-                Ok(0) => return Poll::Ready(Ok(())),
-                Ok(_) => {
-                    if let Err(err) = this.conn.process_new_packets() {
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-    }
-}
-
-impl<T, C, S> AsyncWrite for TestTlsStream<T, C>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-    C: DerefMut<Target = ConnectionCommon<S>> + Unpin,
-    S: SideData,
-{
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let this = self.get_mut();
-        while this.conn.wants_write() {
-            let mut adapter = SyncAdapter {
-                io: &mut this.io,
-                cx,
-            };
-            match this.conn.write_tls(&mut adapter) {
-                Ok(0) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "tls write zero",
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-
-        let written = match this.conn.writer().write(buf) {
-            Ok(n) => n,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
-
-        while this.conn.wants_write() {
-            let mut adapter = SyncAdapter {
-                io: &mut this.io,
-                cx,
-            };
-            match this.conn.write_tls(&mut adapter) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-
-        Poll::Ready(Ok(written))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        while this.conn.wants_write() {
-            let mut adapter = SyncAdapter {
-                io: &mut this.io,
-                cx,
-            };
-            match this.conn.write_tls(&mut adapter) {
-                Ok(0) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "tls write zero during flush",
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-
-        Pin::new(&mut this.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.shutdown_sent {
-            this.conn.send_close_notify();
-            this.shutdown_sent = true;
-        }
-
-        while this.conn.wants_write() {
-            let mut adapter = SyncAdapter {
-                io: &mut this.io,
-                cx,
-            };
-            match this.conn.write_tls(&mut adapter) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-
-        Pin::new(&mut this.io).poll_shutdown(cx)
-    }
-}
 
 type BoxedBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
 
@@ -568,13 +267,9 @@ async fn start_https_upstream() -> UpstreamServer {
                     let _ = stream.set_nodelay(true);
                     let cfg = Arc::clone(&server_config);
                     tokio::spawn(async move {
-                        let Ok(conn) = ServerConnection::new(cfg) else {
+                        let Ok(tls) = TlsAcceptor::from(cfg).accept(stream).await else {
                             return;
                         };
-                        let mut tls = TestTlsStream::new(stream, conn);
-                        if tls.handshake().await.is_err() {
-                            return;
-                        }
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(TokioIo::new(tls), service_fn(handle_upstream_request))
                             .await;
@@ -724,9 +419,8 @@ async fn connect_https_via_mitm_proxy(
     // Upgrade the CONNECT tunnel to TLS, trusting ONLY Hyperion's LocalCa certificate.
     let client_tls_cfg = client_tls_config_trusting_only_pem(ca_cert_pem_path);
     let server_name = ServerName::try_from("localhost".to_owned()).expect("valid SNI");
-    let conn = ClientConnection::new(client_tls_cfg, server_name).expect("create client tls conn");
-    let mut tls = TestTlsStream::new(tcp, conn);
-    tls.handshake()
+    let tls = TlsConnector::from(client_tls_cfg)
+        .connect(server_name, tcp)
         .await
         .expect("TLS handshake with MITM proxy trusting ONLY LocalCa must succeed");
 

@@ -29,7 +29,6 @@ use crate::error::ProxyError;
 use crate::escalate::{
     EscalationCoordinator, FreezeRequest, FreezeResolution, current_time_ms, generate_id,
 };
-use crate::tls::CustomRustlsConnector;
 
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
 pub struct ProxyShared {
@@ -815,7 +814,13 @@ where
         let proxy = Proxy::builder()
             .with_listener(listener)
             .with_ca(authority)
-            .with_http_connector(CustomRustlsConnector::new(tls_config))
+            .with_http_connector(
+                hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config((*tls_config).clone())
+                    .https_or_http()
+                    .enable_http1()
+                    .build(),
+            )
             .with_http_handler(handler)
             .with_graceful_shutdown(shutdown)
             .build()
