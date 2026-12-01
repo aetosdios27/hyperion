@@ -5,6 +5,7 @@ const LINKS = [
   ["Releases", `${REPO_URL}/releases`],
   ["Security", `${REPO_URL}/blob/main/SECURITY.md`],
   ["Brand", `${REPO_URL}/tree/main/assets/brand`],
+  ["llms.txt", "./llms.txt"],
   ["Apache-2.0", `${REPO_URL}/blob/main/LICENSE`],
 ] as const;
 

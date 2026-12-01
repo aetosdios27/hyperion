@@ -15,8 +15,65 @@
   <link rel="icon" href="/assets/favicon.ico" sizes="48x48">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="alternate" type="text/markdown" href="./llms.txt" title="Hyperion for AI Agents (llms.txt)">
+  <link rel="alternate" type="text/markdown" href="./llms-full.txt" title="Hyperion Full Documentation (llms-full.txt)">
+  <link rel="alternate" type="text/markdown" href="./agents.md" title="Hyperion Markdown Page (agents.md)">
   <link rel="preload" href="/fonts/GeistPixel-Square.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Hyperion",
+        "alternateName": "hyp",
+        "description": "Single-binary, local-first Rust proxy for AI coding agents. Agents only ever see placeholder credentials (HYP_GHOST_*), real secrets are swapped on the wire and scrubbed from responses, and dangerous outbound requests pause until a human approves.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS",
+        "softwareVersion": "0.1.0",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "codeRepository": "https://github.com/aetosdios27/hyperion",
+        "downloadUrl": "https://github.com/aetosdios27/hyperion/releases/latest",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How does Hyperion hide API keys from AI coding agents?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Hyperion injects HYP_GHOST_* placeholder tokens into the agent's environment. Its local Rust MITM proxy swaps placeholders for real secrets in memory on allowed outbound API hosts and scrubs real secrets back to [REDACTED:HYP_GHOST_*] from responses, including streaming SSE responses. Non-LLM secrets never substitute on LLM API hosts and LLM request bodies are never substituted."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which AI coding agents and harnesses work with Hyperion?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Hyperion wraps any HTTP-proxy-aware CLI agent via `hyp claude`, `hyp codex`, `hyp opencode`, or `hyperion run -- <cmd>`, and also ships a stdio MCP server (`hyperion mcp`) and `hyperion adapter` configs for Claude Code, Codex CLI, OpenCode, Cursor, VS Code, and T3 Code."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What is Hyperion's performance overhead?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Measured on the v0.1.0 Linux release binary: 4 ms median startup, 13.3 MB idle RSS memory, and 0.23 ms median added latency per request including policy evaluation and SQLite WAL audit logging."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
   <script>
     try {
       const t = new URLSearchParams(location.search).get("theme");
@@ -26,6 +83,28 @@
 </head>
 <body>
   <div id="root"></div>
+  <noscript>
+    <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
+      <h1>Hyperion — Agents get placeholders. You keep the keys.</h1>
+      <p>Single-binary, local-first Rust proxy for AI coding agents. Agents only see <code>HYP_GHOST_*</code> placeholder credentials, real secrets are swapped on the wire and scrubbed from responses, and dangerous outbound requests freeze until you approve.</p>
+      <h2>Install &amp; Run</h2>
+      <pre><code>curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+hyp claude</code></pre>
+      <h2>Measured Numbers</h2>
+      <ul>
+        <li>Startup: 4 ms median</li>
+        <li>Idle memory: 13.3 MB</li>
+        <li>Added latency: 0.23 ms median per request</li>
+      </ul>
+      <h2>For AI Agents</h2>
+      <ul>
+        <li><a href="./llms.txt">llms.txt</a> — concise agent index</li>
+        <li><a href="./llms-full.txt">llms-full.txt</a> — complete CLI, policy, and MCP reference</li>
+        <li><a href="./agents.md">agents.md</a> — Markdown edition of this page</li>
+        <li><a href="https://github.com/aetosdios27/hyperion">GitHub Repository</a></li>
+      </ul>
+    </main>
+  </noscript>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

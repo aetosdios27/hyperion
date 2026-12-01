@@ -1,0 +1,46 @@
+# Hyperion
+
+> Agents get placeholders. You keep the keys. Hyperion is a single-binary, local-first Rust proxy that hides real API keys from AI coding agents (Ghost Credentials) and pauses dangerous outbound HTTP requests until a human approves (Freeze-and-Escalate).
+
+- Repository: https://github.com/aetosdios27/hyperion
+- Releases: https://github.com/aetosdios27/hyperion/releases
+- License: Apache-2.0
+- Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`)
+- Safety: `#![forbid(unsafe_code)]`, fail-closed policy and response scrubbing, zero cloud account or telemetry
+
+## Quickstart
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+hyp claude
+```
+
+`hyp` (alias for `hyperion`) silently initializes `~/.hyperion` on first run, auto-loads `./.env` ephemerally as `HYP_GHOST_*` placeholders, applies the built-in `default` dangerous-write policy preset, and runs your agent (`claude`, `codex`, `opencode`, etc.) behind the local MITM proxy.
+
+## Core Primitives
+
+1. **Ghost Credentials Proxy:** Child agents only receive placeholder tokens (`HYP_GHOST_*`). Hyperion swaps real secrets in memory on outbound requests and scrubs them back to `[REDACTED:HYP_GHOST_*]` on responses, including rolling-window streaming SSE/chunked responses (with fail-closed compressed-response rejection).
+2. **Host Scoping, LLM Body Protection & TOFU Pinning:** Built-in host bindings restrict known keys (`STRIPE_*`, `GITHUB_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) to their real API hosts. Non-LLM secrets never substitute on LLM inference hosts (`api.anthropic.com`, `api.openai.com`, etc.), LLM request bodies are never substituted, and unscoped custom `.env` secrets freeze on first contact with an unseen host before pinning for the session.
+3. **Freeze-and-Escalate:** Policy-matched outbound requests pause in-flight and surface in the host's native UI — bottom-docked inline terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), or an isolated `cloudflared` tunnel (`--tunnel`) for mobile approval.
+4. **Local Audit Trail:** Every proxied request, policy match, escalation decision, and ghost placeholder name (never secret values) is logged to a local SQLite WAL database (`hyperion audit`).
+
+## Measured Numbers (Release Binary, Linux Loopback)
+
+- Startup: **4 ms** median (15 starts)
+- Idle memory: **13.3 MB** RSS
+- Added latency: **0.23 ms** median per request (500 direct vs. 500 proxied requests, including policy evaluation and SQLite WAL audit write)
+
+## Known Limits
+
+- AWS SigV4 / HMAC request signing (cannot swap credentials after signature computation)
+- Raw non-HTTP TCP connections (closed fail-closed)
+- Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY` environment variables
+- Binaries with hardcoded TLS certificate pinning
+- No Windows build in v0.1.0
+
+## Documentation for Agents
+
+- [Full Reference (llms-full.txt)](./llms-full.txt): Complete CLI reference, policy schema, MCP server tools, harness adapters, and security architecture
+- [Markdown Landing Page (agents.md)](./agents.md): Clean zero-JS Markdown version of the homepage
+- [GitHub README](https://github.com/aetosdios27/hyperion#readme): Source repository documentation
+- [Security Policy](https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md): Vulnerability disclosure and threat model
