@@ -374,6 +374,7 @@ mod tests {
                 body_contains: None,
                 timeout_secs: None,
             }],
+            secrets: BTreeMap::new(),
         };
 
         // Combining Default + Stripe + Stripe must not fail on duplicate preset rule IDs
@@ -409,6 +410,7 @@ mod tests {
                 body_contains: None,
                 timeout_secs: None,
             }],
+            secrets: BTreeMap::new(),
         };
         let engine2 =
             PolicyEngine::from_config_with_presets(override_same_id, &[PolicyPreset::Demo])

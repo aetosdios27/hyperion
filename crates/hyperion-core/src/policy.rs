@@ -4,6 +4,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ghost::{GHOST_PLACEHOLDER_PREFIX, is_valid_placeholder};
 use crate::presets::PolicyPreset;
 use crate::protocol::{
     DEFAULT_ESCALATION_TIMEOUT_SECS, MAX_ESCALATION_TIMEOUT_SECS, MAX_REQUEST_BODY_BYTES,
@@ -83,6 +84,37 @@ pub enum PolicyError {
         "unknown policy preset '{name}'; expected one of: default, stripe, github, cloud, messaging, demo"
     )]
     UnknownPreset { name: String },
+
+    #[error(
+        "invalid secret scope name '{name}'; must normalize to a valid HYP_GHOST_* placeholder"
+    )]
+    InvalidSecretName { name: String },
+
+    #[error("duplicate secret scope entry for '{placeholder}'")]
+    DuplicateSecretScope { placeholder: String },
+
+    #[error("secret scope '{placeholder}' has an empty host pattern")]
+    EmptySecretHostPattern { placeholder: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretScopeConfig {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_body: Option<bool>,
+}
+
+/// Normalizes a `[secrets.<NAME>]` key (e.g. `STRIPE_SECRET_KEY` or `HYP_GHOST_STRIPE_SECRET_KEY`)
+/// into its canonical `HYP_GHOST_*` placeholder form.
+pub fn normalize_secret_scope_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed.starts_with(GHOST_PLACEHOLDER_PREFIX) {
+        trimmed
+    } else {
+        format!("{GHOST_PLACEHOLDER_PREFIX}{trimmed}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +125,8 @@ pub struct HyperionConfig {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub rules: Vec<PolicyRule>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretScopeConfig>,
 }
 
 impl HyperionConfig {
@@ -216,6 +250,7 @@ struct CompiledRule {
 pub struct PolicyEngine {
     defaults: DefaultsConfig,
     rules: Vec<CompiledRule>,
+    secrets: BTreeMap<String, SecretScopeConfig>,
 }
 
 impl PolicyEngine {
@@ -237,6 +272,7 @@ impl PolicyEngine {
             version: SUPPORTED_POLICY_VERSION,
             defaults: DefaultsConfig::default(),
             rules: Vec::new(),
+            secrets: BTreeMap::new(),
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -416,14 +452,47 @@ impl PolicyEngine {
             });
         }
 
+        let mut compiled_secrets = BTreeMap::new();
+        for (raw_name, scope) in config.secrets {
+            let placeholder = normalize_secret_scope_key(&raw_name);
+            if !is_valid_placeholder(&placeholder) {
+                return Err(PolicyError::InvalidSecretName { name: raw_name });
+            }
+            if compiled_secrets.contains_key(&placeholder) {
+                return Err(PolicyError::DuplicateSecretScope { placeholder });
+            }
+            let mut normalized_hosts = Vec::with_capacity(scope.hosts.len());
+            for host in scope.hosts {
+                let trimmed = host.trim().to_ascii_lowercase();
+                let trimmed = trimmed.trim_end_matches('.');
+                if trimmed.is_empty() {
+                    return Err(PolicyError::EmptySecretHostPattern { placeholder });
+                }
+                normalized_hosts.push(trimmed.to_owned());
+            }
+            compiled_secrets.insert(
+                placeholder,
+                SecretScopeConfig {
+                    hosts: normalized_hosts,
+                    allow_body: scope.allow_body,
+                },
+            );
+        }
+
         Ok(Self {
             defaults: config.defaults,
             rules: compiled_rules,
+            secrets: compiled_secrets,
         })
     }
 
     pub fn defaults(&self) -> &DefaultsConfig {
         &self.defaults
+    }
+
+    /// Configured per-secret host scoping overrides keyed by canonical `HYP_GHOST_*` placeholder.
+    pub fn secret_scopes(&self) -> &BTreeMap<String, SecretScopeConfig> {
+        &self.secrets
     }
 
     /// Number of configured rules.
@@ -504,7 +573,7 @@ impl PolicyEngine {
     }
 }
 
-fn normalize_host(raw: &str) -> String {
+pub(crate) fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.starts_with('[') {
         // IPv6 literal with optional port: `[::1]:8080` -> `[::1]`
@@ -513,12 +582,11 @@ fn normalize_host(raw: &str) -> String {
         }
         return trimmed;
     }
-    match trimmed.split_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            host.to_owned()
-        }
-        _ => trimmed,
-    }
+    let without_port = match trimmed.split_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => trimmed.as_str(),
+    };
+    without_port.trim_end_matches('.').to_owned()
 }
 
 fn strip_query_and_fragment(path: &str) -> &str {

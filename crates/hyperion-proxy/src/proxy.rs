@@ -408,11 +408,13 @@ impl HyperionProxyHandler {
             PolicyAction::Allow => {}
         }
 
-        let substituted = match self.shared.ghost.substitute_request(
+        let substituted = match self.shared.ghost.substitute_request_for_host(
+            &host,
             &headers_vec,
             &body_bytes,
             max_request_body_bytes,
             self.shared.vault.as_ref(),
+            self.shared.policy.secret_scopes(),
         ) {
             Ok(sub) => sub,
             Err(err) => {
@@ -475,11 +477,7 @@ impl HyperionProxyHandler {
             new_headers.insert(header::CONTENT_LENGTH, len_val);
         }
 
-        let injected_placeholders = if substituted.injected.is_empty() {
-            placeholders
-        } else {
-            substituted.injected_placeholders()
-        };
+        let injected_placeholders = substituted.injected_placeholders();
 
         self.set_in_flight(InFlightRequest {
             request_id,

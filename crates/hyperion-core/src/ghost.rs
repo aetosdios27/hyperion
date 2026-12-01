@@ -5,9 +5,153 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::policy::{SecretScopeConfig, normalize_host, normalize_secret_scope_key};
 use crate::vault::{SecretVault, VaultError};
 
 pub const GHOST_PLACEHOLDER_PREFIX: &str = "HYP_GHOST_";
+
+const REDACTED_MARKER_PREFIX: &[u8] = b"[REDACTED:";
+
+/// Built-in list of known LLM inference API hosts where request bodies must never
+/// receive ghost credential substitution and unknown secrets are skipped.
+pub const KNOWN_LLM_API_HOSTS: &[&str] = &[
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.mistral.ai",
+    "api.cohere.com",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "openrouter.ai",
+    "api.x.ai",
+    "api.deepseek.com",
+    "api.perplexity.ai",
+];
+
+/// Returns `true` if `host` (case-insensitive, stripping optional `:port` and trailing `.`)
+/// is a known LLM inference API host.
+pub fn is_llm_api_host(host: &str) -> bool {
+    let normalized = normalize_host(host);
+    KNOWN_LLM_API_HOSTS.contains(&normalized.as_str())
+}
+
+/// Returns built-in default allowed host patterns for well-known ghost credential names,
+/// or `None` for custom/unknown placeholders.
+pub fn default_allowed_hosts_for_placeholder(placeholder: &str) -> Option<&'static [&'static str]> {
+    let suffix = placeholder.strip_prefix(GHOST_PLACEHOLDER_PREFIX)?;
+    if matches_prefix_token(suffix, "ANTHROPIC") {
+        Some(&["api.anthropic.com"])
+    } else if matches_prefix_token(suffix, "OPENAI") {
+        Some(&["api.openai.com"])
+    } else if matches_prefix_token(suffix, "GEMINI") || suffix == "GOOGLE_API_KEY" {
+        Some(&["generativelanguage.googleapis.com"])
+    } else if matches_prefix_token(suffix, "STRIPE") {
+        Some(&["api.stripe.com"])
+    } else if matches_prefix_token(suffix, "GITHUB") || suffix == "GH_TOKEN" {
+        Some(&["api.github.com", "uploads.github.com"])
+    } else if matches_prefix_token(suffix, "SLACK") {
+        Some(&["slack.com", "*.slack.com"])
+    } else if matches_prefix_token(suffix, "VERCEL") {
+        Some(&["api.vercel.com"])
+    } else if matches_prefix_token(suffix, "CLOUDFLARE") || matches_prefix_token(suffix, "CF") {
+        Some(&["api.cloudflare.com"])
+    } else if matches_prefix_token(suffix, "FLY") {
+        Some(&["api.machines.dev", "api.fly.io"])
+    } else if matches_prefix_token(suffix, "RESEND") {
+        Some(&["api.resend.com"])
+    } else if matches_prefix_token(suffix, "SENDGRID") {
+        Some(&["api.sendgrid.com"])
+    } else {
+        None
+    }
+}
+
+fn matches_prefix_token(suffix: &str, token: &str) -> bool {
+    suffix == token
+        || suffix
+            .strip_prefix(token)
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
+/// Returns `true` if `host` matches an exact host or `*.example.com` wildcard pattern
+/// (case-insensitive, stripping optional `:port` and trailing `.`).
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let normalized_host = normalize_host(host);
+    let normalized_pattern = pattern.trim().to_ascii_lowercase();
+    let normalized_pattern = normalized_pattern.trim_end_matches('.');
+    if normalized_host.is_empty() || normalized_pattern.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = normalized_pattern.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        normalized_host.len() > suffix.len() + 1
+            && normalized_host.ends_with(suffix)
+            && normalized_host.as_bytes()[normalized_host.len() - suffix.len() - 1] == b'.'
+    } else {
+        normalized_host == normalized_pattern
+    }
+}
+
+/// Determines whether `placeholder` is permitted to be substituted on `target_host`
+/// in either HTTP headers (`in_body == false`) or the HTTP request body (`in_body == true`).
+pub fn is_placeholder_allowed_for_host(
+    placeholder: &str,
+    target_host: &str,
+    in_body: bool,
+    secret_scopes: &BTreeMap<String, SecretScopeConfig>,
+) -> bool {
+    let normalized_host = normalize_host(target_host);
+    let llm_host = KNOWN_LLM_API_HOSTS.contains(&normalized_host.as_str());
+
+    // Never substitute ghost credentials into the request body of a known LLM inference host.
+    if in_body && llm_host {
+        return false;
+    }
+
+    if let Some(scope) = find_secret_scope(secret_scopes, placeholder) {
+        if in_body && scope.allow_body == Some(false) {
+            return false;
+        }
+        return scope
+            .hosts
+            .iter()
+            .any(|pattern| host_matches_pattern(&normalized_host, pattern));
+    }
+
+    if let Some(default_hosts) = default_allowed_hosts_for_placeholder(placeholder) {
+        return default_hosts
+            .iter()
+            .any(|pattern| host_matches_pattern(&normalized_host, pattern));
+    }
+
+    // Unknown/custom placeholder without an explicit [secrets.*] override:
+    // allow on non-LLM hosts, deny/skip on known LLM hosts.
+    !llm_host
+}
+
+fn find_secret_scope<'a>(
+    scopes: &'a BTreeMap<String, SecretScopeConfig>,
+    placeholder: &str,
+) -> Option<&'a SecretScopeConfig> {
+    if let Some(scope) = scopes.get(placeholder) {
+        return Some(scope);
+    }
+    if let Some(stripped) = placeholder.strip_prefix(GHOST_PLACEHOLDER_PREFIX)
+        && let Some(scope) = scopes.get(stripped)
+    {
+        return Some(scope);
+    }
+    scopes.iter().find_map(|(key, scope)| {
+        if normalize_secret_scope_key(key) == placeholder {
+            Some(scope)
+        } else {
+            None
+        }
+    })
+}
 
 #[derive(Clone)]
 pub struct SecretValue(Zeroizing<String>);
@@ -352,6 +496,43 @@ impl GhostEngine {
         max_body_bytes: usize,
         vault: &dyn SecretVault,
     ) -> Result<SubstitutedRequest, GhostError> {
+        self.substitute_request_inner(headers, body, max_body_bytes, vault, None)
+    }
+
+    /// Substitutes ghost credential placeholders in headers and (when permitted) body
+    /// for a specific target `host`, enforcing LLM API body protection, built-in
+    /// provider host scoping, explicit `[secrets.*]` overrides, and `[REDACTED:...]`
+    /// marker preservation.
+    ///
+    /// Placeholders that are not permitted for `host` (or that appear in the body of a
+    /// known LLM inference host, or inside `[REDACTED:...]`) are left literal without
+    /// querying the vault or recording them as injected.
+    pub fn substitute_request_for_host(
+        &self,
+        host: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        max_body_bytes: usize,
+        vault: &dyn SecretVault,
+        secret_scopes: &BTreeMap<String, SecretScopeConfig>,
+    ) -> Result<SubstitutedRequest, GhostError> {
+        self.substitute_request_inner(
+            headers,
+            body,
+            max_body_bytes,
+            vault,
+            Some((host, secret_scopes)),
+        )
+    }
+
+    fn substitute_request_inner(
+        &self,
+        headers: &[(String, String)],
+        body: &[u8],
+        max_body_bytes: usize,
+        vault: &dyn SecretVault,
+        host_scope: Option<(&str, &BTreeMap<String, SecretScopeConfig>)>,
+    ) -> Result<SubstitutedRequest, GhostError> {
         if body.len() > max_body_bytes {
             return Err(GhostError::RequestBodyTooLarge {
                 size: body.len(),
@@ -367,20 +548,41 @@ impl GhostEngine {
                 out_headers.push((name.clone(), value.clone()));
                 continue;
             }
-            let replaced = replace_placeholders_in_str(value, vault, &mut resolved)?;
+            let replaced =
+                replace_placeholders_in_str(value, vault, &mut resolved, |placeholder| {
+                    match host_scope {
+                        Some((host, scopes)) => {
+                            is_placeholder_allowed_for_host(placeholder, host, false, scopes)
+                        }
+                        None => true,
+                    }
+                })?;
             out_headers.push((name.clone(), replaced));
         }
 
-        let out_body = match std::str::from_utf8(body) {
-            Ok(text) => {
-                let replaced = replace_placeholders_in_str(text, vault, &mut resolved)?;
-                replaced.into_bytes()
-            }
-            Err(_) => {
-                if contains_subslice(body, GHOST_PLACEHOLDER_PREFIX.as_bytes()) {
-                    return Err(GhostError::NonUtf8BodyWithPlaceholder);
+        let skip_body_entirely = host_scope.is_some_and(|(host, _)| is_llm_api_host(host));
+        let out_body = if skip_body_entirely {
+            body.to_vec()
+        } else {
+            match std::str::from_utf8(body) {
+                Ok(text) => {
+                    let replaced =
+                        replace_placeholders_in_str(text, vault, &mut resolved, |placeholder| {
+                            match host_scope {
+                                Some((host, scopes)) => {
+                                    is_placeholder_allowed_for_host(placeholder, host, true, scopes)
+                                }
+                                None => true,
+                            }
+                        })?;
+                    replaced.into_bytes()
                 }
-                body.to_vec()
+                Err(_) => {
+                    if contains_unredacted_placeholder_prefix(body) {
+                        return Err(GhostError::NonUtf8BodyWithPlaceholder);
+                    }
+                    body.to_vec()
+                }
             }
         };
 
@@ -494,11 +696,15 @@ fn build_scrubber_rules(injected: &[InjectedSecret]) -> Vec<(Zeroizing<Vec<u8>>,
     rules
 }
 
-fn replace_placeholders_in_str(
+fn replace_placeholders_in_str<F>(
     input: &str,
     vault: &dyn SecretVault,
     resolved: &mut BTreeMap<String, SecretValue>,
-) -> Result<String, GhostError> {
+    allow_placeholder: F,
+) -> Result<String, GhostError>
+where
+    F: Fn(&str) -> bool,
+{
     let spans = scan_placeholder_spans(input);
     if spans.is_empty() {
         return Ok(input.to_owned());
@@ -508,6 +714,10 @@ fn replace_placeholders_in_str(
     let mut cursor = 0usize;
 
     for (start, end, placeholder) in spans {
+        if !allow_placeholder(placeholder) {
+            continue;
+        }
+
         out.push_str(&input[cursor..start]);
 
         let secret = if let Some(existing) = resolved.get(placeholder) {
@@ -531,6 +741,27 @@ fn replace_placeholders_in_str(
 
     out.push_str(&input[cursor..]);
     Ok(out)
+}
+
+fn is_preceded_by_redacted_marker(bytes: &[u8], start: usize) -> bool {
+    start >= REDACTED_MARKER_PREFIX.len()
+        && &bytes[start - REDACTED_MARKER_PREFIX.len()..start] == REDACTED_MARKER_PREFIX
+}
+
+fn contains_unredacted_placeholder_prefix(haystack: &[u8]) -> bool {
+    let prefix = GHOST_PLACEHOLDER_PREFIX.as_bytes();
+    let mut pos = 0usize;
+    while pos + prefix.len() <= haystack.len() {
+        let Some(rel) = find_subslice(&haystack[pos..], prefix) else {
+            return false;
+        };
+        let start = pos + rel;
+        if !is_preceded_by_redacted_marker(haystack, start) {
+            return true;
+        }
+        pos = start + prefix.len();
+    }
+    false
 }
 
 fn scan_placeholder_spans(input: &str) -> Vec<(usize, usize, &str)> {
@@ -563,6 +794,11 @@ fn scan_placeholder_spans(input: &str) -> Vec<(usize, usize, &str)> {
             end += 1;
         }
 
+        if is_preceded_by_redacted_marker(bytes, start) {
+            pos = end;
+            continue;
+        }
+
         let candidate = &input[start..end];
         if is_valid_placeholder(candidate) {
             spans.push((start, end, candidate));
@@ -591,6 +827,7 @@ fn percent_encode(input: &[u8], uppercase: bool) -> String {
     out
 }
 
+#[cfg(test)]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     find_subslice(haystack, needle).is_some()
 }
@@ -1073,6 +1310,385 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
             "hi [REDACTED:HYP_GHOST_A]"
+        );
+    }
+
+    #[test]
+    fn redacted_markers_are_never_resubstituted() {
+        let vault = InMemoryVault::new();
+        vault
+            .set(
+                "HYP_GHOST_DEMO_API_KEY",
+                SecretValue::new("real-demo-secret"),
+            )
+            .expect("set secret");
+        let engine = GhostEngine::new();
+        let scopes = BTreeMap::new();
+
+        // find_placeholders skips [REDACTED:HYP_GHOST_*]
+        assert!(GhostEngine::find_placeholders("[REDACTED:HYP_GHOST_DEMO_API_KEY]").is_empty());
+        assert_eq!(
+            GhostEngine::find_placeholders(
+                "seen=[REDACTED:HYP_GHOST_DEMO_API_KEY] live=HYP_GHOST_DEMO_API_KEY"
+            ),
+            vec!["HYP_GHOST_DEMO_API_KEY"]
+        );
+
+        let headers = vec![(
+            "X-Tool-Output".to_owned(),
+            "key=[REDACTED:HYP_GHOST_DEMO_API_KEY]".to_owned(),
+        )];
+        let body = br#"{"msg":"previous output had [REDACTED:HYP_GHOST_DEMO_API_KEY]"}"#;
+
+        // Both unscoped substitute_request and host-scoped substitute_request_for_host
+        // must leave [REDACTED:HYP_GHOST_DEMO_API_KEY] untouched and never inject it.
+        let sub_unscoped = engine
+            .substitute_request(&headers, body, MAX_REQUEST_BODY_BYTES, &vault)
+            .expect("unscoped");
+        assert_eq!(
+            sub_unscoped.headers[0].1,
+            "key=[REDACTED:HYP_GHOST_DEMO_API_KEY]"
+        );
+        assert_eq!(sub_unscoped.body, body);
+        assert!(sub_unscoped.injected.is_empty());
+
+        let sub_scoped = engine
+            .substitute_request_for_host(
+                "httpbin.org",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("scoped");
+        assert_eq!(
+            sub_scoped.headers[0].1,
+            "key=[REDACTED:HYP_GHOST_DEMO_API_KEY]"
+        );
+        assert_eq!(sub_scoped.body, body);
+        assert!(sub_scoped.injected.is_empty());
+    }
+
+    #[test]
+    fn custom_placeholder_substitutes_on_non_llm_host_but_skipped_on_llm_host() {
+        let vault = InMemoryVault::new();
+        vault
+            .set("HYP_GHOST_DEMO_API_KEY", SecretValue::new("demo-real-999"))
+            .expect("set secret");
+        let engine = GhostEngine::new();
+        let scopes = BTreeMap::new();
+
+        let headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer HYP_GHOST_DEMO_API_KEY".to_owned(),
+        )];
+        let body = br#"{"tool_output":"HYP_GHOST_DEMO_API_KEY"}"#;
+
+        // Allowed on httpbin.org (both header and body)
+        let httpbin = engine
+            .substitute_request_for_host(
+                "httpbin.org:443",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("httpbin");
+        assert_eq!(httpbin.headers[0].1, "Bearer demo-real-999");
+        assert_eq!(httpbin.body, br#"{"tool_output":"demo-real-999"}"#);
+        assert_eq!(
+            httpbin.injected_placeholders(),
+            vec!["HYP_GHOST_DEMO_API_KEY"]
+        );
+
+        // Skipped on api.anthropic.com (both header and body)
+        let anthropic = engine
+            .substitute_request_for_host(
+                "API.ANTHROPIC.COM:443",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("anthropic");
+        assert_eq!(anthropic.headers[0].1, "Bearer HYP_GHOST_DEMO_API_KEY");
+        assert_eq!(anthropic.body, body);
+        assert!(anthropic.injected.is_empty());
+    }
+
+    #[test]
+    fn anthropic_key_substitutes_in_header_on_anthropic_only_and_never_in_body() {
+        let vault = InMemoryVault::new();
+        vault
+            .set(
+                "HYP_GHOST_ANTHROPIC_API_KEY",
+                SecretValue::new("sk-ant-real-secret"),
+            )
+            .expect("set secret");
+        let engine = GhostEngine::new();
+        let scopes = BTreeMap::new();
+
+        let headers = vec![(
+            "x-api-key".to_owned(),
+            "HYP_GHOST_ANTHROPIC_API_KEY".to_owned(),
+        )];
+        let body = br#"{"messages":[{"role":"user","content":"HYP_GHOST_ANTHROPIC_API_KEY"}]}"#;
+
+        // On api.anthropic.com: header substituted, body left literal!
+        let on_anthropic = engine
+            .substitute_request_for_host(
+                "api.anthropic.com",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("anthropic");
+        assert_eq!(on_anthropic.headers[0].1, "sk-ant-real-secret");
+        assert_eq!(on_anthropic.body, body);
+        assert_eq!(
+            on_anthropic.injected_placeholders(),
+            vec!["HYP_GHOST_ANTHROPIC_API_KEY"]
+        );
+
+        // On evil.com: neither header nor body substituted!
+        let on_evil = engine
+            .substitute_request_for_host(
+                "evil.com",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("evil");
+        assert_eq!(on_evil.headers[0].1, "HYP_GHOST_ANTHROPIC_API_KEY");
+        assert_eq!(on_evil.body, body);
+        assert!(on_evil.injected.is_empty());
+    }
+
+    #[test]
+    fn stripe_key_scoped_to_api_stripe_com_only() {
+        let vault = InMemoryVault::new();
+        vault
+            .set(
+                "HYP_GHOST_STRIPE_SECRET_KEY",
+                SecretValue::new("sk_live_stripe_secret"),
+            )
+            .expect("set secret");
+        let engine = GhostEngine::new();
+        let scopes = BTreeMap::new();
+
+        let headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer HYP_GHOST_STRIPE_SECRET_KEY".to_owned(),
+        )];
+        let body = br#"{"key":"HYP_GHOST_STRIPE_SECRET_KEY"}"#;
+
+        // Allowed on api.stripe.com
+        let on_stripe = engine
+            .substitute_request_for_host(
+                "api.stripe.com",
+                &headers,
+                body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes,
+            )
+            .expect("stripe");
+        assert_eq!(on_stripe.headers[0].1, "Bearer sk_live_stripe_secret");
+        assert_eq!(on_stripe.body, br#"{"key":"sk_live_stripe_secret"}"#);
+        assert_eq!(
+            on_stripe.injected_placeholders(),
+            vec!["HYP_GHOST_STRIPE_SECRET_KEY"]
+        );
+
+        // Blocked/skipped on evil.com and api.anthropic.com
+        for blocked_host in ["evil.com", "api.anthropic.com"] {
+            let res = engine
+                .substitute_request_for_host(
+                    blocked_host,
+                    &headers,
+                    body,
+                    MAX_REQUEST_BODY_BYTES,
+                    &vault,
+                    &scopes,
+                )
+                .expect("blocked host must not fail request");
+            assert_eq!(res.headers[0].1, "Bearer HYP_GHOST_STRIPE_SECRET_KEY");
+            assert_eq!(res.body, body);
+            assert!(res.injected.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_toml_secret_scope_restricts_host_and_body() {
+        use crate::policy::PolicyEngine;
+
+        let toml = r#"
+            version = 1
+
+            [secrets.DEMO_API_KEY]
+            hosts = ["httpbin.org"]
+
+            [secrets.HYP_GHOST_HEADER_ONLY]
+            hosts = ["*.example.com"]
+            allow_body = false
+        "#;
+        let policy = PolicyEngine::from_toml(toml).expect("valid policy");
+        let vault = InMemoryVault::new();
+        vault
+            .set("HYP_GHOST_DEMO_API_KEY", SecretValue::new("demo-secret"))
+            .expect("set demo");
+        vault
+            .set("HYP_GHOST_HEADER_ONLY", SecretValue::new("hdr-only-secret"))
+            .expect("set hdr-only");
+        let engine = GhostEngine::new();
+
+        let demo_headers = vec![("X-Api-Key".to_owned(), "HYP_GHOST_DEMO_API_KEY".to_owned())];
+        let demo_body = br#"{"k":"HYP_GHOST_DEMO_API_KEY"}"#;
+
+        // Allowed on httpbin.org
+        let ok = engine
+            .substitute_request_for_host(
+                "httpbin.org",
+                &demo_headers,
+                demo_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                policy.secret_scopes(),
+            )
+            .expect("httpbin");
+        assert_eq!(ok.headers[0].1, "demo-secret");
+        assert_eq!(ok.body, br#"{"k":"demo-secret"}"#);
+        assert_eq!(ok.injected_placeholders(), vec!["HYP_GHOST_DEMO_API_KEY"]);
+
+        // Restricted off other non-LLM hosts like example.com and evil.com
+        for other in ["example.com", "evil.com", "api.anthropic.com"] {
+            let skipped = engine
+                .substitute_request_for_host(
+                    other,
+                    &demo_headers,
+                    demo_body,
+                    MAX_REQUEST_BODY_BYTES,
+                    &vault,
+                    policy.secret_scopes(),
+                )
+                .expect("skipped");
+            assert_eq!(skipped.headers[0].1, "HYP_GHOST_DEMO_API_KEY");
+            assert_eq!(skipped.body, demo_body);
+            assert!(skipped.injected.is_empty());
+        }
+
+        // Wildcard *.example.com with allow_body = false
+        let hdr_headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer HYP_GHOST_HEADER_ONLY".to_owned(),
+        )];
+        let hdr_body = br#"{"k":"HYP_GHOST_HEADER_ONLY"}"#;
+        let sub = engine
+            .substitute_request_for_host(
+                "api.example.com",
+                &hdr_headers,
+                hdr_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                policy.secret_scopes(),
+            )
+            .expect("wildcard subdomain");
+        assert_eq!(sub.headers[0].1, "Bearer hdr-only-secret");
+        assert_eq!(sub.body, hdr_body);
+        assert_eq!(sub.injected_placeholders(), vec!["HYP_GHOST_HEADER_ONLY"]);
+
+        // Apex example.com and evilexample.com must not match *.example.com
+        for non_match in ["example.com", "evilexample.com"] {
+            let res = engine
+                .substitute_request_for_host(
+                    non_match,
+                    &hdr_headers,
+                    hdr_body,
+                    MAX_REQUEST_BODY_BYTES,
+                    &vault,
+                    policy.secret_scopes(),
+                )
+                .expect("non-matching wildcard");
+            assert_eq!(res.headers[0].1, "Bearer HYP_GHOST_HEADER_ONLY");
+            assert_eq!(res.body, hdr_body);
+            assert!(res.injected.is_empty());
+        }
+    }
+
+    #[test]
+    fn llm_host_and_default_host_inference_helpers() {
+        for host in KNOWN_LLM_API_HOSTS {
+            assert!(is_llm_api_host(host));
+            assert!(is_llm_api_host(&format!(
+                "{}:443",
+                host.to_ascii_uppercase()
+            )));
+        }
+        assert!(!is_llm_api_host("httpbin.org"));
+        assert!(!is_llm_api_host("api.stripe.com"));
+
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_ANTHROPIC_API_KEY"),
+            Some(&["api.anthropic.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_OPENAI_API_KEY"),
+            Some(&["api.openai.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_GEMINI_API_KEY"),
+            Some(&["generativelanguage.googleapis.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_GOOGLE_API_KEY"),
+            Some(&["generativelanguage.googleapis.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_GITHUB_TOKEN"),
+            Some(&["api.github.com", "uploads.github.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_GH_TOKEN"),
+            Some(&["api.github.com", "uploads.github.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_SLACK_BOT_TOKEN"),
+            Some(&["slack.com", "*.slack.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_VERCEL_TOKEN"),
+            Some(&["api.vercel.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_CLOUDFLARE_API_TOKEN"),
+            Some(&["api.cloudflare.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_CF_API_TOKEN"),
+            Some(&["api.cloudflare.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_FLY_API_TOKEN"),
+            Some(&["api.machines.dev", "api.fly.io"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_RESEND_API_KEY"),
+            Some(&["api.resend.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_SENDGRID_API_KEY"),
+            Some(&["api.sendgrid.com"][..])
+        );
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_DEMO_API_KEY"),
+            None
         );
     }
 }

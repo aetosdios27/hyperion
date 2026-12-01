@@ -312,6 +312,7 @@ pub fn load_policy_engine_with_presets(
                 version: 1,
                 defaults: DefaultsConfig::default(),
                 rules: Vec::new(),
+                secrets: std::collections::BTreeMap::new(),
             },
             None,
         )
