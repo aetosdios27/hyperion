@@ -256,19 +256,23 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
                             let _ = enable_raw_mode();
                             gate.resume();
 
-                            // Nudge a lightweight SIGWINCH so full-screen/inline TUIs (e.g. Claude
-                            // Code / Ink) immediately repaint their bottom input line cleanly where
-                            // the inline drawer sat.
+                            // Nudge a lightweight SIGWINCH so diff-based TUIs (e.g. Claude Code /
+                            // Ink) immediately repaint their bottom chrome where the inline drawer
+                            // sat. Sleep briefly between the two resizes so Linux doesn't coalesce
+                            // both SIGWINCH signals into one no-op (rows == rows) notification.
                             let current = current_pty_size();
-                            if current.rows > 2
-                                && let Ok(master) = master_for_resize.lock()
-                            {
+                            if current.rows > 2 {
                                 let nudge = PtySize {
                                     rows: current.rows - 1,
                                     ..current
                                 };
-                                let _ = master.resize(nudge);
-                                let _ = master.resize(current);
+                                if let Ok(master) = master_for_resize.lock() {
+                                    let _ = master.resize(nudge);
+                                }
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                if let Ok(master) = master_for_resize.lock() {
+                                    let _ = master.resize(current);
+                                }
                             }
                         }
                     }
