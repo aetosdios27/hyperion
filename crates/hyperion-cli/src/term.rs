@@ -7,7 +7,7 @@
 use std::fmt::{self, Display};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anstyle::{AnsiColor, Style};
 use hyperion_core::{
@@ -72,6 +72,16 @@ pub fn success(msg: impl Display) -> String {
     format!("  {} {msg}", paint(OK, SYM_OK))
 }
 
+/// Displays `path` with the home directory shortened to `~`.
+pub fn tilde(path: &std::path::Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
 /// Short display name for a Ghost placeholder (`HYP_GHOST_DEMO` -> `DEMO`).
 pub fn ghost_name(placeholder: &str) -> &str {
     placeholder
@@ -113,7 +123,12 @@ pub fn print_error(err: &anyhow::Error) {
     for cause in err.chain().skip(1) {
         anstream::eprintln!("    {} {cause}", paint(DIM, "caused by"));
     }
-    if let Some(hint) = err.chain().find_map(|e| e.downcast_ref::<Hint>()) {
+    // A `Hint` attached via `.context(..)` is only reachable through `downcast_ref` on the
+    // anyhow error itself; one at the root of the chain is found by walking the chain.
+    let hint = err
+        .downcast_ref::<Hint>()
+        .or_else(|| err.chain().find_map(|e| e.downcast_ref::<Hint>()));
+    if let Some(hint) = hint {
         anstream::eprintln!("    {}      {}", paint(GHOST, "hint"), hint.hint);
     }
 }
@@ -132,10 +147,7 @@ pub fn init_local_offset() {
 }
 
 fn local(ts_ms: u64) -> time::OffsetDateTime {
-    let offset = LOCAL_OFFSET
-        .get()
-        .copied()
-        .unwrap_or(time::UtcOffset::UTC);
+    let offset = LOCAL_OFFSET.get().copied().unwrap_or(time::UtcOffset::UTC);
     let nanos = i128::from(ts_ms).saturating_mul(1_000_000);
     time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
@@ -467,7 +479,11 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
     }
 
     s.requests += 1;
-    let tail = format!("{}{}", latency_cell(ev.latency_ms), ghosts_cell(&ev.ghost_placeholders));
+    let tail = format!(
+        "{}{}",
+        latency_cell(ev.latency_ms),
+        ghosts_cell(&ev.ghost_placeholders)
+    );
 
     if let Some(esc) = ev.escalation_status {
         let (sym, verdict) = match esc {
@@ -495,7 +511,10 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
             }
             EscalationStatus::Cancelled => {
                 s.denied += 1;
-                (paint(ERR, SYM_DENY), paint(WARN, "cancelled · agent disconnected"))
+                (
+                    paint(ERR, SYM_DENY),
+                    paint(WARN, "cancelled · agent disconnected"),
+                )
             }
             EscalationStatus::Pending => (paint(WARN, SYM_FROZEN), paint(WARN, "pending")),
         };
@@ -523,11 +542,19 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
                 }
                 (None, Some(err)) => err.to_owned(),
             };
+            // Policy denies are instant; a latency column would only be noise.
             Some(format!(
-                "{}  {}  {}{tail}",
-                line_prefix(ev.ts_ms, paint(ERR, SYM_DENY), &ev.method, &ev.host, &ev.path),
+                "{}  {}  {}{}",
+                line_prefix(
+                    ev.ts_ms,
+                    paint(ERR, SYM_DENY),
+                    &ev.method,
+                    &ev.host,
+                    &ev.path
+                ),
                 status_cell(ev.status_code),
-                paint(ERR, reason)
+                paint(ERR, reason),
+                ghosts_cell(&ev.ghost_placeholders)
             ))
         }
         PolicyAction::Freeze => {
@@ -535,7 +562,13 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
             s.denied += 1;
             Some(format!(
                 "{}  {}  {}{tail}",
-                line_prefix(ev.ts_ms, paint(ERR, SYM_DENY), &ev.method, &ev.host, &ev.path),
+                line_prefix(
+                    ev.ts_ms,
+                    paint(ERR, SYM_DENY),
+                    &ev.method,
+                    &ev.host,
+                    &ev.path
+                ),
                 status_cell(ev.status_code),
                 paint(ERR, ev.error.as_deref().unwrap_or("escalation failed"))
             ))
@@ -545,7 +578,13 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
                 s.failed += 1;
                 Some(format!(
                     "{}  {}  {}{tail}",
-                    line_prefix(ev.ts_ms, paint(WARN, SYM_WARN), &ev.method, &ev.host, &ev.path),
+                    line_prefix(
+                        ev.ts_ms,
+                        paint(WARN, SYM_WARN),
+                        &ev.method,
+                        &ev.host,
+                        &ev.path
+                    ),
                     status_cell(ev.status_code),
                     paint(WARN, err)
                 ))
@@ -591,20 +630,45 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
     )
 }
 
-/// End-of-session summary block for `hyperion run`.
-pub fn session_summary(stats: &SessionStats, exit_code: Option<i32>, elapsed: Duration) -> String {
-    let exit = match exit_code {
-        Some(0) => paint(OK, "exit 0"),
-        Some(code) => paint(ERR, format!("exit {code}")),
-        None => paint(WARN, "interrupted"),
+/// How a session ended, for the summary header.
+pub enum SessionEnd {
+    /// `hyperion run`: the wrapped command exited (`None` = interrupted) after `elapsed`.
+    Run {
+        exit_code: Option<i32>,
+        elapsed: Duration,
+    },
+    /// `hyperion up` was stopped after `elapsed`.
+    Daemon { elapsed: Duration },
+}
+
+/// End-of-session summary block for `hyperion run` / `hyperion up`.
+pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
+    let (title, status, elapsed) = match end {
+        SessionEnd::Run { exit_code, elapsed } => (
+            "session ended",
+            match exit_code {
+                Some(0) => paint(OK, "exit 0"),
+                Some(code) => paint(ERR, format!("exit {code}")),
+                None => paint(WARN, "interrupted"),
+            },
+            *elapsed,
+        ),
+        SessionEnd::Daemon { elapsed } => ("stopped", String::new(), *elapsed),
     };
     let mut out = format!(
-        "{}\n  {} {}  {}  {}\n",
+        "{}\n  {} {}  {}{}\n",
         rule(),
         paint(ACCENT, BRAND),
-        paint(BOLD, "session ended"),
-        exit,
-        paint(DIM, duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)))
+        paint(BOLD, title),
+        if status.is_empty() {
+            String::new()
+        } else {
+            format!("{status}  ")
+        },
+        paint(
+            DIM,
+            duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        )
     );
 
     if stats.requests == 0 && stats.tunnels_refused == 0 {
@@ -616,7 +680,11 @@ pub fn session_summary(stats: &SessionStats, exit_code: Option<i32>, elapsed: Du
     let mut parts = vec![format!(
         "{} {}",
         paint(BOLD, stats.requests),
-        if stats.requests == 1 { "request" } else { "requests" }
+        if stats.requests == 1 {
+            "request"
+        } else {
+            "requests"
+        }
     )];
     parts.push(format!("{} allowed", paint(OK, stats.allowed)));
     if stats.frozen > 0 {
@@ -633,7 +701,10 @@ pub fn session_summary(stats: &SessionStats, exit_code: Option<i32>, elapsed: Du
         parts.push(format!("{} failed", paint(WARN, stats.failed)));
     }
     if stats.tunnels_refused > 0 {
-        parts.push(format!("{} tunnels refused", paint(ERR, stats.tunnels_refused)));
+        parts.push(format!(
+            "{} tunnels refused",
+            paint(ERR, stats.tunnels_refused)
+        ));
     }
     if stats.ghost_swaps > 0 {
         parts.push(format!(
@@ -726,8 +797,8 @@ mod tests {
     #[test]
     fn rendered_lines_never_contain_raw_placeholder_prefix_noise() {
         let mut s = SessionStats::default();
-        let line = render_audit(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s)
-            .expect("rendered");
+        let line =
+            render_audit(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s).expect("rendered");
         assert!(line.contains("⇄ DEMO"));
         assert!(line.contains("api.example.com/v1/things"));
         assert!(!line.contains(":443"));
@@ -744,24 +815,57 @@ mod tests {
             ghost_swaps: 2,
             ..SessionStats::default()
         };
-        let text = session_summary(&stats, Some(0), Duration::from_secs(38));
+        let text = session_summary(
+            &stats,
+            &SessionEnd::Run {
+                exit_code: Some(0),
+                elapsed: Duration::from_secs(38),
+            },
+        );
         assert!(text.contains("3"));
         assert!(text.contains("requests"));
         assert!(text.contains("frozen (1 approved)"));
         assert!(text.contains("hyperion audit"));
 
-        let empty = session_summary(&SessionStats::default(), Some(0), Duration::from_secs(1));
+        let empty = session_summary(
+            &SessionStats::default(),
+            &SessionEnd::Daemon {
+                elapsed: Duration::from_secs(1),
+            },
+        );
         assert!(empty.contains("no outbound requests"));
+    }
+
+    #[test]
+    fn hint_attached_as_context_is_found() {
+        let err = anyhow::Error::new(io::Error::other("secret not found")).context(Hint::new(
+            "secret X is not in the vault",
+            "hyperion secret set X",
+        ));
+        assert!(err.downcast_ref::<Hint>().is_some());
+    }
+
+    #[test]
+    fn home_paths_are_shortened() {
+        if let Some(home) = dirs::home_dir() {
+            let p = home.join(".hyperion").join("ca.pem");
+            assert_eq!(
+                tilde(&p),
+                format!(
+                    "~{}",
+                    p.display()
+                        .to_string()
+                        .trim_start_matches(&home.display().to_string())
+                )
+            );
+        }
+        assert_eq!(tilde(std::path::Path::new("/etc/hosts")), "/etc/hosts");
     }
 
     #[test]
     fn hint_is_found_anywhere_in_error_chain() {
         let err = anyhow::Error::new(Hint::new("secret X missing", "hyperion secret set X"))
             .context("while starting session");
-        assert!(
-            err.chain()
-                .find_map(|e| e.downcast_ref::<Hint>())
-                .is_some()
-        );
+        assert!(err.chain().find_map(|e| e.downcast_ref::<Hint>()).is_some());
     }
 }
