@@ -2,8 +2,10 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -13,6 +15,7 @@ use hyperion_cli::cli::{Cli, Command as CliCommand, SecretCommand};
 use hyperion_cli::storage::{
     DISABLE_KEYRING_ENV, STARTER_CONFIG_TOML, normalize_secret_name, parse_secret_binding,
 };
+use hyperion_cli::tunnel::{CLOUDFLARED_BIN_ENV, TunnelHandle};
 use hyperion_cli::ui::ui_static_router;
 use hyperion_core::{
     AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, PROXY_ENV_VARS, PolicyEngine,
@@ -449,4 +452,228 @@ fn e2e_init_secret_lifecycle_audit_and_run_env_injection() {
         .expect("run secret list after rm");
     assert!(list_after_rm.status.success());
     assert!(String::from_utf8_lossy(&list_after_rm.stdout).contains("No secrets stored."));
+}
+
+#[test]
+fn cli_parsing_tunnel_flags_and_conflicts() {
+    let up = Cli::try_parse_from(["hyperion", "up", "--tunnel"]).expect("parse up --tunnel");
+    assert!(matches!(
+        up.command,
+        CliCommand::Up(a) if a.tunnel && a.public_url.is_none()
+    ));
+
+    let run = Cli::try_parse_from(["hyperion", "run", "--tunnel", "--", "echo", "hi"])
+        .expect("parse run --tunnel");
+    assert!(matches!(
+        run.command,
+        CliCommand::Run(a) if a.tunnel && a.public_url.is_none() && a.cmd == vec!["echo", "hi"]
+    ));
+
+    // --tunnel and --public-url must conflict on both `up` and `run`
+    let up_conflict = Cli::try_parse_from([
+        "hyperion",
+        "up",
+        "--tunnel",
+        "--public-url",
+        "https://relay.example.com",
+    ]);
+    assert!(
+        up_conflict.is_err(),
+        "`hyperion up --tunnel --public-url ...` must be rejected"
+    );
+
+    let run_conflict = Cli::try_parse_from([
+        "hyperion",
+        "run",
+        "--tunnel",
+        "--public-url",
+        "https://relay.example.com",
+        "--",
+        "echo",
+        "hi",
+    ]);
+    assert!(
+        run_conflict.is_err(),
+        "`hyperion run --tunnel --public-url ...` must be rejected"
+    );
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).expect("write script");
+    let mut perms = fs::metadata(path).expect("script metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod +x script");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tunnel_handle_smoke_and_failure_modes() {
+    let temp = tempdir().expect("tempdir");
+    let args_file = temp.path().join("args.txt");
+    let pid_file = temp.path().join("pid.txt");
+    let fake_bin = temp.path().join("fake-cloudflared.sh");
+
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\n\
+             echo $$ > '{}'\n\
+             echo \"$*\" > '{}'\n\
+             echo '2026-01-01 INF +------------------------------------------------------------+' >&2\n\
+             echo '2026-01-01 INF |  https://smoke-test.trycloudflare.com  |' >&2\n\
+             echo '2026-01-01 INF +------------------------------------------------------------+' >&2\n\
+             exec sleep 60\n",
+            pid_file.display(),
+            args_file.display()
+        ),
+    );
+
+    let relay_addr: SocketAddr = "127.0.0.1:49123".parse().unwrap();
+    let handle = TunnelHandle::start_with_bin(&fake_bin, relay_addr, Duration::from_secs(5))
+        .await
+        .expect("fake tunnel should start");
+    assert_eq!(handle.public_url(), "https://smoke-test.trycloudflare.com");
+
+    let recorded_args = fs::read_to_string(&args_file)
+        .expect("args file written")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        recorded_args,
+        "tunnel --url http://127.0.0.1:49123 --no-autoupdate"
+    );
+
+    let pid = fs::read_to_string(&pid_file)
+        .expect("pid file written")
+        .trim()
+        .to_owned();
+
+    handle.shutdown().await;
+
+    // Verify child process was cleanly terminated
+    let alive = Command::new("kill")
+        .args(["-0", &pid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("kill -0");
+    assert!(
+        !alive.success(),
+        "cloudflared child pid {pid} should be terminated after shutdown()"
+    );
+
+    // Early exit without URL must fail closed
+    let early_exit_bin = temp.path().join("early-exit-cloudflared.sh");
+    write_executable_script(
+        &early_exit_bin,
+        "#!/bin/sh\necho 'failed to connect to edge' >&2\nexit 1\n",
+    );
+    let err = TunnelHandle::start_with_bin(&early_exit_bin, relay_addr, Duration::from_secs(5))
+        .await
+        .err()
+        .expect("early exit must return error");
+    assert!(
+        err.to_string().contains("trycloudflare.com"),
+        "unexpected error message: {err:#}"
+    );
+
+    // Nonexistent binary must return crisp actionable error
+    let missing_bin = temp.path().join("does-not-exist-cloudflared");
+    let not_found_err =
+        TunnelHandle::start_with_bin(&missing_bin, relay_addr, Duration::from_secs(5))
+            .await
+            .err()
+            .expect("missing binary must return error");
+    let msg = not_found_err.to_string();
+    assert!(
+        msg.contains("cloudflared not found on PATH"),
+        "unexpected NotFound error: {msg}"
+    );
+    assert!(
+        msg.contains("--public-url"),
+        "expected --public-url hint in NotFound error: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_tunnel_binds_strictly_to_relay_and_handles_errors() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let init_out = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init_out.status.success());
+
+    let args_file = temp.path().join("cli-tunnel-args.txt");
+    let fake_bin = temp.path().join("fake-cloudflared-e2e.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\n\
+             echo \"$*\" > '{}'\n\
+             echo '|  https://smoke-test.trycloudflare.com  |' >&2\n\
+             exec sleep 60\n",
+            args_file.display()
+        ),
+    );
+
+    let run_out = cli_cmd(&home)
+        .env(CLOUDFLARED_BIN_ENV, &fake_bin)
+        .args(["run", "--tunnel", "--", "sh", "-c", "echo tunnel-ok"])
+        .output()
+        .expect("run --tunnel");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_out.status.success(),
+        "hyperion run --tunnel failed: {stderr}"
+    );
+    assert!(stdout.contains("tunnel-ok"), "stdout: {stdout}");
+    assert!(
+        stderr.contains("[hyperion] tunnel=https://smoke-test.trycloudflare.com"),
+        "expected active tunnel URL in stderr: {stderr}"
+    );
+
+    let relay_url = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[hyperion] relay="))
+        .expect("expected [hyperion] relay=... line when --tunnel is enabled")
+        .trim();
+    let dashboard_url = stderr
+        .lines()
+        .find_map(|line| {
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("dashboard="))
+        })
+        .expect("expected dashboard=... in stderr");
+
+    assert_ne!(
+        relay_url, dashboard_url,
+        "relay listener must be distinct from control-plane dashboard"
+    );
+
+    let recorded_args = fs::read_to_string(&args_file)
+        .expect("args file")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        recorded_args,
+        format!("tunnel --url {relay_url} --no-autoupdate"),
+        "cloudflared must point strictly at relay_addr, never control_addr"
+    );
+
+    // Nonexistent HYPERION_CLOUDFLARED_BIN must fail closed before running child command
+    let missing_out = cli_cmd(&home)
+        .env(CLOUDFLARED_BIN_ENV, temp.path().join("no-such-cloudflared"))
+        .args(["run", "--tunnel", "--", "sh", "-c", "echo should-not-run"])
+        .output()
+        .expect("run --tunnel with missing binary");
+    assert!(!missing_out.status.success());
+    assert!(!String::from_utf8_lossy(&missing_out.stdout).contains("should-not-run"));
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("cloudflared not found on PATH"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
 }

@@ -98,8 +98,12 @@ pub struct UpArgs {
     pub relay_addr: Option<SocketAddr>,
 
     /// Public base URL used when printing escalation capability links (e.g. https://relay.example.com).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "tunnel")]
     pub public_url: Option<String>,
+
+    /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
+    #[arg(long = "tunnel", conflicts_with = "public_url")]
+    pub tunnel: bool,
 }
 
 #[derive(Debug, Args)]
@@ -125,8 +129,12 @@ pub struct RunArgs {
     pub relay_addr: Option<SocketAddr>,
 
     /// Public base URL used when printing escalation capability links.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "tunnel")]
     pub public_url: Option<String>,
+
+    /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
+    #[arg(long = "tunnel", conflicts_with = "public_url")]
+    pub tunnel: bool,
 
     /// Wrap the target command with `sandbox-agent`.
     #[arg(long)]

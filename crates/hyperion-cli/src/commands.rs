@@ -30,6 +30,7 @@ use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_policy_engine,
     normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir,
 };
+use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
 use crate::ui::ui_static_router;
 
 /// Dispatches a parsed CLI invocation and returns the process exit code.
@@ -183,6 +184,7 @@ struct RunningDaemon {
     proxy_addr: SocketAddr,
     control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
+    tunnel: Option<TunnelHandle>,
     ca_cert_path: PathBuf,
     coordinator: Arc<EscalationCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
@@ -191,7 +193,14 @@ struct RunningDaemon {
 }
 
 impl RunningDaemon {
+    fn tunnel_url(&self) -> Option<&str> {
+        self.tunnel.as_ref().map(TunnelHandle::public_url)
+    }
+
     async fn shutdown(self) -> Result<()> {
+        if let Some(tunnel) = self.tunnel {
+            tunnel.shutdown().await;
+        }
         self.coordinator.cancel_all_pending();
         let _ = self.shutdown_tx.send(());
         self.escalation_printer.abort();
@@ -209,10 +218,15 @@ struct DaemonStartParams<'a> {
     control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
     public_url: Option<&'a str>,
+    tunnel: bool,
     vault: Arc<dyn SecretVault>,
 }
 
 async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
+    if params.tunnel && params.public_url.is_some() {
+        bail!("--tunnel cannot be combined with --public-url");
+    }
+
     ensure_data_dir(params.data_dir)?;
 
     let (policy, _loaded_config) = load_policy_engine(params.config_path, params.data_dir)?;
@@ -255,7 +269,16 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         .local_addr()
         .context("failed to read bound control address")?;
 
-    let (relay_listener, bound_relay_addr) = match params.relay_addr {
+    // CRITICAL SECURITY INVARIANT: when --tunnel is enabled, always bind the isolated
+    // relay listener (defaulting to an ephemeral localhost port) so cloudflared points
+    // strictly at `relay_router` and NEVER at `local_router` (/api/audit, /api/events).
+    let effective_relay_addr = match (params.relay_addr, params.tunnel) {
+        (Some(addr), _) => Some(addr),
+        (None, true) => Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        (None, false) => None,
+    };
+
+    let (relay_listener, bound_relay_addr) = match effective_relay_addr {
         Some(addr) => {
             let listener = TcpListener::bind(addr)
                 .await
@@ -267,12 +290,6 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         }
         None => (None, None),
     };
-
-    let base_url = params
-        .public_url
-        .map(|url| url.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| format!("http://{bound_control_addr}"));
-    let escalation_printer = spawn_escalation_printer(coordinator.subscribe(), base_url);
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let control_state = ControlState::new(Arc::clone(&coordinator));
@@ -333,10 +350,36 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         Ok(())
     });
 
+    let tunnel = if params.tunnel {
+        let relay_addr = bound_relay_addr
+            .context("internal error: relay listener must be bound when --tunnel is enabled")?;
+        match TunnelHandle::start(relay_addr, DEFAULT_TUNNEL_STARTUP_TIMEOUT).await {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                coordinator.cancel_all_pending();
+                let _ = shutdown_tx.send(());
+                let _ = server_task.await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let base_url = if let Some(ref tunnel) = tunnel {
+        tunnel.public_url().trim_end_matches('/').to_owned()
+    } else if let Some(url) = params.public_url {
+        url.trim_end_matches('/').to_owned()
+    } else {
+        format!("http://{bound_control_addr}")
+    };
+    let escalation_printer = spawn_escalation_printer(coordinator.subscribe(), base_url);
+
     Ok(RunningDaemon {
         proxy_addr: bound_proxy_addr,
         control_addr: bound_control_addr,
         relay_addr: bound_relay_addr,
+        tunnel,
         ca_cert_path,
         coordinator,
         shutdown_tx,
@@ -381,6 +424,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
+        tunnel: args.tunnel,
         vault,
     })
     .await?;
@@ -392,7 +436,9 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     if let Some(relay_addr) = daemon.relay_addr {
         println!("  Relay:     http://{relay_addr}");
     }
-    if let Some(public_url) = &args.public_url {
+    if let Some(tunnel_url) = daemon.tunnel_url() {
+        println!("  Tunnel:    {tunnel_url}");
+    } else if let Some(public_url) = &args.public_url {
         println!("  Public:    {}", public_url.trim_end_matches('/'));
     }
     println!("Press Ctrl-C to stop.");
@@ -431,6 +477,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
+        tunnel: args.tunnel,
         vault,
     })
     .await?;
@@ -441,6 +488,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     );
     if let Some(relay_addr) = daemon.relay_addr {
         eprintln!("[hyperion] relay=http://{relay_addr}");
+    }
+    if let Some(tunnel_url) = daemon.tunnel_url() {
+        eprintln!("[hyperion] tunnel={tunnel_url}");
     }
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
