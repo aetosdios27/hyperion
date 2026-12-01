@@ -1104,3 +1104,111 @@ async fn proxy_request_dropped_while_frozen_is_audited_as_cancelled() {
         "real secret leaked: {serialized}"
     );
 }
+
+#[tokio::test]
+async fn proxy_never_leaks_ghost_secret_into_anthropic_request_body() {
+    let real_demo_secret = "demo-top-secret-value-12345";
+    let real_anthropic_key = "sk-ant-real-key-98765";
+    let shared = make_shared(
+        "version = 1",
+        &[
+            ("HYP_GHOST_DEMO_API_KEY", real_demo_secret),
+            ("HYP_GHOST_ANTHROPIC_API_KEY", real_anthropic_key),
+        ],
+    );
+
+    // 1. Agent sends tool output containing HYP_GHOST_DEMO_API_KEY and
+    //    [REDACTED:HYP_GHOST_DEMO_API_KEY] inside an Anthropic /v1/messages JSON body.
+    //    Neither may be substituted; the real secret must never appear in the outbound request.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let prompt_body = r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"tool output: HYP_GHOST_DEMO_API_KEY and [REDACTED:HYP_GHOST_DEMO_API_KEY]"}]}"#;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", "HYP_GHOST_ANTHROPIC_API_KEY")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(prompt_body))
+        .expect("req");
+
+    let outbound = match handler.process_request(req).await {
+        RequestOrResponse::Request(r) => r,
+        RequestOrResponse::Response(resp) => {
+            panic!("expected forwarded request, got status {}", resp.status())
+        }
+    };
+
+    // Anthropic's own key IS substituted in the x-api-key header.
+    assert_eq!(
+        outbound
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok()),
+        Some(real_anthropic_key)
+    );
+
+    // The JSON body MUST remain completely literal with zero secret leakage.
+    let outbound_body = outbound
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let outbound_text = std::str::from_utf8(&outbound_body).expect("utf8");
+    assert_eq!(outbound_text, prompt_body);
+    assert!(!outbound_text.contains(real_demo_secret));
+    assert!(!outbound_text.contains(real_anthropic_key));
+
+    // Complete response cycle and verify only HYP_GHOST_ANTHROPIC_API_KEY was recorded as injected.
+    let upstream_res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, "2")
+        .body(Body::from("ok"))
+        .expect("res");
+    let _ = handler.process_response(upstream_res).await;
+
+    let events = shared.ledger.list_audit_events(10).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].ghost_placeholders,
+        vec!["HYP_GHOST_ANTHROPIC_API_KEY".to_owned()]
+    );
+
+    // 2. When no Anthropic placeholder is in the header, sending HYP_GHOST_DEMO_API_KEY in the
+    //    JSON body to api.anthropic.com injects zero secrets and leaves Accept-Encoding untouched.
+    let mut handler2 = HyperionProxyHandler::new(Arc::clone(&shared));
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.anthropic.com/v1/messages")
+        .header(header::ACCEPT_ENCODING, "gzip, br")
+        .body(Body::from(prompt_body))
+        .expect("req2");
+
+    let outbound2 = match handler2.process_request(req2).await {
+        RequestOrResponse::Request(r) => r,
+        RequestOrResponse::Response(resp) => {
+            panic!("expected forwarded request, got status {}", resp.status())
+        }
+    };
+    assert_eq!(
+        outbound2
+            .headers()
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip, br")
+    );
+    let outbound_body2 = outbound2
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body2")
+        .to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&outbound_body2).expect("utf8"),
+        prompt_body
+    );
+    assert!(
+        !std::str::from_utf8(&outbound_body2)
+            .expect("utf8")
+            .contains(real_demo_secret)
+    );
+}
