@@ -20,6 +20,7 @@ use hyperion_proxy::EscalationCoordinator;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
+use crate::commands::{EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS};
 use crate::prompt::{extract_token_from_capability_path, run_prompt_in_process};
 use crate::term;
 
@@ -28,6 +29,7 @@ pub struct PtyRunConfig<'a> {
     pub program: &'a str,
     pub args: &'a [String],
     pub proxy_url: &'a str,
+    pub no_proxy: &'a str,
     pub ca_cert_path: &'a Path,
     pub secret_env_bindings: &'a [(String, String)],
     pub coordinator: Arc<EscalationCoordinator>,
@@ -141,7 +143,13 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     for var in PROXY_ENV_VARS {
         cmd.env(var, config.proxy_url);
     }
+    for var in NO_PROXY_ENV_VARS {
+        cmd.env(var, config.no_proxy);
+    }
     for var in CA_BUNDLE_ENV_VARS {
+        cmd.env(var, config.ca_cert_path);
+    }
+    for var in EXTRA_CA_BUNDLE_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
     }
     for (env_var, placeholder) in config.secret_env_bindings {

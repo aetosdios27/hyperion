@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
@@ -41,6 +42,58 @@ use crate::storage::{
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
 use crate::ui::ui_static_router;
+
+/// Loopback entries always included in `NO_PROXY` / `no_proxy` so local dev servers
+/// and Hyperion's own control plane never loop back through the MITM proxy.
+const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Environment variables injected into child processes to bypass the proxy for loopback targets.
+pub const NO_PROXY_ENV_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
+/// Additional runtime CA bundle environment variables injected alongside
+/// [`hyperion_core::CA_BUNDLE_ENV_VARS`] (e.g. Deno/Bun coverage).
+pub const EXTRA_CA_BUNDLE_ENV_VARS: [&str; 1] = ["DENO_CERT"];
+
+/// Merges Hyperion's required loopback bypass entries (`localhost`, `127.0.0.1`, `::1`)
+/// with any existing comma-separated `NO_PROXY` entries from the caller's environment.
+///
+/// Entries are trimmed, empty segments are discarded, and duplicates are removed
+/// case-insensitively while preserving the order of first appearance.
+pub fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for required in LOOPBACK_NO_PROXY_ENTRIES {
+        if seen.insert(required.to_ascii_lowercase()) {
+            entries.push(required.to_owned());
+        }
+    }
+
+    if let Some(raw) = existing {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                entries.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    entries.join(",")
+}
+
+fn current_no_proxy_env() -> Option<String> {
+    let upper = std::env::var("NO_PROXY").ok();
+    let lower = std::env::var("no_proxy").ok();
+    match (upper, lower) {
+        (Some(u), Some(l)) => Some(format!("{u},{l}")),
+        (Some(u), None) => Some(u),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
 
 /// Dispatches a parsed CLI invocation and returns the process exit code.
 pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
@@ -638,6 +691,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     }
     let proxy_url = format!("http://{}", daemon.proxy_addr);
     let ca = daemon.ca_cert_path.display().to_string();
+    let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
     anstream::eprintln!("  {}", paint(DIM, "point an agent at it:"));
     anstream::eprintln!(
         "    {}",
@@ -650,7 +704,16 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         "    {}",
         paint(
             BOLD,
-            format!("export SSL_CERT_FILE={ca} NODE_EXTRA_CA_CERTS={ca} REQUESTS_CA_BUNDLE={ca}")
+            format!("export NO_PROXY={no_proxy} no_proxy={no_proxy}")
+        )
+    );
+    anstream::eprintln!(
+        "    {}",
+        paint(
+            BOLD,
+            format!(
+                "export SSL_CERT_FILE={ca} NODE_EXTRA_CA_CERTS={ca} REQUESTS_CA_BUNDLE={ca} CURL_CA_BUNDLE={ca} DENO_CERT={ca}"
+            )
         )
     );
     anstream::eprintln!();
@@ -731,6 +794,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let started = Instant::now();
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
+    let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
 
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
         let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
@@ -742,6 +806,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             program,
             args: child_args,
             proxy_url: &proxy_url,
+            no_proxy: &no_proxy,
             ca_cert_path: &daemon.ca_cert_path,
             secret_env_bindings: &secret_env_bindings,
             coordinator: Arc::clone(&daemon.coordinator),
@@ -768,7 +833,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in PROXY_ENV_VARS {
             command.env(var, &proxy_url);
         }
+        for var in NO_PROXY_ENV_VARS {
+            command.env(var, &no_proxy);
+        }
         for var in CA_BUNDLE_ENV_VARS {
+            command.env(var, &daemon.ca_cert_path);
+        }
+        for var in EXTRA_CA_BUNDLE_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
         }
         // Inject ONLY the Ghost placeholder — NEVER the real secret value.
@@ -1145,4 +1216,42 @@ fn cmd_adapter_install(args: AdapterInstallArgs) -> Result<()> {
     anstream::println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_no_proxy;
+
+    #[test]
+    fn merge_no_proxy_none_returns_loopback_defaults() {
+        assert_eq!(merge_no_proxy(None), "localhost,127.0.0.1,::1");
+    }
+
+    #[test]
+    fn merge_no_proxy_empty_and_whitespace_segments_returns_loopback_defaults() {
+        assert_eq!(merge_no_proxy(Some("")), "localhost,127.0.0.1,::1");
+        assert_eq!(merge_no_proxy(Some(" , ,  , ")), "localhost,127.0.0.1,::1");
+    }
+
+    #[test]
+    fn merge_no_proxy_deduplicates_existing_loopback_case_insensitively() {
+        assert_eq!(
+            merge_no_proxy(Some("LOCALHOST, 127.0.0.1, ::1")),
+            "localhost,127.0.0.1,::1"
+        );
+        assert_eq!(
+            merge_no_proxy(Some("localhost,corp.local,LocalHost")),
+            "localhost,127.0.0.1,::1,corp.local"
+        );
+    }
+
+    #[test]
+    fn merge_no_proxy_preserves_custom_domains_and_cidrs_without_duplicates() {
+        assert_eq!(
+            merge_no_proxy(Some(
+                " .internal , 10.0.0.0/8, , corp.local , .INTERNAL , 192.168.0.0/16, CORP.LOCAL "
+            )),
+            "localhost,127.0.0.1,::1,.internal,10.0.0.0/8,corp.local,192.168.0.0/16"
+        );
+    }
 }

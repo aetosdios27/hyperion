@@ -844,3 +844,217 @@ fn e2e_run_with_env_file_and_presets_injects_ghosts_without_leaking_real_values(
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_injects_merged_no_proxy_deno_cert_and_bypasses_loopback() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let ca_path = home.join("ca.pem").to_string_lossy().into_owned();
+
+    // 1. Verify NO_PROXY / no_proxy merging (preserving pre-existing corp.local) + DENO_CERT.
+    let env_run = cli_cmd(&home)
+        .env("NO_PROXY", "corp.local")
+        .env_remove("no_proxy")
+        .args(["run", "--", "sh", "-c", "env"])
+        .output()
+        .expect("run env with NO_PROXY");
+    assert!(
+        env_run.status.success(),
+        "hyperion run env failed: {}",
+        String::from_utf8_lossy(&env_run.stderr)
+    );
+    let env_stdout = String::from_utf8_lossy(&env_run.stdout);
+    let expected_no_proxy = "localhost,127.0.0.1,::1,corp.local";
+    assert!(
+        env_stdout
+            .lines()
+            .any(|line| line == format!("NO_PROXY={expected_no_proxy}")),
+        "expected merged NO_PROXY in child env:\n{env_stdout}"
+    );
+    assert!(
+        env_stdout
+            .lines()
+            .any(|line| line == format!("no_proxy={expected_no_proxy}")),
+        "expected merged no_proxy in child env:\n{env_stdout}"
+    );
+    assert!(
+        env_stdout
+            .lines()
+            .any(|line| line == format!("DENO_CERT={ca_path}")),
+        "expected DENO_CERT={ca_path} in child env:\n{env_stdout}"
+    );
+
+    // 2. Verify a direct HTTP request from the child to a local 127.0.0.1 listener bypasses
+    //    the proxy cleanly even under a strict default-deny policy.
+    let deny_config = temp.path().join("deny-all.toml");
+    fs::write(
+        &deny_config,
+        "version = 1\n\n[defaults]\nunmatched_action = \"deny\"\n",
+    )
+    .expect("write deny-all.toml");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let local_addr = listener.local_addr().expect("local addr");
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept loopback client");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nloopback-alive";
+        stream
+            .write_all(response.as_bytes())
+            .expect("write loopback response");
+        let _ = stream.flush();
+    });
+
+    let target_url = format!("http://{local_addr}/ping");
+    let has_curl = Command::new("curl")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let has_python3 = Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let mut loopback_cmd = cli_cmd(&home);
+    loopback_cmd
+        .env("NO_PROXY", "corp.local")
+        .env_remove("no_proxy")
+        .args([
+            "run",
+            "--config",
+            deny_config.to_str().expect("utf8 config path"),
+            "--",
+        ]);
+    if has_curl {
+        loopback_cmd.args(["curl", "-fsS", "--max-time", "5", &target_url]);
+    } else if has_python3 {
+        let script = format!(
+            "import urllib.request; print(urllib.request.urlopen('{target_url}', timeout=5).read().decode())"
+        );
+        loopback_cmd.args(["python3", "-c", &script]);
+    } else {
+        panic!("neither curl nor python3 is available to run loopback bypass test");
+    }
+
+    let loopback_out = loopback_cmd.output().expect("run loopback bypass request");
+    server_handle.join().expect("loopback server thread");
+
+    assert!(
+        loopback_out.status.success(),
+        "loopback request should bypass default-deny proxy: stderr={}",
+        String::from_utf8_lossy(&loopback_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&loopback_out.stdout).contains("loopback-alive"),
+        "unexpected loopback response stdout: {}",
+        String::from_utf8_lossy(&loopback_out.stdout)
+    );
+
+    // Confirm the request never hit the MITM proxy (audit ledger remains empty).
+    let audit_out = cli_cmd(&home)
+        .args(["audit", "--json"])
+        .output()
+        .expect("audit --json");
+    assert!(audit_out.status.success());
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&audit_out.stdout).expect("valid audit json");
+    assert!(
+        events.is_empty(),
+        "loopback request must bypass the proxy, but audit ledger recorded: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_python3_runtime_smoke_env_hygiene() {
+    let python_available = Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !python_available {
+        return;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let ca_path = home.join("ca.pem").to_string_lossy().into_owned();
+    let py_script = r#"import json, os
+keys = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "DENO_CERT", "NO_PROXY", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+print(json.dumps({k: os.environ.get(k) for k in keys}))
+"#;
+
+    let run_out = cli_cmd(&home)
+        .env("NO_PROXY", "internal.corp")
+        .env_remove("no_proxy")
+        .args(["run", "--", "python3", "-c", py_script])
+        .output()
+        .expect("run python3 smoke");
+    assert!(
+        run_out.status.success(),
+        "python3 runtime smoke failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let env_map: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("valid JSON from python3");
+    assert_eq!(
+        env_map["REQUESTS_CA_BUNDLE"].as_str(),
+        Some(ca_path.as_str())
+    );
+    assert_eq!(env_map["SSL_CERT_FILE"].as_str(), Some(ca_path.as_str()));
+    assert_eq!(
+        env_map["NODE_EXTRA_CA_CERTS"].as_str(),
+        Some(ca_path.as_str())
+    );
+    assert_eq!(env_map["CURL_CA_BUNDLE"].as_str(), Some(ca_path.as_str()));
+    assert_eq!(env_map["DENO_CERT"].as_str(), Some(ca_path.as_str()));
+    assert_eq!(
+        env_map["NO_PROXY"].as_str(),
+        Some("localhost,127.0.0.1,::1,internal.corp")
+    );
+    assert_eq!(
+        env_map["no_proxy"].as_str(),
+        Some("localhost,127.0.0.1,::1,internal.corp")
+    );
+    assert!(
+        env_map["HTTP_PROXY"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("http://127.0.0.1:")),
+        "unexpected HTTP_PROXY: {:?}",
+        env_map["HTTP_PROXY"]
+    );
+    assert!(
+        env_map["HTTPS_PROXY"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("http://127.0.0.1:")),
+        "unexpected HTTPS_PROXY: {:?}",
+        env_map["HTTPS_PROXY"]
+    );
+}
