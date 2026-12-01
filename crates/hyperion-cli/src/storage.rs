@@ -18,6 +18,8 @@ pub const VAULT_FILE_FILENAME: &str = "vault.enc";
 pub const VAULT_KEY_FILENAME: &str = "vault.key";
 pub const KEYRING_SERVICE_NAME: &str = "hyperion";
 pub const DISABLE_KEYRING_ENV: &str = "HYPERION_NO_KEYRING";
+pub const NO_ENV_FILE_ENV: &str = "HYPERION_NO_ENV_FILE";
+pub const DEFAULT_DOTENV_FILENAME: &str = ".env";
 
 pub const STARTER_CONFIG_TOML: &str = r#"# Hyperion Policy Configuration
 version = 1
@@ -214,6 +216,16 @@ fn enforce_file_0600(path: &Path) -> Result<()> {
 /// Environment variable name to `HYP_GHOST_*` placeholder bindings.
 pub type GhostEnvBindings = Vec<(String, String)>;
 
+/// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env`).
+pub struct LoadedEnvVault {
+    pub vault: std::sync::Arc<dyn SecretVault>,
+    pub bindings: GhostEnvBindings,
+    /// `true` when secrets were auto-loaded from `./.env` without an explicit `--env-file`.
+    pub auto_loaded_dotenv: bool,
+    /// Non-fatal single-line warning when an auto-detected `./.env` could not be loaded.
+    pub auto_dotenv_warning: Option<String>,
+}
+
 /// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
 ///
 /// Secrets read from `--env-file` stay strictly in zeroized RAM for the session and are
@@ -226,6 +238,70 @@ pub fn load_env_file_vault(
         return Ok((std::sync::Arc::from(base_vault), Vec::new()));
     }
 
+    let (ephemeral, bindings) = stage_env_files(env_files)?;
+    let composite = CompositeVault::new(ephemeral, base_vault);
+    Ok((std::sync::Arc::new(composite), bindings))
+}
+
+/// Like [`load_env_file_vault`], but when `env_files` is empty and `no_env_file` is `false`,
+/// auto-detects a readable regular `./.env` file in the current working directory.
+///
+/// Explicit `--env-file` errors fail hard; auto-detected `./.env` read/parse errors produce
+/// a non-fatal warning in [`LoadedEnvVault::auto_dotenv_warning`] and fall back to `base_vault`.
+pub fn load_env_file_vault_with_auto(
+    env_files: &[PathBuf],
+    no_env_file: bool,
+    base_vault: Box<dyn SecretVault>,
+) -> Result<LoadedEnvVault> {
+    if !env_files.is_empty() {
+        let (vault, bindings) = load_env_file_vault(env_files, base_vault)?;
+        return Ok(LoadedEnvVault {
+            vault,
+            bindings,
+            auto_loaded_dotenv: false,
+            auto_dotenv_warning: None,
+        });
+    }
+
+    if !no_env_file {
+        let auto_path = PathBuf::from(DEFAULT_DOTENV_FILENAME);
+        if auto_path.is_file() {
+            match stage_env_files(std::slice::from_ref(&auto_path)) {
+                Ok((ephemeral, bindings)) => {
+                    if !bindings.is_empty() {
+                        let composite = CompositeVault::new(ephemeral, base_vault);
+                        return Ok(LoadedEnvVault {
+                            vault: std::sync::Arc::new(composite),
+                            bindings,
+                            auto_loaded_dotenv: true,
+                            auto_dotenv_warning: None,
+                        });
+                    }
+                }
+                Err(err) => {
+                    // Use the root cause (e.g. EnvFileError or io::Error), which never contains
+                    // secret values or raw line contents.
+                    let reason = err.root_cause().to_string().replace(['\r', '\n'], " ");
+                    return Ok(LoadedEnvVault {
+                        vault: std::sync::Arc::from(base_vault),
+                        bindings: Vec::new(),
+                        auto_loaded_dotenv: false,
+                        auto_dotenv_warning: Some(reason),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(LoadedEnvVault {
+        vault: std::sync::Arc::from(base_vault),
+        bindings: Vec::new(),
+        auto_loaded_dotenv: false,
+        auto_dotenv_warning: None,
+    })
+}
+
+fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBindings)> {
     let ephemeral = InMemoryVault::new();
     let mut bindings: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -257,8 +333,15 @@ pub fn load_env_file_vault(
         }
     }
 
-    let composite = CompositeVault::new(ephemeral, base_vault);
-    Ok((std::sync::Arc::new(composite), bindings))
+    Ok((ephemeral, bindings))
+}
+
+/// Loaded policy engine plus metadata about the source config and active presets.
+pub struct LoadedPolicy {
+    pub engine: PolicyEngine,
+    pub config_path: Option<PathBuf>,
+    pub presets: Vec<PolicyPreset>,
+    pub default_preset_auto_applied: bool,
 }
 
 /// Loads `PolicyEngine` from an explicit `--config` path, or auto-discovers
@@ -276,6 +359,21 @@ pub fn load_policy_engine_with_presets(
     data_dir: &Path,
     preset_names: &[String],
 ) -> Result<(PolicyEngine, Option<PathBuf>)> {
+    let loaded = load_policy_engine_with_options(explicit_config, data_dir, preset_names, true)?;
+    Ok((loaded.engine, loaded.config_path))
+}
+
+/// Loads `PolicyEngine` with optional built-in presets and smart default-preset auto-application.
+///
+/// When `explicit_config` is `None`, `preset_names` is empty, `no_default_preset` is `false`,
+/// and the loaded config defines zero custom `[[rules]]`, [`PolicyPreset::Default`] is merged
+/// automatically so dangerous writes are protected out of the box.
+pub fn load_policy_engine_with_options(
+    explicit_config: Option<&Path>,
+    data_dir: &Path,
+    preset_names: &[String],
+    no_default_preset: bool,
+) -> Result<LoadedPolicy> {
     let mut presets = Vec::with_capacity(preset_names.len());
     for name in preset_names {
         let preset = PolicyPreset::parse(name).with_context(|| {
@@ -318,7 +416,20 @@ pub fn load_policy_engine_with_presets(
         )
     };
 
+    let default_preset_auto_applied = explicit_config.is_none()
+        && presets.is_empty()
+        && !no_default_preset
+        && base_config.rules.is_empty();
+    if default_preset_auto_applied {
+        presets.push(PolicyPreset::Default);
+    }
+
     let engine = PolicyEngine::from_config_with_presets(base_config, &presets)
         .context("failed to build policy engine")?;
-    Ok((engine, loaded_path))
+    Ok(LoadedPolicy {
+        engine,
+        config_path: loaded_path,
+        presets,
+        default_preset_auto_applied,
+    })
 }

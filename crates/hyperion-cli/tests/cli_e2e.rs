@@ -14,7 +14,8 @@ use http_body_util::BodyExt;
 use hyperion_cli::cli::{Cli, Command as CliCommand, SecretCommand};
 use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::storage::{
-    DISABLE_KEYRING_ENV, STARTER_CONFIG_TOML, normalize_secret_name, parse_secret_binding,
+    DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV, STARTER_CONFIG_TOML, normalize_secret_name,
+    parse_secret_binding,
 };
 use hyperion_cli::tunnel::{CLOUDFLARED_BIN_ENV, TunnelHandle};
 use hyperion_cli::ui::ui_static_router;
@@ -34,6 +35,7 @@ fn cli_cmd(home: &std::path::Path) -> Command {
     cmd.env("HYPERION_HOME", home);
     cmd.env(DISABLE_KEYRING_ENV, "1");
     cmd.env(NO_POPUP_ENV, "1");
+    cmd.env(NO_ENV_FILE_ENV, "1");
     cmd
 }
 
@@ -1056,5 +1058,303 @@ print(json.dumps({k: os.environ.get(k) for k in keys}))
             .is_some_and(|v| v.starts_with("http://127.0.0.1:")),
         "unexpected HTTPS_PROXY: {:?}",
         env_map["HTTPS_PROXY"]
+    );
+}
+
+#[test]
+fn cli_parsing_zero_flag_opt_out_flags() {
+    let up = Cli::try_parse_from(["hyperion", "up", "--no-default-preset", "--no-env-file"])
+        .expect("parse up opt-outs");
+    assert!(matches!(
+        up.command,
+        CliCommand::Up(a) if a.no_default_preset && a.no_env_file
+    ));
+
+    let run = Cli::try_parse_from([
+        "hyperion",
+        "run",
+        "--no-default-preset",
+        "--no-env-file",
+        "--",
+        "echo",
+        "hi",
+    ])
+    .expect("parse run opt-outs");
+    assert!(matches!(
+        run.command,
+        CliCommand::Run(a) if a.no_default_preset && a.no_env_file && a.cmd == vec!["echo", "hi"]
+    ));
+
+    if std::env::var_os(NO_ENV_FILE_ENV).is_none() {
+        let run_default = Cli::try_parse_from(["hyperion", "run", "--", "echo", "hi"])
+            .expect("parse run defaults");
+        assert!(matches!(
+            run_default.command,
+            CliCommand::Run(a) if !a.no_default_preset && !a.no_env_file
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_auto_initializes_fresh_dir_and_applies_default_preset() {
+    let temp = tempdir().expect("tempdir");
+    let fresh_home = temp.path().join("fresh-hyperion-home");
+    assert!(!fresh_home.exists(), "fresh_home must not exist yet");
+
+    // Run directly with --dir pointing at a brand-new uninitialized directory (no `hyperion init`).
+    let run_out = Command::new(hyperion_bin())
+        .env(DISABLE_KEYRING_ENV, "1")
+        .env(NO_POPUP_ENV, "1")
+        .env(NO_ENV_FILE_ENV, "1")
+        .args([
+            "--dir",
+            fresh_home.to_str().expect("utf8 path"),
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "echo auto-init-ok",
+        ])
+        .output()
+        .expect("run on uninitialized dir");
+
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_out.status.success(),
+        "hyperion run on fresh dir failed: {stderr}"
+    );
+    assert!(stdout.contains("auto-init-ok"), "stdout: {stdout}");
+
+    // Auto-init must create CA, starter hyperion.toml, and audit ledger silently.
+    assert!(fresh_home.join("ca.pem").is_file(), "ca.pem missing");
+    assert!(
+        fresh_home.join("ca-key.pem").is_file(),
+        "ca-key.pem missing"
+    );
+    assert!(
+        fresh_home.join("hyperion.toml").is_file(),
+        "hyperion.toml missing"
+    );
+    assert!(fresh_home.join("audit.db").is_file(), "audit.db missing");
+    assert!(
+        !stdout.contains("initialized") && !stderr.contains("initialized"),
+        "auto-init must stay silent (no verbose init banner):\nstdout={stdout}\nstderr={stderr}"
+    );
+
+    // Default preset must be auto-applied on the starter config.
+    assert!(
+        stderr.contains("default preset"),
+        "expected default preset in startup summary:\n{stderr}"
+    );
+    let policy_row = banner_value(&stderr, "policy").expect("policy row in banner");
+    assert!(
+        policy_row.contains("default preset"),
+        "expected default preset in policy row: {policy_row}"
+    );
+    assert!(
+        !policy_row.contains("0 rules"),
+        "default preset should load rules, got: {policy_row}"
+    );
+
+    // --no-default-preset disables automatic default preset application.
+    let no_preset_out = cli_cmd(&fresh_home)
+        .args([
+            "run",
+            "--no-default-preset",
+            "--",
+            "sh",
+            "-c",
+            "echo no-preset-ok",
+        ])
+        .output()
+        .expect("run --no-default-preset");
+    assert!(no_preset_out.status.success());
+    let no_preset_stderr = String::from_utf8_lossy(&no_preset_out.stderr);
+    let no_preset_policy =
+        banner_value(&no_preset_stderr, "policy").expect("policy row with --no-default-preset");
+    assert!(
+        !no_preset_policy.contains("default preset") && no_preset_policy.contains("0 rules"),
+        "expected 0 rules without default preset, got: {no_preset_policy}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_auto_detects_cwd_dotenv_and_respects_no_env_file() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workdir = temp.path().join("project");
+    fs::create_dir_all(&workdir).expect("create workdir");
+
+    let real_secret = "sk-live-autodetect-secret-never-leak-424242";
+    fs::write(
+        workdir.join(".env"),
+        format!("OPENAI_API_KEY=\"{real_secret}\"\nGITHUB_TOKEN=ghp_super_secret_token_999\n"),
+    )
+    .expect("write .env");
+
+    // 1. Auto-detect ./.env with zero flags (remove NO_ENV_FILE_ENV).
+    let run_out = cli_cmd(&home)
+        .env_remove(NO_ENV_FILE_ENV)
+        .current_dir(&workdir)
+        .args(["run", "--", "sh", "-c", "env"])
+        .output()
+        .expect("run auto-detect .env");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_out.status.success(),
+        "hyperion run auto-detect .env failed: {stderr}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY"),
+        "expected auto-injected OPENAI_API_KEY ghost placeholder:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "GITHUB_TOKEN=HYP_GHOST_GITHUB_TOKEN"),
+        "expected auto-injected GITHUB_TOKEN ghost placeholder:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(real_secret) && !stderr.contains(real_secret),
+        "real secret must never leak into stdout or stderr"
+    );
+    assert!(
+        !stdout.contains("ghp_super_secret_token_999")
+            && !stderr.contains("ghp_super_secret_token_999"),
+        "second real secret must never leak into stdout or stderr"
+    );
+    assert!(
+        stderr.contains("auto .env"),
+        "expected startup summary to note auto .env:\n{stderr}"
+    );
+
+    // 2. --no-env-file disables auto-detection.
+    let disabled_out = cli_cmd(&home)
+        .env_remove(NO_ENV_FILE_ENV)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GITHUB_TOKEN")
+        .current_dir(&workdir)
+        .args(["run", "--no-env-file", "--", "sh", "-c", "env"])
+        .output()
+        .expect("run --no-env-file");
+    let disabled_stdout = String::from_utf8_lossy(&disabled_out.stdout);
+    let disabled_stderr = String::from_utf8_lossy(&disabled_out.stderr);
+    assert!(
+        disabled_out.status.success(),
+        "hyperion run --no-env-file failed: {disabled_stderr}"
+    );
+    assert!(
+        !disabled_stdout.contains("HYP_GHOST_OPENAI_API_KEY"),
+        "--no-env-file must not auto-load ./.env:\n{disabled_stdout}"
+    );
+    assert!(
+        !disabled_stderr.contains("auto .env"),
+        "--no-env-file must not report auto .env:\n{disabled_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_explicit_config_skips_auto_default_preset() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let custom_cfg = temp.path().join("custom.toml");
+    fs::write(
+        &custom_cfg,
+        "version = 1\n\n[defaults]\nunmatched_action = \"deny\"\n",
+    )
+    .expect("write custom.toml");
+
+    let run_out = cli_cmd(&home)
+        .args([
+            "run",
+            "--config",
+            custom_cfg.to_str().expect("utf8 path"),
+            "--",
+            "sh",
+            "-c",
+            "echo custom-cfg-ok",
+        ])
+        .output()
+        .expect("run with explicit --config");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_out.status.success(),
+        "run with explicit --config failed: {stderr}"
+    );
+    assert!(stdout.contains("custom-cfg-ok"));
+
+    let policy_row = banner_value(&stderr, "policy").expect("policy row");
+    assert!(
+        policy_row.contains("0 rules") && !policy_row.contains("default preset"),
+        "explicit --config must NOT auto-inject default preset, got: {policy_row}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_malformed_auto_dotenv_warns_while_explicit_env_file_fails_hard() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workdir = temp.path().join("bad-dotenv-project");
+    fs::create_dir_all(&workdir).expect("create workdir");
+
+    let bad_dotenv = workdir.join(".env");
+    fs::write(&bad_dotenv, "THIS_LINE_HAS_NO_EQUALS_SIGN\n").expect("write malformed .env");
+
+    // 1. Auto-detected malformed ./.env: warn gently on stderr and continue cleanly.
+    let auto_out = cli_cmd(&home)
+        .env_remove(NO_ENV_FILE_ENV)
+        .current_dir(&workdir)
+        .args(["run", "--", "sh", "-c", "echo still-ran"])
+        .output()
+        .expect("run with malformed auto .env");
+    let auto_stdout = String::from_utf8_lossy(&auto_out.stdout);
+    let auto_stderr = String::from_utf8_lossy(&auto_out.stderr);
+    assert!(
+        auto_out.status.success(),
+        "malformed auto-detected ./.env must not crash hyperion run: {auto_stderr}"
+    );
+    assert!(
+        auto_stdout.contains("still-ran"),
+        "child command must still run when auto ./.env is malformed: {auto_stdout}"
+    );
+    assert!(
+        auto_stderr.contains("skipped ./.env"),
+        "expected gentle warning on stderr for malformed ./.env:\n{auto_stderr}"
+    );
+
+    // 2. Explicitly passed --env-file <malformed>: MUST fail hard before running child.
+    let explicit_out = cli_cmd(&home)
+        .args([
+            "run",
+            "--env-file",
+            bad_dotenv.to_str().expect("utf8 path"),
+            "--",
+            "sh",
+            "-c",
+            "echo should-not-run",
+        ])
+        .output()
+        .expect("run with explicit malformed --env-file");
+    assert!(
+        !explicit_out.status.success(),
+        "explicit malformed --env-file must fail hard"
+    );
+    assert!(
+        !String::from_utf8_lossy(&explicit_out.stdout).contains("should-not-run"),
+        "child command must not execute when explicit --env-file fails"
+    );
+    assert!(
+        String::from_utf8_lossy(&explicit_out.stderr).contains("failed to parse --env-file"),
+        "expected clear parse error on stderr:\n{}",
+        String::from_utf8_lossy(&explicit_out.stderr)
     );
 }

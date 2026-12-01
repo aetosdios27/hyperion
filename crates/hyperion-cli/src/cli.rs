@@ -101,9 +101,21 @@ pub struct UpArgs {
     #[arg(long = "preset", value_name = "NAME")]
     pub presets: Vec<String>,
 
+    /// Disable automatically applying the built-in `default` preset when no custom rules or --preset are given.
+    #[arg(long = "no-default-preset")]
+    pub no_default_preset: bool,
+
     /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
+
+    /// Disable automatically loading ./.env from the current working directory.
+    #[arg(
+        long = "no-env-file",
+        env = "HYPERION_NO_ENV_FILE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_env_file: bool,
 
     /// Address to bind the MITM HTTP/S proxy listener.
     #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
@@ -153,9 +165,21 @@ pub struct RunArgs {
     #[arg(long = "preset", value_name = "NAME")]
     pub presets: Vec<String>,
 
+    /// Disable automatically applying the built-in `default` preset when no custom rules or --preset are given.
+    #[arg(long = "no-default-preset")]
+    pub no_default_preset: bool,
+
     /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
+
+    /// Disable automatically loading ./.env from the current working directory.
+    #[arg(
+        long = "no-env-file",
+        env = "HYPERION_NO_ENV_FILE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_env_file: bool,
 
     /// Inject a Ghost Credential placeholder as an environment variable (ENV_VAR=SECRET_NAME).
     #[arg(short = 's', long = "secret", value_name = "ENV_VAR=SECRET_NAME")]

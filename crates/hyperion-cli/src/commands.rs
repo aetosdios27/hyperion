@@ -35,9 +35,9 @@ use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_env_file_vault,
-    load_policy_engine_with_presets, normalize_secret_name, open_vault, parse_secret_binding,
-    resolve_data_dir,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir,
+    load_env_file_vault_with_auto, load_policy_engine_with_options, normalize_secret_name,
+    open_vault, parse_secret_binding, resolve_data_dir,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -141,14 +141,21 @@ async fn cmd_prompt(args: PromptArgs) -> Result<ExitCode> {
     }
 }
 
-fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
+struct InitOutcome {
+    ca: LocalCa,
+    config_path: PathBuf,
+    config_written: bool,
+    db_path: PathBuf,
+}
+
+fn ensure_initialized(data_dir: &Path, overwrite_config: bool) -> Result<InitOutcome> {
     ensure_data_dir(data_dir)?;
 
     let ca = LocalCa::load_or_generate(data_dir)
         .with_context(|| format!("failed to initialize local CA in {}", data_dir.display()))?;
 
     let config_path = data_dir.join(CONFIG_FILENAME);
-    let config_written = if !config_path.exists() || args.force {
+    let config_written = if !config_path.exists() || overwrite_config {
         fs::write(&config_path, STARTER_CONFIG_TOML)
             .with_context(|| format!("failed to write {}", config_path.display()))?;
         true
@@ -159,6 +166,22 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
     let db_path = data_dir.join(AUDIT_DB_FILENAME);
     let _ledger = AuditLedger::open(&db_path)
         .with_context(|| format!("failed to initialize audit ledger at {}", db_path.display()))?;
+
+    Ok(InitOutcome {
+        ca,
+        config_path,
+        config_written,
+        db_path,
+    })
+}
+
+fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
+    let InitOutcome {
+        ca,
+        config_path,
+        config_written,
+        db_path,
+    } = ensure_initialized(data_dir, args.force)?;
 
     let policy_note = if config_written {
         paint(DIM, "written")
@@ -377,6 +400,8 @@ struct PolicyInfo {
     path: Option<PathBuf>,
     rule_count: usize,
     unmatched: PolicyAction,
+    presets: Vec<String>,
+    default_preset_auto_applied: bool,
 }
 
 impl RunningDaemon {
@@ -402,8 +427,27 @@ impl RunningDaemon {
         server_result.map(|()| stats)
     }
 
+    /// Builds a crisp 1-line summary title for `hyperion run` (active preset + ghost count).
+    fn run_summary_title(&self, ghosts: &[(String, String)], auto_env_loaded: bool) -> String {
+        let mut parts: Vec<String> = vec!["session".to_owned()];
+        if self.policy.default_preset_auto_applied {
+            parts.push("default preset".to_owned());
+        } else if !self.policy.presets.is_empty() {
+            parts.push(format!("preset: {}", self.policy.presets.join(", ")));
+        }
+        if !ghosts.is_empty() {
+            let noun = if ghosts.len() == 1 { "ghost" } else { "ghosts" };
+            if auto_env_loaded {
+                parts.push(format!("{} {noun} (auto .env)", ghosts.len()));
+            } else {
+                parts.push(format!("{} {noun}", ghosts.len()));
+            }
+        }
+        parts.join(&format!(" {} ", paint(DIM, "·")))
+    }
+
     /// Prints the session banner (addresses, policy, optional ghost bindings).
-    fn print_banner(&self, title: &str, ghosts: &[(String, String)]) {
+    fn print_banner(&self, title: &str, ghosts: &[(String, String)], auto_env_loaded: bool) {
         anstream::eprintln!();
         anstream::eprintln!("{}", term::header(title));
         anstream::eprintln!();
@@ -440,27 +484,33 @@ impl RunningDaemon {
             .as_ref()
             .map(|p| term::tilde(p))
             .unwrap_or_else(|| "built-in defaults".to_owned());
-        anstream::eprintln!(
-            "{}",
-            term::kv(
-                "policy",
-                format!(
-                    "{source} {} {rules} {} {unmatched}",
-                    paint(DIM, "·"),
-                    paint(DIM, "·")
-                )
-            )
-        );
-        for (i, (env_var, placeholder)) in ghosts.iter().enumerate() {
+        let sep = paint(DIM, "·");
+        let policy_desc = if self.policy.default_preset_auto_applied {
+            format!("{source} {sep} default preset {sep} {rules} {sep} {unmatched}")
+        } else if !self.policy.presets.is_empty() {
+            let preset_list = self.policy.presets.join(", ");
+            format!("{source} {sep} preset: {preset_list} {sep} {rules} {sep} {unmatched}")
+        } else {
+            format!("{source} {sep} {rules} {sep} {unmatched}")
+        };
+        anstream::eprintln!("{}", term::kv("policy", policy_desc));
+        if !ghosts.is_empty() {
+            const MAX_PREVIEW: usize = 3;
+            let mut preview_names: Vec<String> = ghosts
+                .iter()
+                .take(MAX_PREVIEW)
+                .map(|(env_var, _)| paint(GHOST, env_var))
+                .collect();
+            if ghosts.len() > MAX_PREVIEW {
+                preview_names.push(paint(DIM, format!("+{} more", ghosts.len() - MAX_PREVIEW)));
+            }
+            let count = format!("{} loaded", ghosts.len());
+            let origin = if auto_env_loaded { " (auto .env)" } else { "" };
             anstream::eprintln!(
                 "{}",
                 term::kv(
-                    if i == 0 { "ghosts" } else { "" },
-                    format!(
-                        "{env_var} {} {}",
-                        paint(DIM, "→"),
-                        paint(GHOST, placeholder)
-                    )
+                    "ghosts",
+                    format!("{count}{origin} {sep} {}", preview_names.join(", "))
                 )
             );
         }
@@ -472,6 +522,7 @@ struct DaemonStartParams<'a> {
     data_dir: &'a Path,
     config_path: Option<&'a Path>,
     presets: &'a [String],
+    no_default_preset: bool,
     proxy_addr: SocketAddr,
     control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
@@ -488,13 +539,24 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
 
     ensure_data_dir(params.data_dir)?;
 
-    let (policy, loaded_config) =
-        load_policy_engine_with_presets(params.config_path, params.data_dir, params.presets)?;
+    let loaded_policy = load_policy_engine_with_options(
+        params.config_path,
+        params.data_dir,
+        params.presets,
+        params.no_default_preset,
+    )?;
     let policy_info = PolicyInfo {
-        path: loaded_config,
-        rule_count: policy.rule_count(),
-        unmatched: policy.defaults().unmatched_action,
+        path: loaded_policy.config_path,
+        rule_count: loaded_policy.engine.rule_count(),
+        unmatched: loaded_policy.engine.defaults().unmatched_action,
+        presets: loaded_policy
+            .presets
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        default_preset_auto_applied: loaded_policy.default_preset_auto_applied,
     };
+    let policy = loaded_policy.engine;
     let ca = LocalCa::load_or_generate(params.data_dir)
         .with_context(|| format!("failed to load local CA in {}", params.data_dir.display()))?;
     let ca_cert_path = ca.cert_pem_path().to_path_buf();
@@ -662,26 +724,48 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     })
 }
 
+fn warn_auto_dotenv(reason: &str) {
+    anstream::eprintln!(
+        "  {} {}",
+        paint(WARN, "!"),
+        paint(
+            DIM,
+            format!(
+                "skipped ./.env ({reason}); pass --env-file .env to require it or --no-env-file to silence"
+            )
+        )
+    );
+}
+
 async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
+    ensure_initialized(data_dir, false)?;
     let base_vault = open_vault(data_dir)?;
-    let (vault, env_bindings) = load_env_file_vault(&args.env_files, base_vault)?;
+    let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
+        warn_auto_dotenv(warning);
+    }
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
         presets: &args.presets,
+        no_default_preset: args.no_default_preset,
         proxy_addr: args.proxy_addr,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
         surface,
-        vault,
+        vault: loaded_env.vault,
     })
     .await?;
 
-    daemon.print_banner(&paint(OK, "ready"), &env_bindings);
+    daemon.print_banner(
+        &paint(OK, "ready"),
+        &loaded_env.bindings,
+        loaded_env.auto_loaded_dotenv,
+    );
     if let Some(public_url) = &args.public_url {
         anstream::eprintln!(
             "{}",
@@ -745,8 +829,16 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .into());
     }
 
+    ensure_initialized(data_dir, false)?;
+
     let base_vault = open_vault(data_dir)?;
-    let (vault, mut secret_env_bindings) = load_env_file_vault(&args.env_files, base_vault)?;
+    let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
+        warn_auto_dotenv(warning);
+    }
+    let vault = loaded_env.vault;
+    let mut secret_env_bindings = loaded_env.bindings;
+    let auto_env_loaded = loaded_env.auto_loaded_dotenv;
 
     // Parse and verify every explicit --secret binding exists in the vault BEFORE spawning.
     for spec in &args.secrets {
@@ -774,6 +866,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         data_dir,
         config_path: args.config.as_deref(),
         presets: &args.presets,
+        no_default_preset: args.no_default_preset,
         proxy_addr: args.proxy_addr,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
@@ -784,7 +877,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     })
     .await?;
 
-    daemon.print_banner("session started", &secret_env_bindings);
+    let title = daemon.run_summary_title(&secret_env_bindings, auto_env_loaded);
+    daemon.print_banner(&title, &secret_env_bindings, auto_env_loaded);
     anstream::eprintln!(
         "  {} {}",
         paint(ACCENT, "▸"),
