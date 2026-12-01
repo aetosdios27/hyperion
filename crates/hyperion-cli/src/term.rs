@@ -395,16 +395,46 @@ impl Feed {
     /// When `auto_popup` is `true`, frozen escalations trigger the desktop permission card
     /// popup launcher.
     pub fn spawn_with_options(
-        mut rx: broadcast::Receiver<WsServerEvent>,
+        rx: broadcast::Receiver<WsServerEvent>,
         base_url: String,
         auto_popup: bool,
+    ) -> Self {
+        let surface = if auto_popup {
+            crate::popup::ResolvedSurface::Browser
+        } else {
+            crate::popup::ResolvedSurface::None
+        };
+        Self::spawn_with_surface(
+            rx,
+            base_url.clone(),
+            base_url,
+            surface,
+            std::env::temp_dir(),
+        )
+    }
+
+    /// `base_url` prefixes printed escalation capability links (dashboard, relay or tunnel URL),
+    /// while `control_url` is always the localhost control plane used by `hyperion prompt`.
+    pub fn spawn_with_surface(
+        mut rx: broadcast::Receiver<WsServerEvent>,
+        base_url: String,
+        control_url: String,
+        surface: crate::popup::ResolvedSurface,
+        data_dir: std::path::PathBuf,
     ) -> Self {
         let stats = Arc::new(Mutex::new(SessionStats::default()));
         let task_stats = Arc::clone(&stats);
         let task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(event) => handle_event(&event, &base_url, auto_popup, &task_stats),
+                    Ok(event) => handle_event(
+                        &event,
+                        &base_url,
+                        &control_url,
+                        surface,
+                        &data_dir,
+                        &task_stats,
+                    ),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         if !agent_owns_terminal() {
                             anstream::eprintln!(
@@ -433,7 +463,9 @@ impl Feed {
 fn handle_event(
     event: &WsServerEvent,
     base_url: &str,
-    auto_popup: bool,
+    control_url: &str,
+    surface: crate::popup::ResolvedSurface,
+    data_dir: &std::path::Path,
     stats: &Mutex<SessionStats>,
 ) {
     let line = match event {
@@ -458,9 +490,18 @@ fn handle_event(
                     escalation.path
                 ),
             );
-            if auto_popup {
-                crate::popup::open_permission_card(&url);
-            }
+            let token = escalation
+                .capability_path
+                .as_deref()
+                .and_then(crate::prompt::extract_token_from_capability_path);
+            crate::popup::dispatch_external_surface(
+                surface,
+                data_dir,
+                &escalation.id,
+                control_url,
+                token.as_deref().map(String::as_str),
+                &url,
+            );
             Some(render_frozen(escalation, &url))
         }
         _ => None,
