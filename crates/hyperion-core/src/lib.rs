@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+pub mod envfile;
 pub mod ghost;
 pub mod ledger;
 pub mod policy;
+pub mod presets;
 pub mod protocol;
 pub mod token;
 pub mod vault;
 
+pub use envfile::{CompositeVault, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv};
 pub use ghost::{
     GHOST_PLACEHOLDER_PREFIX, GhostEngine, GhostError, InjectedSecret, RedactedResponse,
     SecretValue, StreamScrubber, SubstitutedRequest, is_hop_by_hop_header, is_valid_placeholder,
@@ -16,6 +19,7 @@ pub use ledger::{AuditLedger, LedgerError};
 pub use policy::{
     DefaultsConfig, HyperionConfig, PolicyEngine, PolicyError, PolicyMatch, PolicyRule, RequestMeta,
 };
+pub use presets::PolicyPreset;
 pub use protocol::{
     AuditEvent, AuditFeedResponse, CA_BUNDLE_ENV_VARS, DEFAULT_CONTROL_ADDR,
     DEFAULT_ESCALATION_TIMEOUT_SECS, DEFAULT_PROXY_ADDR, DecisionAction, DecisionRequest,

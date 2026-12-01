@@ -4,6 +4,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::presets::PolicyPreset;
 use crate::protocol::{
     DEFAULT_ESCALATION_TIMEOUT_SECS, MAX_ESCALATION_TIMEOUT_SECS, MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BODY_BYTES, PolicyAction,
@@ -77,6 +78,11 @@ pub enum PolicyError {
         #[source]
         source: globset::Error,
     },
+
+    #[error(
+        "unknown policy preset '{name}'; expected one of: default, stripe, github, cloud, messaging, demo"
+    )]
+    UnknownPreset { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +93,33 @@ pub struct HyperionConfig {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub rules: Vec<PolicyRule>,
+}
+
+impl HyperionConfig {
+    /// Returns a cloned config with preset rules appended after user-defined rules.
+    ///
+    /// Any preset rule whose trimmed `id` already exists in the config (or in an earlier
+    /// preset) is skipped so merging never fails on duplicate IDs and user rules keep
+    /// first-match precedence.
+    pub fn with_presets(&self, presets: &[PolicyPreset]) -> HyperionConfig {
+        let mut merged = self.clone();
+        let mut seen_ids: HashSet<String> = merged
+            .rules
+            .iter()
+            .map(|r| r.id.trim().to_owned())
+            .collect();
+
+        for preset in presets {
+            for rule in preset.rules() {
+                let id = rule.id.trim().to_owned();
+                if seen_ids.insert(id) {
+                    merged.rules.push(rule);
+                }
+            }
+        }
+
+        merged
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +222,23 @@ impl PolicyEngine {
     pub fn from_toml(input: &str) -> Result<Self, PolicyError> {
         let config: HyperionConfig = toml::from_str(input)?;
         Self::from_config(config)
+    }
+
+    pub fn from_config_with_presets(
+        config: HyperionConfig,
+        presets: &[PolicyPreset],
+    ) -> Result<Self, PolicyError> {
+        let merged = config.with_presets(presets);
+        Self::from_config(merged)
+    }
+
+    pub fn from_presets(presets: &[PolicyPreset]) -> Result<Self, PolicyError> {
+        let config = HyperionConfig {
+            version: SUPPORTED_POLICY_VERSION,
+            defaults: DefaultsConfig::default(),
+            rules: Vec::new(),
+        };
+        Self::from_config_with_presets(config, presets)
     }
 
     pub fn from_config(config: HyperionConfig) -> Result<Self, PolicyError> {
