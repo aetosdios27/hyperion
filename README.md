@@ -62,6 +62,24 @@ Hyperion is built around two composable primitives:
 
 ---
 
+## Install
+
+### Prebuilt binary (Linux & macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+```
+
+### Build from source
+
+Requires **Rust 1.88+** and **Bun**:
+
+```bash
+cd ui && bun install --frozen-lockfile && bun run build && cd .. && cargo build --release --bin hyperion
+```
+
+---
+
 ## Quickstart
 
 ### 1. Initialize Hyperion
@@ -106,6 +124,12 @@ Hyperion starts the proxy and control plane, injects proxy settings (`HTTP_PROXY
 
 ```bash
 hyperion run --secret OPENAI_API_KEY=OPENAI -- claude
+```
+
+Need a teammate on another device to approve frozen requests? Pass `--tunnel` for one-command multiplayer approval URLs over `cloudflared` (bound strictly to the isolated relay surface—never exposing `/api/audit` or `/api/events`):
+
+```bash
+hyperion run --tunnel --secret OPENAI_API_KEY=OPENAI -- claude
 ```
 
 You can also run the proxy and web console standalone with `hyperion up` (proxy on `127.0.0.1:8787`, control plane & UI on `127.0.0.1:8788`) and inspect the local audit log at any time with `hyperion audit`.
