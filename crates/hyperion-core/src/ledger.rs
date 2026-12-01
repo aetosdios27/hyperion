@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
+use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token};
 use crate::protocol::{
     AuditEvent, EscalationDetail, EscalationStatus, EscalationSummary, PolicyAction,
 };
@@ -117,6 +118,19 @@ impl AuditLedger {
 
             CREATE INDEX IF NOT EXISTS idx_escalations_status_created
                 ON escalations (status, created_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS leases (
+                id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL,
+                scopes_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER,
+                token_hash TEXT NOT NULL UNIQUE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_leases_created_at
+                ON leases (created_at_ms DESC, id ASC);
             ",
         )?;
         Ok(())
@@ -532,6 +546,159 @@ impl AuditLedger {
             decision_reason,
         }))
     }
+
+    pub fn insert_lease(&self, lease: &Lease) -> Result<(), LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let scopes_json = serde_json::to_string(&lease.scopes)?;
+        let created_at_ms = to_sqlite_i64(lease.created_at_ms, "created_at_ms")?;
+        let expires_at_ms = to_sqlite_i64(lease.expires_at_ms, "expires_at_ms")?;
+        let revoked_at_ms = lease
+            .revoked_at_ms
+            .map(|v| to_sqlite_i64(v, "revoked_at_ms"))
+            .transpose()?;
+
+        conn.execute(
+            "
+            INSERT INTO leases (
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ",
+            params![
+                lease.id,
+                lease.subject,
+                scopes_json,
+                created_at_ms,
+                expires_at_ms,
+                revoked_at_ms,
+                lease.token_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_lease(&self, id: &str) -> Result<Option<Lease>, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "
+                SELECT
+                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                FROM leases
+                WHERE id = ?1
+                ",
+                params![id],
+                read_lease_row,
+            )
+            .optional()?;
+
+        row.map(decode_lease_row).transpose()
+    }
+
+    /// Looks up a lease by presenting its opaque raw token.
+    ///
+    /// Hashes `presented_token` with SHA-256 for index lookup, then performs a
+    /// constant-time verification against the stored `token_hash`.
+    pub fn find_lease_by_token(&self, presented_token: &str) -> Result<Option<Lease>, LedgerError> {
+        if presented_token.is_empty() {
+            return Ok(None);
+        }
+        let lookup_hash = hash_lease_token(presented_token);
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "
+                SELECT
+                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                FROM leases
+                WHERE token_hash = ?1
+                ",
+                params![lookup_hash],
+                read_lease_row,
+            )
+            .optional()?;
+
+        let Some(raw) = row else {
+            return Ok(None);
+        };
+        let lease = decode_lease_row(raw)?;
+        if verify_lease_token(presented_token, &lease.token_hash) {
+            Ok(Some(lease))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_leases(&self, limit: usize) -> Result<Vec<Lease>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit.min(MAX_LIST_LIMIT)).unwrap_or(MAX_LIST_LIMIT as i64);
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+            FROM leases
+            ORDER BY created_at_ms DESC, id ASC
+            LIMIT ?1
+            ",
+        )?;
+
+        let rows = stmt.query_map(params![capped], read_lease_row)?;
+        let mut leases = Vec::new();
+        for row_res in rows {
+            leases.push(decode_lease_row(row_res?)?);
+        }
+        Ok(leases)
+    }
+
+    /// Atomically revokes an active lease. Returns `true` if the lease was transitioned
+    /// to revoked, or `false` if it was already revoked or did not exist.
+    pub fn revoke_lease(&self, id: &str, revoked_at_ms: u64) -> Result<bool, LedgerError> {
+        let revoked_i64 = to_sqlite_i64(revoked_at_ms, "revoked_at_ms")?;
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let updated = conn.execute(
+            "
+            UPDATE leases
+            SET revoked_at_ms = ?1
+            WHERE id = ?2 AND revoked_at_ms IS NULL
+            ",
+            params![revoked_i64, id],
+        )?;
+        Ok(updated == 1)
+    }
+}
+
+type RawLeaseRow = (String, String, String, i64, i64, Option<i64>, String);
+
+fn read_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawLeaseRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn decode_lease_row(raw: RawLeaseRow) -> Result<Lease, LedgerError> {
+    let (id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash) = raw;
+    let scopes: Vec<CapabilityScope> = serde_json::from_str(&scopes_json)?;
+    let revoked_at_ms = revoked_at_ms
+        .map(|v| from_sqlite_i64(v, "revoked_at_ms"))
+        .transpose()?;
+
+    Ok(Lease {
+        id,
+        subject,
+        scopes,
+        created_at_ms: from_sqlite_i64(created_at_ms, "created_at_ms")?,
+        expires_at_ms: from_sqlite_i64(expires_at_ms, "expires_at_ms")?,
+        revoked_at_ms,
+        token_hash,
+    })
 }
 
 fn to_sqlite_i64(val: u64, field: &str) -> Result<i64, LedgerError> {
@@ -697,5 +864,174 @@ mod tests {
         // Ensure placeholder names are stored, never real secret values
         let raw_db = std::fs::read(&db_path).expect("read db");
         assert!(!String::from_utf8_lossy(&raw_db).contains("sk_live_"));
+    }
+
+    #[test]
+    fn lease_wal_roundtrip_token_lookup_revocation_and_no_raw_tokens_on_disk() {
+        use crate::lease::{LeaseDecision, LeaseDenyReason, LeaseStatus, mint_lease};
+        use crate::policy::RequestMeta;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("leases.db");
+        let now = 1_700_000_000_000;
+
+        let minted_a = mint_lease(
+            "vps-7",
+            vec![
+                CapabilityScope::GithubRead,
+                CapabilityScope::parse("custom:api.internal.test:GET:/v1").expect("custom"),
+            ],
+            300_000,
+            now,
+        )
+        .expect("mint a");
+        let minted_b = mint_lease(
+            "claude-worktree-2",
+            vec![CapabilityScope::StripeRead],
+            600_000,
+            now + 1_000,
+        )
+        .expect("mint b");
+
+        {
+            let ledger = AuditLedger::open(&db_path).expect("open wal");
+            ledger.insert_lease(&minted_a.lease).expect("insert a");
+            ledger.insert_lease(&minted_b.lease).expect("insert b");
+
+            let fetched = ledger
+                .get_lease(&minted_a.lease.id)
+                .expect("get a")
+                .expect("present");
+            assert_eq!(fetched, minted_a.lease);
+
+            let listed = ledger.list_leases(10).expect("list");
+            assert_eq!(listed.len(), 2);
+            // Ordered newest first
+            assert_eq!(listed[0].id, minted_b.lease.id);
+            assert_eq!(listed[1].id, minted_a.lease.id);
+
+            // Real token finds the lease
+            let found = ledger
+                .find_lease_by_token(minted_a.token.expose())
+                .expect("find by token")
+                .expect("lease found");
+            assert_eq!(found.id, minted_a.lease.id);
+
+            // Tampered token fails closed
+            let mut tampered = minted_a.token.expose().to_owned();
+            let last = tampered.pop().expect("non-empty");
+            tampered.push(if last == '0' { '1' } else { '0' });
+            assert_eq!(
+                ledger
+                    .find_lease_by_token(&tampered)
+                    .expect("find tampered"),
+                None
+            );
+            assert_eq!(ledger.find_lease_by_token("").expect("find empty"), None);
+
+            // First revoke succeeds; second revoke is idempotent (false); unknown id is false
+            assert!(
+                ledger
+                    .revoke_lease(&minted_a.lease.id, now + 5_000)
+                    .expect("revoke 1")
+            );
+            assert!(
+                !ledger
+                    .revoke_lease(&minted_a.lease.id, now + 6_000)
+                    .expect("revoke 2")
+            );
+            assert!(
+                !ledger
+                    .revoke_lease("lease_nonexistent", now + 6_000)
+                    .expect("revoke unknown")
+            );
+        }
+
+        // Reopen WAL DB and verify revocation persisted and evaluate() denies
+        let reopened = AuditLedger::open(&db_path).expect("reopen");
+        let revoked_lease = reopened
+            .find_lease_by_token(minted_a.token.expose())
+            .expect("find reopened")
+            .expect("present");
+        assert_eq!(revoked_lease.revoked_at_ms, Some(now + 5_000));
+        assert_eq!(revoked_lease.status_at(now + 10_000), LeaseStatus::Revoked);
+
+        let gh_req = RequestMeta {
+            method: "GET".to_owned(),
+            host: "api.github.com".to_owned(),
+            path: "/repos/org/repo".to_owned(),
+            headers: BTreeMap::new(),
+            body_text: None,
+        };
+        assert_eq!(
+            revoked_lease.evaluate(&gh_req, now + 10_000),
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::Revoked
+            }
+        );
+
+        // Raw lease tokens must NEVER appear anywhere on disk (main DB or WAL file)
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{}{suffix}", db_path.display());
+            if let Ok(bytes) = std::fs::read(&p) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(minted_a.token.expose()),
+                    "raw lease token A leaked into {p}"
+                );
+                assert!(
+                    !text.contains(minted_b.token.expose()),
+                    "raw lease token B leaked into {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn additive_leases_migration_preserves_existing_audit_db() {
+        use crate::lease::mint_lease;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_audit.db");
+
+        // Create a pre-existing DB with only audit_events and escalations tables
+        {
+            let conn = Connection::open(&db_path).expect("open legacy");
+            conn.execute_batch(
+                "
+                CREATE TABLE audit_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    ts_ms INTEGER NOT NULL,
+                    method TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    rule_id TEXT,
+                    ghost_placeholders_json TEXT NOT NULL,
+                    status_code INTEGER,
+                    escalation_id TEXT,
+                    escalation_status TEXT,
+                    latency_ms INTEGER,
+                    error TEXT
+                );
+                INSERT INTO audit_events (
+                    id, ts_ms, method, host, path, action, ghost_placeholders_json
+                ) VALUES ('evt_legacy', 1000, 'GET', 'api.github.com', '/user', 'allow', '[]');
+                ",
+            )
+            .expect("seed legacy");
+        }
+
+        // Opening with AuditLedger runs additive migration without losing existing data
+        let ledger = AuditLedger::open(&db_path).expect("open migrated");
+        let events = ledger.list_audit_events(10).expect("list legacy events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "evt_legacy");
+
+        let minted =
+            mint_lease("vps-1", vec![CapabilityScope::GithubRead], 60_000, 2_000).expect("mint");
+        ledger.insert_lease(&minted.lease).expect("insert lease");
+        assert_eq!(ledger.list_leases(10).expect("list leases").len(), 1);
     }
 }
