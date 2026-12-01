@@ -6,6 +6,8 @@
 ui/node_modules/
 ui/dist/
 ui/.vite/
+site/node_modules/
+site/dist/
 *.log
 *.tsbuildinfo
 
