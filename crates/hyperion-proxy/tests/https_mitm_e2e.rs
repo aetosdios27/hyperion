@@ -955,3 +955,83 @@ async fn connect_tunnel_closed_by_client_before_sending_bytes_is_handled() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn https_client_disconnect_while_frozen_cancels_and_audits_escalation() {
+    let policy_toml = r#"
+        version = 1
+
+        [[rules]]
+        id = "freeze-post"
+        action = "freeze"
+        hosts = ["localhost"]
+        methods = ["POST"]
+        timeout_secs = 300
+    "#;
+
+    let upstream = start_https_upstream().await;
+    let daemon = RunningDaemon::start(policy_toml, Arc::clone(&upstream.client_tls_config)).await;
+    let mut events_rx = daemon.shared.coordinator.subscribe();
+
+    let (mut sender, driver) =
+        connect_https_via_mitm_proxy(daemon.proxy_addr, upstream.port, &daemon.ca_cert_pem_path)
+            .await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/charge")
+        .header(header::HOST, format!("localhost:{}", upstream.port))
+        .header(header::AUTHORIZATION, format!("Bearer {DEMO_PLACEHOLDER}"))
+        .body(Full::new(Bytes::from_static(b"amount=1")))
+        .expect("build frozen req");
+    let in_flight = tokio::spawn(async move { sender.send_request(req).await });
+
+    let created = loop {
+        match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .expect("escalation created timeout")
+            .expect("event")
+        {
+            WsServerEvent::EscalationCreated { escalation } => break escalation,
+            _ => continue,
+        }
+    };
+
+    // The agent goes away (Ctrl+C, crash, its own HTTP timeout): the TLS connection closes.
+    in_flight.abort();
+    driver.abort();
+    let _ = in_flight.await;
+    let _ = driver.await;
+
+    let row = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = daemon
+                .shared
+                .ledger
+                .list_audit_events(20)
+                .expect("list audit events");
+            if let Some(row) = events
+                .into_iter()
+                .find(|e| e.escalation_id.as_deref() == Some(created.id.as_str()))
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("client disconnect while frozen must be audited");
+    assert_eq!(row.action, PolicyAction::Freeze);
+    assert_eq!(row.escalation_status, Some(EscalationStatus::Cancelled));
+
+    let detail = daemon
+        .shared
+        .ledger
+        .get_escalation(&created.id)
+        .expect("get escalation")
+        .expect("escalation exists");
+    assert_eq!(detail.status, EscalationStatus::Cancelled);
+    assert_eq!(daemon.shared.coordinator.pending_count(), 0);
+
+    daemon.shutdown().await;
+    upstream.shutdown().await;
+}

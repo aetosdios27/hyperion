@@ -27,7 +27,8 @@ use crate::ca::{DEFAULT_CA_CACHE_SIZE, LocalCa};
 use crate::control::{ControlState, local_router, relay_router};
 use crate::error::ProxyError;
 use crate::escalate::{
-    EscalationCoordinator, FreezeRequest, FreezeResolution, current_time_ms, generate_id,
+    ABANDONED_REASON, AbandonHook, EscalationCoordinator, FreezeRequest, FreezeResolution,
+    current_time_ms, generate_id,
 };
 
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
@@ -286,7 +287,42 @@ impl HyperionProxyHandler {
                     timeout_secs: policy_match.timeout_secs,
                 };
 
-                let outcome = match self.shared.coordinator.freeze(freeze_req).await {
+                // If the agent disconnects while parked, this future is dropped mid-await and
+                // nothing below runs; the hook still writes the audit row for the escalation.
+                let abandon_shared = Arc::clone(&self.shared);
+                let abandon_event = AuditEvent {
+                    id: request_id.clone(),
+                    ts_ms,
+                    method: method.clone(),
+                    host: host.clone(),
+                    path: path.clone(),
+                    action: PolicyAction::Freeze,
+                    rule_id: policy_match.rule_id.clone(),
+                    ghost_placeholders: placeholders.clone(),
+                    status_code: None,
+                    escalation_id: None,
+                    escalation_status: Some(EscalationStatus::Cancelled),
+                    latency_ms: None,
+                    error: Some(ABANDONED_REASON.to_owned()),
+                };
+                let on_abandon: AbandonHook = Box::new(move |escalation_id: &str| {
+                    let event = AuditEvent {
+                        escalation_id: Some(escalation_id.to_owned()),
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        ..abandon_event
+                    };
+                    if let Err(err) = abandon_shared.ledger.record_audit_event(&event) {
+                        error!(error = %err, "failed to record abandoned escalation audit event");
+                    }
+                    abandon_shared.coordinator.publish_audit_event(event);
+                });
+
+                let outcome = match self
+                    .shared
+                    .coordinator
+                    .freeze_with_abandon_hook(freeze_req, Some(on_abandon))
+                    .await
+                {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         let msg = format!("escalation failed closed: {err}");

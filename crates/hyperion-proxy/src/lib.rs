@@ -10,7 +10,8 @@ pub use ca::{CA_CERT_FILENAME, CA_KEY_FILENAME, DEFAULT_CA_CACHE_SIZE, LocalCa};
 pub use control::{ControlState, local_router, relay_router};
 pub use error::ProxyError;
 pub use escalate::{
-    EscalationCoordinator, FreezeDecision, FreezeOutcome, FreezeRequest, FreezeResolution,
+    ABANDONED_REASON, AbandonHook, EscalationCoordinator, FreezeDecision, FreezeOutcome,
+    FreezeRequest, FreezeResolution,
 };
 pub use hyperion_core as core;
 pub use proxy::{
