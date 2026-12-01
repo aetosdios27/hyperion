@@ -15,5 +15,5 @@ pub use escalate::{
 pub use hyperion_core as core;
 pub use proxy::{
     DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
-    start_proxy,
+    start_proxy, start_proxy_with_tls_config,
 };

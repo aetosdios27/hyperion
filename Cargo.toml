@@ -5,6 +5,7 @@ members = [
     "crates/hyperion-proxy",
     "crates/hyperion-cli",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,6 +32,7 @@ http-body = "1"
 http-body-util = "0.1"
 hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
 hyper = "1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "logging", "tls12"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 mime_guess = "2"
 rand = "0.8"
@@ -43,6 +45,7 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
@@ -50,3 +53,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Vendored hudsucker with a fail-closed CONNECT tunnel path. See vendor/hudsucker/HYPERION_PATCHES.md.
+[patch.crates-io]
+hudsucker = { path = "vendor/hudsucker" }

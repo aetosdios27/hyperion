@@ -211,6 +211,7 @@ Hyperion is engineered as security infrastructure first:
 | `crates/hyperion-proxy` | `hudsucker` MITM HTTP/S proxy, `axum` control plane HTTP & WebSocket API, and in-flight Freeze-and-Escalate state machine. |
 | `crates/hyperion-cli` | `clap` CLI entrypoint (`init`, `secret`, `up`, `run`, `audit`), child process environment wrapper, and embedded web UI assets (`rust-embed`). |
 | `ui/` | Embedded Freeze-and-Escalate live web console (Vite 8 + Tailwind CSS), compiled into the CLI binary. |
+| `vendor/hudsucker` | hudsucker 0.25 with a fail-closed `CONNECT` tunnel patch (non-TLS, non-HTTP tunnels are closed and audited, never blindly forwarded). See `HYPERION_PATCHES.md` there. |
 
 ---
 
