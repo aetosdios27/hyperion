@@ -85,6 +85,14 @@ pub struct UpArgs {
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Built-in dangerous-write policy preset(s) to merge (default, stripe, github, cloud, messaging, demo).
+    #[arg(long = "preset", value_name = "NAME")]
+    pub presets: Vec<String>,
+
+    /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
+    #[arg(long = "env-file", value_name = "PATH")]
+    pub env_files: Vec<PathBuf>,
+
     /// Address to bind the MITM HTTP/S proxy listener.
     #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
     pub proxy_addr: SocketAddr,
@@ -119,6 +127,14 @@ pub struct RunArgs {
     /// Path to hyperion.toml policy configuration.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+
+    /// Built-in dangerous-write policy preset(s) to merge (default, stripe, github, cloud, messaging, demo).
+    #[arg(long = "preset", value_name = "NAME")]
+    pub presets: Vec<String>,
+
+    /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
+    #[arg(long = "env-file", value_name = "PATH")]
+    pub env_files: Vec<PathBuf>,
 
     /// Inject a Ghost Credential placeholder as an environment variable (ENV_VAR=SECRET_NAME).
     #[arg(short = 's', long = "secret", value_name = "ENV_VAR=SECRET_NAME")]

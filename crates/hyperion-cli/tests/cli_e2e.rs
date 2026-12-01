@@ -735,3 +735,77 @@ fn e2e_run_tunnel_binds_strictly_to_relay_and_handles_errors() {
         String::from_utf8_lossy(&missing_out.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_with_env_file_and_presets_injects_ghosts_without_leaking_real_values() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let dotenv_path = temp.path().join(".env");
+
+    let real_secret = "sk-live-dotenv-super-secret-987654";
+    fs::write(
+        &dotenv_path,
+        format!("# sample .env\nexport STRIPE_API_KEY=\"{real_secret}\"\nEMPTY_KEY=\n"),
+    )
+    .expect("write .env");
+
+    let init = cli_cmd(&home).arg("init").output().expect("init");
+    assert!(init.status.success());
+
+    let run = cli_cmd(&home)
+        .args([
+            "run",
+            "--preset",
+            "demo",
+            "--env-file",
+            dotenv_path.to_str().expect("utf8 path"),
+            "--",
+            "sh",
+            "-c",
+            "env",
+        ])
+        .output()
+        .expect("run --env-file --preset");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stdout.contains("STRIPE_API_KEY=HYP_GHOST_STRIPE_API_KEY"),
+        "expected ghost placeholder in child env, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(real_secret),
+        "real secret must never appear in child env"
+    );
+    assert!(
+        !stderr.contains(real_secret),
+        "real secret must never appear in stderr"
+    );
+
+    // Unknown preset must fail closed before running child command.
+    let bad = cli_cmd(&home)
+        .args([
+            "run",
+            "--preset",
+            "nonexistent",
+            "--",
+            "sh",
+            "-c",
+            "echo nope",
+        ])
+        .output()
+        .expect("run unknown preset");
+    assert!(!bad.status.success());
+    assert!(!String::from_utf8_lossy(&bad.stdout).contains("nope"));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unknown --preset"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
