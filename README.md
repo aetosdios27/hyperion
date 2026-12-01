@@ -1,64 +1,13 @@
-# Hyperion
-
-**Zero-trust credential proxy & human-in-the-loop command fabric for AI agents.**
-
-Hyperion is a single static Rust binary that sits on the wire between your AI agents and the outside world. It keeps raw API keys out of agent processes and lets you pause, inspect, edit, or deny high-risk outbound HTTP/S requests before they ever reach production.
-
-Works out of the box with **Claude Code**, **Codex**, **OpenCode**, and any HTTP/S-speaking agent—with zero changes to the agent itself.
-
----
-
-## The Problem
-
-Prompt-level guardrails are not a security boundary. Any agent with shell access and real credentials in its environment can leak keys through tool output, logs, or prompt injection—and can issue irreversible writes to Stripe, GitHub, cloud APIs, or production databases the moment a reasoning step goes sideways.
-
-Hyperion enforces credential isolation and human authorization **at the network layer**, where the agent cannot bypass, hallucinate around, or inspect the enforcement boundary.
-
----
-
-## How Hyperion Works
-
 ```text
-  +--------------------+
-  |      AI Agent      |  Env: OPENAI_API_KEY=HYP_GHOST_OPENAI
-  | (Claude/Codex/etc) |       HTTP_PROXY / HTTPS_PROXY=http://127.0.0.1:8787
-  +---------+----------+       SSL_CERT_FILE / NODE_EXTRA_CA_CERTS / ...
-            |
-            |  Outbound HTTP/S with HYP_GHOST_* placeholders
-            v
-  +-------------------------------------------------------------------+
-  |                   Hyperion Local MITM Proxy                       |
-  |                                                                   |
-  |   1. Policy Engine (hyperion.toml)                                |
-  |      - allow  -> proceed directly                                 |
-  |      - deny   -> reject immediately (fail closed)                 |
-  |      - freeze -> pause in-flight (oneshot) + mint capability URL  |
-  |                                              |                    |
-  |   2. Ghost Credential Vault                  v                    |
-  |      - Resolve HYP_GHOST_* in memory     +---------------------+  |
-  |        (OS keyring / encrypted vault)    |  Live Web Console   |  |
-  |      - Scrub reflected secrets from      |  127.0.0.1:8788     |  |
-  |        upstream responses                | Approve / Edit/Deny |  |
-  |                                          +----------+----------+  |
-  |   3. Local SQLite WAL Audit Ledger                  |             |
-  +-------------------------+---------------------------+-------------+
-                            |
-                            |  Real credentials injected on the wire
-                            v
-                  +--------------------+
-                  |   Upstream APIs    |
-                  | (OpenAI, Stripe,   |
-                  |  GitHub, AWS, ...) |
-                  +--------------------+
+●·●
+●●●  hyperion
+●·●
 ```
 
-Hyperion is built around two composable primitives:
+# Hyperion
 
-1. **Ghost Credentials**
-   Agents never receive real secrets. Instead, Hyperion injects placeholder tokens matching `HYP_GHOST_*` (for example, `HYP_GHOST_OPENAI`). When an outbound request crosses the local MITM proxy, Hyperion swaps placeholders for real secrets in memory from the OS keyring (or an encrypted local vault) across non-hop-by-hop headers and UTF-8 request bodies, and forces `Accept-Encoding: identity` (failing closed on compressed upstream responses). On the way back, Hyperion scrubs every raw and percent-encoded occurrence of any injected secret—including incremental rolling-window scrubbing across streaming `text/event-stream` (SSE) responses—replacing matches with `[REDACTED:HYP_GHOST_<NAME>]`.
-
-2. **Freeze-and-Escalate**
-   When an outbound request matches a `freeze` rule in `hyperion.toml`, Hyperion pauses the HTTP/S connection in-flight, mints a cryptographically random, single-use signed capability URL, and broadcasts the escalation over WebSocket to the embedded web console (`127.0.0.1:8788`). You or a teammate can inspect the exact method, URL, headers, and payload, then **Approve**, **Edit**, or **Deny** before the request is released upstream. If the timeout expires or the escalation channel drops, the request is denied automatically.
+**Single-binary zero-trust Ghost Credentials proxy and Freeze-and-Escalate human-in-the-loop approvals for AI agents.**
+Hyperion sits on the local wire between your agents (`claude`, `codex`, `opencode`, or any HTTP/S tool) and upstream APIs—keeping raw API keys out of agent processes and pausing high-risk writes for your approval before they ever hit production.
 
 ---
 
@@ -72,35 +21,105 @@ curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/i
 
 ### Build from source
 
-Requires **Rust 1.88+** and **Bun**:
+Requires **Rust 1.88+** (and **Bun** if rebuilding the embedded web UI in `ui/`):
 
 ```bash
-cd ui && bun install --frozen-lockfile && bun run build && cd .. && cargo build --release --bin hyperion
+cargo build --release --bin hyperion
 ```
 
 ---
 
-## Quickstart
+## 60-Second Quickstart
 
-### 1. Initialize Hyperion
-
-Generate your local MITM root CA, default `hyperion.toml`, and SQLite audit ledger:
+Initialize your local MITM root CA, starter `hyperion.toml`, and SQLite audit ledger, then wrap your agent:
 
 ```bash
 hyperion init
+hyperion run --preset default --env-file .env -- claude
 ```
 
-### 2. Store a secret in the Ghost Credential vault
+Hyperion starts an ephemeral MITM proxy and control plane, wires proxy and CA trust env vars across OpenSSL, Node.js, Python, and curl, replaces `.env` secrets with `HYP_GHOST_*` placeholders in memory, and freezes dangerous writes (Stripe charges, GitHub releases/merges/deletes, cloud deploys, Slack/email sends) for your approval.
 
-Save your real API key under a logical name (stored in the OS keyring or encrypted local vault—never written in plaintext to disk or `.env`):
+### 10-Second Safe Demo (`httpbin.org`)
+
+Test Ghost Credentials + Freeze-and-Escalate without touching a real API:
 
 ```bash
-hyperion secret set OPENAI
+hyperion secret set DEMO_TOKEN --value "super-secret-value"
+hyperion run --preset demo --secret DEMO_TOKEN=DEMO_TOKEN -- \
+  sh -c 'curl -sS -X POST https://httpbin.org/post -H "Authorization: Bearer $DEMO_TOKEN" -d "{\"hello\":\"world\"}"'
 ```
 
-### 3. Configure policy (`hyperion.toml`)
+1. The child process only sees `DEMO_TOKEN=HYP_GHOST_DEMO_TOKEN`.
+2. `--preset demo` freezes `POST https://httpbin.org/post` and opens the inline approval drawer.
+3. Approve it (`[a]`) — Hyperion injects the real token outbound and scrubs the echoed response back to `[REDACTED:HYP_GHOST_DEMO_TOKEN]`.
 
-Define which requests pass through, which are blocked, and which require human approval:
+---
+
+## How Ghost Credentials Work
+
+```text
+  AI Agent (sees HYP_GHOST_* only)
+       │
+       │  HTTP/S + HYP_GHOST_* placeholders
+       ▼
+  Hyperion Local MITM Proxy
+       ├── 1. Policy Engine (presets + hyperion.toml) → allow / deny / freeze
+       ├── 2. Ghost Vault (OS keyring / vault / --env-file) → host-scoped injection
+       ├── 3. Approval Surface → inline PTY / tmux / MCP / floating / tunnel card
+       └── 4. SQLite WAL Audit Ledger + response scrubbing ([REDACTED:HYP_GHOST_*])
+       │
+       │  Real credentials injected in memory on the wire
+       ▼
+  Upstream APIs (Stripe, GitHub, Anthropic, OpenAI, Cloud, ...)
+```
+
+**Security guarantees:**
+
+- **Agents never see raw secrets:** Child processes only receive `HYP_GHOST_*` placeholders in environment variables and tool outputs. Resolved secret buffers are zeroized in memory on drop and never written to logs, errors, or audit rows.
+- **Response scrubbing & streaming SSE protection:** Real secrets are injected in memory outbound and stripped (`[REDACTED:HYP_GHOST_*]`) from upstream responses—both raw and percent-encoded—including rolling-window incremental scrubbing across streaming SSE (`text/event-stream`) and chunked responses. Hyperion forces `Accept-Encoding: identity` and fails closed if an upstream returns a compressed response on a secret-bearing request.
+- **Host-scoped & LLM body-protected:** Known keys (`STRIPE_*`, `GITHUB_*`, `ANTHROPIC_*`, `OPENAI_*`, etc.) only substitute on their real API hosts. Non-LLM secrets never substitute into LLM inference hosts (`api.anthropic.com`, `api.openai.com`, etc.), and LLM API request bodies are never substituted.
+- **Trust-On-First-Use (TOFU) host pinning:** Unscoped custom `.env` secrets automatically freeze on first contact with an unseen host so you explicitly approve and pin the destination for the session.
+- **Fail closed by default:** Policy parse/evaluation errors, unknown `HYP_GHOST_*` placeholders, vault errors, oversized bodies, non-TLS/non-HTTP `CONNECT` tunnels, and timed-out or dropped escalations all deny the request.
+
+---
+
+## Native-to-Source Approval Surfaces (`--surface`)
+
+Hyperion auto-detects the most native approval surface (`--surface auto|terminal|tmux|floating|browser|none`, or `HYPERION_SURFACE`, or `--no-popup`):
+
+- **Terminal CLI agents (`claude`, `codex`, `opencode`, etc.):**
+  Bottom-docked inline PTY drawer right inside your session with single-keystroke controls:
+  `[a]` Approve · `[s]` Allow for session · `[d]` Deny · `[e]` Edit · `[v]` Details.
+  When running inside tmux, Hyperion automatically opens a centered `tmux display-popup`.
+- **AI Harnesses & ADEs (T3 Code, Claude Code, Cursor, VS Code, Codex, OpenCode):**
+  Run `hyperion mcp` for native MCP `elicitation/create` approvals, and auto-configure any installed harness with:
+  ```bash
+  hyperion adapter detect
+  hyperion adapter show cursor
+  hyperion adapter install cursor --apply
+  ```
+- **Detached & Mobile (`hyperion up --tunnel`):**
+  On Wayland/Hyprland, Hyperion spawns a centered floating mini-terminal (`ghostty`, `foot`, `alacritty`, or `kitty`). Add `--tunnel` to expose an isolated `cloudflared` relay serving the embedded graphite/amber permission card over single-use HMAC-SHA256 capability URLs—strictly blocking `/api/audit` and `/api/events` on the public relay.
+
+---
+
+## Built-in Policy Presets (`--preset`)
+
+Pass one or more `--preset` flags to `hyperion run` or `hyperion up`:
+
+| Preset | Freezes |
+| --- | --- |
+| `default` | Combines `stripe`, `github`, `cloud`, and `messaging` |
+| `stripe` | `api.stripe.com` `POST`/`PUT`/`DELETE` on charges, refunds, transfers, payouts, payment intents, subscriptions |
+| `github` | `api.github.com` all `DELETE` requests, plus releases, PR merges, and git ref mutations |
+| `cloud` | `api.vercel.com`, `api.machines.dev`, `api.cloudflare.com` `POST`/`PUT`/`DELETE` |
+| `messaging` | Slack `chat.postMessage`, Resend `/emails*`, SendGrid `/v3/mail/send*` |
+| `demo` | `httpbin.org` `POST`/`PUT`/`DELETE` (safe sandbox testing) |
+
+### Custom Policy (`hyperion.toml`)
+
+Rules evaluate top-to-bottom (**first match wins**). Supported rule fields: `id`, `description`, `action` (`"allow" | "deny" | "freeze"`), `hosts`, `methods`, `paths`, `header_present`, `body_contains`, and `timeout_secs` (`1..=3600`).
 
 ```toml
 version = 1
@@ -115,110 +134,29 @@ description = "Require human approval for Stripe mutating requests"
 action = "freeze"
 hosts = ["api.stripe.com"]
 methods = ["POST", "PUT", "PATCH", "DELETE"]
-timeout_secs = 300
-```
-
-### 4. Launch your agent behind Hyperion
-
-Hyperion starts the proxy and control plane, injects proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`), multi-runtime CA trust for OpenSSL, Node.js, Python, and curl (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), and `OPENAI_API_KEY=HYP_GHOST_OPENAI`, then runs your agent:
-
-```bash
-hyperion run --secret OPENAI_API_KEY=OPENAI -- claude
-```
-
-Need a teammate on another device to approve frozen requests? Pass `--tunnel` for one-command multiplayer approval URLs over `cloudflared` (bound strictly to the isolated relay surface—never exposing `/api/audit` or `/api/events`):
-
-```bash
-hyperion run --tunnel --secret OPENAI_API_KEY=OPENAI -- claude
-```
-
-You can also run the proxy and web console standalone with `hyperion up` (proxy on `127.0.0.1:8787`, control plane & UI on `127.0.0.1:8788`) and inspect the local audit log at any time with `hyperion audit`.
-
----
-
-## Declarative Policy (`hyperion.toml`)
-
-Rules are evaluated top-to-bottom; **first matching rule wins**. Unmatched requests fall back to `[defaults].unmatched_action`. Any policy parse or evaluation error fails closed (`deny`).
-
-```toml
-version = 1
-
-[defaults]
-unmatched_action = "allow"
-escalation_timeout_secs = 300
-max_request_body_bytes = 1048576
-max_response_body_bytes = 4194304
-
-[[rules]]
-id = "allow-llm-inference"
-description = "Allow standard LLM API calls with Ghost Credentials"
-action = "allow"
-hosts = ["api.openai.com", "api.anthropic.com"]
-methods = ["POST"]
-paths = ["/v1/*"]
-
-[[rules]]
-id = "freeze-stripe-charges"
-description = "Pause Stripe charge and payout mutations for human review"
-action = "freeze"
-hosts = ["api.stripe.com"]
-methods = ["POST", "DELETE"]
-paths = ["/v1/charges*", "/v1/payouts*", "/v1/refunds*"]
+paths = ["/v1/charges*", "/v1/refunds*", "/v1/payouts*"]
 timeout_secs = 300
 
 [[rules]]
-id = "freeze-github-releases-and-refs"
-description = "Escalate GitHub release publishing and ref updates"
-action = "freeze"
-hosts = ["api.github.com"]
-methods = ["POST", "PATCH", "DELETE"]
-paths = ["/repos/*/*/releases*", "/repos/*/*/git/refs/*"]
-timeout_secs = 600
-
-[[rules]]
-id = "deny-production-destructive"
-description = "Hard-block destructive calls to production control planes"
+id = "deny-prod-deletes"
+description = "Hard-block destructive calls to internal production APIs"
 action = "deny"
 hosts = ["*.prod.internal"]
 methods = ["DELETE"]
 ```
 
-Supported rule fields: `id`, `description`, `action` (`"allow" | "deny" | "freeze"`), `hosts` (case-insensitive hostname globs), `methods`, `paths` (path globs), `header_present`, `body_contains`, and `timeout_secs` (`1..=3600` for `freeze` rules).
-
 ---
 
-## Security Model
+## Audit & Compliance
 
-Hyperion is engineered as security infrastructure first:
+Every policy decision, Ghost Credential substitution (placeholder name only—never secret values), and human approval outcome is recorded locally in a SQLite WAL ledger:
 
-- **Fail closed by default:** Policy evaluation errors, unknown `HYP_GHOST_*` placeholders, vault read failures, non-UTF-8 request bodies containing `HYP_GHOST_`, compressed upstream responses when secrets are injected, oversized bodies, and timed-out or dropped escalations all deny the request.
-- **Streaming response scrubbing:** Chunked and `text/event-stream` (SSE) responses are scrubbed incrementally with a rolling sliding window so secrets split across chunk boundaries cannot leak without buffering multi-megabyte streams.
-- **Localhost-only audit & event isolation:** `/api/audit` and `/api/events` remain strictly localhost-only; public escalation relays enforce a strict route allowlist limited to signed `/escalate/*` and `/api/escalations/*` capability endpoints and static assets.
-- **Zero secret logging or persistence:** Real secret values are never written to `tracing` logs, error messages, SQLite audit rows, or child process environments. Only placeholder names (e.g., `HYP_GHOST_OPENAI`) or redacted hashes are recorded.
-- **Zeroized secret memory:** Resolved secret buffers are zeroized in memory when dropped.
-- **Memory safety:** `#![forbid(unsafe_code)]` across all workspace crates, with no `.unwrap()` or `.expect()` in core or proxy request-handling paths.
-- **Bounded everything:** Request bodies (default 1 MiB), response bodies (default 4 MiB), escalation wait timeouts (default 300s, max 3600s), pending escalation queues (256), and WebSocket broadcast buffers (512) are strictly bounded to prevent OOMs and deadlocks.
-- **Single-use signed capability URLs:** Escalation links carry an HMAC-SHA256-signed token with an expiration timestamp and 16-byte random nonce. Decisions atomically consume the nonce so tokens cannot be replayed.
-- **Local SQLite WAL audit trail:** Every policy decision, ghost credential substitution (by placeholder name), and human escalation outcome is recorded locally in SQLite WAL mode.
+```bash
+hyperion audit --limit 50
+hyperion audit --json
+```
 
----
-
-## Repository Architecture
-
-| Path | Responsibility |
-| --- | --- |
-| `crates/hyperion-core` | Pure, deterministic TOML policy engine, Ghost Credential vault & substitution, HMAC capability tokens, SQLite WAL audit ledger, and domain types. |
-| `crates/hyperion-proxy` | `hudsucker` MITM HTTP/S proxy, `axum` control plane HTTP & WebSocket API, and in-flight Freeze-and-Escalate state machine. |
-| `crates/hyperion-cli` | `clap` CLI entrypoint (`init`, `secret`, `up`, `run`, `audit`), child process environment wrapper, and embedded web UI assets (`rust-embed`). |
-| `ui/` | Embedded Freeze-and-Escalate live web console (Vite 8 + Tailwind CSS), compiled into the CLI binary. |
-| `vendor/hudsucker` | hudsucker 0.25 with a fail-closed `CONNECT` tunnel patch (non-TLS, non-HTTP tunnels are closed and audited, never blindly forwarded). See `HYPERION_PATCHES.md` there. |
-
----
-
-## Security
-
-Report security vulnerabilities privately—see [`SECURITY.md`](./SECURITY.md).
-
-## License
-
-Licensed under the [Apache License, Version 2.0](./LICENSE).
+- **Memory safety:** `#![forbid(unsafe_code)]` across all workspace crates.
+- **Zero-trust boundaries:** Localhost-only `/api/audit` and `/api/events`, single-use HMAC-SHA256 capability tokens, bounded request/response/queue limits, and fail-closed `CONNECT` tunnels.
+- **Security disclosures:** See [`SECURITY.md`](./SECURITY.md).
+- **License:** [Apache-2.0](./LICENSE).
