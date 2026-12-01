@@ -478,18 +478,27 @@ fn handle_event(
                 s.frozen += 1;
             }
             let url = escalation_url(base_url, escalation);
-            bell();
-            // Never include the signed capability URL/token in desktop notifications (argv is
-            // visible in /proc/<pid>/cmdline and notification daemons persist history).
-            notify_desktop(
-                "Hyperion: request frozen",
-                &format!(
-                    "{} {}{} needs a decision — check Hyperion terminal or dashboard",
-                    escalation.method,
-                    display_host(&escalation.host),
-                    escalation.path
-                ),
-            );
+            // Only ring the bell or fire an OS desktop notification when Hyperion is running
+            // detached (floating/browser). When a native host surface (inline PTY drawer, tmux
+            // popup, or silent/MCP-managed ADE surface) is active, stay completely quiet so
+            // external OS toasts never clutter the host UI.
+            if matches!(
+                surface,
+                crate::popup::ResolvedSurface::Floating | crate::popup::ResolvedSurface::Browser
+            ) {
+                bell();
+                // Never include the signed capability URL/token in desktop notifications (argv is
+                // visible in /proc/<pid>/cmdline and notification daemons persist history).
+                notify_desktop(
+                    "Hyperion: request frozen",
+                    &format!(
+                        "{} {}{} needs a decision — check Hyperion terminal or dashboard",
+                        escalation.method,
+                        display_host(&escalation.host),
+                        escalation.path
+                    ),
+                );
+            }
             let token = escalation
                 .capability_path
                 .as_deref()

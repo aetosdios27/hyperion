@@ -94,6 +94,10 @@ pub struct SurfaceContext {
     pub no_popup: bool,
     pub in_tmux: bool,
     pub supports_pty_overlay: bool,
+    /// True when executing inside a non-interactive ADE/agent tool runner (e.g. T3 Code,
+    /// Antigravity, Cursor) whose shell allocates a hidden PTY and handles approvals natively
+    /// via MCP/composer cards rather than external popups or PTY overlays.
+    pub inside_ade_runner: bool,
     pub hyprland: bool,
     pub has_terminal_emulator: bool,
     pub has_graphical_session: bool,
@@ -125,6 +129,14 @@ impl SurfaceContext {
     {
         let no_popup = no_popup_flag || env_var(NO_POPUP_ENV).as_deref().is_some_and(is_truthy);
         let in_tmux = env_var("TMUX").is_some_and(|v| !v.trim().is_empty());
+        let inside_ade_runner = [
+            "T3CODE_CLI_PATH",
+            "T3_ACP_MCP_ENDPOINT",
+            "ANTIGRAVITY_AGENT",
+            "CURSOR_AGENT",
+        ]
+        .iter()
+        .any(|key| env_var(key).is_some_and(|v| !v.trim().is_empty()));
         let hyprland = target_os == "linux"
             && env_var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.trim().is_empty());
         let has_terminal_emulator =
@@ -142,6 +154,7 @@ impl SurfaceContext {
             no_popup,
             in_tmux,
             supports_pty_overlay,
+            inside_ade_runner,
             hyprland,
             has_terminal_emulator,
             has_graphical_session,
@@ -168,7 +181,11 @@ pub fn resolve_surface(requested: ApprovalSurface, ctx: &SurfaceContext) -> Reso
         ApprovalSurface::Floating => ResolvedSurface::Floating,
         ApprovalSurface::Browser => ResolvedSurface::Browser,
         ApprovalSurface::Auto => {
-            if ctx.in_tmux {
+            if ctx.inside_ade_runner {
+                // Inside T3 Code / Antigravity / Cursor tool runners, stay silent so the host
+                // ADE handles approval natively in its composer/MCP UI without external popups.
+                ResolvedSurface::None
+            } else if ctx.in_tmux {
                 ResolvedSurface::Tmux
             } else if ctx.supports_pty_overlay {
                 ResolvedSurface::Terminal

@@ -274,6 +274,10 @@ impl McpServerState {
                             "reason": {
                                 "type": "string",
                                 "description": "Optional reason recorded in the Hyperion audit ledger."
+                            },
+                            "remember_session": {
+                                "type": "boolean",
+                                "description": "When true with decision='approve', allow matching method + host + path for the rest of this Hyperion session."
                             }
                         },
                         "required": ["escalation_id", "decision"]
@@ -410,13 +414,12 @@ impl McpServerState {
         if !self.client.supports_elicitation {
             return Ok(tool_json(json!({
                 "status": "elicitation_unsupported",
+                "native_prompt_required": true,
                 "escalation_id": escalation_id,
                 "control_url": self.control.base_url(),
                 "summary": prompt_message,
-                "instructions": format!(
-                    "Connected MCP client does not advertise elicitation support. Approve or deny in the Hyperion dashboard at {} or call the `hyperion_resolve_escalation` tool.",
-                    self.control.base_url()
-                )
+                "options": ["Approve once", "Allow for this session", "Deny"],
+                "instructions": "Ask the user directly using your host's native composer/question tool (e.g. ask_question), then call `hyperion_resolve_escalation` with their decision (set remember_session=true if they chose 'Allow for this session'). Do NOT open external browser windows."
             })));
         }
 
@@ -429,8 +432,27 @@ impl McpServerState {
             .await?;
 
         let (approved, elicit_action) = parse_elicitation_decision(&elicit_response);
-        let decision_str = if approved { "approve" } else { "deny" };
         let client_label = self.client.client_name.as_deref().unwrap_or("mcp-client");
+
+        // Some ACP clients (such as Antigravity inside T3 Code) advertise elicitation support
+        // but silently return `cancel` without displaying a UI card. Leave the escalation pending
+        // so the agent can immediately prompt the user via its native composer/question tool and
+        // resolve via `hyperion_resolve_escalation`.
+        if elicit_action == "cancel" && client_label.to_ascii_lowercase().contains("antigravity") {
+            return Ok(tool_json(json!({
+                "status": "native_prompt_required",
+                "native_prompt_required": true,
+                "escalation_id": escalation_id,
+                "elicitation_action": elicit_action,
+                "client": client_label,
+                "summary": prompt_message,
+                "options": ["Approve once", "Allow for this session", "Deny"],
+                "resolved_in_control_plane": false,
+                "instructions": "This client did not render MCP elicitation natively. Prompt the user immediately with your native composer/question tool (`ask_question`), then call `hyperion_resolve_escalation` with their decision."
+            })));
+        }
+
+        let decision_str = if approved { "approve" } else { "deny" };
         let reason =
             format!("{decision_str} via MCP elicitation ({client_label}, action={elicit_action})");
 
@@ -447,6 +469,7 @@ impl McpServerState {
                     DecisionAction::Deny
                 },
                 Some(reason),
+                false,
             )
             .await
             {
@@ -507,6 +530,10 @@ impl McpServerState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let remember_session = args
+            .get("remember_session")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let pending = match self.control.list_pending().await {
             Ok(list) => list,
@@ -525,7 +552,15 @@ impl McpServerState {
             ));
         };
 
-        match resolve_escalation_with_client(&self.control, &esc, decision, reason).await {
+        match resolve_escalation_with_client(
+            &self.control,
+            &esc,
+            decision,
+            reason,
+            remember_session,
+        )
+        .await
+        {
             Ok(resp) => tool_json(json!({
                 "id": resp.id,
                 "status": resp.status,
@@ -854,6 +889,7 @@ async fn resolve_escalation_with_client(
     esc: &EscalationSummary,
     action: DecisionAction,
     reason: Option<String>,
+    remember_session: bool,
 ) -> Result<DecisionResponse> {
     validate_escalation_id(&esc.id)?;
     let cap_path = esc
@@ -868,7 +904,7 @@ async fn resolve_escalation_with_client(
         edited_headers: None,
         edited_body: None,
         reason,
-        remember_session: false,
+        remember_session,
     };
     client.decide(&esc.id, token, &req).await
 }
