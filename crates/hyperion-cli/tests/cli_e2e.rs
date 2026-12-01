@@ -499,12 +499,29 @@ fn cli_parsing_tunnel_flags_and_conflicts() {
 }
 
 #[cfg(unix)]
+/// Creates an executable script at `path` without this test process ever holding a write
+/// handle to it.
+///
+/// Writing the script directly races with other tests in this binary that spawn processes
+/// in parallel: a fork that lands while our write fd is open inherits it until the child
+/// execs, and exec'ing the script during that window fails with `ETXTBSY` ("Text file
+/// busy"). Instead, the body goes to a scratch file (a leaked fd to it is harmless, since it
+/// is never executed) and a short-lived `install` subprocess creates the executable, so the
+/// only writer of `path` is a process our forks cannot inherit from.
 fn write_executable_script(path: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).expect("write script");
-    let mut perms = fs::metadata(path).expect("script metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod +x script");
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".body");
+    let staging = std::path::PathBuf::from(staging);
+    fs::write(&staging, body).expect("write script body");
+    let status = Command::new("install")
+        .arg("-m")
+        .arg("755")
+        .arg(&staging)
+        .arg(path)
+        .status()
+        .expect("run install");
+    assert!(status.success(), "install script to {}", path.display());
+    fs::remove_file(&staging).expect("remove script body");
 }
 
 #[cfg(unix)]
