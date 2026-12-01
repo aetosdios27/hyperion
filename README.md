@@ -1,8 +1,10 @@
-```text
-●·●
-●●●  hyperion
-●·●
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/svg/banner-light.svg">
+    <img alt="hyperion: zero-trust command fabric for AI agents" src="assets/brand/svg/banner-light.svg" width="100%">
+  </picture>
+</p>
 
 # Hyperion
 
