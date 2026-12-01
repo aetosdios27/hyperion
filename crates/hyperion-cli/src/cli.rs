@@ -27,6 +27,9 @@ pub enum Command {
     /// Manage Ghost Credential secrets in the encrypted vault.
     Secret(SecretArgs),
 
+    /// Convert .env files into committable Ghost .env files and inspect their vault status.
+    Env(EnvArgs),
+
     /// Start the long-running Hyperion proxy and control-plane dashboard.
     Up(UpArgs),
 
@@ -93,6 +96,39 @@ pub struct SecretSetArgs {
 pub struct SecretRmArgs {
     /// Secret name (e.g. STRIPE_API_KEY or HYP_GHOST_STRIPE_API_KEY).
     pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct EnvArgs {
+    #[command(subcommand)]
+    pub command: EnvCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvCommand {
+    /// Convert plaintext secrets in a .env file into committable HYP_GHOST_* placeholders.
+    Ghost(EnvGhostArgs),
+
+    /// Inspect vault readiness for each key in a .env file.
+    Status(EnvStatusArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EnvGhostArgs {
+    /// Path to the .env file to convert (defaults to .env).
+    #[arg(default_value = ".env", value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Preview planned transformations without modifying disk or vault.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EnvStatusArgs {
+    /// Path to the .env file to inspect (defaults to .env).
+    #[arg(default_value = ".env", value_name = "PATH")]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Args)]

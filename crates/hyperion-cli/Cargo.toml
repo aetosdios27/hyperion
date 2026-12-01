@@ -41,7 +41,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
