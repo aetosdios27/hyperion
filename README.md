@@ -193,3 +193,7 @@ Hyperion is engineered as security infrastructure first:
 ## Security
 
 Report security vulnerabilities privately—see [`SECURITY.md`](./SECURITY.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
