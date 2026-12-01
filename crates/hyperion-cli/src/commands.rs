@@ -23,10 +23,12 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use crate::adapter::{detect_harnesses, install_adapter_config, render_adapter_config};
 use crate::cli::{
-    AuditArgs, Cli, Command, InitArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs,
-    SecretSetArgs, UpArgs,
+    AdapterArgs, AdapterCommand, AdapterInstallArgs, AdapterShowArgs, AuditArgs, Cli, Command,
+    InitArgs, McpArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs, UpArgs,
 };
+use crate::mcp::run_stdio_mcp_server;
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_env_file_vault,
     load_policy_engine_with_presets, normalize_secret_name, open_vault, parse_secret_binding,
@@ -56,6 +58,14 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Command::Run(args) => cmd_run(&data_dir, args).await,
         Command::Audit(args) => {
             cmd_audit(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Mcp(args) => {
+            cmd_mcp(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Adapter(args) => {
+            cmd_adapter(args)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -921,4 +931,160 @@ async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+async fn cmd_mcp(args: McpArgs) -> Result<()> {
+    run_stdio_mcp_server(args.control_url).await
+}
+
+fn cmd_adapter(args: AdapterArgs) -> Result<()> {
+    match args.command {
+        AdapterCommand::Detect => {
+            cmd_adapter_detect();
+            Ok(())
+        }
+        AdapterCommand::Show(show_args) => {
+            cmd_adapter_show(show_args);
+            Ok(())
+        }
+        AdapterCommand::Install(install_args) => cmd_adapter_install(install_args),
+    }
+}
+
+fn resolve_hyperion_bin() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "hyperion".to_owned())
+}
+
+fn cmd_adapter_detect() {
+    let detections = detect_harnesses();
+    anstream::println!();
+    anstream::println!("{}", term::header("harness adapters"));
+    anstream::println!();
+    anstream::println!(
+        "  {}",
+        paint(
+            DIM,
+            format!(
+                "{:<11} {:<10} {:<44} {}",
+                "HARNESS", "STATUS", "APPROVAL SURFACE", "DETAILS"
+            )
+        )
+    );
+    anstream::println!("{}", term::rule());
+
+    for entry in &detections {
+        let status = if entry.detected {
+            paint(OK, format!("{:<10}", "detected"))
+        } else {
+            paint(DIM, format!("{:<10}", "absent"))
+        };
+        anstream::println!(
+            "  {} {} {} {}",
+            paint(BOLD, format!("{:<11}", entry.kind.as_str())),
+            status,
+            format!("{:<44}", truncate_cell(&entry.approval_mechanism, 44)),
+            paint(DIM, &entry.notes)
+        );
+    }
+
+    anstream::println!();
+    anstream::println!(
+        "  {} {}",
+        paint(DIM, "next:"),
+        paint(
+            BOLD,
+            "hyperion adapter show <claude|codex|opencode|cursor|vscode|t3>"
+        )
+    );
+    anstream::println!();
+}
+
+fn cmd_adapter_show(args: AdapterShowArgs) {
+    let bin = resolve_hyperion_bin();
+    let snippet = render_adapter_config(args.harness, &bin, &args.control_url);
+
+    anstream::println!();
+    anstream::println!(
+        "{}",
+        term::header(&format!("adapter · {}", snippet.kind.display_name()))
+    );
+    anstream::println!();
+    anstream::println!("{}", term::kv("target", &snippet.config_path));
+    anstream::println!("{}", term::kv("format", snippet.format.as_str()));
+    anstream::println!(
+        "{}",
+        term::kv("approval", snippet.kind.approval_mechanism())
+    );
+    anstream::println!();
+    anstream::println!("{}", snippet.snippet.trim_end());
+
+    if let Some((extra_path, extra_body)) = &snippet.extra_config {
+        anstream::println!();
+        anstream::println!("  {}", paint(BOLD, extra_path));
+        anstream::println!();
+        anstream::println!("{}", extra_body.trim_end());
+    }
+
+    anstream::println!();
+    anstream::println!("  {} {}", paint(DIM, "note:"), snippet.notes);
+    anstream::println!();
+}
+
+fn cmd_adapter_install(args: AdapterInstallArgs) -> Result<()> {
+    let bin = resolve_hyperion_bin();
+    let outcome = install_adapter_config(args.harness, &bin, &args.control_url, args.apply)?;
+
+    anstream::println!();
+    if outcome.applied {
+        anstream::println!(
+            "{}",
+            term::header(&format!(
+                "adapter installed · {}",
+                outcome.kind.display_name()
+            ))
+        );
+        anstream::println!();
+        anstream::println!(
+            "{}",
+            term::success(format!(
+                "{}  {}",
+                paint(BOLD, "wrote"),
+                term::tilde(&outcome.target_path)
+            ))
+        );
+        if let Some(bak) = &outcome.backup_path {
+            anstream::println!("{}", term::kv("backup", term::tilde(bak)));
+        }
+    } else {
+        anstream::println!(
+            "{}",
+            term::header(&format!(
+                "adapter install preview · {}",
+                outcome.kind.display_name()
+            ))
+        );
+        anstream::println!();
+        anstream::println!("{}", term::kv("target", term::tilde(&outcome.target_path)));
+        anstream::println!(
+            "{}",
+            term::kv("mode", paint(WARN, "dry-run (no files modified)"))
+        );
+        anstream::println!();
+        anstream::println!("{}", outcome.merged_content.trim_end());
+        anstream::println!();
+        anstream::println!(
+            "  {} {}",
+            paint(DIM, "apply:"),
+            paint(
+                BOLD,
+                format!("hyperion adapter install {} --apply", outcome.kind.as_str())
+            )
+        );
+    }
+    anstream::println!();
+
+    Ok(())
 }

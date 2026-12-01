@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod cli;
 pub mod commands;
+pub mod mcp;
 pub mod popup;
 pub mod storage;
 pub mod term;

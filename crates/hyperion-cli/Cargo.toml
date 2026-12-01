@@ -25,6 +25,7 @@ hyperion-proxy = { path = "../hyperion-proxy" }
 mime_guess.workspace = true
 rand.workspace = true
 rust-embed.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true

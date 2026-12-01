@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
 
+use crate::adapter::HarnessKind;
+
 /// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
 #[derive(Debug, Parser)]
 #[command(name = "hyperion", version, about)]
@@ -32,6 +34,12 @@ pub enum Command {
 
     /// Inspect recorded audit events from the SQLite WAL ledger.
     Audit(AuditArgs),
+
+    /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
+    Mcp(McpArgs),
+
+    /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
+    Adapter(AdapterArgs),
 }
 
 #[derive(Debug, Args)]
@@ -186,4 +194,70 @@ pub struct AuditArgs {
     /// Output audit events as pretty-printed JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Base URL of the running Hyperion localhost control plane.
+    #[arg(
+        long,
+        env = "HYPERION_CONTROL_URL",
+        default_value = "http://127.0.0.1:8788",
+        value_name = "URL"
+    )]
+    pub control_url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AdapterArgs {
+    #[command(subcommand)]
+    pub command: AdapterCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdapterCommand {
+    /// Detect installed/active AI harnesses and their native approval surfaces.
+    Detect,
+
+    /// Print the exact MCP / hook config snippet for a harness without modifying any files.
+    Show(AdapterShowArgs),
+
+    /// Preview (or with --apply, safely merge) the Hyperion MCP entry into a harness config file.
+    Install(AdapterInstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AdapterShowArgs {
+    /// Target AI harness or ADE.
+    #[arg(value_enum)]
+    pub harness: HarnessKind,
+
+    /// Control-plane URL to embed in the generated config.
+    #[arg(
+        long,
+        env = "HYPERION_CONTROL_URL",
+        default_value = "http://127.0.0.1:8788",
+        value_name = "URL"
+    )]
+    pub control_url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AdapterInstallArgs {
+    /// Target AI harness or ADE.
+    #[arg(value_enum)]
+    pub harness: HarnessKind,
+
+    /// Write the merged configuration to disk (creates parent dirs and a .bak backup if present).
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Control-plane URL to embed in the generated config.
+    #[arg(
+        long,
+        env = "HYPERION_CONTROL_URL",
+        default_value = "http://127.0.0.1:8788",
+        value_name = "URL"
+    )]
+    pub control_url: String,
 }
