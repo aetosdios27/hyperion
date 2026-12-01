@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
     CompositeVault, DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX,
-    HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretVault,
-    env_key_to_ghost_placeholder, is_valid_placeholder, parse_dotenv,
+    HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretValue,
+    SecretVault, env_key_to_ghost_placeholder, is_valid_placeholder, parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
+
+use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
@@ -279,11 +281,18 @@ fn enforce_file_0600(path: &Path) -> Result<()> {
 /// Environment variable name to `HYP_GHOST_*` placeholder bindings.
 pub type GhostEnvBindings = Vec<(String, String)>;
 
+/// Environment variable name to plaintext value, for `.env` assignments that
+/// [`crate::env_cmd::classify`] calls non-secret config (`PORT=3000`). `hyperion run` passes
+/// these to the child as-is so config keeps working.
+pub type ConfigEnvVars = Vec<(String, SecretValue)>;
+
 /// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env`).
 pub struct LoadedEnvVault {
     pub vault: std::sync::Arc<dyn SecretVault>,
     pub bindings: GhostEnvBindings,
-    /// `true` when secrets were auto-loaded from `./.env` without an explicit `--env-file`.
+    /// Non-secret config values to pass through to a child process as plaintext.
+    pub config_env: ConfigEnvVars,
+    /// `true` when values were auto-loaded from `./.env` without an explicit `--env-file`.
     pub auto_loaded_dotenv: bool,
     /// Non-fatal single-line warning when an auto-detected `./.env` could not be loaded.
     pub auto_dotenv_warning: Option<String>,
@@ -291,19 +300,25 @@ pub struct LoadedEnvVault {
 
 /// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
 ///
-/// Secrets read from `--env-file` stay strictly in zeroized RAM for the session and are
-/// never written to disk. Returns `(composite_vault, env_var_to_placeholder_bindings)`.
+/// Each plaintext value goes through [`crate::env_cmd::classify`]: secrets stay strictly in
+/// zeroized RAM for the session behind `HYP_GHOST_*` placeholders and are never written to
+/// disk, while non-secret config is returned as plaintext. Returns
+/// `(composite_vault, env_var_to_placeholder_bindings, config_env_vars)`.
 pub fn load_env_file_vault(
     env_files: &[PathBuf],
     base_vault: Box<dyn SecretVault>,
-) -> Result<(std::sync::Arc<dyn SecretVault>, GhostEnvBindings)> {
+) -> Result<(
+    std::sync::Arc<dyn SecretVault>,
+    GhostEnvBindings,
+    ConfigEnvVars,
+)> {
     if env_files.is_empty() {
-        return Ok((std::sync::Arc::from(base_vault), Vec::new()));
+        return Ok((std::sync::Arc::from(base_vault), Vec::new(), Vec::new()));
     }
 
-    let (ephemeral, bindings) = stage_env_files(env_files)?;
+    let (ephemeral, bindings, config_env) = stage_env_files(env_files)?;
     let composite = CompositeVault::new(ephemeral, base_vault);
-    Ok((std::sync::Arc::new(composite), bindings))
+    Ok((std::sync::Arc::new(composite), bindings, config_env))
 }
 
 /// Like [`load_env_file_vault`], but when `env_files` is empty and `no_env_file` is `false`,
@@ -317,10 +332,11 @@ pub fn load_env_file_vault_with_auto(
     base_vault: Box<dyn SecretVault>,
 ) -> Result<LoadedEnvVault> {
     if !env_files.is_empty() {
-        let (vault, bindings) = load_env_file_vault(env_files, base_vault)?;
+        let (vault, bindings, config_env) = load_env_file_vault(env_files, base_vault)?;
         return Ok(LoadedEnvVault {
             vault,
             bindings,
+            config_env,
             auto_loaded_dotenv: false,
             auto_dotenv_warning: None,
         });
@@ -330,12 +346,13 @@ pub fn load_env_file_vault_with_auto(
         let auto_path = PathBuf::from(DEFAULT_DOTENV_FILENAME);
         if auto_path.is_file() {
             match stage_env_files(std::slice::from_ref(&auto_path)) {
-                Ok((ephemeral, bindings)) => {
-                    if !bindings.is_empty() {
+                Ok((ephemeral, bindings, config_env)) => {
+                    if !bindings.is_empty() || !config_env.is_empty() {
                         let composite = CompositeVault::new(ephemeral, base_vault);
                         return Ok(LoadedEnvVault {
                             vault: std::sync::Arc::new(composite),
                             bindings,
+                            config_env,
                             auto_loaded_dotenv: true,
                             auto_dotenv_warning: None,
                         });
@@ -348,6 +365,7 @@ pub fn load_env_file_vault_with_auto(
                     return Ok(LoadedEnvVault {
                         vault: std::sync::Arc::from(base_vault),
                         bindings: Vec::new(),
+                        config_env: Vec::new(),
                         auto_loaded_dotenv: false,
                         auto_dotenv_warning: Some(reason),
                     });
@@ -359,18 +377,22 @@ pub fn load_env_file_vault_with_auto(
     Ok(LoadedEnvVault {
         vault: std::sync::Arc::from(base_vault),
         bindings: Vec::new(),
+        config_env: Vec::new(),
         auto_loaded_dotenv: false,
         auto_dotenv_warning: None,
     })
 }
 
-fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBindings)> {
+fn stage_env_files(
+    env_files: &[PathBuf],
+) -> Result<(InMemoryVault, GhostEnvBindings, ConfigEnvVars)> {
     enum StagedEntry {
         Ghost(String),
         Plaintext {
             placeholder: String,
-            secret: hyperion_core::SecretValue,
+            secret: SecretValue,
         },
+        Config(SecretValue),
     }
 
     let mut ordered_keys: Vec<String> = Vec::new();
@@ -388,6 +410,10 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
         for (env_key, secret) in parsed {
             let entry = if is_valid_placeholder(secret.expose()) {
                 StagedEntry::Ghost(secret.expose().to_owned())
+            } else if !classify(&env_key, secret.expose()).is_secret() {
+                // Same smart filter as `hyp env ghost`: config such as PORT=3000 would break
+                // the child if it arrived as a placeholder.
+                StagedEntry::Config(secret)
             } else {
                 let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
                     format!(
@@ -420,6 +446,7 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
 
     let ephemeral = InMemoryVault::new();
     let mut bindings: Vec<(String, String)> = Vec::with_capacity(ordered_keys.len());
+    let mut config_env: ConfigEnvVars = Vec::new();
 
     for env_key in ordered_keys {
         let Some(entry) = final_entries.remove(&env_key) else {
@@ -428,6 +455,9 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
         match entry {
             StagedEntry::Ghost(ph) => {
                 bindings.push((env_key, ph));
+            }
+            StagedEntry::Config(value) => {
+                config_env.push((env_key, value));
             }
             StagedEntry::Plaintext {
                 placeholder,
@@ -459,7 +489,7 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<(InMemoryVault, GhostEnvBind
         }
     }
 
-    Ok((ephemeral, bindings))
+    Ok((ephemeral, bindings, config_env))
 }
 
 /// Loaded policy engine plus metadata about the source config and active presets.

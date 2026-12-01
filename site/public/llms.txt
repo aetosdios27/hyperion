@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/i
 hyp claude
 ```
 
-`hyp` (alias for `hyperion`) silently initializes `~/.hyperion` on first run, auto-loads `./.env` ephemerally as `HYP_GHOST_*` placeholders, applies the built-in `default` dangerous-write policy preset, and runs your agent (`claude`, `codex`, `opencode`, etc.) behind the local MITM proxy.
+`hyp` (alias for `hyperion`) silently initializes `~/.hyperion` on first run, auto-loads `./.env` ephemerally (secrets as `HYP_GHOST_*` placeholders, non-secret config such as `PORT` as plaintext), applies the built-in `default` dangerous-write policy preset, and runs your agent (`claude`, `codex`, `opencode`, etc.) behind the local MITM proxy.
 
 ## Core Primitives
 

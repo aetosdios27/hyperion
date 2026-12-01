@@ -119,6 +119,13 @@ pub enum EnvCommand {
     /// stays plaintext. Use --only, --skip or --all to override.
     Ghost(EnvGhostArgs),
 
+    /// Restore ghosted HYP_GHOST_* values in a .env file to their real values from the vault.
+    ///
+    /// --config restores every ghosted key whose real value looks like plain config (for
+    /// example PORT=HYP_GHOST_PORT back to PORT=3000). Naming keys restores exactly those;
+    /// restoring a value that looks like a secret also needs --allow-secret.
+    Unghost(EnvUnghostArgs),
+
     /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.
     Status(EnvStatusArgs),
 }
@@ -159,6 +166,39 @@ pub struct EnvGhostArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct EnvUnghostArgs {
+    /// Keys to restore (space- or comma-separated). Required unless --config is given.
+    #[arg(
+        value_name = "KEY",
+        value_delimiter = ',',
+        value_parser = crate::env_cmd::parse_env_key_arg,
+        conflicts_with = "config"
+    )]
+    pub keys: Vec<String>,
+
+    /// Restore every ghosted key whose vault value classifies as non-secret config.
+    #[arg(long, conflicts_with_all = ["keys", "allow_secret"])]
+    pub config: bool,
+
+    /// Also restore named keys whose values look like secrets, writing them to disk in plaintext.
+    #[arg(long, requires = "keys")]
+    pub allow_secret: bool,
+
+    /// Preview planned restores without modifying the file.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Path to the .env file to rewrite (defaults to .env).
+    #[arg(
+        short = 'f',
+        long = "file",
+        default_value = ".env",
+        value_name = "PATH"
+    )]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct EnvStatusArgs {
     /// Path to the .env file to inspect (defaults to .env).
     #[arg(default_value = ".env", value_name = "PATH")]
@@ -180,6 +220,8 @@ pub struct UpArgs {
     pub no_default_preset: bool,
 
     /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
+    ///
+    /// Only values that classify as secrets become placeholders; non-secret config is ignored.
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 
@@ -243,7 +285,8 @@ pub struct RunArgs {
     #[arg(long = "no-default-preset")]
     pub no_default_preset: bool,
 
-    /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
+    /// Load .env file(s) ephemerally: secrets become HYP_GHOST_* placeholders (never written
+    /// to disk) and non-secret config such as PORT passes to the command as plaintext.
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 

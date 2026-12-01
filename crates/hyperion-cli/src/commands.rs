@@ -501,11 +501,13 @@ impl RunningDaemon {
         parts.join(&format!(" {} ", paint(DIM, "·")))
     }
 
-    /// Prints the session banner (addresses, policy, optional ghost bindings and lease).
+    /// Prints the session banner (addresses, policy, optional ghost bindings, plaintext config
+    /// names from `.env`, and optional session lease).
     fn print_banner(
         &self,
         title: &str,
         ghosts: &[(String, String)],
+        config_env: &[(String, SecretValue)],
         auto_env_loaded: bool,
         lease: Option<&SessionLease>,
     ) {
@@ -577,6 +579,32 @@ impl RunningDaemon {
         }
         if let Some(lease) = lease {
             anstream::eprintln!("{}", term::kv("lease", lease.banner()));
+        }
+        if !config_env.is_empty() {
+            // Names only: these values are non-secret config, but the banner never prints values.
+            const MAX_PREVIEW: usize = 3;
+            let mut preview_names: Vec<String> = config_env
+                .iter()
+                .take(MAX_PREVIEW)
+                .map(|(env_var, _)| paint(DIM, env_var))
+                .collect();
+            if config_env.len() > MAX_PREVIEW {
+                preview_names.push(paint(
+                    DIM,
+                    format!("+{} more", config_env.len() - MAX_PREVIEW),
+                ));
+            }
+            anstream::eprintln!(
+                "{}",
+                term::kv(
+                    "config",
+                    format!(
+                        "{} plaintext {sep} {}",
+                        config_env.len(),
+                        preview_names.join(", ")
+                    )
+                )
+            );
         }
         anstream::eprintln!();
     }
@@ -832,9 +860,11 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     })
     .await?;
 
+    // `hyperion up` has no child process, so non-secret config has nowhere to go.
     daemon.print_banner(
         &paint(OK, "ready"),
         &loaded_env.bindings,
+        &[],
         loaded_env.auto_loaded_dotenv,
         None,
     );
@@ -910,6 +940,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     }
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
+    let mut config_env = loaded_env.config_env;
     let auto_env_loaded = loaded_env.auto_loaded_dotenv;
 
     // Parse and verify every explicit --secret binding exists in the vault BEFORE spawning.
@@ -922,6 +953,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 format!("store it first: hyperion secret set {name}"),
             ))
         })?;
+        // An explicit --secret wins over a plaintext config value for the same variable.
+        config_env.retain(|(k, _)| k != &env_var);
         if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
             existing.1 = placeholder;
         } else {
@@ -972,6 +1005,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     daemon.print_banner(
         &title,
         &secret_env_bindings,
+        &config_env,
         auto_env_loaded,
         session_lease.as_ref(),
     );
@@ -998,6 +1032,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             proxy_url: &proxy_url,
             no_proxy: &no_proxy,
             ca_cert_path: &daemon.ca_cert_path,
+            config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             coordinator: Arc::clone(&daemon.coordinator),
         })
@@ -1032,7 +1067,11 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in EXTRA_CA_BUNDLE_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
         }
-        // Inject ONLY the Ghost placeholder — NEVER the real secret value.
+        // Non-secret config from .env passes through as plaintext; secrets arrive ONLY as
+        // their Ghost placeholder — NEVER the real secret value.
+        for (env_var, value) in &config_env {
+            command.env(env_var, value.expose());
+        }
         for (env_var, placeholder) in &secret_env_bindings {
             command.env(env_var, placeholder);
         }

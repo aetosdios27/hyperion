@@ -124,6 +124,79 @@ fn cli_parsing_env_subcommands() {
         );
     }
 
+    let unghost = |argv: &[&str]| -> Result<(Vec<String>, bool, bool, bool, String), clap::Error> {
+        let cli = Cli::try_parse_from(argv)?;
+        match cli.command {
+            CliCommand::Env(e) => match e.command {
+                EnvCommand::Unghost(a) => Ok((
+                    a.keys,
+                    a.config,
+                    a.allow_secret,
+                    a.dry_run,
+                    a.path.display().to_string(),
+                )),
+                other => panic!("expected env unghost, got {other:?}"),
+            },
+            other => panic!("expected env command, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        unghost(&["hyperion", "env", "unghost", "--config"]).expect("--config"),
+        (vec![], true, false, false, ".env".to_owned())
+    );
+    assert_eq!(
+        unghost(&[
+            "hyperion",
+            "env",
+            "unghost",
+            "PORT,HOST",
+            "NODE_ENV",
+            "--allow-secret",
+            "--dry-run",
+            "--file",
+            ".env.local",
+        ])
+        .expect("keys, comma-separated and repeated"),
+        (
+            vec!["PORT".to_owned(), "HOST".to_owned(), "NODE_ENV".to_owned()],
+            false,
+            true,
+            true,
+            ".env.local".to_owned()
+        )
+    );
+    assert_eq!(
+        unghost(&["hyperion", "env", "unghost", "-f", "a.env", "PORT"]).expect("-f"),
+        (
+            vec!["PORT".to_owned()],
+            false,
+            false,
+            false,
+            "a.env".to_owned()
+        )
+    );
+    for (argv, kind) in [
+        (
+            &["hyperion", "env", "unghost", "--config", "PORT"][..],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["hyperion", "env", "unghost", "--config", "--allow-secret"][..],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            &["hyperion", "env", "unghost", "--allow-secret"][..],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            &["hyperion", "env", "unghost", "BAD-KEY"][..],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+    ] {
+        let err = unghost(argv).expect_err("invalid unghost flags must fail");
+        assert_eq!(err.kind(), kind, "{argv:?}");
+    }
+
     let status_default =
         Cli::try_parse_from(["hyperion", "env", "status"]).expect("parse env status default");
     assert!(matches!(
@@ -315,9 +388,10 @@ GITHUB_TOKEN=\"HYP_GHOST_GITHUB_TOKEN\" # ci token
         let base_vault: Box<dyn hyperion_core::SecretVault> = Box::new(
             hyperion_core::EncryptedFileVault::new(home_dir.path().join("vault.enc"), key),
         );
-        let (composite, bindings) =
+        let (composite, bindings, config_env) =
             load_env_file_vault(std::slice::from_ref(&dotenv_path), base_vault)
                 .expect("load_env_file_vault on ghosted .env");
+        assert!(config_env.is_empty(), "a fully ghosted file has no config");
 
         assert_eq!(
             bindings,
@@ -722,4 +796,488 @@ fn env_ghost_filter_errors_fail_closed_without_touching_file_or_vault() {
             "{args:?} must not create a vault"
         );
     }
+}
+
+/// Asserts none of `secrets` appears in the command's stdout or stderr.
+fn assert_no_leak(out: &std::process::Output, secrets: &[&str], what: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for secret in secrets {
+        assert!(!stdout.contains(secret), "{what}: stdout leaked {secret}");
+        assert!(!stderr.contains(secret), "{what}: stderr leaked {secret}");
+    }
+}
+
+#[test]
+fn env_unghost_restores_config_from_old_ghost_all_files() {
+    use hyperion_core::SecretVault;
+
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+
+    let openai_secret = "sk-proj-unghost-e2e-Ab3dEf6hIj9kLm2nOp5q";
+    let stripe_secret = "sk_live_unghost_e2e_stripe_777";
+    let original = format!(
+        "\
+# app
+PORT=3000
+NODE_ENV=\"development\" # env
+DATABASE_URL=postgres://localhost/app
+OPENAI_API_KEY={openai_secret}
+STRIPE_KEY={stripe_secret}
+"
+    );
+    let dotenv_path = project_dir.path().join(".env");
+    fs::write(&dotenv_path, &original).expect("write .env");
+    let secrets = [openai_secret, stripe_secret];
+
+    // The pre-smart-filter `hyp env ghost` ghosted every key, config included.
+    let ghost = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "ghost", "--all"])
+        .output()
+        .expect("run env ghost --all");
+    assert!(
+        ghost.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ghost.stderr)
+    );
+    let all_ghosted = "\
+# app
+PORT=HYP_GHOST_PORT
+NODE_ENV=\"HYP_GHOST_NODE_ENV\" # env
+DATABASE_URL=HYP_GHOST_DATABASE_URL
+OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
+STRIPE_KEY=HYP_GHOST_STRIPE_KEY
+";
+    assert_eq!(fs::read_to_string(&dotenv_path).expect("read"), all_ghosted);
+
+    // 1. `env status` points at the fix for ghosted config, and only for config.
+    let status = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "status"])
+        .output()
+        .expect("run env status");
+    assert!(status.status.success());
+    assert_no_leak(&status, &secrets, "status");
+    let status_stdout = String::from_utf8_lossy(&status.stdout);
+    let row = |key: &str| {
+        status_stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{key} ")))
+            .unwrap_or_else(|| panic!("missing {key} row:\n{status_stdout}"))
+            .to_owned()
+    };
+    for key in ["PORT", "NODE_ENV", "DATABASE_URL"] {
+        let row = row(key);
+        assert!(row.contains("ghosted (non-secret)"), "{row}");
+        assert!(row.contains("hint: hyp env unghost --config"), "{row}");
+    }
+    for key in ["OPENAI_API_KEY", "STRIPE_KEY"] {
+        let row = row(key);
+        assert!(row.contains("ghosted (ready)"), "{row}");
+        assert!(!row.contains("unghost"), "{row}");
+    }
+
+    // 2. --dry-run plans the restore and touches nothing.
+    let dry = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "unghost", "--config", "--dry-run"])
+        .output()
+        .expect("run env unghost --config --dry-run");
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_no_leak(&dry, &secrets, "dry-run");
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("(dry-run)"), "{dry_stdout}");
+    assert!(
+        dry_stdout.contains(
+            "dry-run: 3 would be restored · 2 kept ghosted · 0 already plaintext · no files modified"
+        ),
+        "{dry_stdout}"
+    );
+    let dry_row = |key: &str| {
+        dry_stdout
+            .lines()
+            .find(|l| l.contains(&format!(" {key} ")))
+            .unwrap_or_else(|| panic!("missing {key} row:\n{dry_stdout}"))
+            .to_owned()
+    };
+    assert!(dry_row("PORT").contains("HYP_GHOST_PORT"));
+    assert!(dry_row("PORT").contains("known runtime setting"));
+    assert!(
+        dry_row("OPENAI_API_KEY").contains("(kept ghosted: secret, known credential format)"),
+        "{dry_stdout}"
+    );
+    assert_eq!(fs::read_to_string(&dotenv_path).expect("read"), all_ghosted);
+
+    // 3. --config restores exactly the config values; secrets stay ghosted.
+    let applied = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "unghost", "--config"])
+        .output()
+        .expect("run env unghost --config");
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_no_leak(&applied, &secrets, "unghost --config");
+    let applied_stdout = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied_stdout.contains("restored 3 · kept ghosted 2 · already plaintext 0 · updated"),
+        "{applied_stdout}"
+    );
+    assert!(
+        applied_stdout.contains("--allow-secret"),
+        "kept secrets should point at --allow-secret:\n{applied_stdout}"
+    );
+    let config_restored = "\
+# app
+PORT=3000
+NODE_ENV=\"development\" # env
+DATABASE_URL=postgres://localhost/app
+OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
+STRIPE_KEY=HYP_GHOST_STRIPE_KEY
+";
+    assert_eq!(
+        fs::read_to_string(&dotenv_path).expect("read"),
+        config_restored
+    );
+    // The vault keeps every value; unghost only rewrites the file.
+    let vault = open_test_vault(home_dir.path());
+    assert_eq!(
+        vault.get("HYP_GHOST_PORT").expect("PORT kept").expose(),
+        "3000"
+    );
+
+    // Status no longer suggests unghost.
+    let status = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "status"])
+        .output()
+        .expect("run env status again");
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("unghost"));
+
+    // Running --config again changes nothing.
+    let again = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "unghost", "--config"])
+        .output()
+        .expect("run env unghost --config again");
+    assert!(again.status.success());
+    let again_stdout = String::from_utf8_lossy(&again.stdout);
+    assert!(
+        again_stdout.contains("restored 0 · kept ghosted 2"),
+        "{again_stdout}"
+    );
+    assert!(again_stdout.contains(".env unchanged"), "{again_stdout}");
+}
+
+#[test]
+fn env_unghost_explicit_keys_allow_secret_and_fail_closed() {
+    use hyperion_core::SecretVault;
+
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+
+    let openai_secret = "sk-proj-unghost-keys-Ab3dEf6hIj9kLm2nOp5q";
+    let original = format!(
+        "\
+PORT=3000
+LOG_LEVEL=debug
+OPENAI_API_KEY={openai_secret}
+"
+    );
+    let dotenv_path = project_dir.path().join(".env.local");
+    fs::write(&dotenv_path, &original).expect("write .env.local");
+    let ghost = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "ghost", ".env.local", "--all"])
+        .output()
+        .expect("run env ghost --all");
+    assert!(ghost.status.success());
+    let mut ghosted = "\
+PORT=HYP_GHOST_PORT
+LOG_LEVEL=HYP_GHOST_LOG_LEVEL
+OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
+"
+    .to_owned();
+    assert_eq!(fs::read_to_string(&dotenv_path).expect("read"), ghosted);
+
+    // A ghost reference whose value is not in this machine's vault.
+    ghosted.push_str("MISSING_TOKEN=HYP_GHOST_MISSING_TOKEN\n");
+    fs::write(&dotenv_path, &ghosted).expect("add missing ref");
+
+    let run = |args: &[&str]| {
+        cli_cmd(home_dir.path(), project_dir.path())
+            .args(["env", "unghost", "--file", ".env.local"])
+            .args(args)
+            .output()
+            .expect("run env unghost")
+    };
+
+    // Every failure path changes nothing and never prints the secret.
+    for (args, expected) in [
+        (&[][..], "no keys to restore"),
+        (
+            &["OPENAI_API_KEY"][..],
+            "refusing to write secret values to disk in plaintext: OPENAI_API_KEY (known credential format)",
+        ),
+        (
+            &["PORT", "MISSING_TOKEN"][..],
+            "no vault value to restore for: MISSING_TOKEN (HYP_GHOST_MISSING_TOKEN)",
+        ),
+        (
+            &["PORT,NOPE"][..],
+            "named key(s) with no value in this file: NOPE",
+        ),
+    ] {
+        let out = run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} must fail");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert_no_leak(&out, &[openai_secret], "failure path");
+        assert_eq!(
+            fs::read_to_string(&dotenv_path).expect("read"),
+            ghosted,
+            "{args:?} must not modify the file"
+        );
+    }
+    let out = run(&["OPENAI_API_KEY"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-secret"));
+    let out = run(&["MISSING_TOKEN"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hyp secret set MISSING_TOKEN"));
+
+    // Explicit config keys restore without --allow-secret.
+    let out = run(&["PORT", "LOG_LEVEL"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("restored 2 · kept ghosted 2 · already plaintext 0 · updated .env.local"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("(kept ghosted: not named)"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&dotenv_path).expect("read"),
+        "\
+PORT=3000
+LOG_LEVEL=debug
+OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
+MISSING_TOKEN=HYP_GHOST_MISSING_TOKEN
+"
+    );
+
+    // --allow-secret restores the secret, warns loudly, and still never prints the value.
+    let dry = run(&["OPENAI_API_KEY", "PORT", "--allow-secret", "--dry-run"]);
+    assert!(dry.status.success());
+    assert_no_leak(&dry, &[openai_secret], "--allow-secret --dry-run");
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_stderr
+            .contains("would write 1 secret value(s) to .env.local in plaintext: OPENAI_API_KEY"),
+        "{dry_stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&dry.stdout).contains("1 already plaintext"),
+        "PORT is already plaintext"
+    );
+    assert!(
+        !fs::read_to_string(&dotenv_path)
+            .expect("read")
+            .contains(openai_secret)
+    );
+
+    let out = run(&["OPENAI_API_KEY", "--allow-secret"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_no_leak(&out, &[openai_secret], "--allow-secret");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wrote 1 secret value(s) to .env.local in plaintext: OPENAI_API_KEY"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("do not commit it"), "{stderr}");
+    assert!(
+        stderr.contains("hyp env ghost .env.local --only OPENAI_API_KEY"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&dotenv_path).expect("read"),
+        format!(
+            "\
+PORT=3000
+LOG_LEVEL=debug
+OPENAI_API_KEY={openai_secret}
+MISSING_TOKEN=HYP_GHOST_MISSING_TOKEN
+"
+        )
+    );
+    // Status now flags the restored secret as exposed.
+    let status = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "status", ".env.local"])
+        .output()
+        .expect("run env status");
+    assert_no_leak(&status, &[openai_secret], "status");
+    let status_stdout = String::from_utf8_lossy(&status.stdout);
+    let openai_row = status_stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("OPENAI_API_KEY "))
+        .expect("OPENAI_API_KEY row");
+    assert!(
+        openai_row.contains("plaintext (secret — exposed)"),
+        "{openai_row}"
+    );
+    // The vault still holds the value, so re-ghosting is lossless.
+    let vault = open_test_vault(home_dir.path());
+    assert_eq!(
+        vault
+            .get("HYP_GHOST_OPENAI_API_KEY")
+            .expect("secret kept in vault")
+            .expose(),
+        openai_secret
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_passes_config_as_plaintext_and_secrets_as_placeholders() {
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+
+    let openai_secret = "sk-proj-run-e2e-Ab3dEf6hIj9kLm2nOp5qRs8t";
+    let random_token = "Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA";
+    let dotenv = format!(
+        "\
+PORT=3000
+NODE_ENV=development
+LANG=sk-SK
+NEXT_PUBLIC_APP_NAME=Hyperion
+OPENAI_API_KEY={openai_secret}
+HOST={random_token}
+"
+    );
+    fs::write(project_dir.path().join(".env"), &dotenv).expect("write .env");
+
+    // A vault secret for an explicit --secret binding.
+    let set = cli_cmd(home_dir.path(), project_dir.path())
+        .args([
+            "secret",
+            "set",
+            "STRIPE_API_KEY",
+            "--value",
+            "sk_live_run_e2e_explicit_555",
+        ])
+        .output()
+        .expect("secret set");
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let child_env = |out: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let never_seen = [openai_secret, random_token, "sk_live_run_e2e_explicit_555"];
+
+    // 1. Auto-loaded ./.env: config arrives as its real value, secrets as placeholders.
+    let out = cli_cmd(home_dir.path(), project_dir.path())
+        .args([
+            "run",
+            "--no-pty",
+            "-s",
+            "STRIPE=STRIPE_API_KEY",
+            "--",
+            "sh",
+            "-c",
+            "env",
+        ])
+        .output()
+        .expect("hyperion run with auto .env");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = child_env(&out);
+    for expected in [
+        "PORT=3000",
+        "NODE_ENV=development",
+        "LANG=sk-SK",
+        "NEXT_PUBLIC_APP_NAME=Hyperion",
+        "OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY",
+        "HOST=HYP_GHOST_HOST",
+        "STRIPE=HYP_GHOST_STRIPE_API_KEY",
+    ] {
+        assert!(
+            env.iter().any(|l| l == expected),
+            "child env missing {expected}:\n{}",
+            env.join("\n")
+        );
+    }
+    assert_no_leak(&out, &never_seen, "hyperion run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("auto .env"), "{stderr}");
+    assert!(
+        stderr.contains("4 plaintext"),
+        "banner names config:\n{stderr}"
+    );
+
+    // 2. An explicit --secret wins over a plaintext config value for the same variable.
+    let out = cli_cmd(home_dir.path(), project_dir.path())
+        .args([
+            "run",
+            "--no-pty",
+            "-s",
+            "PORT=STRIPE_API_KEY",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$PORT\"",
+        ])
+        .output()
+        .expect("hyperion run with --secret over config");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HYP_GHOST_STRIPE_API_KEY"
+    );
+
+    // 3. An explicit --env-file goes through the same classifier.
+    let elsewhere = tempdir().expect("create temp cwd without .env");
+    let env_file = project_dir.path().join(".env");
+    let out = cli_cmd(home_dir.path(), elsewhere.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--env-file",
+            env_file.to_str().expect("utf8 path"),
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s' \"$PORT\" \"$OPENAI_API_KEY\" \"$HOST\"",
+        ])
+        .output()
+        .expect("hyperion run --env-file");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "3000|HYP_GHOST_OPENAI_API_KEY|HYP_GHOST_HOST"
+    );
+    assert_no_leak(&out, &never_seen, "hyperion run --env-file");
 }
