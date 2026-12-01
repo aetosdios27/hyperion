@@ -1,0 +1,385 @@
+//! Interactive PTY wrapper for `hyperion run` with in-terminal alternate-screen approval overlays.
+//!
+//! When `hyperion run` runs on an interactive TTY (and not inside tmux), the child command is
+//! hosted inside a `portable-pty` pseudoterminal. When a policy rule freezes an outbound request,
+//! Hyperion pauses child stdin/stdout forwarding, switches to the terminal's alternate screen,
+//! renders the native permission card (`prompt::run_prompt_in_process`), resolves the escalation,
+//! restores the child screen, and resumes child I/O cleanly.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
+use hyperion_core::{CA_BUNDLE_ENV_VARS, PROXY_ENV_VARS, WsServerEvent};
+use hyperion_proxy::EscalationCoordinator;
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use tokio::sync::broadcast;
+
+use crate::prompt::{extract_token_from_capability_path, run_prompt_in_process};
+use crate::term;
+
+/// Configuration for running a child command inside an interactive PTY with approval overlays.
+pub struct PtyRunConfig<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub proxy_url: &'a str,
+    pub ca_cert_path: &'a Path,
+    pub secret_env_bindings: &'a [(String, String)],
+    pub coordinator: Arc<EscalationCoordinator>,
+}
+
+/// Coordinates pausing raw stdin/stdout forwarding while the alternate-screen permission card
+/// owns the terminal.
+struct OverlayGate {
+    paused: AtomicBool,
+    stopped: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+    stdin_busy: Mutex<()>,
+    stdout_busy: Mutex<()>,
+    buffered_output: Mutex<Vec<u8>>,
+}
+
+impl OverlayGate {
+    fn new() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+            stdin_busy: Mutex::new(()),
+            stdout_busy: Mutex::new(()),
+            buffered_output: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+        // Wait for any in-flight stdin/stdout I/O step to finish so crossterm owns the TTY alone.
+        let _in = self.stdin_busy.lock();
+        let _out = self.stdout_busy.lock();
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
+        // Flush any child output that arrived while the overlay was displayed.
+        if let Ok(mut buf) = self.buffered_output.lock()
+            && !buf.is_empty()
+        {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(&buf);
+            let _ = stdout.flush();
+            buf.clear();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn wait_while_paused(&self) {
+        if !self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.lock.lock() {
+            while self.paused.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire) {
+                match self.cv.wait(guard) {
+                    Ok(g) => guard = g,
+                    Err(poisoned) => guard = poisoned.into_inner(),
+                }
+            }
+        }
+    }
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("failed to enable raw mode for PTY session")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn current_pty_size() -> PtySize {
+    let (cols, rows) = terminal_size().unwrap_or((80, 24));
+    PtySize {
+        rows: rows.max(1),
+        cols: cols.max(1),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+/// Runs the child command inside a PTY, forwarding I/O and window resizes, and displaying
+/// the native terminal permission card on the alternate screen whenever an escalation freezes.
+pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Option<i32>)> {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(current_pty_size())
+        .map_err(|err| anyhow::anyhow!("failed to open PTY: {err}"))?;
+
+    let mut cmd = CommandBuilder::new(config.program);
+    cmd.args(config.args);
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.cwd(cwd);
+    }
+    for var in PROXY_ENV_VARS {
+        cmd.env(var, config.proxy_url);
+    }
+    for var in CA_BUNDLE_ENV_VARS {
+        cmd.env(var, config.ca_cert_path);
+    }
+    for (env_var, placeholder) in config.secret_env_bindings {
+        cmd.env(env_var, placeholder);
+    }
+
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|err| anyhow::anyhow!("failed to spawn '{}' in PTY: {err}", config.program))?;
+    drop(pair.slave);
+
+    let mut pty_reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|err| anyhow::anyhow!("failed to clone PTY reader: {err}"))?;
+    let mut pty_writer = pair
+        .master
+        .take_writer()
+        .map_err(|err| anyhow::anyhow!("failed to take PTY writer: {err}"))?;
+
+    let _raw_guard = RawModeGuard::enter()?;
+    let gate = Arc::new(OverlayGate::new());
+
+    // Thread 1: PTY master -> stdout (buffers while overlay is active).
+    let out_gate = Arc::clone(&gate);
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pty_reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out_gate.paused.load(Ordering::Acquire) {
+                        if let Ok(mut pending) = out_gate.buffered_output.lock() {
+                            // Cap buffered output while overlay is up to 1 MiB.
+                            if pending.len() < 1_048_576 {
+                                pending.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                    } else if let Ok(_busy) = out_gate.stdout_busy.lock() {
+                        if out_gate.paused.load(Ordering::Acquire) {
+                            if let Ok(mut pending) = out_gate.buffered_output.lock()
+                                && pending.len() < 1_048_576
+                            {
+                                pending.extend_from_slice(&buf[..n]);
+                            }
+                        } else {
+                            let mut stdout = io::stdout();
+                            if stdout.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            let _ = stdout.flush();
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Thread 2: stdin -> PTY master (pauses cleanly while overlay owns stdin).
+    let in_gate = Arc::clone(&gate);
+    let in_thread = std::thread::spawn(move || {
+        forward_stdin_loop(&in_gate, &mut pty_writer);
+    });
+
+    // Task 3: forward SIGWINCH to PTY master on Unix.
+    let master_for_resize = Arc::new(Mutex::new(pair.master));
+    let resize_task = spawn_resize_watcher(Arc::clone(&master_for_resize));
+
+    // Task 4: wait for child exit in a blocking thread.
+    let (child_exit_tx, mut child_exit_rx) = tokio::sync::oneshot::channel::<Option<i32>>();
+    let child_wait_thread = std::thread::spawn(move || {
+        let code = match child.wait() {
+            Ok(status) => i32::try_from(status.exit_code()).ok(),
+            Err(_) => None,
+        };
+        let _ = child_exit_tx.send(code);
+    });
+
+    // Main async loop: listen for child exit OR frozen escalations.
+    let mut events_rx = config.coordinator.subscribe();
+    let raw_code = loop {
+        tokio::select! {
+            res = &mut child_exit_rx => {
+                break res.ok().flatten();
+            }
+            ev = events_rx.recv() => {
+                match ev {
+                    Ok(WsServerEvent::EscalationCreated { escalation }) => {
+                        if let Some(cap_path) = escalation.capability_path.as_deref()
+                            && let Some(token) = extract_token_from_capability_path(cap_path)
+                            && let Ok(detail) = config.coordinator.get_detail(
+                                &escalation.id,
+                                &token,
+                                term::now_ms(),
+                            )
+                            && !detail.status.is_terminal()
+                        {
+                            gate.pause();
+                            let _ = disable_raw_mode();
+
+                            let overlay_rx = config.coordinator.subscribe();
+                            let _ = run_prompt_in_process(
+                                detail,
+                                Arc::clone(&config.coordinator),
+                                token,
+                                overlay_rx,
+                            )
+                            .await;
+
+                            let _ = enable_raw_mode();
+                            gate.resume();
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) | Ok(_) => {}
+                }
+            }
+        }
+    };
+
+    gate.stop();
+    if let Some(task) = resize_task {
+        task.abort();
+    }
+    let _ = child_wait_thread.join();
+    // Drop the PTY master so the reader thread sees EOF and exits cleanly.
+    drop(master_for_resize);
+    let _ = out_thread.join();
+    let _ = in_thread.join();
+
+    let exit_code = match raw_code {
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        None => ExitCode::from(1),
+    };
+    Ok((exit_code, raw_code))
+}
+
+#[cfg(unix)]
+fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let stdin = io::stdin();
+    let mut buf = [0u8; 1024];
+    let poll_timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 40_000_000, // 40ms
+    };
+
+    while !gate.stopped.load(Ordering::Acquire) {
+        gate.wait_while_paused();
+        if gate.stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        match poll(&mut fds, Some(&poll_timeout)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.contains(PollFlags::HUP) || revents.contains(PollFlags::ERR) {
+                    break;
+                }
+                if !revents.contains(PollFlags::IN) {
+                    continue;
+                }
+                if gate.paused.load(Ordering::Acquire) {
+                    continue;
+                }
+                let Ok(_busy) = gate.stdin_busy.lock() else {
+                    break;
+                };
+                if gate.paused.load(Ordering::Acquire) || gate.stopped.load(Ordering::Acquire) {
+                    continue;
+                }
+                match stdin.lock().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if pty_writer.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        let _ = pty_writer.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+    let stdin = io::stdin();
+    let mut buf = [0u8; 1024];
+    while !gate.stopped.load(Ordering::Acquire) {
+        gate.wait_while_paused();
+        if gate.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(_busy) = gate.stdin_busy.lock() else {
+            break;
+        };
+        match stdin.lock().read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if pty_writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = pty_writer.flush();
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_resize_watcher(
+    master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigwinch = signal(SignalKind::window_change()).ok()?;
+    Some(tokio::spawn(async move {
+        while sigwinch.recv().await.is_some() {
+            if let Ok(m) = master.lock() {
+                let _ = m.resize(current_pty_size());
+            }
+        }
+    }))
+}
+
+#[cfg(not(unix))]
+fn spawn_resize_watcher(
+    _master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}

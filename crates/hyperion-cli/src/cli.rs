@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
 
 use crate::adapter::HarnessKind;
+use crate::popup::ApprovalSurface;
 
 /// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
 #[derive(Debug, Parser)]
@@ -40,6 +41,9 @@ pub enum Command {
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
     Adapter(AdapterArgs),
+
+    /// Open a native terminal permission card for a frozen escalation.
+    Prompt(PromptArgs),
 }
 
 #[derive(Debug, Args)]
@@ -121,7 +125,16 @@ pub struct UpArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
-    /// Disable automatically opening the desktop permission card popup on frozen requests.
+    /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
+    #[arg(
+        long = "surface",
+        env = "HYPERION_SURFACE",
+        value_enum,
+        default_value_t = ApprovalSurface::Auto
+    )]
+    pub surface: ApprovalSurface,
+
+    /// Disable automatically opening the permission card popup on frozen requests.
     #[arg(
         long = "no-popup",
         env = "HYPERION_NO_POPUP",
@@ -172,7 +185,20 @@ pub struct RunArgs {
     #[arg(long)]
     pub sandbox_agent: bool,
 
-    /// Disable automatically opening the desktop permission card popup on frozen requests.
+    /// Disable wrapping the child command in a PTY (skips the in-terminal overlay).
+    #[arg(long = "no-pty")]
+    pub no_pty: bool,
+
+    /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
+    #[arg(
+        long = "surface",
+        env = "HYPERION_SURFACE",
+        value_enum,
+        default_value_t = ApprovalSurface::Auto
+    )]
+    pub surface: ApprovalSurface,
+
+    /// Disable automatically opening the permission card popup on frozen requests.
     #[arg(
         long = "no-popup",
         env = "HYPERION_NO_POPUP",
@@ -260,4 +286,19 @@ pub struct AdapterInstallArgs {
         value_name = "URL"
     )]
     pub control_url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct PromptArgs {
+    /// Escalation ID to inspect and decide (e.g. esc_...).
+    pub escalation_id: String,
+
+    /// Base URL of the local Hyperion control plane (e.g. http://127.0.0.1:8788).
+    #[arg(long, value_name = "URL")]
+    pub url: String,
+
+    /// Path to an ephemeral 0600 file containing the capability token (unlinked immediately on read).
+    /// If omitted, the token is read from HYPERION_PROMPT_TOKEN in the environment.
+    #[arg(long = "token-file", value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
 }

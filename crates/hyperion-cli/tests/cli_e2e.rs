@@ -160,6 +160,41 @@ fn cli_parsing_all_subcommands() {
         audit.command,
         CliCommand::Audit(a) if a.limit == 25 && a.json
     ));
+
+    let prompt = Cli::try_parse_from([
+        "hyperion",
+        "prompt",
+        "esc_42",
+        "--url",
+        "http://127.0.0.1:8788",
+        "--token-file",
+        "/tmp/prompt.tok",
+    ])
+    .expect("parse prompt");
+    assert!(matches!(
+        prompt.command,
+        CliCommand::Prompt(p)
+            if p.escalation_id == "esc_42"
+                && p.url == "http://127.0.0.1:8788"
+                && p.token_file.as_deref() == Some(std::path::Path::new("/tmp/prompt.tok"))
+    ));
+
+    let run_surface = Cli::try_parse_from([
+        "hyperion",
+        "run",
+        "--surface",
+        "tmux",
+        "--no-pty",
+        "--",
+        "echo",
+        "hi",
+    ])
+    .expect("parse run surface");
+    assert!(matches!(
+        run_surface.command,
+        CliCommand::Run(a)
+            if a.surface == hyperion_cli::popup::ApprovalSurface::Tmux && a.no_pty
+    ));
 }
 
 #[tokio::test]

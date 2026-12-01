@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,9 +26,13 @@ use zeroize::Zeroizing;
 use crate::adapter::{detect_harnesses, install_adapter_config, render_adapter_config};
 use crate::cli::{
     AdapterArgs, AdapterCommand, AdapterInstallArgs, AdapterShowArgs, AuditArgs, Cli, Command,
-    InitArgs, McpArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs, UpArgs,
+    InitArgs, McpArgs, PromptArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs,
+    UpArgs,
 };
 use crate::mcp::run_stdio_mcp_server;
+use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
+use crate::prompt::{PromptOutcome, run_prompt_standalone};
+use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_env_file_vault,
     load_policy_engine_with_presets, normalize_secret_name, open_vault, parse_secret_binding,
@@ -68,6 +72,19 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             cmd_adapter(args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Prompt(args) => cmd_prompt(args).await,
+    }
+}
+
+async fn cmd_prompt(args: PromptArgs) -> Result<ExitCode> {
+    let outcome =
+        run_prompt_standalone(&args.escalation_id, &args.url, args.token_file.as_deref()).await?;
+
+    match outcome {
+        PromptOutcome::Decided(_)
+        | PromptOutcome::ResolvedExternally(_)
+        | PromptOutcome::Dismissed
+        | PromptOutcome::Expired => Ok(ExitCode::SUCCESS),
     }
 }
 
@@ -299,6 +316,7 @@ struct RunningDaemon {
     server_task: JoinHandle<Result<()>>,
     feed: term::Feed,
     policy: PolicyInfo,
+    surface: ResolvedSurface,
 }
 
 /// What the banner says about the active policy.
@@ -353,6 +371,7 @@ impl RunningDaemon {
         if let Some(tunnel_url) = self.tunnel_url() {
             anstream::eprintln!("{}", term::kv("tunnel", paint(LINK, tunnel_url)));
         }
+        anstream::eprintln!("{}", term::kv("surface", paint(DIM, self.surface.as_str())));
         let rules = match self.policy.rule_count {
             1 => "1 rule".to_owned(),
             n => format!("{n} rules"),
@@ -405,7 +424,7 @@ struct DaemonStartParams<'a> {
     relay_addr: Option<SocketAddr>,
     public_url: Option<&'a str>,
     tunnel: bool,
-    auto_popup: bool,
+    surface: ResolvedSurface,
     vault: Arc<dyn SecretVault>,
 }
 
@@ -559,14 +578,21 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         None
     };
 
+    let control_url = format!("http://{bound_control_addr}");
     let base_url = if let Some(ref tunnel) = tunnel {
         tunnel.public_url().trim_end_matches('/').to_owned()
     } else if let Some(url) = params.public_url {
         url.trim_end_matches('/').to_owned()
     } else {
-        format!("http://{bound_control_addr}")
+        control_url.clone()
     };
-    let feed = term::Feed::spawn_with_options(coordinator.subscribe(), base_url, params.auto_popup);
+    let feed = term::Feed::spawn_with_surface(
+        coordinator.subscribe(),
+        base_url,
+        control_url,
+        params.surface,
+        params.data_dir.to_path_buf(),
+    );
 
     Ok(RunningDaemon {
         proxy_addr: bound_proxy_addr,
@@ -579,12 +605,15 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         server_task,
         feed,
         policy: policy_info,
+        surface: params.surface,
     })
 }
 
 async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     let base_vault = open_vault(data_dir)?;
     let (vault, env_bindings) = load_env_file_vault(&args.env_files, base_vault)?;
+    let surface_ctx = SurfaceContext::detect(args.no_popup, false);
+    let surface = resolve_surface(args.surface, &surface_ctx);
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
@@ -594,7 +623,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
-        auto_popup: !args.no_popup,
+        surface,
         vault,
     })
     .await?;
@@ -673,6 +702,11 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
     }
 
+    let supports_pty_overlay =
+        !args.no_pty && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let surface_ctx = SurfaceContext::detect(args.no_popup, supports_pty_overlay);
+    let surface = resolve_surface(args.surface, &surface_ctx);
+
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
@@ -682,7 +716,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
-        auto_popup: !args.no_popup,
+        surface,
         vault,
     })
     .await?;
@@ -698,49 +732,73 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
 
-    let mut command = if args.sandbox_agent {
-        let mut cmd = TokioCommand::new("sandbox-agent");
-        cmd.args(&args.cmd);
-        cmd
+    let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
+        let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+            ("sandbox-agent", &args.cmd)
+        } else {
+            (args.cmd[0].as_str(), &args.cmd[1..])
+        };
+        match run_child_in_pty(PtyRunConfig {
+            program,
+            args: child_args,
+            proxy_url: &proxy_url,
+            ca_cert_path: &daemon.ca_cert_path,
+            secret_env_bindings: &secret_env_bindings,
+            coordinator: Arc::clone(&daemon.coordinator),
+        })
+        .await
+        {
+            Ok(codes) => codes,
+            Err(err) => {
+                let _ = daemon.shutdown().await;
+                return Err(err);
+            }
+        }
     } else {
-        let mut cmd = TokioCommand::new(&args.cmd[0]);
-        cmd.args(&args.cmd[1..]);
-        cmd
-    };
+        let mut command = if args.sandbox_agent {
+            let mut cmd = TokioCommand::new("sandbox-agent");
+            cmd.args(&args.cmd);
+            cmd
+        } else {
+            let mut cmd = TokioCommand::new(&args.cmd[0]);
+            cmd.args(&args.cmd[1..]);
+            cmd
+        };
 
-    for var in PROXY_ENV_VARS {
-        command.env(var, &proxy_url);
-    }
-    for var in CA_BUNDLE_ENV_VARS {
-        command.env(var, &daemon.ca_cert_path);
-    }
-    // Inject ONLY the Ghost placeholder — NEVER the real secret value.
-    for (env_var, placeholder) in &secret_env_bindings {
-        command.env(env_var, placeholder);
-    }
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            let _ = daemon.shutdown().await;
-            let program = if args.sandbox_agent {
-                "sandbox-agent"
-            } else {
-                args.cmd[0].as_str()
-            };
-            return Err(err).with_context(|| format!("failed to spawn command '{program}'"));
+        for var in PROXY_ENV_VARS {
+            command.env(var, &proxy_url);
         }
-    };
-
-    let (exit_code, raw_code) = tokio::select! {
-        status = child.wait() => {
-            let status = status.context("failed while waiting for child process")?;
-            (exit_code_from_status(status), status.code())
+        for var in CA_BUNDLE_ENV_VARS {
+            command.env(var, &daemon.ca_cert_path);
         }
-        () = wait_for_shutdown_signal() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            (ExitCode::from(130), None)
+        // Inject ONLY the Ghost placeholder — NEVER the real secret value.
+        for (env_var, placeholder) in &secret_env_bindings {
+            command.env(env_var, placeholder);
+        }
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = daemon.shutdown().await;
+                let program = if args.sandbox_agent {
+                    "sandbox-agent"
+                } else {
+                    args.cmd[0].as_str()
+                };
+                return Err(err).with_context(|| format!("failed to spawn command '{program}'"));
+            }
+        };
+
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.context("failed while waiting for child process")?;
+                (exit_code_from_status(status), status.code())
+            }
+            () = wait_for_shutdown_signal() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                (ExitCode::from(130), None)
+            }
         }
     };
 
