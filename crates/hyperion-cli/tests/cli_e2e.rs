@@ -317,7 +317,14 @@ fn e2e_init_secret_lifecycle_audit_and_run_env_injection() {
     );
     let set_stdout = String::from_utf8_lossy(&set_out.stdout);
     let set_stderr = String::from_utf8_lossy(&set_out.stderr);
-    assert_eq!(set_stdout.trim(), "Stored secret as HYP_GHOST_TEST_API");
+    assert!(
+        set_stdout.contains("stored TEST_API") && set_stdout.contains("HYP_GHOST_TEST_API"),
+        "unexpected secret set output: {set_stdout}"
+    );
+    assert!(
+        !set_stdout.contains('\x1b'),
+        "piped output must not contain ANSI escapes: {set_stdout:?}"
+    );
     assert!(!set_stdout.contains(real_secret));
     assert!(!set_stderr.contains(real_secret));
 
@@ -444,14 +451,14 @@ fn e2e_init_secret_lifecycle_audit_and_run_env_injection() {
         .output()
         .expect("run secret rm");
     assert!(rm_out.status.success());
-    assert!(String::from_utf8_lossy(&rm_out.stdout).contains("Removed HYP_GHOST_TEST_API"));
+    assert!(String::from_utf8_lossy(&rm_out.stdout).contains("removed TEST_API"));
 
     let list_after_rm = cli_cmd(home)
         .args(["secret", "list"])
         .output()
         .expect("run secret list after rm");
     assert!(list_after_rm.status.success());
-    assert!(String::from_utf8_lossy(&list_after_rm.stdout).contains("No secrets stored."));
+    assert!(String::from_utf8_lossy(&list_after_rm.stdout).contains("no secrets stored yet"));
 }
 
 #[test]
@@ -508,6 +515,14 @@ fn cli_parsing_tunnel_flags_and_conflicts() {
 /// busy"). Instead, the body goes to a scratch file (a leaked fd to it is harmless, since it
 /// is never executed) and a short-lived `install` subprocess creates the executable, so the
 /// only writer of `path` is a process our forks cannot inherit from.
+/// Returns the value of a `key  value` row in the session banner.
+fn banner_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix(key)?;
+        rest.starts_with(' ').then(|| rest.trim())
+    })
+}
+
 fn write_executable_script(path: &std::path::Path, body: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".body");
@@ -647,23 +662,15 @@ fn e2e_run_tunnel_binds_strictly_to_relay_and_handles_errors() {
         "hyperion run --tunnel failed: {stderr}"
     );
     assert!(stdout.contains("tunnel-ok"), "stdout: {stdout}");
-    assert!(
-        stderr.contains("[hyperion] tunnel=https://smoke-test.trycloudflare.com"),
-        "expected active tunnel URL in stderr: {stderr}"
+    assert_eq!(
+        banner_value(&stderr, "tunnel"),
+        Some("https://smoke-test.trycloudflare.com"),
+        "expected active tunnel URL in banner: {stderr}"
     );
 
-    let relay_url = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("[hyperion] relay="))
-        .expect("expected [hyperion] relay=... line when --tunnel is enabled")
-        .trim();
-    let dashboard_url = stderr
-        .lines()
-        .find_map(|line| {
-            line.split_whitespace()
-                .find_map(|tok| tok.strip_prefix("dashboard="))
-        })
-        .expect("expected dashboard=... in stderr");
+    let relay_url = banner_value(&stderr, "relay")
+        .expect("expected relay banner line when --tunnel is enabled");
+    let dashboard_url = banner_value(&stderr, "dashboard").expect("expected dashboard banner line");
 
     assert_ne!(
         relay_url, dashboard_url,

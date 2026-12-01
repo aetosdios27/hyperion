@@ -1,14 +1,15 @@
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    AuditEvent, AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, GHOST_PLACEHOLDER_PREFIX,
-    PROXY_ENV_VARS, SecretValue, SecretVault, WsServerEvent,
+    AuditEvent, AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, EscalationStatus,
+    GHOST_PLACEHOLDER_PREFIX, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault,
 };
 use hyperion_proxy::{
     ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler, LocalCa,
@@ -30,6 +31,7 @@ use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir, load_policy_engine,
     normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir,
 };
+use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
 use crate::ui::ui_static_router;
 
@@ -77,27 +79,68 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
     let _ledger = AuditLedger::open(&db_path)
         .with_context(|| format!("failed to initialize audit ledger at {}", db_path.display()))?;
 
-    println!("Initialized Hyperion in {}", data_dir.display());
-    println!("  CA cert:      {}", ca.cert_pem_path().display());
-    println!("  CA key:       {}", ca.key_pem_path().display());
-    println!(
-        "  Policy file:  {} ({})",
-        config_path.display(),
-        if config_written {
-            "written"
-        } else {
-            "kept existing; pass --force to overwrite"
-        }
+    let policy_note = if config_written {
+        paint(DIM, "written")
+    } else {
+        paint(DIM, "kept existing · --force to overwrite")
+    };
+    anstream::println!();
+    anstream::println!(
+        "{}",
+        term::header(&format!(
+            "initialized {}",
+            paint(DIM, term::tilde(data_dir))
+        ))
     );
-    println!("  Audit ledger: {}", db_path.display());
-    println!();
-    println!("Next steps:");
-    println!("  1. Store a secret:  hyperion secret set STRIPE_API_KEY --from-stdin");
-    println!("  2. Edit policy:     {}", config_path.display());
-    println!(
-        "  3. Run an agent:    hyperion run --secret STRIPE_API_KEY=STRIPE_API_KEY -- <command>"
+    anstream::println!();
+    anstream::println!(
+        "{}",
+        term::success(format!(
+            "{}  {}",
+            paint(BOLD, format!("{:<13}", "local CA")),
+            term::tilde(ca.cert_pem_path())
+        ))
     );
-    println!("  4. Or start daemon: hyperion up");
+    anstream::println!(
+        "{}",
+        term::success(format!(
+            "{}  {}  {policy_note}",
+            paint(BOLD, format!("{:<13}", "policy")),
+            term::tilde(&config_path)
+        ))
+    );
+    anstream::println!(
+        "{}",
+        term::success(format!(
+            "{}  {}",
+            paint(BOLD, format!("{:<13}", "audit ledger")),
+            term::tilde(&db_path)
+        ))
+    );
+    anstream::println!();
+    anstream::println!("  {}", paint(DIM, "next"));
+    anstream::println!(
+        "    {}  {}  {}",
+        paint(ACCENT, "1"),
+        paint(BOLD, "hyperion secret set OPENAI_API_KEY"),
+        paint(DIM, "store a real key; agents only ever see a ghost")
+    );
+    anstream::println!(
+        "    {}  {}  {}",
+        paint(ACCENT, "2"),
+        paint(
+            BOLD,
+            "hyperion run -s OPENAI_API_KEY=OPENAI_API_KEY -- <agent>"
+        ),
+        paint(DIM, "run an agent behind Hyperion")
+    );
+    anstream::println!(
+        "    {}  {}  {}",
+        paint(ACCENT, "3"),
+        paint(BOLD, format!("$EDITOR {}", term::tilde(&config_path))),
+        paint(DIM, "decide what gets frozen or denied")
+    );
+    anstream::println!();
 
     Ok(())
 }
@@ -122,18 +165,29 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
             .context("failed to read secret value from stdin")?;
         trim_trailing_newlines(buf)
     } else {
-        eprint!("Enter secret value for {placeholder}: ");
+        anstream::eprint!(
+            "  {} {} {} ",
+            paint(ACCENT, "?"),
+            paint(
+                BOLD,
+                format!("value for {}", term::ghost_name(&placeholder))
+            ),
+            paint(DIM, "(input hidden)")
+        );
         io::stderr().flush().ok();
-        let mut line = String::new();
-        io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .context("failed to read secret value from stdin")?;
+        let line = term::read_hidden_line().context("failed to read secret value from stdin")?;
         trim_trailing_newlines(line)
     });
 
     if raw_secret.is_empty() {
-        bail!("secret value for {placeholder} cannot be empty");
+        return Err(Hint::new(
+            format!(
+                "secret value for {} cannot be empty",
+                term::ghost_name(&placeholder)
+            ),
+            "paste the real key at the prompt, or pipe it in with --from-stdin",
+        )
+        .into());
     }
 
     let vault = open_vault(data_dir)?;
@@ -142,7 +196,21 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
         .with_context(|| format!("failed to store secret {placeholder}"))?;
 
     // NEVER echo or log the secret value.
-    println!("Stored secret as {placeholder}");
+    let name = term::ghost_name(&placeholder);
+    anstream::println!(
+        "{}",
+        term::success(format!(
+            "stored {}  {} {}",
+            paint(BOLD, name),
+            paint(DIM, "agents will only see"),
+            paint(GHOST, &placeholder)
+        ))
+    );
+    anstream::println!(
+        "    {}  {}",
+        paint(DIM, "use it"),
+        paint(DIM, format!("hyperion run -s {name}={name} -- <agent>"))
+    );
     Ok(())
 }
 
@@ -151,16 +219,34 @@ fn cmd_secret_list(data_dir: &Path) -> Result<()> {
     let keys = vault.list().context("failed to list secrets from vault")?;
 
     if keys.is_empty() {
-        println!("No secrets stored.");
+        anstream::println!(
+            "  {}  {}",
+            paint(DIM, "no secrets stored yet"),
+            paint(DIM, "→ hyperion secret set <NAME>")
+        );
         return Ok(());
     }
 
-    println!("{:<32} PLACEHOLDER", "NAME");
-    for placeholder in keys {
+    let width = keys
+        .iter()
+        .map(|k| term::ghost_name(k).chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    anstream::println!(
+        "  {}  {}",
+        paint(DIM, format!("{:<width$}", "NAME")),
+        paint(DIM, "AGENTS SEE")
+    );
+    for placeholder in &keys {
         let short_name = placeholder
             .strip_prefix(GHOST_PLACEHOLDER_PREFIX)
-            .unwrap_or(&placeholder);
-        println!("{short_name:<32} {placeholder}");
+            .unwrap_or(placeholder);
+        anstream::println!(
+            "  {}  {}",
+            paint(BOLD, format!("{short_name:<width$}")),
+            paint(GHOST, placeholder)
+        );
     }
     Ok(())
 }
@@ -172,11 +258,19 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
         .remove(&placeholder)
         .with_context(|| format!("failed to remove secret {placeholder}"))?;
 
+    let name = term::ghost_name(&placeholder);
     if removed {
-        println!("Removed {placeholder}");
+        anstream::println!(
+            "{}",
+            term::success(format!("removed {}", paint(BOLD, name)))
+        );
         Ok(())
     } else {
-        bail!("secret {placeholder} not found");
+        Err(Hint::new(
+            format!("no secret named {name}"),
+            "see what is stored with: hyperion secret list",
+        )
+        .into())
     }
 }
 
@@ -189,7 +283,15 @@ struct RunningDaemon {
     coordinator: Arc<EscalationCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
     server_task: JoinHandle<Result<()>>,
-    escalation_printer: JoinHandle<()>,
+    feed: term::Feed,
+    policy: PolicyInfo,
+}
+
+/// What the banner says about the active policy.
+struct PolicyInfo {
+    path: Option<PathBuf>,
+    rule_count: usize,
+    unmatched: PolicyAction,
 }
 
 impl RunningDaemon {
@@ -197,17 +299,86 @@ impl RunningDaemon {
         self.tunnel.as_ref().map(TunnelHandle::public_url)
     }
 
-    async fn shutdown(self) -> Result<()> {
+    /// Stops the daemon and returns the session stats once the feed has drained.
+    async fn shutdown(self) -> Result<SessionStats> {
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
         }
         self.coordinator.cancel_all_pending();
         let _ = self.shutdown_tx.send(());
-        self.escalation_printer.abort();
-        let _ = self.escalation_printer.await;
-        self.server_task
+        let server_result = self
+            .server_task
             .await
-            .context("daemon background task panicked")?
+            .context("daemon background task panicked")?;
+        // Dropping the last coordinator handle closes the event channel, letting the feed
+        // render any final audit rows (e.g. cancelled escalations) before it exits.
+        drop(self.coordinator);
+        let stats = self.feed.finish(Duration::from_millis(500)).await;
+        server_result.map(|()| stats)
+    }
+
+    /// Prints the session banner (addresses, policy, optional ghost bindings).
+    fn print_banner(&self, title: &str, ghosts: &[(String, String)]) {
+        anstream::eprintln!();
+        anstream::eprintln!("{}", term::header(title));
+        anstream::eprintln!();
+        anstream::eprintln!(
+            "{}",
+            term::kv("proxy", format!("http://{}", self.proxy_addr))
+        );
+        anstream::eprintln!(
+            "{}",
+            term::kv(
+                "dashboard",
+                paint(LINK, format!("http://{}", self.control_addr))
+            )
+        );
+        if let Some(relay_addr) = self.relay_addr {
+            anstream::eprintln!("{}", term::kv("relay", format!("http://{relay_addr}")));
+        }
+        if let Some(tunnel_url) = self.tunnel_url() {
+            anstream::eprintln!("{}", term::kv("tunnel", paint(LINK, tunnel_url)));
+        }
+        let rules = match self.policy.rule_count {
+            1 => "1 rule".to_owned(),
+            n => format!("{n} rules"),
+        };
+        let unmatched = match self.policy.unmatched {
+            PolicyAction::Allow => paint(DIM, "unmatched → allow"),
+            PolicyAction::Deny => paint(WARN, "unmatched → deny"),
+            PolicyAction::Freeze => paint(WARN, "unmatched → freeze"),
+        };
+        let source = self
+            .policy
+            .path
+            .as_ref()
+            .map(|p| term::tilde(p))
+            .unwrap_or_else(|| "built-in defaults".to_owned());
+        anstream::eprintln!(
+            "{}",
+            term::kv(
+                "policy",
+                format!(
+                    "{source} {} {rules} {} {unmatched}",
+                    paint(DIM, "·"),
+                    paint(DIM, "·")
+                )
+            )
+        );
+        for (i, (env_var, placeholder)) in ghosts.iter().enumerate() {
+            anstream::eprintln!(
+                "{}",
+                term::kv(
+                    if i == 0 { "ghosts" } else { "" },
+                    format!(
+                        "{env_var} {} {}",
+                        paint(DIM, "→"),
+                        paint(GHOST, placeholder)
+                    )
+                )
+            );
+        }
+        anstream::eprintln!();
     }
 }
 
@@ -229,7 +400,12 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
 
     ensure_data_dir(params.data_dir)?;
 
-    let (policy, _loaded_config) = load_policy_engine(params.config_path, params.data_dir)?;
+    let (policy, loaded_config) = load_policy_engine(params.config_path, params.data_dir)?;
+    let policy_info = PolicyInfo {
+        path: loaded_config,
+        rule_count: policy.rule_count(),
+        unmatched: policy.defaults().unmatched_action,
+    };
     let ca = LocalCa::load_or_generate(params.data_dir)
         .with_context(|| format!("failed to load local CA in {}", params.data_dir.display()))?;
     let ca_cert_path = ca.cert_pem_path().to_path_buf();
@@ -373,7 +549,7 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     } else {
         format!("http://{bound_control_addr}")
     };
-    let escalation_printer = spawn_escalation_printer(coordinator.subscribe(), base_url);
+    let feed = term::Feed::spawn(coordinator.subscribe(), base_url);
 
     Ok(RunningDaemon {
         proxy_addr: bound_proxy_addr,
@@ -384,34 +560,8 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
         coordinator,
         shutdown_tx,
         server_task,
-        escalation_printer,
-    })
-}
-
-fn spawn_escalation_printer(
-    mut rx: broadcast::Receiver<WsServerEvent>,
-    base_url: String,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(WsServerEvent::EscalationCreated { escalation }) => {
-                    let url = match &escalation.capability_path {
-                        Some(path) => format!("{base_url}{path}"),
-                        None => format!("{base_url}/escalate/{}", escalation.id),
-                    };
-                    eprintln!(
-                        "[hyperion] FROZEN {} {}{} -> {}",
-                        escalation.method, escalation.host, escalation.path, url
-                    );
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    eprintln!("[hyperion] warning: missed {skipped} live events");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
+        feed,
+        policy: policy_info,
     })
 }
 
@@ -429,28 +579,58 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     })
     .await?;
 
-    println!("Hyperion daemon running:");
-    println!("  Proxy:     http://{}", daemon.proxy_addr);
-    println!("  Dashboard: http://{}", daemon.control_addr);
-    println!("  CA cert:   {}", daemon.ca_cert_path.display());
-    if let Some(relay_addr) = daemon.relay_addr {
-        println!("  Relay:     http://{relay_addr}");
+    daemon.print_banner(&paint(OK, "ready"), &[]);
+    if let Some(public_url) = &args.public_url {
+        anstream::eprintln!(
+            "{}",
+            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+        );
+        anstream::eprintln!();
     }
-    if let Some(tunnel_url) = daemon.tunnel_url() {
-        println!("  Tunnel:    {tunnel_url}");
-    } else if let Some(public_url) = &args.public_url {
-        println!("  Public:    {}", public_url.trim_end_matches('/'));
-    }
-    println!("Press Ctrl-C to stop.");
+    let proxy_url = format!("http://{}", daemon.proxy_addr);
+    let ca = daemon.ca_cert_path.display().to_string();
+    anstream::eprintln!("  {}", paint(DIM, "point an agent at it:"));
+    anstream::eprintln!(
+        "    {}",
+        paint(
+            BOLD,
+            format!("export HTTPS_PROXY={proxy_url} HTTP_PROXY={proxy_url}")
+        )
+    );
+    anstream::eprintln!(
+        "    {}",
+        paint(
+            BOLD,
+            format!("export SSL_CERT_FILE={ca} NODE_EXTRA_CA_CERTS={ca} REQUESTS_CA_BUNDLE={ca}")
+        )
+    );
+    anstream::eprintln!();
+    anstream::eprintln!("  {}", paint(DIM, "watching for requests · ctrl-c to stop"));
+    anstream::eprintln!("{}", term::rule());
+    let started = Instant::now();
 
     wait_for_shutdown_signal().await;
-    eprintln!("[hyperion] shutting down...");
-    daemon.shutdown().await
+    let stats = daemon.shutdown().await?;
+    anstream::eprintln!();
+    anstream::eprint!(
+        "{}",
+        term::session_summary(
+            &stats,
+            &term::SessionEnd::Daemon {
+                elapsed: started.elapsed()
+            }
+        )
+    );
+    Ok(())
 }
 
 async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     if args.cmd.is_empty() {
-        bail!("no command provided to `hyperion run`");
+        return Err(Hint::new(
+            "no command given to `hyperion run`",
+            "hyperion run -s ENV_VAR=SECRET_NAME -- <agent command>",
+        )
+        .into());
     }
 
     let vault: Arc<dyn SecretVault> = Arc::from(open_vault(data_dir)?);
@@ -459,13 +639,12 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let mut secret_env_bindings: Vec<(String, String)> = Vec::with_capacity(args.secrets.len());
     for spec in &args.secrets {
         let (env_var, _name, placeholder) = parse_secret_binding(spec)?;
-        vault.get(&placeholder).with_context(|| {
-            format!(
-                "secret {placeholder} is not stored in the vault; run `hyperion secret set {}` first",
-                placeholder
-                    .strip_prefix(GHOST_PLACEHOLDER_PREFIX)
-                    .unwrap_or(&placeholder)
-            )
+        let name = term::ghost_name(&placeholder).to_owned();
+        vault.get(&placeholder).map_err(|err| {
+            anyhow::Error::new(err).context(Hint::new(
+                format!("secret {name} is not in the vault (needed by --secret {spec})"),
+                format!("store it first: hyperion secret set {name}"),
+            ))
         })?;
         secret_env_bindings.push((env_var, placeholder));
     }
@@ -482,16 +661,14 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     })
     .await?;
 
-    eprintln!(
-        "[hyperion] proxy=http://{} dashboard=http://{}",
-        daemon.proxy_addr, daemon.control_addr
+    daemon.print_banner("session started", &secret_env_bindings);
+    anstream::eprintln!(
+        "  {} {}",
+        paint(ACCENT, "▸"),
+        paint(BOLD, display_command(&args.cmd, args.sandbox_agent))
     );
-    if let Some(relay_addr) = daemon.relay_addr {
-        eprintln!("[hyperion] relay=http://{relay_addr}");
-    }
-    if let Some(tunnel_url) = daemon.tunnel_url() {
-        eprintln!("[hyperion] tunnel={tunnel_url}");
-    }
+    anstream::eprintln!("{}", term::rule());
+    let started = Instant::now();
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
 
@@ -529,19 +706,29 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
     };
 
-    let exit_code = tokio::select! {
+    let (exit_code, raw_code) = tokio::select! {
         status = child.wait() => {
             let status = status.context("failed while waiting for child process")?;
-            exit_code_from_status(status)
+            (exit_code_from_status(status), status.code())
         }
         () = wait_for_shutdown_signal() => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            ExitCode::from(130)
+            (ExitCode::from(130), None)
         }
     };
 
-    daemon.shutdown().await?;
+    let stats = daemon.shutdown().await?;
+    anstream::eprint!(
+        "{}",
+        term::session_summary(
+            &stats,
+            &term::SessionEnd::Run {
+                exit_code: raw_code,
+                elapsed: started.elapsed(),
+            }
+        )
+    );
     Ok(exit_code)
 }
 
@@ -561,7 +748,11 @@ fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
     }
 
     if events.is_empty() {
-        println!("No audit events recorded.");
+        anstream::println!(
+            "  {}  {}",
+            paint(DIM, "no audit events yet"),
+            paint(DIM, "→ hyperion run -- <agent>")
+        );
         return Ok(());
     }
 
@@ -570,32 +761,103 @@ fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
 }
 
 fn print_audit_table(events: &[AuditEvent]) {
-    println!(
-        "{:<15} {:<7} {:<8} {:<6} {:<26} {:<28} {:<8}",
-        "TS_MS", "ACTION", "METHOD", "STATUS", "HOST", "PATH", "LATENCY"
+    let now = term::now_ms();
+    anstream::println!(
+        "  {}",
+        paint(
+            DIM,
+            format!(
+                "{:<15}  {:<22}  {:<7}  {:<40}  {:>6}  {:>8}  {}",
+                "TIME", "RESULT", "METHOD", "TARGET", "STATUS", "LATENCY", "GHOSTS"
+            )
+        )
     );
     for ev in events {
+        let (result_text, style) = audit_result(ev);
         let status = ev
             .status_code
             .map(|c| c.to_string())
-            .unwrap_or_else(|| "-".to_owned());
+            .unwrap_or_else(|| "—".to_owned());
         let latency = ev
             .latency_ms
-            .map(|ms| format!("{ms}ms"))
-            .unwrap_or_else(|| "-".to_owned());
-        let host = truncate_cell(&ev.host, 26);
-        let path = truncate_cell(&ev.path, 28);
-        println!(
-            "{:<15} {:<7} {:<8} {:<6} {:<26} {:<28} {:<8}",
-            ev.ts_ms,
-            ev.action.as_str(),
-            ev.method,
-            status,
-            host,
-            path,
-            latency
+            .map(term::duration_ms)
+            .unwrap_or_else(|| "—".to_owned());
+        let host = ev
+            .host
+            .strip_suffix(":443")
+            .or_else(|| ev.host.strip_suffix(":80"))
+            .unwrap_or(&ev.host);
+        let target = truncate_cell(&format!("{host}{}", ev.path), 40);
+        let ghosts = ev
+            .ghost_placeholders
+            .iter()
+            .map(|p| term::ghost_name(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let row_style = if ev.method == "CONNECT" { DIM } else { BOLD };
+        anstream::println!(
+            "  {}  {}  {}  {}  {}  {}  {}",
+            paint(DIM, format!("{:<15}", term::audit_time(ev.ts_ms, now))),
+            paint(style, format!("{result_text:<22}")),
+            paint(row_style, format!("{:<7}", ev.method)),
+            format!("{target:<40}"),
+            paint(DIM, format!("{status:>6}")),
+            paint(DIM, format!("{latency:>8}")),
+            paint(GHOST, ghosts)
         );
     }
+    anstream::println!(
+        "  {}",
+        paint(
+            DIM,
+            format!(
+                "{} events · newest first · --json for full detail",
+                events.len()
+            )
+        )
+    );
+}
+
+/// Human verdict for an audit row, plus its color.
+fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
+    if let Some(esc) = ev.escalation_status {
+        return match esc {
+            EscalationStatus::Approved => ("⏸ frozen → approved".to_owned(), OK),
+            EscalationStatus::EditedAndApproved => ("⏸ frozen → edited".to_owned(), OK),
+            EscalationStatus::Denied => ("⏸ frozen → denied".to_owned(), ERR),
+            EscalationStatus::TimedOut => ("⏸ frozen → timed out".to_owned(), ERR),
+            EscalationStatus::Cancelled => ("⏸ frozen → cancelled".to_owned(), WARN),
+            EscalationStatus::Pending => ("⏸ frozen".to_owned(), WARN),
+        };
+    }
+    match (ev.action, ev.method.as_str(), &ev.error) {
+        (PolicyAction::Allow, "CONNECT", _) => ("· tunnel".to_owned(), DIM),
+        (PolicyAction::Deny, "CONNECT", _) => ("✗ tunnel refused".to_owned(), ERR),
+        (PolicyAction::Allow, _, None) => ("✓ allowed".to_owned(), OK),
+        (PolicyAction::Allow, _, Some(_)) => ("! upstream error".to_owned(), WARN),
+        (PolicyAction::Deny, _, _) => ("✗ denied".to_owned(), ERR),
+        (PolicyAction::Freeze, _, _) => ("✗ freeze failed".to_owned(), ERR),
+    }
+}
+
+/// Shell-ish rendering of the wrapped command for the banner.
+fn display_command(cmd: &[String], sandbox_agent: bool) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(cmd.len() + 1);
+    if sandbox_agent {
+        parts.push("sandbox-agent".to_owned());
+    }
+    for arg in cmd {
+        if arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || "'\"$`".contains(c))
+        {
+            parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    truncate_cell(&parts.join(" ").replace('\n', " "), 72)
 }
 
 fn truncate_cell(s: &str, max_chars: usize) -> String {
@@ -603,9 +865,9 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
     if count <= max_chars {
         return s.to_owned();
     }
-    let keep = max_chars.saturating_sub(3);
+    let keep = max_chars.saturating_sub(1);
     let prefix: String = s.chars().take(keep).collect();
-    format!("{prefix}...")
+    format!("{prefix}…")
 }
 
 fn trim_trailing_newlines(mut s: String) -> String {

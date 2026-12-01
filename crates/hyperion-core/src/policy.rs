@@ -376,6 +376,11 @@ impl PolicyEngine {
         &self.defaults
     }
 
+    /// Number of configured rules.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     pub fn evaluate(&self, req: &RequestMeta) -> PolicyMatch {
         let host = normalize_host(&req.host);
         let method = req.method.trim().to_ascii_uppercase();
