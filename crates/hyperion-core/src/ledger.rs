@@ -91,7 +91,8 @@ impl AuditLedger {
                 escalation_id TEXT,
                 escalation_status TEXT,
                 latency_ms INTEGER,
-                error TEXT
+                error TEXT,
+                lease_id TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_audit_events_ts_ms
@@ -133,6 +134,11 @@ impl AuditLedger {
                 ON leases (created_at_ms DESC, id ASC);
             ",
         )?;
+
+        if !table_has_column(&conn, "audit_events", "lease_id")? {
+            conn.execute_batch("ALTER TABLE audit_events ADD COLUMN lease_id TEXT;")?;
+        }
+
         Ok(())
     }
 
@@ -152,8 +158,8 @@ impl AuditLedger {
             INSERT INTO audit_events (
                 id, ts_ms, method, host, path, action, rule_id,
                 ghost_placeholders_json, status_code, escalation_id,
-                escalation_status, latency_ms, error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                escalation_status, latency_ms, error, lease_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ",
             params![
                 event.id,
@@ -169,6 +175,7 @@ impl AuditLedger {
                 escalation_status,
                 latency_ms,
                 event.error,
+                event.lease_id,
             ],
         )?;
         Ok(())
@@ -185,7 +192,7 @@ impl AuditLedger {
             SELECT
                 id, ts_ms, method, host, path, action, rule_id,
                 ghost_placeholders_json, status_code, escalation_id,
-                escalation_status, latency_ms, error
+                escalation_status, latency_ms, error, lease_id
             FROM audit_events
             ORDER BY ts_ms DESC, seq DESC
             LIMIT ?1
@@ -206,6 +213,7 @@ impl AuditLedger {
             let escalation_status_str: Option<String> = row.get(10)?;
             let latency_ms: Option<i64> = row.get(11)?;
             let error: Option<String> = row.get(12)?;
+            let lease_id: Option<String> = row.get(13)?;
 
             Ok((
                 id,
@@ -221,6 +229,7 @@ impl AuditLedger {
                 escalation_status_str,
                 latency_ms,
                 error,
+                lease_id,
             ))
         })?;
 
@@ -240,6 +249,7 @@ impl AuditLedger {
                 escalation_status_str,
                 latency_ms,
                 error,
+                lease_id,
             ) = row_res?;
 
             let action = PolicyAction::from_str(&action_str).map_err(LedgerError::CorruptedData)?;
@@ -272,6 +282,7 @@ impl AuditLedger {
                 escalation_status,
                 latency_ms,
                 error,
+                lease_id,
             });
         }
 
@@ -680,6 +691,18 @@ impl AuditLedger {
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, LedgerError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_valid_sha256_hex(digest: &str) -> bool {
     digest.len() == 64
         && digest
@@ -747,6 +770,7 @@ mod tests {
             escalation_status: None,
             latency_ms: Some(42),
             error: None,
+            lease_id: None,
         }
     }
 
@@ -786,11 +810,18 @@ mod tests {
             .record_audit_event(&sample_event("evt_2", 2000))
             .expect("record 2");
 
+        let mut leased = sample_event("evt_3", 3000);
+        leased.lease_id = Some("lease_0123".to_owned());
+        ledger.record_audit_event(&leased).expect("record 3");
+
         let listed = ledger.list_audit_events(10).expect("list");
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, "evt_2");
-        assert_eq!(listed[1].id, "evt_1");
-        assert_eq!(listed[0].ghost_placeholders, vec!["HYP_GHOST_OPENAI"]);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, "evt_3");
+        assert_eq!(listed[0].lease_id.as_deref(), Some("lease_0123"));
+        assert_eq!(listed[1].id, "evt_2");
+        assert_eq!(listed[1].lease_id, None);
+        assert_eq!(listed[2].id, "evt_1");
+        assert_eq!(listed[1].ghost_placeholders, vec!["HYP_GHOST_OPENAI"]);
 
         let esc = sample_escalation("esc_1");
         ledger
@@ -1046,6 +1077,21 @@ mod tests {
         let events = ledger.list_audit_events(10).expect("list legacy events");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, "evt_legacy");
+        assert_eq!(events[0].lease_id, None);
+
+        // The additive `lease_id` column accepts new rows alongside legacy ones,
+        // and re-running the migration on an already-migrated DB is a no-op.
+        let mut leased = sample_event("evt_leased", 3_000);
+        leased.lease_id = Some("lease_abc".to_owned());
+        ledger
+            .record_audit_event(&leased)
+            .expect("record leased event");
+        drop(ledger);
+        let ledger = AuditLedger::open(&db_path).expect("reopen migrated");
+        let events = ledger.list_audit_events(10).expect("list after reopen");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].lease_id.as_deref(), Some("lease_abc"));
+        assert_eq!(events[1].lease_id, None);
 
         let minted =
             mint_lease("vps-1", vec![CapabilityScope::GithubRead], 60_000, 2_000).expect("mint");

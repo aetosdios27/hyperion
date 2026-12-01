@@ -1,0 +1,858 @@
+//! Capability Lease enforcement through the proxy: per-request `X-Hyperion-Lease` tokens and
+//! session-bound leases, checked before policy and Ghost Credential substitution.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::HeaderMap as AxumHeaderMap;
+use axum::routing::any;
+use bytes::Bytes;
+use http::header::{self, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hudsucker::hyper_util::rt::TokioIo;
+use hudsucker::{Body, RequestOrResponse};
+use hyperion_core::{
+    AuditEvent, AuditLedger, CapabilityScope, CapabilityTokenService, DecisionAction,
+    DecisionRequest, EscalationStatus, InMemoryVault, PolicyAction, PolicyEngine, SecretValue,
+    SecretVault, WsServerEvent, mint_lease,
+};
+use hyperion_proxy::{
+    DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler, LEASE_AUDIT_RULE_ID,
+    LEASE_DENIED_ERROR, LEASE_HEADER, LocalCa, ProxyShared, start_proxy,
+};
+use tempfile::tempdir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+const GITHUB_SECRET: &str = "ghp_real_github_secret_never_leak_0001";
+const STRIPE_SECRET: &str = "sk_live_real_stripe_secret_never_leak_02";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64
+}
+
+struct Harness {
+    shared: Arc<ProxyShared>,
+    ledger: Arc<AuditLedger>,
+}
+
+fn harness(policy_toml: &str, session_lease: Option<&str>, ledger: Arc<AuditLedger>) -> Harness {
+    let policy = Arc::new(PolicyEngine::from_toml(policy_toml).expect("valid policy"));
+    let vault = Arc::new(InMemoryVault::new());
+    vault
+        .set("HYP_GHOST_GITHUB", SecretValue::new(GITHUB_SECRET))
+        .expect("set github secret");
+    vault
+        .set("HYP_GHOST_STRIPE", SecretValue::new(STRIPE_SECRET))
+        .expect("set stripe secret");
+    let tokens = Arc::new(CapabilityTokenService::generate());
+    let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
+    let mut shared = ProxyShared::new(policy, vault, coordinator, Arc::clone(&ledger));
+    if let Some(lease_id) = session_lease {
+        shared = shared.with_session_lease(lease_id);
+    }
+    Harness {
+        shared: Arc::new(shared),
+        ledger,
+    }
+}
+
+/// Mints a lease, stores only its hash in `ledger`, and returns `(lease_id, raw_token)`.
+fn mint_into(
+    ledger: &AuditLedger,
+    scopes: Vec<CapabilityScope>,
+    ttl_ms: u64,
+    now: u64,
+) -> (String, String) {
+    let minted = mint_lease("lease-test", scopes, ttl_ms, now).expect("mint lease");
+    ledger.insert_lease(&minted.lease).expect("insert lease");
+    (minted.lease.id, minted.token.expose().to_owned())
+}
+
+fn request(method: Method, uri: &str, ghost: &str, lease_token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {ghost}"));
+    if let Some(token) = lease_token {
+        builder = builder.header(LEASE_HEADER, token);
+    }
+    builder
+        .body(Body::from(format!(r#"{{"credential":"{ghost}"}}"#)))
+        .expect("build request")
+}
+
+async fn forwarded(handler: &mut HyperionProxyHandler, req: Request<Body>) -> Request<Body> {
+    match handler.process_request(req).await {
+        RequestOrResponse::Request(out) => out,
+        RequestOrResponse::Response(res) => {
+            let status = res.status();
+            let body = res.into_body().collect().await.expect("body").to_bytes();
+            panic!(
+                "expected forwarded request, got {status}: {}",
+                String::from_utf8_lossy(&body)
+            )
+        }
+    }
+}
+
+/// Asserts the proxy answered locally (nothing forwarded upstream) and returns `(status, body)`.
+async fn answered_locally(
+    handler: &mut HyperionProxyHandler,
+    req: Request<Body>,
+) -> (StatusCode, Response<Body>) {
+    match handler.process_request(req).await {
+        RequestOrResponse::Response(res) => (res.status(), res),
+        RequestOrResponse::Request(out) => panic!(
+            "request must NOT be forwarded upstream, but proxy emitted {} {}",
+            out.method(),
+            out.uri()
+        ),
+    }
+}
+
+async fn lease_denial(handler: &mut HyperionProxyHandler, req: Request<Body>) -> serde_json::Value {
+    let (status, res) = answered_locally(handler, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains(GITHUB_SECRET) && !text.contains(STRIPE_SECRET));
+    assert!(
+        !text.contains("hyp_lease_"),
+        "token echoed in denial: {text}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("denial is JSON");
+    assert_eq!(json["error"], LEASE_DENIED_ERROR);
+    json
+}
+
+async fn complete_ok(handler: &mut HyperionProxyHandler) {
+    let res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, "2")
+        .body(Body::from("ok"))
+        .expect("response");
+    let out = handler.process_response(res).await;
+    assert_eq!(out.status(), StatusCode::OK);
+}
+
+fn assert_no_leaks(events: &[AuditEvent], tokens: &[&str]) {
+    for event in events {
+        let json = serde_json::to_string(event).expect("serialize audit event");
+        assert!(!json.contains(GITHUB_SECRET), "secret in audit row: {json}");
+        assert!(!json.contains(STRIPE_SECRET), "secret in audit row: {json}");
+        for token in tokens {
+            assert!(!json.contains(token), "lease token in audit row: {json}");
+        }
+    }
+}
+
+fn latest_event(ledger: &AuditLedger) -> AuditEvent {
+    ledger
+        .list_audit_events(1)
+        .expect("list audit events")
+        .into_iter()
+        .next()
+        .expect("an audit event")
+}
+
+#[tokio::test]
+async fn header_lease_allows_in_scope_request_strips_header_and_substitutes_ghosts() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness("version = 1", None, ledger);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+
+    let out = forwarded(
+        &mut handler,
+        request(
+            Method::GET,
+            "https://api.github.com/repos/org/repo",
+            "HYP_GHOST_GITHUB",
+            Some(&token),
+        ),
+    )
+    .await;
+
+    assert!(
+        out.headers().get(LEASE_HEADER).is_none(),
+        "X-Hyperion-Lease must be stripped before forwarding"
+    );
+    for (name, value) in out.headers() {
+        let v = String::from_utf8_lossy(value.as_bytes());
+        assert!(!v.contains(&token), "lease token leaked in header {name}");
+    }
+    assert_eq!(
+        out.headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {GITHUB_SECRET}").as_str()),
+        "Ghost Credential must be substituted after the lease allows"
+    );
+    let body = out.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        format!(r#"{{"credential":"{GITHUB_SECRET}"}}"#)
+    );
+
+    complete_ok(&mut handler).await;
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.action, PolicyAction::Allow);
+    assert_eq!(event.status_code, Some(200));
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+    assert_eq!(event.ghost_placeholders, vec!["HYP_GHOST_GITHUB"]);
+    assert_no_leaks(&h.ledger.list_audit_events(10).expect("events"), &[&token]);
+}
+
+#[tokio::test]
+async fn header_lease_scope_mismatch_fails_closed_before_ghost_substitution() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness("version = 1", None, ledger);
+
+    for (method, uri, ghost) in [
+        // Wrong method on the right host.
+        (
+            Method::POST,
+            "https://api.github.com/repos/org/repo/issues",
+            "HYP_GHOST_GITHUB",
+        ),
+        // Wrong host entirely.
+        (
+            Method::GET,
+            "https://api.stripe.com/v1/charges",
+            "HYP_GHOST_STRIPE",
+        ),
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let json = lease_denial(
+            &mut handler,
+            request(method.clone(), uri, ghost, Some(&token)),
+        )
+        .await;
+        assert_eq!(json["reason"], "scope_mismatch", "{method} {uri}");
+        assert_eq!(json["lease_id"], lease_id.as_str());
+
+        let event = latest_event(&h.ledger);
+        assert_eq!(event.action, PolicyAction::Deny);
+        assert_eq!(event.rule_id.as_deref(), Some(LEASE_AUDIT_RULE_ID));
+        assert_eq!(event.status_code, Some(403));
+        assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+        assert!(
+            event
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("scope_mismatch")),
+            "deny reason must be audited: {event:?}"
+        );
+        assert_eq!(event.ghost_placeholders, vec![ghost.to_owned()]);
+    }
+    assert_no_leaks(&h.ledger.list_audit_events(10).expect("events"), &[&token]);
+}
+
+#[tokio::test]
+async fn revoking_a_lease_blocks_the_very_next_request() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness("version = 1", None, ledger);
+    let uri = "https://api.github.com/repos/org/repo";
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    forwarded(
+        &mut handler,
+        request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&token)),
+    )
+    .await;
+    complete_ok(&mut handler).await;
+
+    assert!(h.ledger.revoke_lease(&lease_id, now_ms()).expect("revoke"));
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&token)),
+    )
+    .await;
+    assert_eq!(json["reason"], "revoked");
+    assert_eq!(json["lease_id"], lease_id.as_str());
+    assert_eq!(
+        latest_event(&h.ledger).lease_id.as_deref(),
+        Some(lease_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn expired_unknown_and_malformed_tokens_fail_closed() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let ten_minutes_ago = now_ms() - 600_000;
+    let (expired_id, expired_token) = mint_into(
+        &ledger,
+        vec![CapabilityScope::GithubRead],
+        60_000,
+        ten_minutes_ago,
+    );
+    // Minted but never stored: a well-formed token the ledger has never seen.
+    let stranger = mint_lease(
+        "stranger",
+        vec![CapabilityScope::GithubRead],
+        60_000,
+        now_ms(),
+    )
+    .expect("mint");
+    let h = harness("version = 1", None, ledger);
+    let uri = "https://api.github.com/repos/org/repo";
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&expired_token)),
+    )
+    .await;
+    assert_eq!(json["reason"], "expired");
+    assert_eq!(json["lease_id"], expired_id.as_str());
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        request(
+            Method::GET,
+            uri,
+            "HYP_GHOST_GITHUB",
+            Some(stranger.token.expose()),
+        ),
+    )
+    .await;
+    assert_eq!(json["reason"], "unknown");
+    assert!(json.get("lease_id").is_none());
+    assert_eq!(latest_event(&h.ledger).lease_id, None);
+
+    for malformed in [
+        "hyp_lease_tooshort",
+        "Bearer something",
+        "HYP_LEASE_SHOUTING",
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let json = lease_denial(
+            &mut handler,
+            request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(malformed)),
+        )
+        .await;
+        assert_eq!(json["reason"], "malformed", "{malformed}");
+    }
+
+    // A duplicated header is ambiguous and fails closed even if one copy is valid.
+    let (_, good_token) = mint_into(
+        &h.ledger,
+        vec![CapabilityScope::GithubRead],
+        60_000,
+        now_ms(),
+    );
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let mut req = request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&good_token));
+    req.headers_mut().append(
+        LEASE_HEADER,
+        HeaderValue::from_str(&good_token).expect("header value"),
+    );
+    let json = lease_denial(&mut handler, req).await;
+    assert_eq!(json["reason"], "malformed");
+
+    let events = h.ledger.list_audit_events(20).expect("events");
+    assert!(events.iter().all(|e| e.action == PolicyAction::Deny));
+    assert_no_leaks(
+        &events,
+        &[&expired_token, stranger.token.expose(), &good_token],
+    );
+}
+
+#[tokio::test]
+async fn session_lease_enforces_scope_on_every_request_without_a_header() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (session_id, _never_shown) =
+        mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let (_, wide_token) = mint_into(
+        &ledger,
+        vec![CapabilityScope::StripeWrite, CapabilityScope::GithubPr],
+        60_000,
+        now_ms(),
+    );
+    let h = harness("version = 1", Some(&session_id), ledger);
+    assert_eq!(h.shared.session_lease_id(), Some(session_id.as_str()));
+
+    // In scope, no header needed: forwarded with the real secret.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let out = forwarded(
+        &mut handler,
+        request(
+            Method::GET,
+            "https://api.github.com/repos/org/repo/pulls",
+            "HYP_GHOST_GITHUB",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        out.headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {GITHUB_SECRET}").as_str())
+    );
+    complete_ok(&mut handler).await;
+    assert_eq!(
+        latest_event(&h.ledger).lease_id.as_deref(),
+        Some(session_id.as_str())
+    );
+
+    // Out of scope (method, then host): fails closed with the session lease named.
+    for (method, uri, ghost) in [
+        (
+            Method::POST,
+            "https://api.github.com/repos/org/repo/pulls",
+            "HYP_GHOST_GITHUB",
+        ),
+        (
+            Method::POST,
+            "https://api.stripe.com/v1/charges",
+            "HYP_GHOST_STRIPE",
+        ),
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let json = lease_denial(&mut handler, request(method, uri, ghost, None)).await;
+        assert_eq!(json["reason"], "scope_mismatch");
+        assert_eq!(json["lease_id"], session_id.as_str());
+    }
+
+    // A wider per-request lease cannot widen the session lease.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        request(
+            Method::POST,
+            "https://api.stripe.com/v1/charges",
+            "HYP_GHOST_STRIPE",
+            Some(&wide_token),
+        ),
+    )
+    .await;
+    assert_eq!(json["reason"], "scope_mismatch");
+    assert_eq!(json["lease_id"], session_id.as_str());
+
+    // Revoking the session lease mid-session blocks the next in-scope request.
+    assert!(
+        h.ledger
+            .revoke_lease(&session_id, now_ms())
+            .expect("revoke")
+    );
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        request(
+            Method::GET,
+            "https://api.github.com/repos/org/repo",
+            "HYP_GHOST_GITHUB",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(json["reason"], "revoked");
+    assert_no_leaks(
+        &h.ledger.list_audit_events(20).expect("events"),
+        &[&wide_token],
+    );
+}
+
+const DENY_AND_FREEZE_POLICY: &str = r#"
+    version = 1
+
+    [[rules]]
+    id = "deny-private-repo"
+    action = "deny"
+    hosts = ["api.github.com"]
+    methods = ["GET"]
+    paths = ["/repos/org/private*"]
+
+    [[rules]]
+    id = "freeze-admin-repo"
+    action = "freeze"
+    hosts = ["api.github.com"]
+    methods = ["GET"]
+    paths = ["/repos/org/admin*"]
+    timeout_secs = 30
+"#;
+
+async fn recv_created(
+    rx: &mut tokio::sync::broadcast::Receiver<WsServerEvent>,
+) -> hyperion_core::EscalationSummary {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for EscalationCreated")
+            .expect("event channel")
+        {
+            WsServerEvent::EscalationCreated { escalation } => return escalation,
+            _ => continue,
+        }
+    }
+}
+
+fn capability_token(summary: &hyperion_core::EscalationSummary) -> String {
+    summary
+        .capability_path
+        .as_deref()
+        .and_then(|p| p.split_once("token="))
+        .map(|(_, t)| t.to_owned())
+        .expect("capability token")
+}
+
+fn decide(h: &Harness, summary: &hyperion_core::EscalationSummary, action: DecisionAction) {
+    h.shared
+        .coordinator
+        .decide(
+            &summary.id,
+            &capability_token(summary),
+            DecisionRequest {
+                action,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("decide escalation");
+}
+
+#[tokio::test]
+async fn lease_never_overrides_policy_deny_or_freeze() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness(DENY_AND_FREEZE_POLICY, None, ledger);
+    let mut rx = h.shared.coordinator.subscribe();
+
+    // Lease allows GET api.github.com, but the explicit deny rule still wins.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let (status, _) = answered_locally(
+        &mut handler,
+        request(
+            Method::GET,
+            "https://api.github.com/repos/org/private-repo",
+            "HYP_GHOST_GITHUB",
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.rule_id.as_deref(), Some("deny-private-repo"));
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+
+    // And the freeze rule still freezes; the token never reaches the persisted escalation.
+    let shared = Arc::clone(&h.shared);
+    let token_for_task = token.clone();
+    let task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared);
+        handler
+            .process_request(request(
+                Method::GET,
+                "https://api.github.com/repos/org/admin-repo",
+                "HYP_GHOST_GITHUB",
+                Some(&token_for_task),
+            ))
+            .await
+    });
+    let created = recv_created(&mut rx).await;
+    assert_eq!(created.rule_id.as_deref(), Some("freeze-admin-repo"));
+    let persisted = h
+        .ledger
+        .get_escalation(&created.id)
+        .expect("get escalation")
+        .expect("escalation persisted");
+    assert!(!persisted.headers.contains_key(LEASE_HEADER.as_str()));
+    let persisted_json = serde_json::to_string(&persisted).expect("serialize escalation");
+    assert!(
+        !persisted_json.contains(&token),
+        "token persisted with escalation"
+    );
+    assert!(!persisted_json.contains(GITHUB_SECRET));
+
+    decide(&h, &created, DecisionAction::Deny);
+    match task.await.expect("join") {
+        RequestOrResponse::Response(res) => assert_eq!(res.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("denied escalation must not forward"),
+    }
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.escalation_status, Some(EscalationStatus::Denied));
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+    assert_no_leaks(&h.ledger.list_audit_events(20).expect("events"), &[&token]);
+}
+
+#[tokio::test]
+async fn lease_revoked_while_frozen_fails_closed_even_if_approved() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness(DENY_AND_FREEZE_POLICY, None, ledger);
+    let mut rx = h.shared.coordinator.subscribe();
+
+    let shared = Arc::clone(&h.shared);
+    let token_for_task = token.clone();
+    let task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared);
+        let res = handler
+            .process_request(request(
+                Method::GET,
+                "https://api.github.com/repos/org/admin-repo",
+                "HYP_GHOST_GITHUB",
+                Some(&token_for_task),
+            ))
+            .await;
+        (handler, res)
+    });
+    let created = recv_created(&mut rx).await;
+
+    assert!(h.ledger.revoke_lease(&lease_id, now_ms()).expect("revoke"));
+    decide(&h, &created, DecisionAction::Approve);
+
+    let (mut handler, res) = task.await.expect("join");
+    let RequestOrResponse::Response(res) = res else {
+        panic!("approval must not forward a request whose lease was revoked mid-freeze");
+    };
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["reason"], "revoked");
+    // No in-flight state was left behind for a response to pick up.
+    let passthrough = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .expect("response");
+    assert_eq!(
+        handler.process_response(passthrough).await.status(),
+        StatusCode::OK
+    );
+
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.rule_id.as_deref(), Some(LEASE_AUDIT_RULE_ID));
+    assert_eq!(event.escalation_id.as_deref(), Some(created.id.as_str()));
+    assert_eq!(event.escalation_status, Some(EscalationStatus::Approved));
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+}
+
+// ---------------------------------------------------------------------------------------
+// Real sockets: a client talks to the proxy listener, which forwards to a recording upstream.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+async fn record(
+    State(seen): State<Arc<Mutex<Vec<Seen>>>>,
+    method: http::Method,
+    uri: http::Uri,
+    headers: AxumHeaderMap,
+) -> &'static str {
+    let headers = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    if let Ok(mut guard) = seen.lock() {
+        guard.push(Seen {
+            method: method.to_string(),
+            path: uri.path().to_owned(),
+            headers,
+        });
+    }
+    "ok"
+}
+
+async fn send_via_proxy(
+    proxy: SocketAddr,
+    method: Method,
+    url: &str,
+    host: &str,
+    lease_token: Option<&str>,
+) -> (StatusCode, Bytes) {
+    let tcp = TcpStream::connect(proxy).await.expect("connect proxy");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(url)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, "Bearer HYP_GHOST_LOCAL_API");
+    if let Some(token) = lease_token {
+        builder = builder.header(LEASE_HEADER, token);
+    }
+    let req = builder.body(Full::new(Bytes::new())).expect("request");
+    let res = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+        .await
+        .expect("proxy response in time")
+        .expect("send through proxy");
+    let status = res.status();
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    (status, body)
+}
+
+#[tokio::test]
+async fn real_upstream_never_sees_the_lease_header_or_a_denied_request() {
+    const LOCAL_SECRET: &str = "local_api_real_secret_value_9876";
+
+    // Recording upstream on loopback.
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+    let app = Router::new()
+        .fallback(any(record))
+        .with_state(Arc::clone(&seen));
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, app).await;
+    });
+
+    // Proxy with a scoped Ghost Credential for the loopback upstream.
+    let policy = Arc::new(
+        PolicyEngine::from_toml(
+            r#"
+            version = 1
+
+            [secrets.LOCAL_API]
+            hosts = ["127.0.0.1"]
+            "#,
+        )
+        .expect("policy"),
+    );
+    let vault = Arc::new(InMemoryVault::new());
+    vault
+        .set("HYP_GHOST_LOCAL_API", SecretValue::new(LOCAL_SECRET))
+        .expect("set secret");
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let scope = CapabilityScope::parse("custom:127.0.0.1:GET:/repos").expect("custom scope");
+    let (lease_id, token) = mint_into(&ledger, vec![scope], 60_000, now_ms());
+    let coordinator = Arc::new(EscalationCoordinator::new(
+        Arc::clone(&ledger),
+        Arc::new(CapabilityTokenService::generate()),
+    ));
+    let shared = Arc::new(ProxyShared::new(
+        policy,
+        vault,
+        coordinator,
+        Arc::clone(&ledger),
+    ));
+
+    let ca_dir = tempdir().expect("ca dir");
+    let ca = LocalCa::load_or_generate(ca_dir.path()).expect("local CA");
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let proxy_task = tokio::spawn(async move {
+        start_proxy(
+            proxy_listener,
+            &ca,
+            DEFAULT_CA_CACHE_SIZE,
+            handler,
+            async move {
+                let _ = stop_rx.await;
+            },
+        )
+        .await
+    });
+
+    let host = upstream_addr.to_string();
+    let base = format!("http://{host}");
+    let in_scope = format!("{base}/repos/org/repo");
+
+    // 1. In-scope GET is forwarded: real secret arrives, lease header does not.
+    let (status, body) =
+        send_via_proxy(proxy_addr, Method::GET, &in_scope, &host, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].path, "/repos/org/repo");
+        assert!(
+            seen[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == &format!("Bearer {LOCAL_SECRET}")),
+            "upstream must receive the substituted secret: {:?}",
+            seen[0].headers
+        );
+        assert!(
+            seen[0]
+                .headers
+                .iter()
+                .all(|(k, v)| k != LEASE_HEADER.as_str() && !v.contains(&token)),
+            "upstream must never see the lease header or token: {:?}",
+            seen[0].headers
+        );
+    }
+
+    // 2. Out-of-scope POST and path are rejected by the proxy; upstream receives nothing.
+    for (method, url) in [
+        (Method::POST, in_scope.clone()),
+        (Method::GET, format!("{base}/admin")),
+    ] {
+        let (status, body) = send_via_proxy(proxy_addr, method, &url, &host, Some(&token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json denial");
+        assert_eq!(json["reason"], "scope_mismatch");
+    }
+    assert_eq!(
+        seen.lock().expect("seen").len(),
+        1,
+        "denied requests reached upstream"
+    );
+
+    // 3. Revocation takes effect on the very next request over a fresh connection.
+    assert!(ledger.revoke_lease(&lease_id, now_ms()).expect("revoke"));
+    let (status, body) =
+        send_via_proxy(proxy_addr, Method::GET, &in_scope, &host, Some(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json denial");
+    assert_eq!(json["reason"], "revoked");
+    assert_eq!(
+        seen.lock().expect("seen").len(),
+        1,
+        "revoked lease reached upstream"
+    );
+
+    let events = ledger.list_audit_events(20).expect("events");
+    for event in &events {
+        let json = serde_json::to_string(event).expect("serialize");
+        assert!(
+            !json.contains(LOCAL_SECRET) && !json.contains(&token),
+            "{json}"
+        );
+    }
+
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), proxy_task).await;
+    upstream_task.abort();
+}

@@ -202,6 +202,8 @@ pub struct AuditEvent {
     pub escalation_status: Option<EscalationStatus>,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

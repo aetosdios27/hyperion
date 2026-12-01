@@ -1,10 +1,13 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use hyperion_core::CapabilityScope;
 use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
 
 use crate::adapter::HarnessKind;
+use crate::lease_cmd::{parse_lease_ttl, parse_scope_arg};
 use crate::popup::ApprovalSurface;
 
 /// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
@@ -38,6 +41,9 @@ pub enum Command {
 
     /// Inspect recorded audit events from the SQLite WAL ledger.
     Audit(AuditArgs),
+
+    /// Mint, list, and revoke Capability Leases that narrow what an agent may call.
+    Lease(LeaseArgs),
 
     /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
     Mcp(McpArgs),
@@ -281,6 +287,20 @@ pub struct RunArgs {
     #[arg(long = "no-pty")]
     pub no_pty: bool,
 
+    /// Bind an ephemeral Capability Lease to this session: every outbound request must fit
+    /// one of these scopes (repeatable). The lease is revoked when the command exits.
+    #[arg(long = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
+    pub lease_scopes: Vec<CapabilityScope>,
+
+    /// Lifetime of the session lease, e.g. 15m, 1h, 24h (default 30m, max 7d).
+    #[arg(
+        long = "lease-ttl",
+        value_name = "DURATION",
+        value_parser = parse_lease_ttl,
+        requires = "lease_scopes"
+    )]
+    pub lease_ttl: Option<Duration>,
+
     /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
     #[arg(
         long = "surface",
@@ -312,6 +332,63 @@ pub struct AuditArgs {
     /// Output audit events as pretty-printed JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseArgs {
+    #[command(subcommand)]
+    pub command: LeaseCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeaseCommand {
+    /// Mint a scoped, time-bound lease and print its token once (only its hash is stored).
+    Mint(LeaseMintArgs),
+
+    /// List leases (active only unless --all).
+    List(LeaseListArgs),
+
+    /// Revoke a lease; the proxy denies it from the next request on.
+    Revoke(LeaseRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseMintArgs {
+    /// Who or what the lease is for (e.g. ci-bot, vps-1).
+    #[arg(long, value_name = "NAME")]
+    pub subject: String,
+
+    /// Capability scope (repeatable): github:read, github:pr, stripe:read, stripe:write,
+    /// vercel:preview, vercel:prod, cloudflare:read, resend:send, or
+    /// custom:<host>:<METHODS>[:<path_prefix>].
+    #[arg(long = "scope", value_name = "SCOPE", required = true, value_parser = parse_scope_arg)]
+    pub scopes: Vec<CapabilityScope>,
+
+    /// Lease lifetime, e.g. 30s, 15m, 1h, 24h (max 7d).
+    #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = parse_lease_ttl)]
+    pub ttl: Duration,
+
+    /// Print the lease (including its one-time token) as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseListArgs {
+    /// Include revoked and expired leases.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Output leases as JSON (never includes tokens or token hashes).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseRevokeArgs {
+    /// Lease ID to revoke (e.g. lease_3f9a...).
+    #[arg(value_name = "LEASE_ID")]
+    pub lease_id: String,
 }
 
 #[derive(Debug, Args)]

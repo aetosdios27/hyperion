@@ -30,6 +30,7 @@ use crate::escalate::{
     ABANDONED_REASON, AbandonHook, EscalationCoordinator, FreezeRequest, FreezeResolution,
     current_time_ms, generate_id,
 };
+use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
 /// via an operator's session-scoped approval.
@@ -49,6 +50,7 @@ pub struct ProxyShared {
     pub ghost: GhostEngine,
     pub coordinator: Arc<EscalationCoordinator>,
     pub ledger: Arc<AuditLedger>,
+    lease_gate: LeaseGate,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
 }
@@ -65,10 +67,29 @@ impl ProxyShared {
             vault,
             ghost: GhostEngine::new(),
             coordinator,
+            lease_gate: LeaseGate::new(Arc::clone(&ledger)),
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    /// Binds a Capability Lease to this proxy session: every outbound request, with or without
+    /// an `X-Hyperion-Lease` header, is checked live against it before policy evaluation and
+    /// Ghost substitution, so `hyp lease revoke <id>` takes effect on the next request.
+    pub fn with_session_lease(mut self, lease_id: impl Into<String>) -> Self {
+        self.lease_gate = self.lease_gate.with_session_lease(lease_id);
+        self
+    }
+
+    /// Returns the session-bound Capability Lease ID, if configured.
+    pub fn session_lease_id(&self) -> Option<&str> {
+        self.lease_gate.session_lease_id()
+    }
+
+    /// The Capability Lease gate every request passes through.
+    pub fn lease_gate(&self) -> &LeaseGate {
+        &self.lease_gate
     }
 
     pub fn is_session_allowed(&self, method: &str, host: &str, path: &str) -> bool {
@@ -142,6 +163,7 @@ struct InFlightRequest {
     ghost_placeholders: Vec<String>,
     escalation_id: Option<String>,
     escalation_status: Option<EscalationStatus>,
+    lease_id: Option<String>,
     injected: Vec<InjectedSecret>,
 }
 
@@ -233,6 +255,7 @@ impl HttpHandler for HyperionProxyHandler {
                 escalation_status: in_flight.escalation_status,
                 latency_ms: Some(elapsed_ms(in_flight.started_at)),
                 error: Some(msg.clone()),
+                lease_id: in_flight.lease_id,
             });
         }
 
@@ -241,12 +264,13 @@ impl HttpHandler for HyperionProxyHandler {
 }
 
 impl HyperionProxyHandler {
-    /// Processes an outbound HTTP request (policy check, freeze/escalate, Ghost substitution,
-    /// `Accept-Encoding: identity` enforcement, and `Content-Length` recomputation).
+    /// Processes an outbound HTTP request (capability lease enforcement, policy check,
+    /// freeze/escalate, Ghost substitution, `Accept-Encoding: identity` enforcement,
+    /// and `Content-Length` recomputation).
     pub async fn process_request(&mut self, req: Request<Body>) -> RequestOrResponse {
-        // Pass HTTP CONNECT tunnels to Hudsucker's upgrade path. Policy evaluation,
-        // Freeze-and-Escalate, and Ghost substitution run on each inner HTTP request
-        // (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
+        // Pass HTTP CONNECT tunnels to Hudsucker's upgrade path. Capability lease enforcement,
+        // policy evaluation, Freeze-and-Escalate, and Ghost substitution run on each inner HTTP
+        // request (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
         // by `should_tunnel_unknown`, so nothing is ever blindly forwarded.
         if req.method() == http::Method::CONNECT {
             self.record_and_publish(connect_audit_event(&req, PolicyAction::Allow, None, None));
@@ -258,6 +282,10 @@ impl HyperionProxyHandler {
         let ts_ms = current_time_ms();
 
         let (mut parts, body) = req.into_parts();
+        // CRITICAL: strip `X-Hyperion-Lease` before anything reads the headers, so the raw
+        // lease token can never reach upstream, a persisted escalation, or an audit row.
+        let presented_lease = PresentedLease::take_from(&mut parts.headers);
+
         let method = parts.method.as_str().to_owned();
         let host = extract_request_host(&parts.uri, &parts.headers);
         let path = parts
@@ -285,6 +313,7 @@ impl HyperionProxyHandler {
                     escalation_status: None,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
+                    lease_id: self.shared.session_lease_id().map(ToOwned::to_owned),
                 });
                 return plain_error_response(StatusCode::PAYLOAD_TOO_LARGE, &msg).into();
             }
@@ -304,6 +333,7 @@ impl HyperionProxyHandler {
                     escalation_status: None,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
+                    lease_id: self.shared.session_lease_id().map(ToOwned::to_owned),
                 });
                 return plain_error_response(StatusCode::BAD_REQUEST, &msg).into();
             }
@@ -321,8 +351,38 @@ impl HyperionProxyHandler {
             body_text,
         };
 
-        let policy_match = self.shared.policy.evaluate(&meta);
         let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
+
+        // CRITICAL SECURITY INVARIANT: Capability Leases are checked BEFORE policy evaluation,
+        // Freeze-and-Escalate, Ghost Credential substitution, and upstream forwarding. A lease
+        // can only veto; an allowed request still goes through the policy below.
+        let lease_gate = self.shared.lease_gate();
+        let lease_required = lease_gate.applies_to(&presented_lease);
+        let active_lease_id = match lease_gate.authorize(&presented_lease, &meta, current_time_ms())
+        {
+            Ok(grant) => grant.map(|g| g.lease_id),
+            Err(rejection) => {
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id: None,
+                    escalation_status: None,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(rejection.audit_message()),
+                    lease_id: rejection.lease_id.clone(),
+                });
+                return lease_denied_response(&rejection).into();
+            }
+        };
+
+        let policy_match = self.shared.policy.evaluate(&meta);
 
         let mut effective_action = policy_match.action;
         let mut effective_rule_id = policy_match.rule_id;
@@ -375,6 +435,7 @@ impl HyperionProxyHandler {
                     escalation_status: None,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
+                    lease_id: active_lease_id,
                 });
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
@@ -408,6 +469,7 @@ impl HyperionProxyHandler {
                     escalation_status: Some(EscalationStatus::Cancelled),
                     latency_ms: None,
                     error: Some(ABANDONED_REASON.to_owned()),
+                    lease_id: active_lease_id.clone(),
                 };
                 let on_abandon: AbandonHook = Box::new(move |escalation_id: &str| {
                     let event = AuditEvent {
@@ -444,6 +506,7 @@ impl HyperionProxyHandler {
                             escalation_status: None,
                             latency_ms: Some(elapsed_ms(started_at)),
                             error: Some(msg.clone()),
+                            lease_id: active_lease_id,
                         });
                         return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
                     }
@@ -506,6 +569,7 @@ impl HyperionProxyHandler {
                             escalation_status,
                             latency_ms: Some(elapsed_ms(started_at)),
                             error: Some(msg.clone()),
+                            lease_id: active_lease_id,
                         });
                         return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
                     }
@@ -527,6 +591,7 @@ impl HyperionProxyHandler {
                             escalation_status,
                             latency_ms: Some(elapsed_ms(started_at)),
                             error: Some(msg.clone()),
+                            lease_id: active_lease_id,
                         });
                         return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
                     }
@@ -534,6 +599,35 @@ impl HyperionProxyHandler {
             }
             PolicyAction::Allow => {}
         }
+
+        // A frozen request may be approved minutes later; the lease must still hold at that
+        // moment, so a revocation or expiry during the freeze wins over the approval.
+        if lease_required && escalation_id.is_some() {
+            let recheck =
+                self.shared
+                    .lease_gate()
+                    .authorize(&presented_lease, &meta, current_time_ms());
+            if let Err(rejection) = recheck {
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id,
+                    escalation_status,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(rejection.audit_message()),
+                    lease_id: rejection.lease_id.clone(),
+                });
+                return lease_denied_response(&rejection).into();
+            }
+        }
+        drop(presented_lease);
 
         let substituted = match self.shared.ghost.substitute_request_for_host(
             &host,
@@ -560,6 +654,7 @@ impl HyperionProxyHandler {
                     escalation_status,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
+                    lease_id: active_lease_id,
                 });
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
@@ -588,10 +683,15 @@ impl HyperionProxyHandler {
                     escalation_status,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
+                    lease_id: active_lease_id,
                 });
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
         }
+
+        // Defense in depth: an operator edit during Freeze-and-Escalate could re-add the lease
+        // header; it must never be forwarded upstream regardless of where it came from.
+        new_headers.remove(LEASE_HEADER);
 
         // Recompute Content-Length cleanly since we buffered/possibly modified the body.
         // Note: `GhostEngine::substitute_request` already enforces `Accept-Encoding: identity`
@@ -618,6 +718,7 @@ impl HyperionProxyHandler {
             ghost_placeholders: injected_placeholders,
             escalation_id,
             escalation_status,
+            lease_id: active_lease_id,
             injected: substituted.injected,
         });
 
@@ -650,6 +751,7 @@ impl HyperionProxyHandler {
                 escalation_status: in_flight.escalation_status,
                 latency_ms: Some(elapsed_ms(in_flight.started_at)),
                 error: None,
+                lease_id: in_flight.lease_id,
             });
             return res;
         }
@@ -677,6 +779,7 @@ impl HyperionProxyHandler {
                 escalation_status: in_flight.escalation_status,
                 latency_ms: Some(elapsed_ms(in_flight.started_at)),
                 error: Some(msg.clone()),
+                lease_id: in_flight.lease_id,
             });
             return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
         }
@@ -707,6 +810,7 @@ impl HyperionProxyHandler {
                         escalation_status: in_flight.escalation_status,
                         latency_ms: Some(elapsed_ms(in_flight.started_at)),
                         error: Some(msg.clone()),
+                        lease_id: in_flight.lease_id,
                     });
                     return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
                 }
@@ -733,6 +837,7 @@ impl HyperionProxyHandler {
                 escalation_status: in_flight.escalation_status,
                 latency_ms: Some(elapsed_ms(in_flight.started_at)),
                 error: None,
+                lease_id: in_flight.lease_id,
             });
 
             return Response::from_parts(parts, Body::from(BoxBody::new(streaming_body)));
@@ -760,6 +865,7 @@ impl HyperionProxyHandler {
                     escalation_status: in_flight.escalation_status,
                     latency_ms: Some(elapsed_ms(in_flight.started_at)),
                     error: Some(msg.clone()),
+                    lease_id: in_flight.lease_id,
                 });
                 return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
             }
@@ -779,6 +885,7 @@ impl HyperionProxyHandler {
                     escalation_status: in_flight.escalation_status,
                     latency_ms: Some(elapsed_ms(in_flight.started_at)),
                     error: Some(msg.clone()),
+                    lease_id: in_flight.lease_id,
                 });
                 return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
             }
@@ -807,6 +914,7 @@ impl HyperionProxyHandler {
                     escalation_status: in_flight.escalation_status,
                     latency_ms: Some(elapsed_ms(in_flight.started_at)),
                     error: Some(msg.clone()),
+                    lease_id: in_flight.lease_id,
                 });
                 return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
             }
@@ -833,6 +941,7 @@ impl HyperionProxyHandler {
             escalation_status: in_flight.escalation_status,
             latency_ms: Some(elapsed_ms(in_flight.started_at)),
             error: None,
+            lease_id: in_flight.lease_id,
         });
 
         Response::from_parts(parts, Body::from(redacted.body))
@@ -1186,6 +1295,22 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
+/// `403 Forbidden` with a JSON body describing a lease veto (never the token itself).
+fn lease_denied_response(rejection: &LeaseRejection) -> Response<Body> {
+    let bytes = rejection.response_json();
+    let len = bytes.len();
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+        res.headers_mut().insert(header::CONTENT_LENGTH, val);
+    }
+    res
+}
+
 fn plain_error_response(status: StatusCode, message: &str) -> Response<Body> {
     let bytes = message.as_bytes().to_vec();
     let len = bytes.len();
@@ -1223,6 +1348,7 @@ fn connect_audit_event(
         escalation_status: None,
         latency_ms: None,
         error,
+        lease_id: None,
     }
 }
 
