@@ -97,17 +97,17 @@ export function isTerminalStatus(status: EscalationStatus): boolean {
 export function statusLabel(status: EscalationStatus): string {
   switch (status) {
     case "pending":
-      return "PENDING";
+      return "Pending";
     case "approved":
-      return "APPROVED";
+      return "Approved";
     case "edited_and_approved":
-      return "EDITED & APPROVED";
+      return "Edited & Approved";
     case "denied":
-      return "DENIED";
+      return "Denied";
     case "timed_out":
-      return "TIMED OUT";
+      return "Timed Out";
     case "cancelled":
-      return "CANCELLED";
+      return "Cancelled";
   }
 }
 

@@ -10,6 +10,7 @@ import {
 } from "./api.ts";
 import {
   buildStreamHref,
+  isTerminalStatus,
   parseLocation,
   validateHeadersJson,
 } from "./format.ts";
@@ -57,6 +58,7 @@ const AppModelSchema = Schema.Struct({
   editedHeadersText: Schema.String,
   editedBodyText: Schema.String,
   rawBodyView: Schema.Boolean,
+  detailsOpen: Schema.Boolean,
 });
 type AppModel = typeof AppModelSchema.Type;
 
@@ -94,6 +96,9 @@ const AppMessage = UiSchema.TaggedEnum({
   UpdatedEditedHeaders: { value: Schema.String },
   UpdatedEditedBody: { value: Schema.String },
   ToggledRawBody: {},
+  ToggledDetails: {},
+  ClickedCloseWindow: {},
+  PressedShortcut: { key: Schema.Literals(["a", "d", "e", "escape"]) },
   ClickedApprove: {},
   ClickedDeny: {},
   ClickedEditApprove: {},
@@ -206,6 +211,39 @@ const PushHistory = Command.make(
     })
 );
 
+const CloseWindow = Command.make("CloseWindow", { args: {} }, () =>
+  Effect.sync(() => {
+    window.close();
+    return Component.noop;
+  })
+);
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
+}
+
+function keydownStream(): Stream.Stream<typeof AppMessage.Type, never, never> {
+  return Stream.callback<typeof AppMessage.Type>((queue) =>
+    Effect.sync(() => {
+      const handler = (event: KeyboardEvent) => {
+        if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+        if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
+        const lower = event.key.toLowerCase();
+        if (lower === "a" || lower === "d" || lower === "e" || lower === "escape") {
+          Effect.runSync(Queue.offer(queue, AppMessage.PressedShortcut({ key: lower })));
+        }
+      };
+      window.addEventListener("keydown", handler);
+      return Effect.sync(() => {
+        window.removeEventListener("keydown", handler);
+      });
+    })
+  );
+}
+
 function popstateStream(): Stream.Stream<typeof AppMessage.Type, never, never> {
   return Stream.callback<typeof AppMessage.Type>((queue) =>
     Effect.sync(() => {
@@ -262,6 +300,7 @@ function initialModelForRoute(route: AppRoute): AppModel {
     editedHeadersText: "{}",
     editedBodyText: "",
     rawBodyView: false,
+    detailsOpen: false,
   };
 }
 
@@ -300,6 +339,8 @@ export const App = Html.component({
       Stream.tick("1 second").pipe(Stream.map(() => AppMessage.Ticked({ nowMs: Date.now() })))
     ),
     Subscription.make("popstate", popstateStream()),
+    model.route._tag === "Escalate" &&
+      Subscription.make("keydown", keydownStream()),
     !model.route.mock &&
       model.route._tag === "Stream" &&
       Subscription.make(
@@ -360,6 +401,7 @@ export const App = Html.component({
           editedHeadersText: "{}",
           editedBodyText: "",
           rawBodyView: false,
+          detailsOpen: false,
         });
         let step = base;
         for (const cmd of commandsForRoute(route)) {
@@ -486,6 +528,59 @@ export const App = Html.component({
       case "ToggledRawBody":
         return $.evolve({ rawBodyView: (v) => !v });
 
+      case "ToggledDetails":
+        return $.evolve({ detailsOpen: (v) => !v });
+
+      case "ClickedCloseWindow":
+        return $.run(CloseWindow.make({}));
+
+      case "PressedShortcut": {
+        if ($.model.route._tag !== "Escalate" || !$.model.detail) {
+          return $.model;
+        }
+        const detail = $.model.detail;
+        if (message.key === "escape") {
+          if (isTerminalStatus(detail.status)) {
+            return $.run(CloseWindow.make({}));
+          }
+          if ($.model.editMode) {
+            return $.evolve({ editMode: false, submitError: null });
+          }
+          return $.model;
+        }
+
+        const isPendingAndActive =
+          detail.status === "pending" &&
+          detail.expires_at_ms > $.model.nowMs &&
+          $.model.route.token !== null &&
+          !$.model.submitting;
+
+        if (!isPendingAndActive) {
+          return $.model;
+        }
+
+        if (message.key === "e") {
+          return $.evolve({ editMode: (v) => !v, submitError: null });
+        }
+
+        const token = $.model.route.token;
+        if (token === null) return $.model;
+
+        const trimmedReason = $.model.reason.trim();
+        const action = message.key === "a" ? "approve" : "deny";
+        return $.evolve({ submitting: true, submitError: null }).run(
+          SubmitDecision.make({
+            id: $.model.route.id,
+            token,
+            mock: $.model.route.mock,
+            action,
+            reason: trimmedReason.length > 0 ? trimmedReason : null,
+            editedHeaders: null,
+            editedBody: null,
+          })
+        );
+      }
+
       case "ClickedApprove": {
         if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
           return $.model;
@@ -593,6 +688,7 @@ export const App = Html.component({
         editedHeadersText: model.editedHeadersText,
         editedBodyText: model.editedBodyText,
         rawBodyView: model.rawBodyView,
+        detailsOpen: model.detailsOpen,
         onNavigate: (href) => AppMessage.ClickedNavigate({ href }),
         onRetry: AppMessage.ClickedRetryEscalation(),
         onReasonChange: (value) => AppMessage.UpdatedReason({ value }),
@@ -600,6 +696,8 @@ export const App = Html.component({
         onEditedHeadersChange: (value) => AppMessage.UpdatedEditedHeaders({ value }),
         onEditedBodyChange: (value) => AppMessage.UpdatedEditedBody({ value }),
         onToggleRawBody: AppMessage.ToggledRawBody(),
+        onToggleDetails: AppMessage.ToggledDetails(),
+        onCloseWindow: AppMessage.ClickedCloseWindow(),
         onApprove: AppMessage.ClickedApprove(),
         onDeny: AppMessage.ClickedDeny(),
         onEditApprove: AppMessage.ClickedEditApprove(),
