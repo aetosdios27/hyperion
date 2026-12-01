@@ -132,6 +132,18 @@ pub fn is_placeholder_allowed_for_host(
     !llm_host
 }
 
+/// Returns `true` when `placeholder` is a valid `HYP_GHOST_*` placeholder that has
+/// neither an explicit `[secrets.*]` scope override nor a built-in provider default
+/// host allowlist.
+pub fn is_unscoped_custom_placeholder(
+    placeholder: &str,
+    secret_scopes: &BTreeMap<String, SecretScopeConfig>,
+) -> bool {
+    is_valid_placeholder(placeholder)
+        && find_secret_scope(secret_scopes, placeholder).is_none()
+        && default_allowed_hosts_for_placeholder(placeholder).is_none()
+}
+
 fn find_secret_scope<'a>(
     scopes: &'a BTreeMap<String, SecretScopeConfig>,
     placeholder: &str,
@@ -1690,5 +1702,35 @@ mod tests {
             default_allowed_hosts_for_placeholder("HYP_GHOST_DEMO_API_KEY"),
             None
         );
+    }
+
+    #[test]
+    fn is_unscoped_custom_placeholder_distinguishes_custom_builtin_and_explicit_scopes() {
+        let mut scopes = BTreeMap::new();
+        scopes.insert(
+            "HYP_GHOST_SCOPED_CUSTOM".to_owned(),
+            SecretScopeConfig {
+                hosts: vec!["internal.example.com".to_owned()],
+                allow_body: None,
+            },
+        );
+
+        assert!(is_unscoped_custom_placeholder(
+            "HYP_GHOST_DEMO_API_KEY",
+            &scopes
+        ));
+        assert!(!is_unscoped_custom_placeholder(
+            "HYP_GHOST_SCOPED_CUSTOM",
+            &scopes
+        ));
+        assert!(!is_unscoped_custom_placeholder(
+            "HYP_GHOST_OPENAI_API_KEY",
+            &scopes
+        ));
+        assert!(!is_unscoped_custom_placeholder(
+            "HYP_GHOST_STRIPE_SECRET_KEY",
+            &scopes
+        ));
+        assert!(!is_unscoped_custom_placeholder("NOT_A_GHOST", &scopes));
     }
 }

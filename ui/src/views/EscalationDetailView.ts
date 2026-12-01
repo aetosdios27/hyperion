@@ -44,6 +44,7 @@ export interface EscalationDetailViewProps<M> {
   readonly onToggleDetails: M;
   readonly onCloseWindow: M;
   readonly onApprove: M;
+  readonly onApproveSession: M;
   readonly onDeny: M;
   readonly onEditApprove: M;
 }
@@ -277,7 +278,15 @@ function renderCardContent<M>(
 ) {
   const terminal = isTerminalStatus(detail.status);
   const canDecide = !terminal && !expired && props.token !== null;
-  const intent = decodeRequestIntent(detail);
+  const intent =
+    detail.rule_id === "tofu-secret-host-pin" && detail.ghost_placeholders.length > 0
+      ? {
+          headline: `Send ${detail.ghost_placeholders
+            .map((p) => p.replace(/^HYP_GHOST_/, ""))
+            .join(", ")} to ${detail.host.replace(/:\d+$/, "").replace(/^www\./, "")} for the first time?`,
+          detailLine: "Approving pins this secret to this host for the rest of the session.",
+        }
+      : decodeRequestIntent(detail);
   const headerEntries = Object.entries(detail.headers);
   const prettyBody = detail.body_preview !== null ? tryPrettyJson(detail.body_preview) : null;
   const headersValidation = props.editMode ? validateHeadersJson(props.editedHeadersText) : null;
@@ -488,6 +497,18 @@ function renderDecisionControls<M>(
         )
         .on("click", props.onToggleEditMode)
         .children(props.editMode ? "Hide" : "Edit", KeyHint(h, "e"))
+    ),
+
+    // Quiet secondary session-scoped approval action
+    h.div.class("flex items-center").children(
+      h.button
+        .attr("type", "button")
+        .attr("disabled", props.submitting ? "true" : undefined)
+        .class(
+          "w-full inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-transparent px-3.5 py-2 text-xs font-medium text-[#8B909A] hover:border-[#363A45] hover:bg-[#171A1F] hover:text-[#ECEAE4] disabled:opacity-50 transition cursor-pointer"
+        )
+        .on("click", props.onApproveSession)
+        .children("Allow for session", KeyHint(h, "s"))
     ),
 
     // Expandable Edit & Reason panel

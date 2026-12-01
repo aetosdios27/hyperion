@@ -868,6 +868,7 @@ async fn resolve_escalation_with_client(
         edited_headers: None,
         edited_body: None,
         reason,
+        remember_session: false,
     };
     client.decide(&esc.id, token, &req).await
 }

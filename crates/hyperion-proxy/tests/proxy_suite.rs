@@ -146,6 +146,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
                 edited_headers: None,
                 edited_body: None,
                 reason: Some("looks good".to_owned()),
+                remember_session: false,
             },
             now_ms(),
         )
@@ -190,6 +191,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
                 edited_headers: Some(new_headers.clone()),
                 edited_body: Some(r#"{"amount":1000}"#.to_owned()),
                 reason: Some("lowered amount".to_owned()),
+                remember_session: false,
             },
             now_ms(),
         )
@@ -228,6 +230,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
                 edited_headers: None,
                 edited_body: None,
                 reason: Some("too risky".to_owned()),
+                remember_session: false,
             },
             now_ms(),
         )
@@ -401,6 +404,7 @@ async fn control_plane_local_router_endpoints_and_token_enforcement() {
         edited_headers: None,
         edited_body: None,
         reason: Some("ok".to_owned()),
+        remember_session: false,
     })
     .expect("json");
     let res = app
@@ -468,6 +472,7 @@ async fn control_plane_local_router_endpoints_and_token_enforcement() {
         edited_headers: None,
         edited_body: None,
         reason: None,
+        remember_session: false,
     })
     .expect("json");
     let res = app
@@ -583,6 +588,7 @@ async fn relay_router_strictly_blocks_dashboard_and_allows_token_gated_escalatio
         edited_headers: None,
         edited_body: None,
         reason: Some("denied from phone".to_owned()),
+        remember_session: false,
     })
     .expect("json");
     let res = relay
@@ -826,6 +832,7 @@ async fn proxy_freeze_edit_applies_before_ghost_substitution_and_redacts_fixed_r
                 edited_headers: Some(edited_headers),
                 edited_body: Some(r#"{"amount":100,"k":"HYP_GHOST_STRIPE"}"#.to_owned()),
                 reason: Some("capped amount".to_owned()),
+                remember_session: false,
             },
             now_ms(),
         )
@@ -1015,6 +1022,7 @@ async fn freeze_future_dropped_mid_wait_cancels_escalation_and_kills_capability_
                 edited_headers: None,
                 edited_body: None,
                 reason: None,
+                remember_session: false,
             },
             now_ms(),
         )
@@ -1211,4 +1219,360 @@ async fn proxy_never_leaks_ghost_secret_into_anthropic_request_body() {
             .expect("utf8")
             .contains(real_demo_secret)
     );
+}
+
+#[tokio::test]
+async fn tofu_freezes_unscoped_custom_secret_and_pins_host_on_approve() {
+    let shared = make_shared(
+        "version = 1",
+        &[("HYP_GHOST_DEMO_API_KEY", "demo_secret_42")],
+    );
+    let mut events_rx = shared.coordinator.subscribe();
+
+    // 1. First request to httpbin.org with unscoped custom placeholder freezes via TOFU.
+    let shared_for_req1 = Arc::clone(&shared);
+    let req1_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared_for_req1);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://httpbin.org/headers")
+            .header("x-api-key", "HYP_GHOST_DEMO_API_KEY")
+            .body(Body::empty())
+            .expect("req1");
+        let res = handler.process_request(req).await;
+        (handler, res)
+    });
+
+    let created = recv_created(&mut events_rx).await;
+    assert_eq!(created.rule_id.as_deref(), Some("tofu-secret-host-pin"));
+    assert_eq!(
+        created.ghost_placeholders,
+        vec!["HYP_GHOST_DEMO_API_KEY".to_owned()]
+    );
+
+    let token =
+        extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
+    shared
+        .coordinator
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("approve tofu");
+
+    let (_, res1) = req1_task.await.expect("join req1");
+    let outbound1 = match res1 {
+        RequestOrResponse::Request(r) => r,
+        RequestOrResponse::Response(resp) => panic!("unexpected response {}", resp.status()),
+    };
+    assert_eq!(
+        outbound1
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok()),
+        Some("demo_secret_42")
+    );
+
+    // 2. Second request with the same secret to the same host auto-allows without freezing.
+    let mut handler2 = HyperionProxyHandler::new(Arc::clone(&shared));
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("https://httpbin.org/anything")
+        .header("x-api-key", "HYP_GHOST_DEMO_API_KEY")
+        .body(Body::empty())
+        .expect("req2");
+    let outbound2 = match handler2.process_request(req2).await {
+        RequestOrResponse::Request(r) => r,
+        RequestOrResponse::Response(resp) => panic!("expected auto-allow, got {}", resp.status()),
+    };
+    assert_eq!(
+        outbound2
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok()),
+        Some("demo_secret_42")
+    );
+
+    // 3. Sending the same secret to a different host freezes again via TOFU.
+    let shared_for_req3 = Arc::clone(&shared);
+    let req3_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared_for_req3);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://evil.example.com/steal")
+            .header("x-api-key", "HYP_GHOST_DEMO_API_KEY")
+            .body(Body::empty())
+            .expect("req3");
+        handler.process_request(req).await
+    });
+
+    let created3 = recv_created(&mut events_rx).await;
+    assert_eq!(created3.rule_id.as_deref(), Some("tofu-secret-host-pin"));
+    let token3 = extract_token_from_path(
+        created3
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    shared
+        .coordinator
+        .decide(
+            &created3.id,
+            &token3,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("wrong host".to_owned()),
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("deny tofu on different host");
+
+    let res3 = req3_task.await.expect("join req3");
+    match res3 {
+        RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("denied TOFU request must fail closed"),
+    }
+}
+
+#[tokio::test]
+async fn tofu_deny_does_not_pin_so_second_request_still_freezes() {
+    let shared = make_shared(
+        "version = 1",
+        &[("HYP_GHOST_DEMO_API_KEY", "demo_secret_42")],
+    );
+    let mut events_rx = shared.coordinator.subscribe();
+
+    // First attempt -> TOFU freeze -> operator denies.
+    let shared1 = Arc::clone(&shared);
+    let req1_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared1);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://httpbin.org/headers")
+            .header("x-api-key", "HYP_GHOST_DEMO_API_KEY")
+            .body(Body::empty())
+            .expect("req1");
+        handler.process_request(req).await
+    });
+
+    let created1 = recv_created(&mut events_rx).await;
+    assert_eq!(created1.rule_id.as_deref(), Some("tofu-secret-host-pin"));
+    let token1 = extract_token_from_path(
+        created1
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    shared
+        .coordinator
+        .decide(
+            &created1.id,
+            &token1,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("not allowed".to_owned()),
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("deny first tofu");
+
+    match req1_task.await.expect("join req1") {
+        RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("denied TOFU must return 403"),
+    }
+
+    // Second attempt -> must still freeze because deny did not pin.
+    let shared2 = Arc::clone(&shared);
+    let req2_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared2);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://httpbin.org/headers")
+            .header("x-api-key", "HYP_GHOST_DEMO_API_KEY")
+            .body(Body::empty())
+            .expect("req2");
+        handler.process_request(req).await
+    });
+
+    let created2 = recv_created(&mut events_rx).await;
+    assert_eq!(created2.rule_id.as_deref(), Some("tofu-secret-host-pin"));
+    let token2 = extract_token_from_path(
+        created2
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    shared
+        .coordinator
+        .decide(
+            &created2.id,
+            &token2,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("still denied".to_owned()),
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("deny second tofu");
+
+    match req2_task.await.expect("join req2") {
+        RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("second denied TOFU must return 403"),
+    }
+}
+
+#[tokio::test]
+async fn session_allow_bypasses_subsequent_policy_freezes_for_same_method_host_and_path() {
+    let policy_toml = r#"
+        version = 1
+
+        [[rules]]
+        id = "freeze-stripe"
+        action = "freeze"
+        hosts = ["api.stripe.com"]
+        methods = ["POST", "DELETE"]
+        paths = ["/v1/*"]
+    "#;
+    let shared = make_shared(policy_toml, &[("HYP_GHOST_STRIPE", "sk_live_session")]);
+    let mut events_rx = shared.coordinator.subscribe();
+
+    // 1. First POST /v1/charges?a=1 freezes; operator approves with remember_session = true.
+    let shared1 = Arc::clone(&shared);
+    let req1_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared1);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://api.stripe.com/v1/charges?a=1")
+            .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+            .body(Body::from(r#"{"amount":500}"#))
+            .expect("req1");
+        let res = handler.process_request(req).await;
+        (handler, res)
+    });
+
+    let created1 = recv_created(&mut events_rx).await;
+    assert_eq!(created1.rule_id.as_deref(), Some("freeze-stripe"));
+    let token1 = extract_token_from_path(
+        created1
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    shared
+        .coordinator
+        .decide(
+            &created1.id,
+            &token1,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: true,
+            },
+            now_ms(),
+        )
+        .expect("session approve");
+
+    let (mut handler1, res1) = req1_task.await.expect("join req1");
+    assert!(matches!(res1, RequestOrResponse::Request(_)));
+    let _ = handler1
+        .process_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "2")
+                .body(Body::from("ok"))
+                .expect("res1"),
+        )
+        .await;
+
+    // 2. Second POST /v1/charges?a=2 (different query string, same path) auto-allows
+    //    without freezing and is audit-logged with action=Allow, rule_id="session-allow".
+    let mut handler2 = HyperionProxyHandler::new(Arc::clone(&shared));
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.stripe.com/v1/charges?a=2")
+        .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+        .body(Body::from(r#"{"amount":600}"#))
+        .expect("req2");
+    assert!(matches!(
+        handler2.process_request(req2).await,
+        RequestOrResponse::Request(_)
+    ));
+    let _ = handler2
+        .process_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "2")
+                .body(Body::from("ok"))
+                .expect("res2"),
+        )
+        .await;
+
+    let events = shared.ledger.list_audit_events(10).expect("audit events");
+    let session_ev = events
+        .iter()
+        .find(|ev| ev.rule_id.as_deref() == Some("session-allow"))
+        .expect("session-allow audit event must be recorded");
+    assert_eq!(session_ev.action, PolicyAction::Allow);
+    assert_eq!(session_ev.path, "/v1/charges?a=2");
+
+    // 3. Different path (/v1/refunds) still freezes.
+    let shared3 = Arc::clone(&shared);
+    let req3_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared3);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://api.stripe.com/v1/refunds")
+            .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+            .body(Body::empty())
+            .expect("req3");
+        handler.process_request(req).await
+    });
+
+    let created3 = recv_created(&mut events_rx).await;
+    assert_eq!(created3.rule_id.as_deref(), Some("freeze-stripe"));
+    let token3 = extract_token_from_path(
+        created3
+            .capability_path
+            .as_deref()
+            .expect("capability_path"),
+    );
+    shared
+        .coordinator
+        .decide(
+            &created3.id,
+            &token3,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("different path".to_owned()),
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("deny different path");
+
+    match req3_task.await.expect("join req3") {
+        RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("denied request on different path must return 403"),
+    }
 }
