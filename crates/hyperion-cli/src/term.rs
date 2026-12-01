@@ -16,6 +16,7 @@ use hyperion_core::{
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------------------
 // Styles
@@ -246,11 +247,22 @@ pub fn agent_owns_terminal() -> bool {
 }
 
 /// Reads one line from stdin without echoing it when stdin is a terminal.
-pub fn read_hidden_line() -> io::Result<String> {
-    let mut line = String::new();
+///
+/// Uses an RAII guard on Unix so original terminal echo settings are restored even on
+/// early errors or unwinds, and stores the secret in `Zeroizing<String>`.
+pub fn read_hidden_line() -> io::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
     #[cfg(unix)]
     {
-        use rustix::termios::{LocalModes, OptionalActions, isatty, tcgetattr, tcsetattr};
+        use rustix::termios::{LocalModes, OptionalActions, Termios, isatty, tcgetattr, tcsetattr};
+
+        struct TermiosGuard(Termios);
+        impl Drop for TermiosGuard {
+            fn drop(&mut self) {
+                let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
+            }
+        }
+
         let stdin = io::stdin();
         if isatty(&stdin) {
             let original = tcgetattr(&stdin)?;
@@ -258,9 +270,8 @@ pub fn read_hidden_line() -> io::Result<String> {
             silent.local_modes.remove(LocalModes::ECHO);
             silent.local_modes.insert(LocalModes::ECHONL);
             tcsetattr(&stdin, OptionalActions::Now, &silent)?;
-            let read = stdin.lock().read_line(&mut line);
-            tcsetattr(&stdin, OptionalActions::Now, &original)?;
-            read?;
+            let _guard = TermiosGuard(original);
+            stdin.lock().read_line(&mut line)?;
             return Ok(line);
         }
     }
@@ -268,15 +279,32 @@ pub fn read_hidden_line() -> io::Result<String> {
     Ok(line)
 }
 
+/// Strips control characters and caps length so untrusted HTTP request paths cannot
+/// inject newlines or shell/AppleScript control sequences into desktop notifications.
+fn sanitize_notification_text(raw: &str) -> String {
+    const MAX_LEN: usize = 200;
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_LEN)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
 /// Best-effort desktop notification (no-op when unavailable or not on a terminal).
+///
+/// SECURITY: Never pass capability URLs or `?token=...` into desktop notifications;
+/// `argv` is visible in `/proc/<pid>/cmdline` and notification daemons persist history.
 fn notify_desktop(title: &str, body: &str) {
     if !io::stderr().is_terminal() {
         return;
     }
+    let title = sanitize_notification_text(title);
+    let body = sanitize_notification_text(body);
     #[cfg(target_os = "linux")]
     let cmd = {
         let mut cmd = std::process::Command::new("notify-send");
-        cmd.args(["--app-name=Hyperion", "--urgency=critical", title, body]);
+        cmd.args(["--app-name=Hyperion", "--urgency=critical", &title, &body]);
         cmd
     };
     #[cfg(target_os = "macos")]
@@ -287,8 +315,8 @@ fn notify_desktop(title: &str, body: &str) {
             "-e",
             &format!(
                 "display notification \"{}\" with title \"{}\"",
-                escape(body),
-                escape(title)
+                escape(&body),
+                escape(&title)
             ),
         ]);
         cmd
@@ -296,11 +324,17 @@ fn notify_desktop(title: &str, body: &str) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let mut cmd = cmd;
-        let _ = cmd
+        if let Ok(mut child) = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            // Reap the child process off the async executor so it never becomes a zombie.
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            }));
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -383,10 +417,12 @@ fn handle_event(event: &WsServerEvent, base_url: &str, stats: &Mutex<SessionStat
             }
             let url = escalation_url(base_url, escalation);
             bell();
+            // Never include the signed capability URL/token in desktop notifications (argv is
+            // visible in /proc/<pid>/cmdline and notification daemons persist history).
             notify_desktop(
                 "Hyperion: request frozen",
                 &format!(
-                    "{} {}{} needs a decision\n{url}",
+                    "{} {}{} needs a decision — check Hyperion terminal or dashboard",
                     escalation.method,
                     display_host(&escalation.host),
                     escalation.path
@@ -416,8 +452,8 @@ fn display_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-fn target_cell(host: &str, path: &str) -> String {
-    let width = term_width().saturating_sub(58).clamp(18, 56);
+fn target_cell_with_width(host: &str, path: &str, cols: usize) -> String {
+    let width = cols.saturating_sub(58).clamp(18, 56);
     let full = format!("{}{path}", display_host(host));
     let count = full.chars().count();
     if count <= width {
@@ -428,13 +464,20 @@ fn target_cell(host: &str, path: &str) -> String {
     }
 }
 
-fn line_prefix(ts_ms: u64, symbol: String, method: &str, host: &str, path: &str) -> String {
+fn line_prefix_with_width(
+    ts_ms: u64,
+    symbol: String,
+    method: &str,
+    host: &str,
+    path: &str,
+    cols: usize,
+) -> String {
     format!(
         "  {}  {}  {}  {}",
         paint(DIM, clock(ts_ms)),
         symbol,
         paint(BOLD, format!("{method:<6}")),
-        target_cell(host, path)
+        target_cell_with_width(host, path, cols)
     )
 }
 
@@ -462,6 +505,10 @@ fn latency_cell(ms: Option<u64>) -> String {
 }
 
 fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
+    render_audit_with_width(ev, s, term_width())
+}
+
+fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -> Option<String> {
     if ev.method == "CONNECT" {
         // Tunnels are plumbing; only a refused one is worth a line.
         if ev.action != PolicyAction::Deny {
@@ -473,7 +520,7 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
             paint(DIM, clock(ev.ts_ms)),
             paint(ERR, SYM_DENY),
             paint(BOLD, "TUNNEL"),
-            target_cell(&ev.host, ""),
+            target_cell_with_width(&ev.host, "", cols),
             paint(ERR, "refused · not TLS or HTTP")
         ));
     }
@@ -528,7 +575,7 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
         };
         return Some(format!(
             "{}  {verdict}{status}{tail}",
-            line_prefix(ev.ts_ms, sym, &ev.method, &ev.host, &ev.path)
+            line_prefix_with_width(ev.ts_ms, sym, &ev.method, &ev.host, &ev.path, cols)
         ));
     }
 
@@ -545,12 +592,13 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
             // Policy denies are instant; a latency column would only be noise.
             Some(format!(
                 "{}  {}  {}{}",
-                line_prefix(
+                line_prefix_with_width(
                     ev.ts_ms,
                     paint(ERR, SYM_DENY),
                     &ev.method,
                     &ev.host,
-                    &ev.path
+                    &ev.path,
+                    cols
                 ),
                 status_cell(ev.status_code),
                 paint(ERR, reason),
@@ -562,12 +610,13 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
             s.denied += 1;
             Some(format!(
                 "{}  {}  {}{tail}",
-                line_prefix(
+                line_prefix_with_width(
                     ev.ts_ms,
                     paint(ERR, SYM_DENY),
                     &ev.method,
                     &ev.host,
-                    &ev.path
+                    &ev.path,
+                    cols
                 ),
                 status_cell(ev.status_code),
                 paint(ERR, ev.error.as_deref().unwrap_or("escalation failed"))
@@ -578,12 +627,13 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
                 s.failed += 1;
                 Some(format!(
                     "{}  {}  {}{tail}",
-                    line_prefix(
+                    line_prefix_with_width(
                         ev.ts_ms,
                         paint(WARN, SYM_WARN),
                         &ev.method,
                         &ev.host,
-                        &ev.path
+                        &ev.path,
+                        cols
                     ),
                     status_cell(ev.status_code),
                     paint(WARN, err)
@@ -594,7 +644,14 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
                 s.ghost_swaps += ev.ghost_placeholders.len() as u64;
                 Some(format!(
                     "{}  {}{tail}",
-                    line_prefix(ev.ts_ms, paint(OK, SYM_OK), &ev.method, &ev.host, &ev.path),
+                    line_prefix_with_width(
+                        ev.ts_ms,
+                        paint(OK, SYM_OK),
+                        &ev.method,
+                        &ev.host,
+                        &ev.path,
+                        cols
+                    ),
                     status_cell(ev.status_code)
                 ))
             }
@@ -614,12 +671,13 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
         .div_ceil(1_000);
     format!(
         "{}  {}{}\n               {} {}  {}\n               {}",
-        line_prefix(
+        line_prefix_with_width(
             esc.created_at_ms,
             paint(WARN_BOLD, SYM_FROZEN),
             &esc.method,
             &esc.host,
-            &esc.path
+            &esc.path,
+            term_width()
         ),
         paint(WARN_BOLD, "FROZEN"),
         paint(WARN, rule),
@@ -798,10 +856,30 @@ mod tests {
     fn rendered_lines_never_contain_raw_placeholder_prefix_noise() {
         let mut s = SessionStats::default();
         let line =
-            render_audit(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s).expect("rendered");
+            render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s, 100)
+                .expect("rendered");
         assert!(line.contains("⇄ DEMO"));
         assert!(line.contains("api.example.com/v1/things"));
         assert!(!line.contains(":443"));
+
+        // Narrow terminals (<=80 cols) truncate the target cell cleanly with an ellipsis.
+        let narrow =
+            render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s, 80)
+                .expect("rendered narrow");
+        assert!(narrow.contains("⇄ DEMO"));
+        assert!(narrow.contains('…'));
+    }
+
+    #[test]
+    fn notification_text_strips_control_chars_and_bounds_length() {
+        let raw = "POST api.example.com/v1/charges\n\"injected\"\t\x07";
+        let clean = sanitize_notification_text(raw);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\t'));
+        assert!(!clean.contains('\x07'));
+
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_notification_text(&long).chars().count(), 200);
     }
 
     #[test]

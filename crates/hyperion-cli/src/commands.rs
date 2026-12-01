@@ -156,14 +156,15 @@ fn cmd_secret(data_dir: &Path, args: SecretArgs) -> Result<()> {
 fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
     let (_name, placeholder) = normalize_secret_name(&args.name)?;
 
-    let raw_secret = Zeroizing::new(if let Some(val) = args.value {
-        val
+    let raw_secret: Zeroizing<String> = if let Some(val) = args.value {
+        Zeroizing::new(val)
     } else if args.from_stdin {
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
         io::stdin()
             .read_to_string(&mut buf)
             .context("failed to read secret value from stdin")?;
-        trim_trailing_newlines(buf)
+        trim_trailing_newlines_in_place(&mut buf);
+        buf
     } else {
         anstream::eprint!(
             "  {} {} {} ",
@@ -175,9 +176,11 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
             paint(DIM, "(input hidden)")
         );
         io::stderr().flush().ok();
-        let line = term::read_hidden_line().context("failed to read secret value from stdin")?;
-        trim_trailing_newlines(line)
-    });
+        let mut line =
+            term::read_hidden_line().context("failed to read secret value from stdin")?;
+        trim_trailing_newlines_in_place(&mut line);
+        line
+    };
 
     if raw_secret.is_empty() {
         return Err(Hint::new(
@@ -870,11 +873,10 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn trim_trailing_newlines(mut s: String) -> String {
+fn trim_trailing_newlines_in_place(s: &mut String) {
     while s.ends_with('\n') || s.ends_with('\r') {
         s.pop();
     }
-    s
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {

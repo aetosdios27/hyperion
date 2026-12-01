@@ -391,7 +391,7 @@ impl EscalationCoordinator {
         status: EscalationStatus,
         decided_at_ms: u64,
         reason: Option<&str>,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<bool, ProxyError> {
         match self
             .ledger
             .update_escalation_status(id, status, decided_at_ms, reason)
@@ -403,9 +403,9 @@ impl EscalationCoordinator {
                     decided_at_ms,
                     reason: reason.map(ToOwned::to_owned),
                 });
-                Ok(())
+                Ok(true)
             }
-            Err(LedgerError::InvalidTransition { .. }) => Ok(()),
+            Err(LedgerError::InvalidTransition { .. }) => Ok(false),
             Err(err) => Err(ProxyError::Ledger(err)),
         }
     }
@@ -439,15 +439,19 @@ impl Drop for AbandonGuard<'_> {
             return;
         }
         self.coordinator.remove_pending(&self.id);
-        if let Err(err) = self.coordinator.finalize_terminal_status(
+        let transitioned = match self.coordinator.finalize_terminal_status(
             &self.id,
             EscalationStatus::Cancelled,
             current_time_ms(),
             Some(ABANDONED_REASON),
         ) {
-            tracing::error!(escalation_id = %self.id, error = %err, "failed to finalize abandoned escalation");
-        }
-        if let Some(hook) = self.on_abandon.take() {
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::error!(escalation_id = %self.id, error = %err, "failed to finalize abandoned escalation");
+                false
+            }
+        };
+        if transitioned && let Some(hook) = self.on_abandon.take() {
             hook(&self.id);
         }
     }
@@ -590,4 +594,81 @@ pub(crate) fn generate_id(prefix: &str) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use hyperion_core::{AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest};
+
+    use super::*;
+
+    #[test]
+    fn abandon_guard_does_not_fire_hook_after_escalation_already_approved() {
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("in-memory ledger"));
+        let tokens = Arc::new(CapabilityTokenService::generate());
+        let coord = EscalationCoordinator::new(Arc::clone(&ledger), Arc::clone(&tokens));
+
+        let id = "esc_race_test";
+        let now = current_time_ms();
+        let exp = now + 60_000;
+        let detail = EscalationDetail {
+            id: id.to_owned(),
+            created_at_ms: now,
+            expires_at_ms: exp,
+            status: EscalationStatus::Pending,
+            method: "POST".to_owned(),
+            host: "api.example.com".to_owned(),
+            path: "/v1/charges".to_owned(),
+            rule_id: Some("freeze-charges".to_owned()),
+            rule_description: None,
+            ghost_placeholders: vec![],
+            headers: BTreeMap::new(),
+            body_preview: None,
+            body_truncated: false,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+        ledger.upsert_escalation(&detail, None).expect("upsert");
+        let token = tokens.mint(id, exp).expect("mint");
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        let guard = AbandonGuard {
+            coordinator: &coord,
+            id: id.to_owned(),
+            on_abandon: Some(Box::new(move |_| {
+                fired_clone.store(true, Ordering::SeqCst);
+            })),
+        };
+
+        // Operator approves before the guard drops (simulating disconnect right after decide).
+        coord
+            .decide(
+                id,
+                &token,
+                DecisionRequest {
+                    action: DecisionAction::Approve,
+                    edited_headers: None,
+                    edited_body: None,
+                    reason: None,
+                },
+                now + 10,
+            )
+            .expect("decide approve");
+
+        drop(guard);
+
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "on_abandon hook must not run if escalation already transitioned to Approved"
+        );
+        let stored = ledger
+            .get_escalation(id)
+            .expect("get")
+            .expect("escalation exists");
+        assert_eq!(stored.status, EscalationStatus::Approved);
+    }
 }
