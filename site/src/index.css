@@ -1,0 +1,216 @@
+@import "tailwindcss";
+
+/* Hover styles only for devices that really hover. */
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
+@font-face {
+  font-family: "Geist Pixel";
+  src: url("/fonts/GeistPixel-Square.woff2") format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0b0c0e;
+  --fg: #eceae4;
+  --muted: #8b909a;
+  --border: rgb(255 255 255 / 0.08);
+  --code-bg: rgb(255 255 255 / 0.035);
+  --ok: #4ade80;
+  --deny: #f87171;
+  --paused: #f59e0b;
+  --ghost: #7cc4f2;
+  --focus: #c8ff3d;
+  /* The brand mark's two off-dots. */
+  --off: #4a4d55;
+  --window-shadow: 0 0 0 1px var(--border);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #f4f2ed;
+    --fg: #0b0c0e;
+    --muted: #5c6169;
+    --border: rgb(0 0 0 / 0.09);
+    --code-bg: rgb(0 0 0 / 0.035);
+    --ok: #15803d;
+    --deny: #b91c1c;
+    --paused: #b45309;
+    --ghost: #1d6fa5;
+    --focus: #4a6600;
+    --off: #c9c6bf;
+    --window-shadow: 0 0 0 1px var(--border), 0 12px 32px -12px rgb(0 0 0 / 0.12);
+    color-scheme: light;
+  }
+}
+
+:root[data-theme="light"] {
+  --bg: #f4f2ed;
+  --fg: #0b0c0e;
+  --muted: #5c6169;
+  --border: rgb(0 0 0 / 0.09);
+  --code-bg: rgb(0 0 0 / 0.035);
+  --ok: #15803d;
+  --deny: #b91c1c;
+  --paused: #b45309;
+  --ghost: #1d6fa5;
+  --focus: #4a6600;
+  --off: #c9c6bf;
+  --window-shadow: 0 0 0 1px var(--border), 0 12px 32px -12px rgb(0 0 0 / 0.12);
+  color-scheme: light;
+}
+
+@theme {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --font-pixel: "Geist Pixel", "Geist Mono", monospace;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-code: var(--code-bg);
+  --color-ok: var(--ok);
+  --color-deny: var(--deny);
+  --color-paused: var(--paused);
+  --color-ghost: var(--ghost);
+  --color-focus: var(--focus);
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 400 15px/1.65 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection {
+    background: var(--focus);
+    color: var(--bg);
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  h1,
+  h2 {
+    text-wrap: balance;
+  }
+  h2 {
+    font-weight: 600;
+    margin-bottom: 16px;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  a {
+    text-decoration: underline;
+    text-decoration-color: var(--border);
+    text-underline-offset: 3px;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    a:hover {
+      text-decoration-color: var(--muted);
+    }
+  }
+  code,
+  kbd,
+  pre {
+    font-family: var(--font-mono);
+    font-size: 13px;
+  }
+  p code {
+    background: var(--code-bg);
+    border-radius: 4px;
+    padding: 0.15em 0.3em;
+  }
+}
+
+/* The raised surface: code-bg over an opaque ground, so the dither never shows through. */
+@utility bg-raised {
+  background: linear-gradient(var(--code-bg), var(--code-bg)) var(--bg);
+}
+
+/* sugar-high token colours: keys ink, everything else muted. */
+.sh {
+  --sh-property: var(--fg);
+  --sh-keyword: var(--fg);
+  --sh-class: var(--fg);
+  --sh-entity: var(--fg);
+  --sh-jsxliterals: var(--fg);
+  --sh-identifier: var(--muted);
+  --sh-string: var(--muted);
+  --sh-sign: var(--muted);
+  --sh-comment: var(--muted);
+}
+
+.masthead {
+  height: clamp(300px, 52vh, 520px);
+  mask-image: linear-gradient(to bottom, #000 35%, transparent);
+}
+@media (min-width: 720px) {
+  .masthead {
+    mask-image:
+      linear-gradient(to bottom, #000 35%, transparent),
+      linear-gradient(to right, transparent 25%, #000 60%);
+    mask-composite: intersect;
+  }
+}
+
+.tooltip[data-state="delayed-open"],
+.tooltip[data-state="instant-open"] {
+  transform-origin: var(--radix-tooltip-content-transform-origin);
+  animation: tooltip-in 200ms var(--ease-out);
+}
+.tooltip[data-state="closed"] {
+  animation: tooltip-out 150ms var(--ease-out);
+}
+@keyframes tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+@keyframes tooltip-out {
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes tooltip-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes tooltip-out {
+    to {
+      opacity: 0;
+    }
+  }
+}
