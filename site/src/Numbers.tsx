@@ -37,10 +37,12 @@ const STATS: readonly Stat[] = [
     value: "0.23",
     unit: "ms",
     note: "Median cost per request, including the policy check and the audit write.",
-    digits: 2,
+    // Rows keep three decimals so they visibly subtract to the headline:
+    // 0.802 - 0.575 = 0.227, shown as 0.23. Two decimals (0.80 - 0.58) would read as 0.22.
+    digits: 3,
     rows: [
-      { label: "direct", value: 0.58 },
-      { label: "through Hyperion", value: 0.8, main: true },
+      { label: "direct", value: 0.575 },
+      { label: "through Hyperion", value: 0.802, main: true },
     ],
   },
 ];
