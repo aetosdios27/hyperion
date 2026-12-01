@@ -42,7 +42,6 @@ pub fn paint(style: Style, text: impl Display) -> String {
     format!("{style}{text}{style:#}")
 }
 
-const BRAND: &str = "◆";
 /// Error text the proxy records for a plain policy deny.
 const POLICY_DENY_MESSAGE: &str = "request denied by Hyperion policy";
 const SYM_OK: &str = "✓";
@@ -50,11 +49,26 @@ const SYM_DENY: &str = "✗";
 const SYM_FROZEN: &str = "⏸";
 const SYM_WARN: &str = "!";
 
-/// `◆ hyperion  <title>` header line.
+/// Renders the 3×3 dot-grid `H` brand mark (`●·● ●●● ●·●`).
+///
+/// `●` dots are styled in `ACCENT` (bold magenta) and `·` spacers in `DIM`.
+/// When `frozen` is `true`, the center dot glows in amber (`WARN_BOLD`).
+pub fn brand_mark(frozen: bool) -> String {
+    let dot = paint(ACCENT, "●");
+    let gap = paint(DIM, "·");
+    let center = if frozen {
+        paint(WARN_BOLD, "●")
+    } else {
+        dot.clone()
+    };
+    format!("{dot}{gap}{dot} {dot}{center}{dot} {dot}{gap}{dot}")
+}
+
+/// `●·● ●●● ●·● hyperion  <title>` header line.
 pub fn header(title: &str) -> String {
     format!(
         "  {} {}  {}",
-        paint(ACCENT, BRAND),
+        brand_mark(false),
         paint(BOLD, "hyperion"),
         title
     )
@@ -373,13 +387,24 @@ pub struct Feed {
 
 impl Feed {
     /// `base_url` prefixes escalation capability paths (dashboard, relay or tunnel URL).
-    pub fn spawn(mut rx: broadcast::Receiver<WsServerEvent>, base_url: String) -> Self {
+    pub fn spawn(rx: broadcast::Receiver<WsServerEvent>, base_url: String) -> Self {
+        Self::spawn_with_options(rx, base_url, true)
+    }
+
+    /// `base_url` prefixes escalation capability paths (dashboard, relay or tunnel URL).
+    /// When `auto_popup` is `true`, frozen escalations trigger the desktop permission card
+    /// popup launcher.
+    pub fn spawn_with_options(
+        mut rx: broadcast::Receiver<WsServerEvent>,
+        base_url: String,
+        auto_popup: bool,
+    ) -> Self {
         let stats = Arc::new(Mutex::new(SessionStats::default()));
         let task_stats = Arc::clone(&stats);
         let task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(event) => handle_event(&event, &base_url, &task_stats),
+                    Ok(event) => handle_event(&event, &base_url, auto_popup, &task_stats),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         if !agent_owns_terminal() {
                             anstream::eprintln!(
@@ -405,7 +430,12 @@ impl Feed {
     }
 }
 
-fn handle_event(event: &WsServerEvent, base_url: &str, stats: &Mutex<SessionStats>) {
+fn handle_event(
+    event: &WsServerEvent,
+    base_url: &str,
+    auto_popup: bool,
+    stats: &Mutex<SessionStats>,
+) {
     let line = match event {
         WsServerEvent::AuditEvent { event } => {
             let Ok(mut s) = stats.lock() else { return };
@@ -428,6 +458,9 @@ fn handle_event(event: &WsServerEvent, base_url: &str, stats: &Mutex<SessionStat
                     escalation.path
                 ),
             );
+            if auto_popup {
+                crate::popup::open_permission_card(&url);
+            }
             Some(render_frozen(escalation, &url))
         }
         _ => None,
@@ -670,7 +703,7 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
         .saturating_sub(esc.created_at_ms)
         .div_ceil(1_000);
     format!(
-        "{}  {}{}\n               {} {}  {}\n               {}",
+        "{}  {}{}\n               {} {} {}  {}\n               {}",
         line_prefix_with_width(
             esc.created_at_ms,
             paint(WARN_BOLD, SYM_FROZEN),
@@ -682,6 +715,7 @@ fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
         paint(WARN_BOLD, "FROZEN"),
         paint(WARN, rule),
         paint(WARN, "↳"),
+        brand_mark(true),
         paint(BOLD, "awaiting your decision"),
         paint(DIM, format!("expires in {}", duration_secs(expires))),
         paint(LINK, url),
@@ -716,7 +750,7 @@ pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
     let mut out = format!(
         "{}\n  {} {}  {}{}\n",
         rule(),
-        paint(ACCENT, BRAND),
+        brand_mark(false),
         paint(BOLD, title),
         if status.is_empty() {
             String::new()
@@ -945,5 +979,43 @@ mod tests {
         let err = anyhow::Error::new(Hint::new("secret X missing", "hyperion secret set X"))
             .context("while starting session");
         assert!(err.chain().find_map(|e| e.downcast_ref::<Hint>()).is_some());
+    }
+
+    #[test]
+    fn brand_mark_renders_dot_grid_h_and_amber_center_when_frozen() {
+        let normal = brand_mark(false);
+        let frozen = brand_mark(true);
+
+        // Normal brand mark uses ACCENT for all dots and DIM for spacers, never WARN_BOLD.
+        assert!(normal.contains(&paint(ACCENT, "●")));
+        assert!(normal.contains(&paint(DIM, "·")));
+        assert!(!normal.contains(&paint(WARN_BOLD, "●")));
+
+        // Frozen brand mark highlights the center dot in amber (WARN_BOLD).
+        assert!(frozen.contains(&paint(WARN_BOLD, "●")));
+        assert!(frozen.contains(&paint(DIM, "·")));
+
+        // Header and render_frozen incorporate the brand mark.
+        let hdr = header("ready");
+        assert!(hdr.contains(&normal));
+        assert!(hdr.contains("hyperion"));
+
+        let esc = EscalationSummary {
+            id: "esc_1".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_300_000,
+            method: "POST".to_owned(),
+            host: "api.stripe.com:443".to_owned(),
+            path: "/v1/charges".to_owned(),
+            rule_id: Some("freeze_charges".to_owned()),
+            rule_description: None,
+            ghost_placeholders: vec![],
+            status: EscalationStatus::Pending,
+            capability_path: Some("/escalate/esc_1?token=test".to_owned()),
+        };
+        let frozen_line = render_frozen(&esc, "http://127.0.0.1:43120/escalate/esc_1?token=test");
+        assert!(frozen_line.contains(&frozen));
+        assert!(frozen_line.contains("FROZEN"));
+        assert!(frozen_line.contains("awaiting your decision"));
     }
 }

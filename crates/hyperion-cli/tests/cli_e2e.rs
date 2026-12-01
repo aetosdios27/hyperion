@@ -12,6 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use clap::Parser;
 use http_body_util::BodyExt;
 use hyperion_cli::cli::{Cli, Command as CliCommand, SecretCommand};
+use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::storage::{
     DISABLE_KEYRING_ENV, STARTER_CONFIG_TOML, normalize_secret_name, parse_secret_binding,
 };
@@ -32,6 +33,7 @@ fn cli_cmd(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(hyperion_bin());
     cmd.env("HYPERION_HOME", home);
     cmd.env(DISABLE_KEYRING_ENV, "1");
+    cmd.env(NO_POPUP_ENV, "1");
     cmd
 }
 
@@ -503,6 +505,38 @@ fn cli_parsing_tunnel_flags_and_conflicts() {
         run_conflict.is_err(),
         "`hyperion run --tunnel --public-url ...` must be rejected"
     );
+}
+
+#[test]
+fn cli_parsing_no_popup_flags() {
+    let up_no_popup =
+        Cli::try_parse_from(["hyperion", "up", "--no-popup"]).expect("parse up --no-popup");
+    assert!(matches!(
+        up_no_popup.command,
+        CliCommand::Up(a) if a.no_popup
+    ));
+
+    let run_no_popup = Cli::try_parse_from(["hyperion", "run", "--no-popup", "--", "echo", "hi"])
+        .expect("parse run --no-popup");
+    assert!(matches!(
+        run_no_popup.command,
+        CliCommand::Run(a) if a.no_popup && a.cmd == vec!["echo", "hi"]
+    ));
+
+    if std::env::var_os(NO_POPUP_ENV).is_none() {
+        let up_default = Cli::try_parse_from(["hyperion", "up"]).expect("parse up default");
+        assert!(matches!(
+            up_default.command,
+            CliCommand::Up(a) if !a.no_popup
+        ));
+
+        let run_default = Cli::try_parse_from(["hyperion", "run", "--", "echo", "hi"])
+            .expect("parse run default");
+        assert!(matches!(
+            run_default.command,
+            CliCommand::Run(a) if !a.no_popup && a.cmd == vec!["echo", "hi"]
+        ));
+    }
 }
 
 #[cfg(unix)]

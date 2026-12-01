@@ -393,6 +393,7 @@ struct DaemonStartParams<'a> {
     relay_addr: Option<SocketAddr>,
     public_url: Option<&'a str>,
     tunnel: bool,
+    auto_popup: bool,
     vault: Arc<dyn SecretVault>,
 }
 
@@ -552,7 +553,7 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     } else {
         format!("http://{bound_control_addr}")
     };
-    let feed = term::Feed::spawn(coordinator.subscribe(), base_url);
+    let feed = term::Feed::spawn_with_options(coordinator.subscribe(), base_url, params.auto_popup);
 
     Ok(RunningDaemon {
         proxy_addr: bound_proxy_addr,
@@ -578,6 +579,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
+        auto_popup: !args.no_popup,
         vault,
     })
     .await?;
@@ -660,6 +662,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
+        auto_popup: !args.no_popup,
         vault,
     })
     .await?;

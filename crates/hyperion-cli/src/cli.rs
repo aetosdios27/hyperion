@@ -104,6 +104,14 @@ pub struct UpArgs {
     /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
+
+    /// Disable automatically opening the desktop permission card popup on frozen requests.
+    #[arg(
+        long = "no-popup",
+        env = "HYPERION_NO_POPUP",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_popup: bool,
 }
 
 #[derive(Debug, Args)]
@@ -139,6 +147,14 @@ pub struct RunArgs {
     /// Wrap the target command with `sandbox-agent`.
     #[arg(long)]
     pub sandbox_agent: bool,
+
+    /// Disable automatically opening the desktop permission card popup on frozen requests.
+    #[arg(
+        long = "no-popup",
+        env = "HYPERION_NO_POPUP",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_popup: bool,
 
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
