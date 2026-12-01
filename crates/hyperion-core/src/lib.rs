@@ -2,6 +2,7 @@
 
 pub mod envfile;
 pub mod ghost;
+pub mod lease;
 pub mod ledger;
 pub mod policy;
 pub mod presets;
@@ -16,6 +17,11 @@ pub use ghost::{
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_hop_by_hop_header,
     is_llm_api_host, is_placeholder_allowed_for_host, is_unscoped_custom_placeholder,
     is_valid_placeholder, validate_response_encoding,
+};
+pub use lease::{
+    CapabilityScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision, LeaseDenyReason,
+    LeaseError, LeaseMintResult, LeaseStatus, MAX_SCOPES_PER_LEASE, MAX_SUBJECT_LEN,
+    hash_lease_token, mint_lease, verify_lease_token,
 };
 pub use ledger::{AuditLedger, LedgerError};
 pub use policy::{
