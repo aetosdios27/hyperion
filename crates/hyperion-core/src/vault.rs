@@ -49,6 +49,42 @@ pub trait SecretVault: Send + Sync {
     fn list(&self) -> Result<Vec<String>, VaultError>;
 }
 
+impl<T: SecretVault + ?Sized> SecretVault for Box<T> {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        (**self).get(placeholder)
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        (**self).set(placeholder, value)
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        (**self).remove(placeholder)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        (**self).list()
+    }
+}
+
+impl<T: SecretVault + ?Sized> SecretVault for std::sync::Arc<T> {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        (**self).get(placeholder)
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        (**self).set(placeholder, value)
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        (**self).remove(placeholder)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        (**self).list()
+    }
+}
+
 fn validate_placeholder(placeholder: &str) -> Result<(), VaultError> {
     if is_valid_placeholder(placeholder) {
         Ok(())
