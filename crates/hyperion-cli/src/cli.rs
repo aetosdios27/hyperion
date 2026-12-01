@@ -106,10 +106,14 @@ pub struct EnvArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum EnvCommand {
-    /// Convert plaintext secrets in a .env file into committable HYP_GHOST_* placeholders.
+    /// Replace plaintext secrets in a .env file with committable HYP_GHOST_* placeholders.
+    ///
+    /// By default only values that look like secrets are ghosted (secret-looking key names,
+    /// known token formats, URLs with embedded passwords); config such as PORT or NODE_ENV
+    /// stays plaintext. Use --only, --skip or --all to override.
     Ghost(EnvGhostArgs),
 
-    /// Inspect vault readiness for each key in a .env file.
+    /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.
     Status(EnvStatusArgs),
 }
 
@@ -122,6 +126,30 @@ pub struct EnvGhostArgs {
     /// Preview planned transformations without modifying disk or vault.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Ghost every non-empty plaintext assignment, including non-secret config.
+    #[arg(long, conflicts_with_all = ["only", "skip"])]
+    pub all: bool,
+
+    /// Ghost only these keys, whatever they look like (comma-separated or repeatable).
+    #[arg(
+        long,
+        value_name = "KEYS",
+        value_delimiter = ',',
+        value_parser = crate::env_cmd::parse_env_key_arg,
+        conflicts_with_all = ["all", "skip"]
+    )]
+    pub only: Vec<String>,
+
+    /// Never ghost these keys; smart filtering still decides the rest (comma-separated or repeatable).
+    #[arg(
+        long,
+        value_name = "KEYS",
+        value_delimiter = ',',
+        value_parser = crate::env_cmd::parse_env_key_arg,
+        conflicts_with_all = ["all", "only"]
+    )]
+    pub skip: Vec<String>,
 }
 
 #[derive(Debug, Args)]
