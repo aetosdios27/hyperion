@@ -223,17 +223,12 @@ impl CapabilityScope {
                     && path_matches_prefix(clean_path, "/v1")
             }
             Self::VercelPreview => {
-                if !host_matches_pattern(&host, "api.vercel.com") {
-                    return false;
-                }
-                match method.as_str() {
-                    "GET" | "HEAD" => true,
-                    "POST" => {
-                        is_vercel_deployments_path(clean_path)
-                            && !is_vercel_production_request(&req.path, req.body_text.as_deref())
-                    }
-                    _ => false,
-                }
+                // Vercel's `POST /v<N>/deployments` has no request-only discriminator that
+                // guarantees a non-production target (omitted `target` can still classify as
+                // production), so `vercel:preview` fails closed to deployment reads only.
+                host_matches_pattern(&host, "api.vercel.com")
+                    && matches!(method.as_str(), "GET" | "HEAD")
+                    && is_vercel_deployments_path(clean_path)
             }
             Self::VercelProd => {
                 host_matches_pattern(&host, "api.vercel.com")
@@ -250,7 +245,7 @@ impl CapabilityScope {
             Self::ResendSend => {
                 host_matches_pattern(&host, "api.resend.com")
                     && method == "POST"
-                    && path_matches_prefix(clean_path, "/emails")
+                    && matches!(clean_path, "/emails" | "/emails/batch")
             }
             Self::Custom {
                 host: pattern,
@@ -403,13 +398,16 @@ pub struct LeaseMintResult {
     pub token: SecretValue,
 }
 
+/// Reason a verified [`Lease`] denied an outbound request during lifecycle/scope evaluation.
+///
+/// Callers must verify the presented lease token (e.g. via [`verify_lease_token`]) before
+/// calling [`Lease::evaluate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseDenyReason {
     Revoked,
     Expired,
     ScopeMismatch,
-    InvalidToken,
 }
 
 impl LeaseDenyReason {
@@ -418,7 +416,6 @@ impl LeaseDenyReason {
             Self::Revoked => "revoked",
             Self::Expired => "expired",
             Self::ScopeMismatch => "scope_mismatch",
-            Self::InvalidToken => "invalid_token",
         }
     }
 }
@@ -739,33 +736,21 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Matches GitHub PR operations on `api.github.com` while explicitly denying
-/// destructive operations (`DELETE`), releases, git ref mutations, and PR merges.
+/// Matches GitHub PR operations on `api.github.com` strictly under `/repos/{owner}/{repo}/pulls`
+/// while explicitly denying destructive operations (`DELETE`), PR merges, and shared `/issues/`
+/// comment routes whose resource type cannot be established from the path alone.
 fn matches_github_pr(method: &str, clean_path: &str) -> bool {
     let segments: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
-    // Expect `/repos/{owner}/{repo}/...`
-    if segments.len() < 4 || segments[0] != "repos" {
+    // Expect `/repos/{owner}/{repo}/pulls...`
+    if segments.len() < 4 || segments[0] != "repos" || segments[3] != "pulls" {
         return false;
     }
 
-    match segments[3] {
-        "pulls" => {
-            // Never allow PR merge under `github:pr`
-            if segments.len() >= 6 && segments[5] == "merge" {
-                return false;
-            }
-            matches!(method, "GET" | "HEAD" | "POST" | "PATCH")
-        }
-        "issues" => {
-            // Allow reading issues/PR metadata and posting/editing PR comments
-            match method {
-                "GET" | "HEAD" => true,
-                "POST" | "PATCH" => segments.len() >= 6 && segments[5] == "comments",
-                _ => false,
-            }
-        }
-        _ => false,
+    // Never allow PR merge under `github:pr`
+    if segments.len() >= 6 && segments[5] == "merge" {
+        return false;
     }
+    matches!(method, "GET" | "HEAD" | "POST" | "PATCH")
 }
 
 fn is_vercel_deployments_path(clean_path: &str) -> bool {
@@ -778,37 +763,6 @@ fn is_vercel_deployments_path(clean_path: &str) -> bool {
         && version.len() >= 2
         && version[1..].bytes().all(|b| b.is_ascii_digit());
     is_version && segments[1] == "deployments"
-}
-
-fn is_vercel_production_request(raw_path: &str, body_text: Option<&str>) -> bool {
-    if let Some((_, query)) = raw_path.split_once('?') {
-        let query_no_frag = query.split('#').next().unwrap_or(query);
-        for pair in query_no_frag.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k.eq_ignore_ascii_case("target")
-                && v.eq_ignore_ascii_case("production")
-            {
-                return true;
-            }
-        }
-    }
-
-    if let Some(body) = body_text {
-        // Parse JSON when possible; fall back to conservative substring check if non-JSON.
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-            if val
-                .get("target")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("production"))
-            {
-                return true;
-            }
-        } else if body.to_ascii_lowercase().contains("production") {
-            return true;
-        }
-    }
-
-    false
 }
 
 #[cfg(test)]
@@ -928,12 +882,12 @@ mod tests {
             "api.github.com",
             "/repos/org/repo/pulls/42"
         )));
-        assert!(CapabilityScope::GithubPr.matches(&req(
+        // github:pr denies shared /issues/ comment writes, merge, delete, and releases
+        assert!(!CapabilityScope::GithubPr.matches(&req(
             "POST",
             "api.github.com",
             "/repos/org/repo/issues/42/comments"
         )));
-        // github:pr denies merge, delete, and releases
         assert!(!CapabilityScope::GithubPr.matches(&req(
             "PUT",
             "api.github.com",
@@ -968,34 +922,53 @@ mod tests {
             "/v1/charges"
         )));
 
-        // vercel:preview & vercel:prod
-        assert!(CapabilityScope::VercelPreview.matches(&req(
+        // vercel:preview fails closed to deployment reads only (POST cannot guarantee preview);
+        // vercel:prod allows full deployment writes.
+        assert!(!CapabilityScope::VercelPreview.matches(&req(
             "POST",
             "api.vercel.com",
             "/v13/deployments"
-        )));
-        assert!(CapabilityScope::VercelPreview.matches(&req_with_body(
-            "POST",
-            "api.vercel.com",
-            "/v13/deployments",
-            r#"{"name":"app","target":"preview"}"#
         )));
         assert!(!CapabilityScope::VercelPreview.matches(&req_with_body(
             "POST",
             "api.vercel.com",
             "/v13/deployments",
-            r#"{"name":"app","target":"production"}"#
+            r#"{"name":"app"}"#
         )));
-        assert!(!CapabilityScope::VercelPreview.matches(&req(
+        assert!(!CapabilityScope::VercelPreview.matches(&req_with_body(
             "POST",
             "api.vercel.com",
-            "/v13/deployments?target=production"
+            "/v13/deployments",
+            r#"{"name":"app","target":"preview"}"#
+        )));
+        assert!(!CapabilityScope::VercelPreview.matches(&req(
+            "GET",
+            "api.vercel.com",
+            "/v9/projects/prj_1/env"
+        )));
+        assert!(CapabilityScope::VercelPreview.matches(&req(
+            "GET",
+            "api.vercel.com",
+            "/v13/deployments/dpl_1"
         )));
         assert!(CapabilityScope::VercelProd.matches(&req_with_body(
             "POST",
             "api.vercel.com",
             "/v13/deployments",
             r#"{"name":"app","target":"production"}"#
+        )));
+
+        // resend:send allows exact send routes only, never cancel
+        assert!(CapabilityScope::ResendSend.matches(&req("POST", "api.resend.com", "/emails")));
+        assert!(CapabilityScope::ResendSend.matches(&req(
+            "POST",
+            "api.resend.com",
+            "/emails/batch"
+        )));
+        assert!(!CapabilityScope::ResendSend.matches(&req(
+            "POST",
+            "api.resend.com",
+            "/emails/em_123/cancel"
         )));
 
         // cloudflare:read

@@ -548,6 +548,11 @@ impl AuditLedger {
     }
 
     pub fn insert_lease(&self, lease: &Lease) -> Result<(), LedgerError> {
+        if !is_valid_sha256_hex(&lease.token_hash) {
+            return Err(LedgerError::CorruptedData(
+                "lease token_hash must be a 64-character lowercase hex SHA-256 digest".to_owned(),
+            ));
+        }
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let scopes_json = serde_json::to_string(&lease.scopes)?;
         let created_at_ms = to_sqlite_i64(lease.created_at_ms, "created_at_ms")?;
@@ -652,21 +657,34 @@ impl AuditLedger {
         Ok(leases)
     }
 
-    /// Atomically revokes an active lease. Returns `true` if the lease was transitioned
-    /// to revoked, or `false` if it was already revoked or did not exist.
+    /// Atomically revokes an active lease and fsyncs the WAL commit (`synchronous = FULL`)
+    /// before returning so an acknowledged revocation cannot be lost on power failure.
+    ///
+    /// Returns `true` if the lease was transitioned to revoked, or `false` if it was already
+    /// revoked or did not exist.
     pub fn revoke_lease(&self, id: &str, revoked_at_ms: u64) -> Result<bool, LedgerError> {
         let revoked_i64 = to_sqlite_i64(revoked_at_ms, "revoked_at_ms")?;
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let updated = conn.execute(
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let res = conn.execute(
             "
             UPDATE leases
             SET revoked_at_ms = ?1
             WHERE id = ?2 AND revoked_at_ms IS NULL
             ",
             params![revoked_i64, id],
-        )?;
+        );
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        let updated = res?;
         Ok(updated == 1)
     }
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 type RawLeaseRow = (String, String, String, i64, i64, Option<i64>, String);
