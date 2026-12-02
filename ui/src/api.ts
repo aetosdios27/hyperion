@@ -110,13 +110,18 @@ export async function bootstrapOperatorSession(): Promise<boolean> {
   }
 }
 
-/** Mints a single-use, short-lived WebSocket ticket (browsers cannot set upgrade headers). */
-async function fetchWsTicket(): Promise<string | null> {
+/**
+ * Mints a single-use, short-lived WebSocket ticket (browsers cannot set upgrade headers).
+ * Returns "locked" when this tab has no valid operator token, so callers stop retrying.
+ */
+async function fetchWsTicket(): Promise<string | "locked" | null> {
+  if (readOperatorToken() === null) return "locked";
   try {
     const res = await fetch("/api/ws-ticket", {
       method: "POST",
       headers: withOperator({ accept: "application/json" }),
     });
+    if (res.status === 401) return "locked";
     if (!res.ok) return null;
     const body = (await res.json()) as { ticket?: unknown };
     return typeof body.ticket === "string" ? body.ticket : null;
@@ -256,6 +261,7 @@ export async function decideEscalation(
 export type WsStreamEvent =
   | { readonly _tag: "Connected" }
   | { readonly _tag: "Reconnecting" }
+  | { readonly _tag: "Locked" }
   | { readonly _tag: "Message"; readonly payload: WsServerMessage };
 
 function isWsServerMessage(value: unknown): value is WsServerMessage {
@@ -282,14 +288,21 @@ export function createEventsStream(): Stream.Stream<WsStreamEvent, never, never>
         // Each (re)connect mints a fresh single-use ticket; it never appears in logs or history.
         const ticket = await fetchWsTicket();
         if (closed) return;
+        if (ticket === "locked") {
+          // No (valid) operator token in this tab: show a locked state instead of retrying.
+          Effect.runSync(Queue.offer(queue, { _tag: "Locked" }));
+          return;
+        }
         if (ticket === null) {
           scheduleReconnect();
           return;
         }
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const url = `${protocol}//${window.location.host}/api/events?ticket=${encodeURIComponent(ticket)}`;
+        const url = `${protocol}//${window.location.host}/api/events`;
         try {
-          ws = new WebSocket(url);
+          // The ticket rides in an offered subprotocol, never the URL (browsers log failed
+          // WebSocket URLs). The server only ever selects "hyperion.v1".
+          ws = new WebSocket(url, ["hyperion.v1", `hyperion.ticket.${ticket}`]);
         } catch {
           scheduleReconnect();
           return;

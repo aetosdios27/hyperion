@@ -34,6 +34,11 @@ const MAX_AUDIT_LIMIT: usize = 500;
 /// Lifetime of a WebSocket ticket minted by `POST /api/ws-ticket`.
 pub const WS_TICKET_TTL_MS: u64 = 20_000;
 
+/// WebSocket subprotocol the dashboard negotiates. The ticket rides in a second offered
+/// subprotocol (`hyperion.ticket.<hex>`) so it never appears in a URL that browsers log.
+pub const WS_PROTOCOL: &str = "hyperion.v1";
+const WS_TICKET_PROTOCOL_PREFIX: &str = "hyperion.ticket.";
+
 /// Upper bound on outstanding (unconsumed, unexpired) WebSocket tickets.
 const MAX_OUTSTANDING_WS_TICKETS: usize = 64;
 
@@ -148,11 +153,6 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct WsQuery {
-    ticket: Option<String>,
-}
-
 #[derive(Serialize)]
 struct WsTicketResponse {
     ticket: String,
@@ -214,8 +214,10 @@ impl IntoResponse for ApiError {
 ///   `/api/ws-ticket`, and `/api/escalations/{id}/decide`. No cookies: browsers send cookies to
 ///   every port on a host, so any other loopback service could harvest one.
 /// - `/api/events` WebSocket upgrades authenticate with a single-use, short-lived ticket from
-///   `POST /api/ws-ticket` (browsers cannot set headers on WebSocket upgrades), or the operator
-///   header for non-browser clients.
+///   `POST /api/ws-ticket`, offered as a `hyperion.ticket.<hex>` subprotocol (browsers cannot set
+///   upgrade headers, and URLs get logged), or the operator header for non-browser clients.
+/// - CSP with `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, and `nosniff` on every
+///   response.
 /// - Stripping of raw `?token=` `capability_path` values from `EscalationSummary` HTTP/WS responses.
 pub fn local_router(state: ControlState, static_fallback: Option<Router>) -> Router {
     let guard_state = state.clone();
@@ -233,10 +235,12 @@ pub fn local_router(state: ControlState, static_fallback: Option<Router>) -> Rou
         None => router.fallback(not_found_handler),
     };
 
-    router.layer(middleware::from_fn_with_state(
-        guard_state,
-        local_origin_host_guard,
-    ))
+    router
+        .layer(middleware::from_fn_with_state(
+            guard_state,
+            local_origin_host_guard,
+        ))
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Builds the strictly scoped public `--relay` router.
@@ -517,18 +521,59 @@ async fn post_decide_relay(
 async fn ws_events(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ticket_ok = query
-        .ticket
-        .as_deref()
-        .is_some_and(|t| state.consume_ws_ticket(t, current_time_ms()));
+    // Ticket upgrades are browser-only, so they must carry an Origin (already validated as
+    // loopback by the guard). The ticket is consumed atomically here, before the upgrade.
+    let ticket_ok = headers.contains_key(ORIGIN)
+        && offered_ws_ticket(&headers)
+            .is_some_and(|t| state.consume_ws_ticket(&t, current_time_ms()));
     if !ticket_ok && !state.is_authorized_operator(&headers) {
         return ApiError::new(StatusCode::UNAUTHORIZED, "operator authentication required")
             .into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+    // Only ever select the fixed protocol name, so the ticket is never echoed back.
+    ws.protocols([WS_PROTOCOL])
+        .on_upgrade(move |socket| handle_ws_connection(socket, state))
+}
+
+fn offered_ws_ticket(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|p| p.trim().strip_prefix(WS_TICKET_PROTOCOL_PREFIX))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+/// Security headers for every local control-plane response (dashboard and API): no framing,
+/// no referrer leakage, scripts and connections only from this origin.
+async fn security_headers(req: Request<AxumBody>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: ControlState) {

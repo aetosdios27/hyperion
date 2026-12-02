@@ -118,6 +118,7 @@ export type WsServerMessage =
 export const ConnectionStatusSchema = Schema.Literals([
   "connected",
   "reconnecting",
+  "locked",
   "mock",
 ]);
 export type ConnectionStatus = typeof ConnectionStatusSchema.Type;

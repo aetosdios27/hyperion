@@ -2,18 +2,27 @@
 //!
 //! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (or any `AsyncBufRead` + `AsyncWrite`
 //! pair for in-process testing) and bridges Hyperion's Freeze-and-Escalate control plane to any
-//! MCP-capable AI harness (T3 Code, Claude Code, Cursor, VS Code, Codex CLI, OpenCode) using
-//! native `elicitation/create` prompts.
+//! MCP-capable AI harness (T3 Code, Claude Code, Cursor, VS Code, Codex CLI, OpenCode).
+//!
+//! # Zero-decide invariant
+//!
+//! The MCP client pipe and the agent harness are inside Hyperion's untrusted zone: a compromised
+//! client, a rogue local script speaking JSON-RPC, or a headless harness that auto-accepts
+//! elicitations could forge any answer. This server therefore has **no** code path that decides
+//! an escalation. It can only list pending escalations and point the agent at the out-of-band
+//! approval surfaces (`hyp prompt`, the dashboard, Slack/webhook), which already received the
+//! escalation when the proxy froze the request. Any agent-supplied text it echoes back is
+//! sanitized, length-capped, and labeled as untrusted agent context.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hyperion_core::{
-    AuditFeedResponse, DEFAULT_CONTROL_ADDR, DecisionAction, DecisionRequest, DecisionResponse,
-    EscalationSummary,
+    AuditFeedResponse, DEFAULT_CONTROL_ADDR, EscalationSummary, MAX_AGENT_CONTEXT_CHARS,
+    UNTRUSTED_AGENT_CONTEXT_LABEL, sanitize_untrusted_line,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,6 +34,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
+
+const OUT_OF_BAND_INSTRUCTIONS: &str = "Hyperion paused this request and already notified the operator out-of-band. Ask the user to approve or deny it in the Hyperion terminal popup (`hyp prompt`), the Hyperion dashboard, or Slack/webhook. No MCP tool can approve it, and you must not retry the request until the user has decided.";
 
 /// Default Hyperion localhost control-plane URL (`http://127.0.0.1:8788`).
 pub fn default_control_url() -> String {
@@ -43,7 +54,7 @@ pub async fn run_stdio_mcp_server(control_url: String, data_dir: PathBuf) -> Res
 /// Runs the Hyperion MCP JSON-RPC 2.0 server over arbitrary async streams.
 ///
 /// Generic over `AsyncBufRead + Unpin` and `AsyncWrite + Unpin` so integration tests can drive
-/// the full server (including bidirectional `elicitation/create`) over `tokio::io::duplex`.
+/// the full server over `tokio::io::duplex`.
 pub async fn run_mcp_server<R, W>(
     mut reader: R,
     mut writer: W,
@@ -78,10 +89,7 @@ where
             }
         };
 
-        if let Some(response) = server
-            .handle_message(&msg, &mut reader, &mut writer)
-            .await?
-        {
+        if let Some(response) = server.handle_message(&msg).await {
             write_json_line(&mut writer, &response).await?;
         }
     }
@@ -89,60 +97,31 @@ where
     Ok(())
 }
 
-#[derive(Debug, Default)]
-struct ClientCapabilities {
-    client_name: Option<String>,
-    supports_elicitation: bool,
-    supports_elicitation_form: bool,
-    supports_elicitation_url: bool,
-}
-
-impl ClientCapabilities {
-    fn is_t3_client(&self) -> bool {
-        self.client_name
-            .as_deref()
-            .is_some_and(|name| name.to_ascii_lowercase().contains("t3"))
-    }
-}
-
 struct McpServerState {
     control: ControlPlaneClient,
-    client: ClientCapabilities,
     initialized: bool,
-    next_request_id: u64,
 }
 
 impl McpServerState {
     fn new(control_url: String, data_dir: PathBuf) -> Self {
         Self {
             control: ControlPlaneClient::new(control_url, data_dir),
-            client: ClientCapabilities::default(),
             initialized: false,
-            next_request_id: 1,
         }
     }
 
-    async fn handle_message<R, W>(
-        &mut self,
-        msg: &Value,
-        reader: &mut R,
-        writer: &mut W,
-    ) -> Result<Option<Value>>
-    where
-        R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
+    async fn handle_message(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             // Ignore stray responses or malformed notifications with no method.
             if let Some(req_id) = id {
-                return Ok(Some(jsonrpc_error(
+                return Some(jsonrpc_error(
                     req_id,
                     -32600,
                     "invalid request: missing method".to_owned(),
-                )));
+                ));
             }
-            return Ok(None);
+            return None;
         };
 
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -150,26 +129,27 @@ impl McpServerState {
         match method {
             "initialize" => {
                 let result = self.handle_initialize(&params);
-                Ok(id.map(|req_id| jsonrpc_result(req_id, result)))
+                id.map(|req_id| jsonrpc_result(req_id, result))
             }
             "notifications/initialized" | "notifications/cancelled" => {
                 if method == "notifications/initialized" {
                     self.initialized = true;
                 }
                 // JSON-RPC notifications MUST NOT receive a response.
-                Ok(None)
+                None
             }
-            "ping" => Ok(id.map(|req_id| jsonrpc_result(req_id, json!({})))),
+            "ping" => id.map(|req_id| jsonrpc_result(req_id, json!({}))),
             "tools/list" => {
                 let result = self.handle_tools_list();
-                Ok(id.map(|req_id| jsonrpc_result(req_id, result)))
+                id.map(|req_id| jsonrpc_result(req_id, result))
             }
             "tools/call" => {
-                let result = self.handle_tools_call(&params, reader, writer).await?;
-                Ok(id.map(|req_id| jsonrpc_result(req_id, result)))
+                let result = self.handle_tools_call(&params).await;
+                id.map(|req_id| jsonrpc_result(req_id, result))
             }
-            other => Ok(id
-                .map(|req_id| jsonrpc_error(req_id, -32601, format!("method not found: {other}")))),
+            other => {
+                id.map(|req_id| jsonrpc_error(req_id, -32601, format!("method not found: {other}")))
+            }
         }
     }
 
@@ -185,29 +165,6 @@ impl McpServerState {
             Some(v) if v.starts_with("2025-") || v.starts_with("2026-") => v.to_owned(),
             _ => MCP_PROTOCOL_VERSION.to_owned(),
         };
-
-        self.client.client_name = params
-            .get("clientInfo")
-            .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-
-        if let Some(elicit) = params
-            .get("capabilities")
-            .and_then(|caps| caps.get("elicitation"))
-        {
-            if let Some(obj) = elicit.as_object() {
-                self.client.supports_elicitation = true;
-                let has_explicit_modes = obj.contains_key("form") || obj.contains_key("url");
-                self.client.supports_elicitation_form =
-                    !has_explicit_modes || obj.get("form").is_some_and(|v| !v.is_null());
-                self.client.supports_elicitation_url = obj.get("url").is_some_and(|v| !v.is_null());
-            } else if elicit.as_bool() == Some(true) {
-                self.client.supports_elicitation = true;
-                self.client.supports_elicitation_form = true;
-                self.client.supports_elicitation_url = false;
-            }
-        }
 
         json!({
             "protocolVersion": negotiated_version,
@@ -237,7 +194,7 @@ impl McpServerState {
                 },
                 {
                     "name": "hyperion_request_approval",
-                    "description": "Prompt the human operator for approval of a pending Hyperion escalation (or described outbound request) using the host harness's native MCP elicitation UI.",
+                    "description": "Notify-only: report the pending Hyperion escalation (newest, or by ID) and where the human operator approves it out-of-band (`hyp prompt`, dashboard, Slack/webhook). This tool cannot approve, deny, or edit anything.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -259,27 +216,23 @@ impl McpServerState {
                             },
                             "summary": {
                                 "type": "string",
-                                "description": "Optional human-readable summary of the outbound request."
+                                "description": "Optional summary of the outbound request. Treated as untrusted agent context: sanitized and capped, never an approval signal."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Optional reason the request is needed. Treated as untrusted agent context: sanitized and capped, never an approval signal."
                             }
-                        }
+                        },
+                        "additionalProperties": false
                     }
                 }
             ]
         })
     }
 
-    async fn handle_tools_call<R, W>(
-        &mut self,
-        params: &Value,
-        reader: &mut R,
-        writer: &mut W,
-    ) -> Result<Value>
-    where
-        R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
+    async fn handle_tools_call(&self, params: &Value) -> Value {
         let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-            return Ok(tool_error("missing tool name in tools/call params"));
+            return tool_error("missing tool name in tools/call params");
         };
         let args = params
             .get("arguments")
@@ -287,9 +240,12 @@ impl McpServerState {
             .unwrap_or_else(|| json!({}));
 
         match tool_name {
-            "hyperion_list_pending" => Ok(self.tool_list_pending().await),
-            "hyperion_request_approval" => self.tool_request_approval(&args, reader, writer).await,
-            unknown => Ok(tool_error(&format!("unknown tool: {unknown}"))),
+            "hyperion_list_pending" => self.tool_list_pending().await,
+            "hyperion_request_approval" => self.tool_request_approval(&args).await,
+            unknown => tool_error(&format!(
+                "unknown tool: {}",
+                sanitize_untrusted_line(unknown, 64)
+            )),
         }
     }
 
@@ -313,338 +269,142 @@ impl McpServerState {
         }
     }
 
-    async fn tool_request_approval<R, W>(
-        &mut self,
-        args: &Value,
-        reader: &mut R,
-        writer: &mut W,
-    ) -> Result<Value>
-    where
-        R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
+    /// Notify-only. Looks up the pending escalation and returns where the operator approves it.
+    /// There is deliberately no path from here to `/decide` (see the module-level invariant).
+    async fn tool_request_approval(&self, args: &Value) -> Value {
         let requested_id = args
             .get("escalation_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let fallback_method = args.get("method").and_then(Value::as_str);
-        let fallback_host = args.get("host").and_then(Value::as_str);
-        let fallback_path = args.get("path").and_then(Value::as_str);
-        let fallback_summary = args.get("summary").and_then(Value::as_str);
+        let agent_context = AgentContext::from_args(args);
 
-        let has_manual_target = fallback_method.is_some()
-            || fallback_host.is_some()
-            || fallback_path.is_some()
-            || fallback_summary.is_some();
-
-        // Try to resolve a real pending escalation from the control plane when an ID is
-        // specified or when no manual request description was supplied.
-        let matched_escalation: Option<EscalationSummary> = match self.control.list_pending().await
-        {
-            Ok(pending) => {
-                if let Some(id) = requested_id {
-                    match pending.into_iter().find(|e| e.id == id) {
-                        Some(found) => Some(found),
-                        None if !has_manual_target => {
-                            return Ok(tool_error(&format!(
-                                "pending escalation '{id}' not found at {}",
-                                self.control.base_url()
-                            )));
-                        }
-                        None => None,
-                    }
-                } else {
-                    pending.into_iter().max_by_key(|e| e.created_at_ms)
-                }
-            }
+        let pending = match self.control.list_pending().await {
+            Ok(pending) => pending,
             Err(err) => {
-                if has_manual_target {
-                    None
-                } else {
-                    return Ok(tool_error(&format!(
-                        "failed to query Hyperion control plane at {}: {err}",
-                        self.control.base_url()
-                    )));
-                }
+                return tool_error(&format!(
+                    "failed to query Hyperion control plane at {}: {err}",
+                    self.control.base_url()
+                ));
             }
         };
 
-        if matched_escalation.is_none() && !has_manual_target {
-            return Ok(tool_json(json!({
-                "status": "no_pending_escalations",
-                "message": "There are no pending Hyperion escalations awaiting approval.",
-                "control_url": self.control.base_url()
-            })));
-        }
-
-        let prompt_message = format_approval_prompt(
-            matched_escalation.as_ref(),
-            fallback_method,
-            fallback_host,
-            fallback_path,
-            fallback_summary,
-        );
-
-        let escalation_id = matched_escalation
-            .as_ref()
-            .map(|e| e.id.clone())
-            .or_else(|| requested_id.map(ToOwned::to_owned));
-
-        if !self.client.supports_elicitation {
-            return Ok(tool_json(json!({
-                "status": "elicitation_unsupported",
-                "escalation_id": escalation_id,
-                "control_url": self.control.base_url(),
-                "summary": prompt_message,
-                "instructions": "Approval must happen out-of-band: tell the user to approve or deny it in the Hyperion terminal popup (`hyp prompt`), the Hyperion dashboard, or Slack/webhook. You cannot approve it yourself, and you must not retry the request until the user has decided."
-            })));
-        }
-
-        // Send server-to-client `elicitation/create` with the minimal boolean schema.
-        // Using a minimal boolean schema ensures compatibility with T3 Code (which auto-declines
-        // complex value-seeking schemas) and renders cleanly across all MCP harnesses.
-        let requested_schema = minimal_approval_schema(self.client.is_t3_client());
-        let elicit_response = self
-            .send_elicitation_create(reader, writer, &prompt_message, requested_schema)
-            .await?;
-
-        let (approved, elicit_action) = parse_elicitation_decision(&elicit_response);
-        let client_label = self.client.client_name.as_deref().unwrap_or("mcp-client");
-
-        // Some ACP clients (such as Antigravity inside T3 Code) advertise elicitation support
-        // but silently return `cancel` without displaying a UI card. Leave the escalation pending
-        // for an out-of-band decision (`hyp prompt`, dashboard, Slack/webhook); the agent has no
-        // tool that can approve it.
-        if elicit_action == "cancel" && client_label.to_ascii_lowercase().contains("antigravity") {
-            return Ok(tool_json(json!({
-                "status": "approval_required_out_of_band",
-                "escalation_id": escalation_id,
-                "elicitation_action": elicit_action,
-                "client": client_label,
-                "summary": prompt_message,
-                "resolved_in_control_plane": false,
-                "instructions": "This client did not render MCP elicitation natively. Approval must happen out-of-band: tell the user to approve or deny it in the Hyperion terminal popup (`hyp prompt`), the Hyperion dashboard, or Slack/webhook. You cannot approve it yourself, and you must not retry the request until the user has decided."
-            })));
-        }
-
-        let decision_str = if approved { "approve" } else { "deny" };
-        let reason =
-            format!("{decision_str} via MCP elicitation ({client_label}, action={elicit_action})");
-
-        let mut control_resolution: Option<Value> = None;
-        let mut control_error: Option<String> = None;
-
-        if let Some(esc) = matched_escalation.as_ref() {
-            match resolve_escalation_with_client(
-                &self.control,
-                esc,
-                if approved {
-                    DecisionAction::Approve
-                } else {
-                    DecisionAction::Deny
-                },
-                Some(reason),
-                false,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    control_resolution = Some(json!({
-                        "id": resp.id,
-                        "status": resp.status,
-                        "decided_at_ms": resp.decided_at_ms
+        let matched = match requested_id {
+            Some(id) => match pending.into_iter().find(|e| e.id == id) {
+                Some(found) => Some(found),
+                None => {
+                    return tool_json(json!({
+                        "status": "escalation_not_pending",
+                        "message": "That escalation is not pending (it may already have been decided or expired).",
+                        "untrusted_agent_context": agent_context,
+                        "control_url": self.control.base_url()
                     }));
                 }
-                Err(err) => {
-                    control_error = Some(err.to_string());
-                }
-            }
-        }
+            },
+            None => pending.into_iter().max_by_key(|e| e.created_at_ms),
+        };
 
-        if let Some(err) = control_error {
-            return Ok(tool_error(&format!(
-                "elicitation decided '{decision_str}' (action={elicit_action}), but failed to submit to Hyperion control plane: {err}"
-            )));
-        }
+        let Some(esc) = matched else {
+            return tool_json(json!({
+                "status": "no_pending_escalations",
+                "message": "No Hyperion escalation is pending. If an outbound request matches a policy rule, Hyperion pauses it when it is sent and notifies the operator out-of-band; there is nothing to approve from here.",
+                "untrusted_agent_context": agent_context,
+                "control_url": self.control.base_url()
+            }));
+        };
 
-        Ok(tool_json(json!({
-            "escalation_id": escalation_id,
-            "decision": decision_str,
-            "approved": approved,
-            "elicitation_action": elicit_action,
-            "client": client_label,
-            "resolved_in_control_plane": control_resolution.is_some(),
-            "control_plane_response": control_resolution
-        })))
+        tool_json(json!({
+            "status": "approval_required_out_of_band",
+            "escalation_id": esc.id,
+            "summary": format_approval_prompt(&esc),
+            "escalation": PublicEscalationSummary::from(esc),
+            "untrusted_agent_context": agent_context,
+            "can_approve_via_mcp": false,
+            "approval_channels": ["hyp prompt", "dashboard", "slack/webhook"],
+            "instructions": OUT_OF_BAND_INSTRUCTIONS,
+            "control_url": self.control.base_url()
+        }))
     }
+}
 
-    async fn send_elicitation_create<R, W>(
-        &mut self,
-        reader: &mut R,
-        writer: &mut W,
-        message: &str,
-        requested_schema: Value,
-    ) -> Result<Value>
-    where
-        R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
-        let req_id = format!("hyperion-elicit-{}", self.next_request_id);
-        self.next_request_id = self.next_request_id.saturating_add(1);
+/// Agent-supplied description of a request. Untrusted: every field is stripped of terminal
+/// escapes and control characters, collapsed to one line, capped, and carries an explicit label.
+#[derive(Debug, Serialize)]
+struct AgentContext {
+    label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
 
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "elicitation/create",
-            "params": {
-                "message": message,
-                "requestedSchema": requested_schema
-            }
-        });
-        write_json_line(writer, &request).await?;
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let bytes_read = read_bounded_line(reader, &mut line, MAX_JSONRPC_LINE_BYTES).await?;
-            if bytes_read == 0 {
-                // Fail closed if the client disconnects while an elicitation is in flight.
-                return Ok(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": { "action": "cancel" }
-                }));
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let Ok(incoming) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-
-            // Check if this is the matching JSON-RPC response to our elicitation request.
-            let is_matching_id = incoming
-                .get("id")
+impl AgentContext {
+    fn from_args(args: &Value) -> Option<Self> {
+        let field = |key: &str, max: usize| {
+            args.get(key)
                 .and_then(Value::as_str)
-                .is_some_and(|id| id == req_id);
-            let is_response = incoming.get("result").is_some() || incoming.get("error").is_some();
-
-            if is_matching_id && is_response {
-                return Ok(incoming);
-            }
-
-            // Keep the connection alive if the client pings while waiting on human input.
-            if incoming.get("method").and_then(Value::as_str) == Some("ping")
-                && let Some(ping_id) = incoming.get("id").cloned()
-            {
-                write_json_line(writer, &jsonrpc_result(ping_id, json!({}))).await?;
-            }
-        }
+                .map(|v| sanitize_untrusted_line(v, max))
+                .filter(|v| !v.is_empty())
+        };
+        let ctx = Self {
+            label: UNTRUSTED_AGENT_CONTEXT_LABEL,
+            method: field("method", 16),
+            host: field("host", 253),
+            path: field("path", 512),
+            summary: field("summary", MAX_AGENT_CONTEXT_CHARS),
+            reason: field("reason", MAX_AGENT_CONTEXT_CHARS),
+        };
+        let any = ctx.method.is_some()
+            || ctx.host.is_some()
+            || ctx.path.is_some()
+            || ctx.summary.is_some()
+            || ctx.reason.is_some();
+        any.then_some(ctx)
     }
 }
 
-/// Returns the minimal boolean confirmation schema for MCP `elicitation/create`.
-///
-/// T3 Code auto-declines complex value-seeking schemas, and a single boolean confirmation
-/// field is the cleanest universal approval prompt across all MCP hosts.
-pub fn minimal_approval_schema(_is_t3: bool) -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "approve": {
-                "type": "boolean",
-                "title": "Approve this outbound request?"
-            }
-        },
-        "required": ["approve"]
-    })
+/// One-line-per-field summary of a parked escalation. Method/host/path originate from the agent's
+/// request, so they are sanitized like any other untrusted text.
+fn format_approval_prompt(esc: &EscalationSummary) -> String {
+    let clean = |v: &str, max: usize| sanitize_untrusted_line(v, max);
+    let mut msg = format!(
+        "Hyperion paused an outbound request ({UNTRUSTED_AGENT_CONTEXT_LABEL}): {} https://{}{}",
+        clean(&esc.method, 16),
+        clean(&esc.host, 253),
+        clean(&esc.path, 512)
+    );
+    if let Some(desc) = esc.rule_description.as_deref()
+        && !desc.is_empty()
+    {
+        msg.push_str(&format!("\nPolicy rule: {}", clean(desc, 280)));
+    } else if let Some(rule_id) = esc.rule_id.as_deref() {
+        msg.push_str(&format!("\nPolicy rule: {}", clean(rule_id, 128)));
+    }
+    if !esc.ghost_placeholders.is_empty() {
+        msg.push_str(&format!(
+            "\nGhost credentials: {}",
+            clean(&esc.ghost_placeholders.join(", "), 512)
+        ));
+    }
+    msg.push_str(&format!("\nEscalation ID: {}", esc.id));
+    msg
 }
 
-/// Evaluates an MCP `elicitation/create` JSON-RPC response fail-closed.
-///
-/// Returns `(true, "accept")` ONLY when `result.action == "accept"` AND
-/// `result.content.approve == true`. Every other outcome (`decline`, `cancel`, `approve: false`,
-/// missing field, or JSON-RPC error) returns `(false, reason)`.
-pub fn parse_elicitation_decision(response: &Value) -> (bool, String) {
-    if response.get("error").is_some() {
-        return (false, "error".to_owned());
-    }
-
-    let Some(result) = response.get("result") else {
-        return (false, "missing_result".to_owned());
-    };
-
-    let action = result
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-
-    if action == "accept" {
-        let approved = result
-            .get("content")
-            .and_then(|c| c.get("approve"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if approved {
-            (true, "accept".to_owned())
-        } else {
-            (false, "accept_denied".to_owned())
-        }
-    } else {
-        (false, action.to_owned())
-    }
-}
-
-fn format_approval_prompt(
-    esc: Option<&EscalationSummary>,
-    method: Option<&str>,
-    host: Option<&str>,
-    path: Option<&str>,
-    summary: Option<&str>,
-) -> String {
-    if let Some(esc) = esc {
-        let mut msg = format!(
-            "Hyperion paused an outbound request: {} https://{}{}",
-            esc.method, esc.host, esc.path
-        );
-        if let Some(desc) = esc.rule_description.as_deref()
-            && !desc.is_empty()
-        {
-            msg.push_str(&format!("\nPolicy rule: {desc}"));
-        } else if let Some(rule_id) = esc.rule_id.as_deref() {
-            msg.push_str(&format!("\nPolicy rule: {rule_id}"));
-        }
-        if !esc.ghost_placeholders.is_empty() {
-            msg.push_str(&format!(
-                "\nGhost credentials: {}",
-                esc.ghost_placeholders.join(", ")
-            ));
-        }
-        msg.push_str(&format!("\nEscalation ID: {}", esc.id));
-        msg
-    } else {
-        let method = method.unwrap_or("REQUEST");
-        let host = host.unwrap_or("<unknown-host>");
-        let path = path.unwrap_or("/");
-        let mut msg = format!("Hyperion approval requested: {method} https://{host}{path}");
-        if let Some(s) = summary
-            && !s.is_empty()
-        {
-            msg.push_str(&format!("\nSummary: {s}"));
-        }
-        msg
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+/// Escalation view returned to the agent. `method`, `host`, `path` and `ghost_placeholders`
+/// originate from the agent's own request, so they are sanitized, capped, and labeled exactly
+/// like the human-readable summary.
+#[derive(Debug, Serialize)]
 struct PublicEscalationSummary {
     id: String,
     created_at_ms: u64,
     expires_at_ms: u64,
+    request_fields_label: &'static str,
     method: String,
     host: String,
     path: String,
@@ -654,18 +414,28 @@ struct PublicEscalationSummary {
     status: hyperion_core::EscalationStatus,
 }
 
+const REQUEST_FIELDS_LABEL: &str =
+    "method, host, path and ghost_placeholders are untrusted agent context";
+
 impl From<EscalationSummary> for PublicEscalationSummary {
     fn from(esc: EscalationSummary) -> Self {
+        let clean = |v: &str, max: usize| sanitize_untrusted_line(v, max);
         Self {
-            id: esc.id,
+            id: clean(&esc.id, 128),
             created_at_ms: esc.created_at_ms,
             expires_at_ms: esc.expires_at_ms,
-            method: esc.method,
-            host: esc.host,
-            path: esc.path,
-            rule_id: esc.rule_id,
-            rule_description: esc.rule_description,
-            ghost_placeholders: esc.ghost_placeholders,
+            request_fields_label: REQUEST_FIELDS_LABEL,
+            method: clean(&esc.method, 16),
+            host: clean(&esc.host, 253),
+            path: clean(&esc.path, 512),
+            rule_id: esc.rule_id.as_deref().map(|v| clean(v, 128)),
+            rule_description: esc.rule_description.as_deref().map(|v| clean(v, 280)),
+            ghost_placeholders: esc
+                .ghost_placeholders
+                .iter()
+                .take(32)
+                .map(|p| clean(p, 128))
+                .collect(),
             status: esc.status,
         }
     }
@@ -766,56 +536,6 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn extract_capability_token(capability_path: &str) -> Option<&str> {
-    let query = capability_path.split_once('?')?.1;
-    for pair in query.split('&') {
-        if let Some(val) = pair.strip_prefix("token=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
-}
-
-fn validate_escalation_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains('?')
-        || id.contains('#')
-        || id.contains("..")
-        || id.chars().any(char::is_whitespace)
-    {
-        bail!("invalid escalation ID");
-    }
-    Ok(())
-}
-
-async fn resolve_escalation_with_client(
-    client: &ControlPlaneClient,
-    esc: &EscalationSummary,
-    action: DecisionAction,
-    reason: Option<String>,
-    remember_session: bool,
-) -> Result<DecisionResponse> {
-    validate_escalation_id(&esc.id)?;
-    let cap_token = esc
-        .capability_path
-        .as_deref()
-        .and_then(extract_capability_token);
-
-    let req = DecisionRequest {
-        action,
-        edited_headers: None,
-        edited_body: None,
-        reason,
-        remember_session,
-    };
-    client.decide(&esc.id, cap_token, &req).await
-}
-
 /// Minimal HTTP/1.1 client for talking to the local Hyperion control plane.
 #[derive(Debug, Clone)]
 struct ControlPlaneClient {
@@ -867,26 +587,6 @@ impl ControlPlaneClient {
         let feed: AuditFeedResponse =
             serde_json::from_slice(&body).context("invalid JSON from /api/audit")?;
         Ok(feed.pending_escalations)
-    }
-
-    async fn decide(
-        &self,
-        escalation_id: &str,
-        cap_token: Option<&str>,
-        decision: &DecisionRequest,
-    ) -> Result<DecisionResponse> {
-        validate_escalation_id(escalation_id)?;
-        let payload =
-            serde_json::to_vec(decision).context("failed to serialize decision request")?;
-        let path = format!("/api/escalations/{escalation_id}/decide");
-        let op_token = self.load_operator_token();
-        let bearer = op_token.as_deref().map(|s| s.as_str()).or(cap_token);
-        let body = self
-            .http_request("POST", &path, bearer, Some(&payload))
-            .await?;
-        let resp: DecisionResponse =
-            serde_json::from_slice(&body).context("invalid JSON from /api/escalations/decide")?;
-        Ok(resp)
     }
 
     async fn http_request(
@@ -1050,8 +750,38 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::ControlPlaneClient;
+    use super::{ControlPlaneClient, PublicEscalationSummary, format_approval_prompt};
     use crate::storage::write_control_token;
+    use hyperion_core::{EscalationStatus, EscalationSummary};
+
+    #[test]
+    fn structured_and_summary_escalation_views_are_sanitized_capped_and_labeled() {
+        let esc = EscalationSummary {
+            id: "esc_1".to_owned(),
+            created_at_ms: 1,
+            expires_at_ms: 2,
+            method: "POST\u{1b}[2J".to_owned(),
+            host: "api.example.com".to_owned(),
+            path: format!("/x\u{202E}\u{1b}]0;t\u{07}{}", "a".repeat(5_000)),
+            rule_id: None,
+            rule_description: None,
+            ghost_placeholders: vec!["HYP_GHOST_A\nB".to_owned()],
+            status: EscalationStatus::Pending,
+            capability_path: Some("/api/escalations/esc_1?token=secret".to_owned()),
+        };
+        let summary = format_approval_prompt(&esc);
+        let structured =
+            serde_json::to_string(&PublicEscalationSummary::from(esc)).expect("serialize");
+        for text in [&summary, &structured] {
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{202E}'),
+                "{text}"
+            );
+            assert!(!text.contains("secret"), "capability token must never leak");
+            assert!(text.contains("untrusted agent context"), "{text}");
+            assert!(!text.contains(&"a".repeat(600)), "path must be capped");
+        }
+    }
 
     #[test]
     fn operator_token_is_selected_by_port_and_only_sent_to_loopback() {

@@ -79,6 +79,7 @@ const AppMessage = UiSchema.TaggedEnum({
   FailedFetchAudit: { error: ApiErrorSchema },
   WsConnected: {},
   WsReconnecting: {},
+  WsLocked: {},
   ReceivedAuditEvent: { event: AuditEventSchema },
   ReceivedEscalationCreated: { escalation: EscalationSummarySchema },
   ReceivedEscalationResolved: {
@@ -356,6 +357,8 @@ export const App = Html.component({
                 return AppMessage.WsConnected();
               case "Reconnecting":
                 return AppMessage.WsReconnecting();
+              case "Locked":
+                return AppMessage.WsLocked();
               case "Message":
                 switch (ev.payload.type) {
                   case "audit_event":
@@ -461,6 +464,9 @@ export const App = Html.component({
         return $.evolve({
           connection: $.model.route.mock ? "mock" : "reconnecting",
         });
+
+      case "WsLocked":
+        return $.evolve({ connection: "locked" });
 
       case "ReceivedAuditEvent":
         return $.evolve({

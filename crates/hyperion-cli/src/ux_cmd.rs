@@ -336,10 +336,15 @@ pub fn collect_status(data_dir: &Path) -> StatusReport {
     let key_path = data_dir.join(CA_KEY_FILENAME);
     let cert_present = cert_path.is_file();
     let key_present = key_path.is_file();
+    // Read under a shared CA lock so a concurrent rotation can't hand us a partial cert; if
+    // the lock can't be taken in time, report the fingerprint as unavailable.
     let sha256_fingerprint = if cert_present {
-        read_bounded_bytes(&cert_path, MAX_CA_CERT_READ_BYTES)
-            .ok()
-            .map(|bytes| sha256_hex(&bytes))
+        hyperion_proxy::CaLock::read_snapshot(data_dir, std::time::Duration::from_secs(2), |_| {
+            read_bounded_bytes(&cert_path, MAX_CA_CERT_READ_BYTES)
+                .map_err(|e| hyperion_proxy::ProxyError::CaIo(std::io::Error::other(e.to_string())))
+        })
+        .ok()
+        .map(|bytes| sha256_hex(&bytes))
     } else {
         None
     };
@@ -889,12 +894,35 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     let cert_path = data_dir.join(CA_CERT_FILENAME);
     let key_path = data_dir.join(CA_KEY_FILENAME);
     let bundle_path = data_dir.join(CA_BUNDLE_FILENAME);
-    if !cert_path.is_file() || !key_path.is_file() {
-        checks.push(DoctorCheck {
-            id: "local_ca".to_owned(),
-            status: CheckStatus::Fail,
-            message: "local MITM CA certificate or key is missing".to_owned(),
-            remediation: Some("hyp init".to_owned()),
+    // Fallible presence/type classification (S46): only confirmed absence suggests `hyp init`;
+    // a wrong-type path or a failed lookup is reported as what it is. Races after this point
+    // surface from the snapshot inspection below as a "re-run" warning.
+    let ca_paths_state = [&cert_path, &key_path]
+        .into_iter()
+        .map(|p| (p, fs::metadata(p)))
+        .find_map(|(p, meta)| match meta {
+            Ok(m) if m.is_file() => None,
+            Ok(_) => Some((p, Err("is not a regular file"))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some((p, Ok(()))),
+            Err(_) => Some((p, Err("could not be inspected"))),
+        });
+    if let Some((path, state)) = ca_paths_state {
+        checks.push(match state {
+            Ok(()) => DoctorCheck {
+                id: "local_ca".to_owned(),
+                status: CheckStatus::Fail,
+                message: "local MITM CA certificate or key is missing".to_owned(),
+                remediation: Some("hyp init".to_owned()),
+            },
+            Err(what) => DoctorCheck {
+                id: "local_ca".to_owned(),
+                status: CheckStatus::Fail,
+                message: format!("local MITM CA path {} {what}", term::tilde(path)),
+                remediation: Some(format!(
+                    "check {} by hand; it must be a readable regular file",
+                    term::tilde(path)
+                )),
+            },
         });
     } else if matches!(unix_is_owner_only(&key_path), Some(false)) {
         checks.push(DoctorCheck {
@@ -908,9 +936,12 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
             remediation: Some("hyp doctor --fix".to_owned()),
         });
     } else {
-        match LocalCa::validate_readonly(data_dir) {
-            Ok(()) => {
-                if matches!(LocalCa::is_legacy_unbounded_expiry(data_dir), Ok(true)) {
+        // One consistent snapshot for validity + expiry. An inspection failure (lock busy,
+        // I/O) is reported as such and never as "invalid" — so doctor can never recommend
+        // deleting a healthy CA just because a rotation or daemon start held the lock.
+        match LocalCa::inspect_readonly(data_dir, std::time::Duration::from_secs(5)) {
+            Ok(inspection) if inspection.pair_valid => {
+                if inspection.legacy_expiry {
                     checks.push(DoctorCheck {
                         id: "local_ca".to_owned(),
                         status: CheckStatus::Warn,
@@ -926,6 +957,14 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                                 .to_owned(),
                         remediation: Some("hyp doctor --fix".to_owned()),
                     });
+                } else if !data_dir.join(hyperion_proxy::CA_LOCK_FILENAME).is_file() {
+                    // Read-only doctor never creates it; any CA writer (or --fix) does.
+                    checks.push(DoctorCheck {
+                        id: "local_ca".to_owned(),
+                        status: CheckStatus::Warn,
+                        message: "ca.lock is missing (data dir predates CA locking), so CA reads are not yet serialized with rotation".to_owned(),
+                        remediation: Some("hyp doctor --fix".to_owned()),
+                    });
                 } else {
                     checks.push(DoctorCheck {
                         id: "local_ca".to_owned(),
@@ -938,7 +977,17 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                     });
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    id: "local_ca".to_owned(),
+                    status: CheckStatus::Warn,
+                    message: format!(
+                        "could not inspect the local MITM CA right now ({err}); it may be mid-rotation or held by a starting daemon"
+                    ),
+                    remediation: Some("re-run hyp doctor".to_owned()),
+                });
+            }
+            Ok(_) => {
                 checks.push(DoctorCheck {
                     id: "local_ca".to_owned(),
                     status: CheckStatus::Fail,

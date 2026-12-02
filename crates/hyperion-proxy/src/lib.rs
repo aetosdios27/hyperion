@@ -10,11 +10,12 @@ pub mod notify;
 pub mod proxy;
 
 pub use ca::{
-    CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, DEFAULT_CA_CACHE_SIZE, LocalCa,
+    CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
+    CaInspection, CaLock, DEFAULT_CA_CACHE_SIZE, LocalCa,
 };
 pub use control::{
-    ControlState, OPERATOR_TOKEN_HEADER, WS_TICKET_TTL_MS, generate_operator_token, local_router,
-    relay_router,
+    ControlState, OPERATOR_TOKEN_HEADER, WS_PROTOCOL, WS_TICKET_TTL_MS, generate_operator_token,
+    local_router, relay_router,
 };
 pub use error::ProxyError;
 pub use escalate::{

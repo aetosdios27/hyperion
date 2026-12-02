@@ -22,6 +22,146 @@ pub const CA_CERT_FILENAME: &str = "ca.pem";
 pub const CA_KEY_FILENAME: &str = "ca-key.pem";
 pub const CA_BUNDLE_FILENAME: &str = "ca-bundle.pem";
 pub const DEFAULT_CA_CACHE_SIZE: u64 = 1_000;
+/// Lock file serializing every read and write of the CA files in a data dir.
+pub const CA_LOCK_FILENAME: &str = "ca.lock";
+/// How long CA operations wait for a concurrent holder (e.g. a rotation) before failing closed.
+pub const CA_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Exclusive guard over a data dir's CA files (`ca.lock`). Every `LocalCa` entry point takes it
+/// internally; hold one explicitly (and use the `*_locked` variants) to make a check-then-write
+/// sequence atomic, e.g. "is it legacy? is a daemon live? rotate". Released on drop.
+#[derive(Debug)]
+pub struct CaLock {
+    _file: fs::File,
+    dir: PathBuf,
+}
+
+impl CaLock {
+    /// Acquires the CA lock for `dir`, retrying for at most `timeout`. Fails closed.
+    pub fn acquire(
+        dir: impl AsRef<Path>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, ProxyError> {
+        let dir = dir.as_ref();
+        if !dir.is_dir() {
+            return Err(ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Hyperion data directory does not exist",
+            )));
+        }
+        let path = dir.join(CA_LOCK_FILENAME);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).map_err(ProxyError::CaIo)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        _file: file,
+                        dir: dir.to_path_buf(),
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(ProxyError::CaIo(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for the CA lock (ca.lock)",
+                    )));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(ProxyError::CaIo(err)),
+            }
+        }
+    }
+
+    /// Shared, strictly read-only acquisition for inspection paths (`hyp doctor`, `hyp status`):
+    /// opens `ca.lock` without creating it (so it works on read-only data dirs) and waits for
+    /// any writer. Returns `Ok(None)` when the lock file does not exist yet (a data dir created
+    /// before `ca.lock` existed; every CA writer creates it, so no lock-aware writer can be
+    /// active). Fails closed on timeout.
+    pub fn acquire_shared_readonly(
+        dir: impl AsRef<Path>,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Self>, ProxyError> {
+        let dir = dir.as_ref();
+        let file = match fs::File::open(dir.join(CA_LOCK_FILENAME)) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(ProxyError::CaIo(err)),
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    return Ok(Some(Self {
+                        _file: file,
+                        dir: dir.to_path_buf(),
+                    }));
+                }
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(ProxyError::CaIo(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for the CA lock (ca.lock)",
+                    )));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(ProxyError::CaIo(err)),
+            }
+        }
+    }
+
+    /// Runs the read-only `read` against `dir` as a consistent snapshot: under the shared lock
+    /// when `ca.lock` exists; when it does not (pre-lock data dir), the result is accepted only
+    /// if `ca.lock` is still absent afterwards — otherwise a writer appeared mid-read and the
+    /// read is retried under the lock (S41). Never creates anything.
+    pub fn read_snapshot<T>(
+        dir: impl AsRef<Path>,
+        timeout: std::time::Duration,
+        read: impl Fn(&Path) -> Result<T, ProxyError>,
+    ) -> Result<T, ProxyError> {
+        let dir = dir.as_ref();
+        for _ in 0..2 {
+            let guard = Self::acquire_shared_readonly(dir, timeout)?;
+            let result = read(dir);
+            // try_exists: a failed lookup is not proof of absence (S49).
+            if guard.is_some()
+                || !dir
+                    .join(CA_LOCK_FILENAME)
+                    .try_exists()
+                    .map_err(ProxyError::CaIo)?
+            {
+                return result;
+            }
+        }
+        Err(ProxyError::CaIo(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "CA changed while it was being read; retry",
+        )))
+    }
+
+    /// The data dir this guard protects.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Result of [`LocalCa::inspect_readonly`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaInspection {
+    /// The certificate and key parse and match.
+    pub pair_valid: bool,
+    /// The certificate uses rcgen's legacy `4096-01-01` expiry.
+    pub legacy_expiry: bool,
+}
 
 /// Manages the local self-signed Hyperion MITM root CA and combined trust bundle.
 pub struct LocalCa {
@@ -49,11 +189,45 @@ impl LocalCa {
     /// Bounds PEM reads to 256 KiB, zeroizes the private key buffer, and verifies that the
     /// certificate and key parse and cryptographically match.
     pub fn validate_readonly(dir: impl AsRef<Path>) -> Result<(), ProxyError> {
+        CaLock::read_snapshot(dir, CA_LOCK_TIMEOUT, Self::validate_readonly_in)
+    }
+
+    /// One consistent read-only inspection of the CA for `hyp doctor` (S43): pair validity and
+    /// legacy expiry from the same snapshot. `Err` means the CA could not be *inspected* (lock
+    /// timeout, I/O); it never means the CA is invalid.
+    pub fn inspect_readonly(
+        dir: impl AsRef<Path>,
+        timeout: std::time::Duration,
+    ) -> Result<CaInspection, ProxyError> {
+        CaLock::read_snapshot(dir, timeout, |dir| match Self::validate_readonly_in(dir) {
+            Ok(()) => Ok(CaInspection {
+                pair_valid: true,
+                legacy_expiry: Self::is_legacy_in(dir)?,
+            }),
+            Err(ProxyError::CaParse(_)) => Ok(CaInspection {
+                pair_valid: false,
+                legacy_expiry: false,
+            }),
+            Err(ProxyError::CaIo(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                Ok(CaInspection {
+                    pair_valid: false,
+                    legacy_expiry: false,
+                })
+            }
+            Err(err) => Err(err),
+        })
+    }
+
+    /// [`Self::validate_readonly`] for a caller already holding the CA lock.
+    pub fn validate_readonly_locked(lock: &CaLock) -> Result<(), ProxyError> {
+        Self::validate_readonly_in(lock.dir())
+    }
+
+    fn validate_readonly_in(dir: &Path) -> Result<(), ProxyError> {
         use std::io::Read as _;
 
         const MAX_CA_PEM_BYTES: u64 = 256 * 1024;
 
-        let dir = dir.as_ref();
         let cert_pem_path = dir.join(CA_CERT_FILENAME);
         let key_pem_path = dir.join(CA_KEY_FILENAME);
 
@@ -138,11 +312,20 @@ impl LocalCa {
     /// Returns `true` if the existing `ca.pem` in `dir` has the legacy rcgen default
     /// `4096-01-01` GeneralizedTime expiry (which strict TLS stacks can reject).
     pub fn is_legacy_unbounded_expiry(dir: impl AsRef<Path>) -> Result<bool, ProxyError> {
+        CaLock::read_snapshot(dir, CA_LOCK_TIMEOUT, Self::is_legacy_in)
+    }
+
+    /// [`Self::is_legacy_unbounded_expiry`] for a caller already holding the CA lock.
+    pub fn is_legacy_unbounded_expiry_locked(lock: &CaLock) -> Result<bool, ProxyError> {
+        Self::is_legacy_in(lock.dir())
+    }
+
+    fn is_legacy_in(dir: &Path) -> Result<bool, ProxyError> {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         use std::io::Read as _;
 
         const MAX_CA_PEM_BYTES: u64 = 256 * 1024;
-        let cert_path = dir.as_ref().join(CA_CERT_FILENAME);
+        let cert_path = dir.join(CA_CERT_FILENAME);
         let mut cert_bytes = Vec::new();
         fs::File::open(&cert_path)
             .map_err(ProxyError::CaIo)?
@@ -168,6 +351,13 @@ impl LocalCa {
     pub fn rotate(dir: impl AsRef<Path>) -> Result<Self, ProxyError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(ProxyError::CaIo)?;
+        let lock = CaLock::acquire(dir, CA_LOCK_TIMEOUT)?;
+        Self::rotate_locked(&lock)
+    }
+
+    /// [`Self::rotate`] for a caller already holding the CA lock.
+    pub fn rotate_locked(lock: &CaLock) -> Result<Self, ProxyError> {
+        let dir = lock.dir();
 
         let cert_pem_path = dir.join(CA_CERT_FILENAME);
         let key_pem_path = dir.join(CA_KEY_FILENAME);
@@ -193,6 +383,13 @@ impl LocalCa {
     pub fn load_or_generate(dir: impl AsRef<Path>) -> Result<Self, ProxyError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(ProxyError::CaIo)?;
+        let lock = CaLock::acquire(dir, CA_LOCK_TIMEOUT)?;
+        Self::load_or_generate_locked(&lock)
+    }
+
+    /// [`Self::load_or_generate`] for a caller already holding the CA lock.
+    pub fn load_or_generate_locked(lock: &CaLock) -> Result<Self, ProxyError> {
+        let dir = lock.dir();
 
         let cert_pem_path = dir.join(CA_CERT_FILENAME);
         let key_pem_path = dir.join(CA_KEY_FILENAME);
@@ -220,7 +417,7 @@ impl LocalCa {
             });
         }
 
-        Self::rotate(dir)
+        Self::rotate_locked(lock)
     }
 
     /// Path to the PEM-encoded root CA certificate (`ca.pem`), suitable for additive trust
@@ -394,4 +591,99 @@ fn enforce_key_permissions(path: &Path) -> Result<(), ProxyError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ca_lock_is_exclusive_and_locked_variants_work_while_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = CaLock::acquire(dir.path(), std::time::Duration::from_millis(50)).expect("lock");
+        // Any other CA reader/writer (another daemon, `hyp init`, `doctor --deep`) waits.
+        assert!(CaLock::acquire(dir.path(), std::time::Duration::from_millis(50)).is_err());
+        // The holder can do an atomic check-then-rotate sequence.
+        let ca = LocalCa::load_or_generate_locked(&lock).expect("generate");
+        assert!(!LocalCa::is_legacy_unbounded_expiry_locked(&lock).expect("legacy check"));
+        LocalCa::validate_readonly_locked(&lock).expect("valid");
+        let rotated = LocalCa::rotate_locked(&lock).expect("rotate");
+        assert_ne!(ca.cert_pem(), rotated.cert_pem());
+        drop(lock);
+        let reloaded = LocalCa::load_or_generate(dir.path()).expect("reload");
+        assert_eq!(reloaded.cert_pem(), rotated.cert_pem());
+    }
+
+    #[test]
+    fn readonly_inspection_never_creates_the_lock_and_waits_for_writers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No ca.lock yet (pre-lock data dir): inspection proceeds without creating it.
+        assert!(
+            CaLock::acquire_shared_readonly(dir.path(), std::time::Duration::from_millis(10))
+                .expect("readonly")
+                .is_none()
+        );
+        assert!(!dir.path().join(CA_LOCK_FILENAME).exists());
+        // While a writer holds the lock, readers fail closed; two readers can share it.
+        let writer = CaLock::acquire(dir.path(), std::time::Duration::from_millis(50)).expect("w");
+        assert!(
+            CaLock::acquire_shared_readonly(dir.path(), std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(writer);
+        let r1 = CaLock::acquire_shared_readonly(dir.path(), std::time::Duration::from_millis(50))
+            .expect("r1");
+        let r2 = CaLock::acquire_shared_readonly(dir.path(), std::time::Duration::from_millis(50))
+            .expect("r2");
+        assert!(r1.is_some() && r2.is_some());
+        assert!(CaLock::acquire(dir.path(), std::time::Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn snapshot_reads_retry_under_the_lock_when_a_writer_appears_mid_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = std::cell::Cell::new(0u32);
+        // First (unlocked) read races a writer that creates ca.lock: that result is discarded
+        // and the read re-runs under the shared lock.
+        let value = CaLock::read_snapshot(dir.path(), std::time::Duration::from_millis(50), |d| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                drop(CaLock::acquire(d, std::time::Duration::from_millis(50))?);
+                return Ok("torn");
+            }
+            Ok("consistent")
+        })
+        .expect("snapshot");
+        assert_eq!((value, calls.get()), ("consistent", 2));
+    }
+
+    #[test]
+    fn inspection_under_writer_contention_is_an_error_not_an_invalid_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        LocalCa::load_or_generate(dir.path()).expect("ca");
+        let healthy = LocalCa::inspect_readonly(dir.path(), std::time::Duration::from_millis(50))
+            .expect("inspect");
+        assert!(healthy.pair_valid && !healthy.legacy_expiry);
+        let writer = CaLock::acquire(dir.path(), std::time::Duration::from_millis(50)).expect("w");
+        assert!(
+            LocalCa::inspect_readonly(dir.path(), std::time::Duration::from_millis(50)).is_err(),
+            "a busy lock must surface as an inspection failure, never pair_valid=false"
+        );
+        drop(writer);
+        std::fs::write(dir.path().join(CA_KEY_FILENAME), "not a key").expect("corrupt");
+        let broken = LocalCa::inspect_readonly(dir.path(), std::time::Duration::from_millis(50))
+            .expect("inspect");
+        assert!(!broken.pair_valid);
+    }
+
+    #[test]
+    fn ca_lock_fails_closed_for_missing_data_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nope");
+        assert!(CaLock::acquire(&missing, std::time::Duration::from_millis(10)).is_err());
+        assert!(
+            !missing.exists(),
+            "read-only checks must not create the data dir"
+        );
+    }
 }

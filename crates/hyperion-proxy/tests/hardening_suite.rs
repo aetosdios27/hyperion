@@ -20,7 +20,7 @@ use hyperion_core::{
 };
 use hyperion_proxy::{
     ControlState, EscalationCoordinator, FreezeOutcome, FreezeRequest, HyperionProxyHandler,
-    OPERATOR_TOKEN_HEADER, ProxyError, ProxyShared, local_router, relay_router,
+    OPERATOR_TOKEN_HEADER, ProxyError, ProxyShared, WS_PROTOCOL, local_router, relay_router,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinHandle;
@@ -510,13 +510,17 @@ async fn websocket_upgrade_cross_origin_is_rejected_before_handler() {
     // valid ticket, is rejected by the Origin guard.
     let res = send(
         &app,
-        get(&format!("/api/events?ticket={ticket}"))
+        get("/api/events")
             .header(header::HOST, "127.0.0.1:8788")
             .header(header::ORIGIN, "http://evil.example")
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, "websocket")
             .header(header::SEC_WEBSOCKET_VERSION, "13")
             .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                format!("{WS_PROTOCOL}, hyperion.ticket.{ticket}"),
+            )
             .body(AxumBody::empty())
             .expect("req"),
     )
@@ -524,7 +528,8 @@ async fn websocket_upgrade_cross_origin_is_rejected_before_handler() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
-/// Sends a raw HTTP/1.1 WebSocket upgrade over TCP and returns the status line.
+/// Sends a raw HTTP/1.1 WebSocket upgrade over TCP and returns the response head
+/// (status line + headers).
 async fn raw_ws_upgrade(addr: std::net::SocketAddr, path: &str, extra_headers: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
     let req = format!(
@@ -532,13 +537,21 @@ async fn raw_ws_upgrade(addr: std::net::SocketAddr, path: &str, extra_headers: &
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra_headers}\r\n"
     );
     stream.write_all(req.as_bytes()).await.expect("write");
-    let mut buf = vec![0u8; 1024];
+    let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
         .await
         .expect("read timeout")
         .expect("read");
     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-    text.lines().next().unwrap_or_default().to_owned()
+    text.split("\r\n\r\n").next().unwrap_or_default().to_owned()
+}
+
+fn status_line(head: &str) -> &str {
+    head.lines().next().unwrap_or_default()
+}
+
+fn ticket_protocols(ticket: &str) -> String {
+    format!("Sec-WebSocket-Protocol: {WS_PROTOCOL}, hyperion.ticket.{ticket}\r\n")
 }
 
 #[tokio::test]
@@ -571,51 +584,126 @@ async fn websocket_events_requires_operator_auth_over_real_socket() {
     };
     let same_origin = format!("Origin: http://{addr}\r\n");
 
-    let status = raw_ws_upgrade(addr, "/api/events", "").await;
-    assert!(status.contains(" 401 "), "unauthenticated WS: {status}");
+    let head = raw_ws_upgrade(addr, "/api/events", "").await;
+    assert!(
+        status_line(&head).contains(" 401 "),
+        "unauthenticated WS: {head}"
+    );
 
     // Cookies never authenticate, even carrying the operator token.
-    let status = raw_ws_upgrade(
+    let head = raw_ws_upgrade(
         addr,
         "/api/events",
         &format!("{same_origin}Cookie: hyperion_session={op}\r\n"),
     )
     .await;
     assert!(
-        status.contains(" 401 "),
-        "cookie must not authenticate: {status}"
+        status_line(&head).contains(" 401 "),
+        "cookie must not authenticate: {head}"
     );
 
-    let status = raw_ws_upgrade(addr, "/api/events?ticket=forged", &same_origin).await;
-    assert!(status.contains(" 401 "), "forged ticket: {status}");
-
-    let ticket = mint().await;
-    let status = raw_ws_upgrade(
+    let head = raw_ws_upgrade(
         addr,
-        &format!("/api/events?ticket={ticket}"),
-        "Origin: http://evil.example\r\n",
+        "/api/events",
+        &format!("{same_origin}{}", ticket_protocols("forged")),
     )
     .await;
-    assert!(status.contains(" 403 "), "CSWSH with ticket: {status}");
+    assert!(
+        status_line(&head).contains(" 401 "),
+        "forged ticket: {head}"
+    );
+
+    // Tickets in the query string are no longer accepted (URLs end up in browser logs).
+    let ticket = mint().await;
+    let head = raw_ws_upgrade(addr, &format!("/api/events?ticket={ticket}"), &same_origin).await;
+    assert!(status_line(&head).contains(" 401 "), "query ticket: {head}");
 
     let ticket = mint().await;
-    let path = format!("/api/events?ticket={ticket}");
-    let status = raw_ws_upgrade(addr, &path, &same_origin).await;
-    assert!(status.contains(" 101 "), "valid ticket: {status}");
+    let head = raw_ws_upgrade(
+        addr,
+        "/api/events",
+        &format!(
+            "Origin: http://evil.example\r\n{}",
+            ticket_protocols(&ticket)
+        ),
+    )
+    .await;
+    assert!(
+        status_line(&head).contains(" 403 "),
+        "CSWSH with ticket: {head}"
+    );
+
+    // Ticket-based upgrades are browser-only and must carry an Origin header.
+    let ticket = mint().await;
+    let head = raw_ws_upgrade(addr, "/api/events", &ticket_protocols(&ticket)).await;
+    assert!(
+        status_line(&head).contains(" 401 "),
+        "ticket without Origin: {head}"
+    );
+
+    let ticket = mint().await;
+    let offer = format!("{same_origin}{}", ticket_protocols(&ticket));
+    let head = raw_ws_upgrade(addr, "/api/events", &offer).await;
+    assert!(status_line(&head).contains(" 101 "), "valid ticket: {head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains(&format!("sec-websocket-protocol: {WS_PROTOCOL}")),
+        "server must select {WS_PROTOCOL}: {head}"
+    );
+    assert!(
+        !head.contains(&ticket),
+        "ticket must never be echoed: {head}"
+    );
     // Single use: replaying the same ticket fails.
-    let status = raw_ws_upgrade(addr, &path, &same_origin).await;
-    assert!(status.contains(" 401 "), "replayed ticket: {status}");
+    let head = raw_ws_upgrade(addr, "/api/events", &offer).await;
+    assert!(
+        status_line(&head).contains(" 401 "),
+        "replayed ticket: {head}"
+    );
 
     // Non-browser clients may authenticate the upgrade with the operator header instead.
-    let status = raw_ws_upgrade(
+    let head = raw_ws_upgrade(
         addr,
         "/api/events",
         &format!("{same_origin}{OPERATOR_TOKEN_HEADER}: {op}\r\n"),
     )
     .await;
-    assert!(status.contains(" 101 "), "operator header WS: {status}");
+    assert!(
+        status_line(&head).contains(" 101 "),
+        "operator header WS: {head}"
+    );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn dashboard_responses_carry_security_headers() {
+    let state = ControlState::new(new_coordinator());
+    let app = local_router(state, None);
+    let res = send(
+        &app,
+        get("/api/health")
+            .header(header::HOST, "127.0.0.1:8788")
+            .body(AxumBody::empty())
+            .expect("req"),
+    )
+    .await;
+    let h = res.headers();
+    let csp = h
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(csp.contains("frame-ancestors 'none'"), "csp: {csp}");
+    assert!(csp.contains("default-src 'self'"), "csp: {csp}");
+    assert!(!csp.contains("unsafe-eval"), "csp: {csp}");
+    assert_eq!(
+        h.get(header::REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        h.get(header::X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
 }
 
 #[tokio::test]

@@ -106,8 +106,11 @@ function readNumber(obj: Record<string, unknown> | null, key: string): number | 
 }
 
 function formatStripeAmount(amount: number | null, currency: string | null): string | null {
-  if (amount === null || amount < 0) return null;
-  const curr = (currency ?? "usd").toLowerCase();
+  if (amount === null || !Number.isFinite(amount) || amount < 0) return null;
+  // The headline only ever carries digits and a strict 3-letter ISO-shaped code; any other
+  // body-supplied "currency" is free text and keeps the fixed, amount-less headline.
+  if (currency === null || !/^[A-Za-z]{3}$/.test(currency)) return null;
+  const curr = currency.toLowerCase();
   const code = curr.toUpperCase();
   const symbol = CURRENCY_SYMBOLS[curr] ?? "";
   const isZeroDecimal = ZERO_DECIMAL_CURRENCIES.has(curr);
@@ -136,7 +139,9 @@ function decodeStripe(
   body: Record<string, unknown> | null
 ): RequestIntent | null {
   const amount = readNumber(body, "amount");
-  const currency = readString(body, "currency");
+  // Validated raw (untrimmed, no default): only an explicit 3-letter code shows an amount.
+  const rawCurrency = body?.["currency"];
+  const currency = typeof rawCurrency === "string" ? rawCurrency : null;
   const formattedAmount = formatStripeAmount(amount, currency);
   const description = readString(body, "description");
   const customer = readString(body, "customer");
@@ -240,11 +245,14 @@ function decodeSlack(
   if (path === "/api/chat.postMessage" || path.startsWith("/api/chat.postMessage/")) {
     const channel = readString(body, "channel");
     const text = readString(body, "text");
-    const headline = channel ? `Post Slack message to ${channel}` : "Post Slack message";
-    return {
-      headline,
-      detailLine: text ? truncateText(text, 90) : null,
-    };
+    // Body values never enter the headline: they belong in the labeled, untrusted detail.
+    const shortText = text ? truncateText(text, 90) : null;
+    const detailLine = channel
+      ? shortText
+        ? `To ${channel}: ${shortText}`
+        : `To ${channel}`
+      : shortText;
+    return { headline: "Post Slack message", detailLine };
   }
   return null;
 }
@@ -310,18 +318,21 @@ function decodeFly(
   body: Record<string, unknown> | null
 ): RequestIntent {
   const appMatch = /^\/v1\/apps\/([^/]+)/.exec(path);
-  const appName = appMatch?.[1] ?? readString(body, "name");
+  const appName = appMatch?.[1] ?? null;
+  // A body-supplied name is untrusted and goes to the labeled detail line, not the headline.
+  const bodyApp = appName === null ? readString(body, "name") : null;
+  const detailLine = bodyApp ? `App ${bodyApp}` : null;
 
   if (method === "DELETE") {
     return {
       headline: appName ? `Delete Fly.io machine in ${appName}` : "Delete Fly.io machine",
-      detailLine: null,
+      detailLine,
     };
   }
 
   return {
     headline: appName ? `Deploy Fly.io machine in ${appName}` : "Deploy Fly.io machine",
-    detailLine: null,
+    detailLine,
   };
 }
 

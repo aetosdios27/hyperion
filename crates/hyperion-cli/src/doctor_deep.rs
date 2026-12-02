@@ -75,6 +75,7 @@ pub fn apply_safe_fixes(data_dir: &Path) -> Vec<String> {
     let key_path = data_dir.join(CA_KEY_FILENAME);
     let bundle_path = data_dir.join(CA_BUNDLE_FILENAME);
 
+    // Every `LocalCa` entry point takes `ca.lock` internally.
     if !cert_path.is_file() || !key_path.is_file() {
         if LocalCa::load_or_generate(data_dir).is_ok() {
             actions.push(format!(
@@ -82,28 +83,8 @@ pub fn apply_safe_fixes(data_dir: &Path) -> Vec<String> {
                 data_dir.display()
             ));
         }
-    } else if matches!(LocalCa::is_legacy_unbounded_expiry(data_dir), Ok(true)) {
-        // Detect a running daemon before rotating: live daemons publish a per-port operator
-        // token (removed on shutdown), and the default `hyp up` holds the control port.
-        let daemon_running = !list_control_token_paths(data_dir).is_empty()
-            || std::net::TcpListener::bind(hyperion_core::DEFAULT_CONTROL_ADDR).is_err();
-        if LocalCa::rotate(data_dir).is_ok() {
-            actions.push(
-                "rotated legacy 4096-01-01 root CA to 10-year validity and refreshed ca-bundle.pem"
-                    .to_owned(),
-            );
-            if daemon_running {
-                anstream::eprintln!(
-                    "{}",
-                    crate::term::paint(
-                        crate::term::WARN,
-                        "warning: a Hyperion daemon is running with the old root CA; restart `hyp up` (and any `hyp <agent>` sessions) to load the new CA"
-                    )
-                );
-            }
-        }
-    } else if !bundle_path.is_file() && LocalCa::load_or_generate(data_dir).is_ok() {
-        actions.push(format!("generated combined {}", bundle_path.display()));
+    } else {
+        repair_existing_ca(data_dir, &bundle_path, &mut actions);
     }
 
     let config_path = data_dir.join(CONFIG_FILENAME);
@@ -143,6 +124,90 @@ pub fn apply_safe_fixes(data_dir: &Path) -> Vec<String> {
 /// Tier 2 (`hyp doctor --deep`): boots an ephemeral in-process Hyperion MITM proxy and
 /// local-only HTTPS echo + SSE server on `127.0.0.1:0`, then probes installed runtimes
 /// (`curl`, `python3`, `node`, `bun`, `deno`) and SSE flush latency.
+/// Repairs an existing CA under the exclusive CA lock (serializing with daemon CA reads):
+/// rotates a legacy root CA, or regenerates a missing bundle,
+/// re-checking legacy status after acquiring it. Liveness is checked under the same lock: a
+/// daemon that read the old CA before we locked is already registered live, and one that
+/// starts later waits for the lock and reads the new CA. If the lock cannot be taken, the
+/// rotation is skipped and reported (fail closed).
+fn repair_existing_ca(data_dir: &Path, bundle_path: &Path, actions: &mut Vec<String>) {
+    let warn = |msg: String| {
+        anstream::eprintln!("{}", crate::term::paint(crate::term::WARN, msg));
+    };
+    let ca_lock = match hyperion_proxy::CaLock::acquire(data_dir, Duration::from_secs(5)) {
+        Ok(lock) => lock,
+        Err(err) => {
+            warn(format!(
+                "warning: skipped CA repair (legacy rotation / bundle refresh): could not lock the CA ({err:#})"
+            ));
+            return;
+        }
+    };
+    if !matches!(
+        LocalCa::is_legacy_unbounded_expiry_locked(&ca_lock),
+        Ok(true)
+    ) {
+        if !bundle_path.is_file() && LocalCa::load_or_generate_locked(&ca_lock).is_ok() {
+            actions.push(format!("generated combined {}", bundle_path.display()));
+        }
+        return;
+    }
+    let daemons_live = crate::storage::any_daemon_live(data_dir);
+    let running_ports = if daemons_live {
+        running_daemon_ports(data_dir)
+    } else {
+        Vec::new()
+    };
+    let rotated = LocalCa::rotate_locked(&ca_lock);
+    drop(ca_lock);
+    if let Err(err) = rotated {
+        warn(format!("warning: legacy root CA rotation failed: {err}"));
+        return;
+    }
+    actions.push(
+        "rotated legacy 4096-01-01 root CA to 10-year validity and refreshed ca-bundle.pem"
+            .to_owned(),
+    );
+    if daemons_live {
+        let ports = if running_ports.is_empty() {
+            "starting".to_owned()
+        } else {
+            running_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        // Exactly one line, on stderr, so `--json` stdout stays machine-readable.
+        warn(format!(
+            "warning: a Hyperion daemon (control port {ports}) is running with the old root CA; restart `hyp up` (and any `hyp <agent>` sessions) to load the new CA"
+        ));
+    }
+}
+
+/// Control ports of daemons that are live for *this* data dir: each daemon holds an exclusive
+/// OS file lock on `control-<port>.lock` in its own data dir for its whole lifetime (released
+/// automatically on exit or crash). Purely local: nothing is sent over the network, so the
+/// operator token can never be disclosed to whatever happens to listen on that port, and a
+/// daemon from another data dir or an unrelated service can never be mistaken for ours.
+fn running_daemon_ports(data_dir: &Path) -> Vec<u16> {
+    let mut ports: Vec<u16> = list_control_token_paths(data_dir)
+        .iter()
+        .filter_map(|p| {
+            p.file_name()?
+                .to_str()?
+                .strip_prefix(crate::storage::CONTROL_TOKEN_PREFIX)?
+                .strip_suffix(crate::storage::CONTROL_TOKEN_SUFFIX)?
+                .parse::<u16>()
+                .ok()
+        })
+        .filter(|port| crate::storage::is_daemon_lock_held(data_dir, *port))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 pub async fn run_deep_loopback_probes(data_dir: &Path) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
@@ -156,7 +221,45 @@ pub async fn run_deep_loopback_probes(data_dir: &Path) -> Vec<DoctorCheck> {
         return checks;
     }
 
-    let ca = match LocalCa::load_or_generate(data_dir) {
+    // Load the CA and copy its bundle under ONE lock hold, then probe against a private
+    // snapshot of exactly that generation, so a concurrent rotation can't make the in-process
+    // proxy serve one CA while the runtimes trust another (S44).
+    let loaded = hyperion_proxy::CaLock::acquire(data_dir, hyperion_proxy::CA_LOCK_TIMEOUT)
+        .and_then(|lock| {
+            let ca = LocalCa::load_or_generate_locked(&lock)?;
+            let bundle = read_bounded(ca.bundle_pem_path(), MAX_SNAPSHOT_BUNDLE_BYTES)
+                .map_err(hyperion_proxy::ProxyError::CaIo)?;
+            Ok((ca, bundle))
+        });
+    // Owner-only from creation (S47): another local account must not be able to swap the PEMs
+    // the probes are about to trust, whatever the process umask is.
+    let mut snapshot_builder = tempfile::Builder::new();
+    snapshot_builder.prefix("hyp-doctor-ca-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        snapshot_builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let snapshot_dir = match snapshot_builder.tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            checks.push(DoctorCheck {
+                id: "deep_probe".to_owned(),
+                status: CheckStatus::Fail,
+                message: format!("failed to create a temporary CA snapshot dir: {err}"),
+                remediation: None,
+            });
+            return checks;
+        }
+    };
+    let ca_cert = snapshot_dir.path().join(CA_CERT_FILENAME);
+    let ca_bundle = snapshot_dir.path().join(CA_BUNDLE_FILENAME);
+    let loaded = loaded.and_then(|(ca, bundle)| {
+        fs::write(&ca_cert, ca.cert_pem()).map_err(hyperion_proxy::ProxyError::CaIo)?;
+        fs::write(&ca_bundle, bundle).map_err(hyperion_proxy::ProxyError::CaIo)?;
+        Ok(ca)
+    });
+    let ca = match loaded {
         Ok(ca) => ca,
         Err(err) => {
             checks.push(DoctorCheck {
@@ -257,9 +360,6 @@ tofu_pin_unscoped_secrets = false
     let proxy_url = format!("http://{proxy_addr}");
     let echo_url = format!("https://localhost:{}/echo", echo_addr.port());
     let sse_url = format!("https://localhost:{}/sse", echo_addr.port());
-    let ca_cert = data_dir.join(CA_CERT_FILENAME);
-    let ca_bundle = data_dir.join(CA_BUNDLE_FILENAME);
-
     // Probe installed runtimes in sequence (each strictly capped at 2s).
     let runtimes: &[(&str, Vec<String>)] = &[
         (
@@ -543,4 +643,23 @@ async fn probe_sse_flush_latency(
             remediation: None,
         },
     }
+}
+
+/// Upper bound for the trust bundle copied into the deep-probe snapshot (system bundles are
+/// a few hundred KiB); bounded so the copy can't balloon while holding the CA lock (S48).
+const MAX_SNAPSHOT_BUNDLE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    fs::File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("trust bundle exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
 }

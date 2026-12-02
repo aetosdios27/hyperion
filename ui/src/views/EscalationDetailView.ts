@@ -1,4 +1,10 @@
 import type { Html } from "@effect/ui/html";
+import {
+  MAX_HEADLINE_CHARS,
+  UNTRUSTED_AGENT_CONTEXT_LABEL,
+  sanitizeAgentText,
+  sanitizeUntrustedLine,
+} from "../untrusted.ts";
 import { HyperionLogo } from "../components/Logo.ts";
 import { decodeRequestIntent } from "../decode.ts";
 import {
@@ -278,8 +284,9 @@ function renderCardContent<M>(
 ) {
   const terminal = isTerminalStatus(detail.status);
   const canDecide = !terminal && !expired;
+  const isTofu = detail.rule_id === "tofu-secret-host-pin" && detail.ghost_placeholders.length > 0;
   const intent =
-    detail.rule_id === "tofu-secret-host-pin" && detail.ghost_placeholders.length > 0
+    isTofu
       ? {
           headline: `Send ${detail.ghost_placeholders
             .map((p) => p.replace(/^HYP_GHOST_/, ""))
@@ -287,6 +294,9 @@ function renderCardContent<M>(
           detailLine: "Approving pins this secret to this host for the rest of the session.",
         }
       : decodeRequestIntent(detail);
+  // Lifted from the agent's request body: sanitized, capped, and labeled as untrusted.
+  const agentDetail =
+    !isTofu && intent.detailLine ? sanitizeAgentText(intent.detailLine) : null;
   const headerEntries = Object.entries(detail.headers);
   const prettyBody = detail.body_preview !== null ? tryPrettyJson(detail.body_preview) : null;
   const headersValidation = props.editMode ? validateHeadersJson(props.editedHeadersText) : null;
@@ -305,9 +315,21 @@ function renderCardContent<M>(
       h.div.class("space-y-1.5").children(
         h.h1
           .class("text-lg sm:text-[21px] font-semibold tracking-tight text-[#ECEAE4] leading-snug")
-          .children(intent.headline),
-        intent.detailLine
+          .children(sanitizeUntrustedLine(intent.headline, MAX_HEADLINE_CHARS)),
+        intent.detailLine && isTofu
           ? h.p.class("text-sm text-[#8B909A] leading-snug break-words").children(intent.detailLine)
+          : null,
+        agentDetail !== null
+          ? h.p
+              .class("text-sm text-[#8B909A] leading-snug break-words")
+              .children(
+                h.span
+                  .class(
+                    "mr-1.5 rounded border border-[#23262D] px-1 py-px font-mono text-[10px] uppercase tracking-wide text-[#8B909A]"
+                  )
+                  .children(UNTRUSTED_AGENT_CONTEXT_LABEL),
+                agentDetail
+              )
           : null,
         h.div
           .class("pt-1 font-mono text-xs text-[#8B909A] break-all")

@@ -39,9 +39,10 @@ use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir,
-    load_env_file_vault_with_auto, load_policy_engine_with_options, normalize_secret_name,
-    open_vault, parse_secret_binding, resolve_data_dir, write_control_token,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
+    acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
+    load_policy_engine_with_options, normalize_secret_name, open_vault, parse_secret_binding,
+    resolve_data_dir, write_control_token,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -584,6 +585,11 @@ pub(crate) struct RunningDaemon {
     operator_token: Zeroizing<String>,
     /// Removed on shutdown so stale credentials do not accumulate.
     control_token_path: PathBuf,
+    /// Exclusive liveness lock (`control-<port>.lock`), held for the daemon's lifetime.
+    daemon_lock: std::fs::File,
+    /// Shared data-dir liveness lock (`daemon.lock`), held from before CA load until exit.
+    daemon_ca_lock: std::fs::File,
+    daemon_lock_path: PathBuf,
 }
 
 /// What the banner says about the active policy.
@@ -613,6 +619,9 @@ impl RunningDaemon {
 
     pub(crate) async fn shutdown(self) -> Result<SessionStats> {
         let _ = std::fs::remove_file(&self.control_token_path);
+        let _ = std::fs::remove_file(&self.daemon_lock_path);
+        drop(self.daemon_lock);
+        drop(self.daemon_ca_lock);
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
         }
@@ -847,6 +856,11 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         .map(|cfg| EscalationNotifier::from_config(cfg, None, notify_signing_secret))
         .transpose()
         .context("failed to initialize escalation notifier")?;
+    // Register as a live daemon for this data dir BEFORE loading the CA, so `doctor --fix`
+    // can never rotate it between our load and our liveness registration.
+    let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
+    // `load_or_generate` reads the CA under `ca.lock`, so a concurrent rotation can never hand
+    // us a cert and key from different generations.
     let ca = LocalCa::load_or_generate(params.data_dir)
         .with_context(|| format!("failed to load local CA in {}", params.data_dir.display()))?;
     let ca_cert_path = ca.cert_pem_path().to_path_buf();
@@ -922,6 +936,10 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     let operator_token = generate_operator_token();
+    // Take the liveness lock before publishing the token so a token file never outlives proof
+    // that its daemon is running.
+    let daemon_lock = acquire_daemon_lock(params.data_dir, bound_control_addr.port())?;
+    let daemon_lock_path = control_lock_path(params.data_dir, bound_control_addr.port());
     let control_token_path = write_control_token(
         params.data_dir,
         bound_control_addr.port(),
@@ -985,6 +1003,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
                 // Unlink while our listener still owns the port, so a replacement daemon that
                 // binds it after shutdown can never have its fresh token removed by us.
                 let _ = std::fs::remove_file(&control_token_path);
+                let _ = std::fs::remove_file(&daemon_lock_path);
                 drop(proxy_listener);
                 let _ = shutdown_watch_tx.send(true);
                 let _ = shutdown_tx.send(());
@@ -1063,6 +1082,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         surface: params.surface,
         operator_token,
         control_token_path,
+        daemon_lock,
+        daemon_lock_path,
+        daemon_ca_lock,
     })
 }
 

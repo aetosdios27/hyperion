@@ -10,6 +10,7 @@ pub mod policy;
 pub mod presets;
 pub mod protocol;
 pub mod token;
+pub mod untrusted;
 pub mod vault;
 
 pub use envfile::{CompositeVault, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv};
@@ -43,6 +44,10 @@ pub use protocol::{
     PolicyAction, WsServerEvent, is_relay_allowed_path,
 };
 pub use token::{CapabilityTokenService, TokenError, VerifiedToken};
+pub use untrusted::{
+    MAX_AGENT_CONTEXT_CHARS, UNTRUSTED_AGENT_CONTEXT_LABEL, escape_for_display,
+    label_untrusted_agent_text, sanitize_untrusted_line, strip_terminal_escapes,
+};
 pub use vault::{
     EncryptedFileVault, FallbackVault, InMemoryVault, KeyringVault, NOTIFY_SIGNING_SECRET_KEY,
     SecretVault, VaultError,

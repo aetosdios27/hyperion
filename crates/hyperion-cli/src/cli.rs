@@ -54,7 +54,7 @@ pub enum Command {
     /// Run a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
     Docker(DockerArgs),
 
-    /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
+    /// Run Hyperion's stdio MCP server (notify-only: lists pending escalations; approvals stay out-of-band).
     Mcp(McpArgs),
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.

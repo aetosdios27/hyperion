@@ -365,7 +365,7 @@ async fn escalation_notifier_delivers_signed_webhook_and_slack_block_kit() {
             .contains("POST api.stripe.com/v1/charges")
     );
     let blocks = slack_json["blocks"].as_array().expect("slack blocks array");
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 4);
     assert_eq!(blocks[0]["type"], "header");
     assert_eq!(blocks[1]["type"], "section");
     let fields_text = serde_json::to_string(&blocks[1]["fields"]).expect("serialize fields");
@@ -373,8 +373,9 @@ async fn escalation_notifier_delivers_signed_webhook_and_slack_block_kit() {
     assert!(fields_text.contains("api.stripe.com"));
     assert!(fields_text.contains("/v1/charges"));
     assert!(fields_text.contains("HYP_GHOST_STRIPE_SECRET_KEY"));
-    assert_eq!(blocks[2]["type"], "actions");
-    assert_eq!(blocks[2]["elements"][0]["url"].as_str(), Some(approval_url));
+    assert_eq!(blocks[2]["type"], "context");
+    assert_eq!(blocks[3]["type"], "actions");
+    assert_eq!(blocks[3]["elements"][0]["url"].as_str(), Some(approval_url));
 
     // 3. Prove the approval_url token actually resolves the parked escalation
     let token = approval_url

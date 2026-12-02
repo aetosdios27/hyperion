@@ -73,12 +73,12 @@ impl HarnessKind {
     /// Native approval surface description for this harness.
     pub const fn approval_mechanism(self) -> &'static str {
         match self {
-            Self::Claude => "MCP elicitation/create + PermissionRequest/Elicitation hook",
-            Self::Codex => "MCP elicitation/create + PermissionRequest hook",
-            Self::OpenCode => "MCP elicitation/create (local stdio server)",
-            Self::Cursor => "MCP elicitation/create (native dialog)",
-            Self::VsCode => "MCP elicitation/create (Copilot Chat prompt)",
-            Self::T3 => "MCP elicitation/create (minimal boolean schema)",
+            Self::Claude => "MCP notify-only tools + PermissionRequest hook",
+            Self::Codex => "MCP notify-only tools + PermissionRequest hook",
+            Self::OpenCode => "MCP notify-only tools (stdio server)",
+            Self::Cursor => "MCP notify-only tools (stdio server)",
+            Self::VsCode => "MCP notify-only tools (stdio server)",
+            Self::T3 => "MCP notify-only tools (stdio server)",
         }
     }
 
@@ -316,17 +316,6 @@ pub fn render_adapter_config(
                                 }
                             ]
                         }
-                    ],
-                    "Elicitation": [
-                        {
-                            "matcher": "hyperion",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": format!("{hyperion_bin} audit --limit 1 --json")
-                                }
-                            ]
-                        }
                     ]
                 }
             });
@@ -336,10 +325,10 @@ pub fn render_adapter_config(
                 config_path: "~/.claude/settings.json (or project .mcp.json)".to_owned(),
                 snippet: pretty_json(&mcp_json),
                 extra_config: Some((
-                    "~/.claude/settings.json (PermissionRequest / Elicitation hooks)".to_owned(),
+                    "~/.claude/settings.json (PermissionRequest hook)".to_owned(),
                     pretty_json(&hooks_json),
                 )),
-                notes: "Claude Code connects to `hyperion mcp` over stdio and renders `elicitation/create` prompts natively. Add the optional hooks block to ~/.claude/settings.json to integrate with PermissionRequest / Elicitation events.".to_owned(),
+                notes: "Claude Code connects to `hyperion mcp` over stdio. Add the optional hooks block to ~/.claude/settings.json to integrate with PermissionRequest events. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::Codex => {
@@ -368,7 +357,7 @@ pub fn render_adapter_config(
                     "~/.codex/hooks.json (PermissionRequest hook)".to_owned(),
                     pretty_json(&hooks_json),
                 )),
-                notes: "Codex CLI loads stdio MCP servers from ~/.codex/config.toml and supports native MCP elicitation prompts alongside ~/.codex/hooks.json.".to_owned(),
+                notes: "Codex CLI loads stdio MCP servers from ~/.codex/config.toml alongside ~/.codex/hooks.json. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::OpenCode => {
@@ -391,7 +380,7 @@ pub fn render_adapter_config(
                 config_path: "opencode.json (or ~/.config/opencode/opencode.json)".to_owned(),
                 snippet: pretty_json(&opencode_json),
                 extra_config: None,
-                notes: "OpenCode spawns `hyperion mcp` as a local stdio MCP server and surfaces `elicitation/create` approvals inside the OpenCode TUI/UI.".to_owned(),
+                notes: "OpenCode spawns `hyperion mcp` as a local stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::Cursor => {
@@ -412,7 +401,7 @@ pub fn render_adapter_config(
                 config_path: "~/.cursor/mcp.json".to_owned(),
                 snippet: pretty_json(&cursor_json),
                 extra_config: None,
-                notes: "Cursor registers `hyperion` as a stdio MCP server and renders `elicitation/create` prompts in its native approval dialog.".to_owned(),
+                notes: "Cursor registers `hyperion` as a stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::VsCode => {
@@ -434,7 +423,7 @@ pub fn render_adapter_config(
                 config_path: ".vscode/mcp.json".to_owned(),
                 snippet: pretty_json(&vscode_json),
                 extra_config: None,
-                notes: "VS Code MCP configuration uses the top-level `servers` key with `type: \"stdio\"` and renders `elicitation/create` prompts in Chat.".to_owned(),
+                notes: "VS Code MCP configuration uses the top-level `servers` key with `type: \"stdio\"`. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::T3 => {
@@ -455,7 +444,7 @@ pub fn render_adapter_config(
                 config_path: "~/.t3/mcp.json".to_owned(),
                 snippet: pretty_json(&t3_json),
                 extra_config: None,
-                notes: "T3 Code compatible: `hyperion mcp` automatically detects T3 clients and sends a minimal boolean `requestedSchema` (`{ approve: boolean }`) on `elicitation/create` so T3 Code renders a native confirmation card instead of auto-declining complex value-seeking schemas.".to_owned(),
+                notes: "T3 Code registers `hyperion mcp` as a stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
     }

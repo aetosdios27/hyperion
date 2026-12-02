@@ -13,3 +13,13 @@ async function boot(): Promise<void> {
 }
 
 void boot();
+
+// Opening a fresh dashboard link (e.g. after a daemon restart) in an existing tab only changes
+// the fragment. Store the new operator token, strip it, and reload so the audit feed and the
+// WebSocket use it.
+window.addEventListener("hashchange", () => {
+  if (!new URLSearchParams(window.location.hash.slice(1)).has("token")) return;
+  void bootstrapOperatorSession().then((stored) => {
+    if (stored) window.location.reload();
+  });
+});
