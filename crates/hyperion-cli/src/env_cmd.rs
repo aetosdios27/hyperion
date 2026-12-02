@@ -760,25 +760,49 @@ fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
     let hex = format!("{hash:016x}");
     let uid = rustix::process::getuid().as_raw();
 
-    let is_verified_owner_dir = |dir: &Path| -> bool {
-        fs::symlink_metadata(dir).is_ok_and(|m| {
-            m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid && (m.mode() & 0o077) == 0
-        })
+    let is_verified_owner_dir = |meta: &fs::Metadata| -> bool {
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == uid
+            && (meta.mode() & 0o7777) == 0o700
     };
 
     let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
-    let lock_dir = if is_verified_owner_dir(&runtime_dir) {
-        runtime_dir
-    } else {
-        let fallback_dir = PathBuf::from(format!("/tmp/hyperion-locks-{uid}"));
-        let _ = fs::DirBuilder::new().mode(0o700).create(&fallback_dir);
-        if !is_verified_owner_dir(&fallback_dir) {
-            anyhow::bail!(
-                "refusing to use untrusted lock directory {} (must be an owner-only 0700 directory)",
-                fallback_dir.display()
-            );
+    let lock_dir = match fs::symlink_metadata(&runtime_dir) {
+        Ok(meta) => {
+            if !is_verified_owner_dir(&meta) {
+                anyhow::bail!(
+                    "refusing to use untrusted runtime lock directory {} (must be an owner-only 0700 directory)",
+                    runtime_dir.display()
+                );
+            }
+            runtime_dir
         }
-        fallback_dir
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let fallback_dir = PathBuf::from(format!("/tmp/hyperion-locks-{uid}"));
+            let _ = fs::DirBuilder::new().mode(0o700).create(&fallback_dir);
+            let meta = fs::symlink_metadata(&fallback_dir).with_context(|| {
+                format!(
+                    "failed to inspect lock directory {}",
+                    fallback_dir.display()
+                )
+            })?;
+            if !is_verified_owner_dir(&meta) {
+                anyhow::bail!(
+                    "refusing to use untrusted lock directory {} (must be an owner-only 0700 directory)",
+                    fallback_dir.display()
+                );
+            }
+            fallback_dir
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect runtime lock directory {}",
+                    runtime_dir.display()
+                )
+            });
+        }
     };
 
     let lock_path = lock_dir.join(format!("hyperion-env-{hex}.lock"));
