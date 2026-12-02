@@ -45,5 +45,6 @@ rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true

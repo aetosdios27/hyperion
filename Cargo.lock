@@ -1145,6 +1145,7 @@ dependencies = [
  "mime_guess",
  "portable-pty",
  "rand 0.8.8",
+ "rusqlite",
  "rust-embed",
  "rustix 1.1.6",
  "serde",

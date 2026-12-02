@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod cli;
 pub mod commands;
+pub mod docker_cmd;
 pub mod env_cmd;
 pub mod gateway_cmd;
 pub mod lease_cmd;

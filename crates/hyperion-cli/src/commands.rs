@@ -137,6 +137,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Docker(args) => crate::docker_cmd::cmd_docker(&data_dir, args).await,
         Command::Mcp(args) => {
             cmd_mcp(args).await?;
             Ok(ExitCode::SUCCESS)
