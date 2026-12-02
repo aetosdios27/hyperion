@@ -514,7 +514,9 @@ where
                     >;
             }
 
-            if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
+            // Always pin the inner request's scheme and authority to the CONNECT tunnel's
+            // target (including HTTP/2 prior-knowledge inside a tunnel), so a client cannot
+            // smuggle a different `:authority` or downgrade `:scheme` to cleartext `http`.
             {
                 let (mut parts, body) = req.into_parts();
 
@@ -536,7 +538,7 @@ where
                 }
 
                 req = Request::from_parts(parts, body);
-            };
+            }
 
             let this = self.clone();
             Box::pin(async move { this.proxy(req).await })

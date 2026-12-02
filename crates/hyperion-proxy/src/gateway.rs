@@ -124,6 +124,11 @@ impl fmt::Debug for ProxyCredentials {
 /// The control plane, relay, and other host-local services listen on loopback; the gateway
 /// runs on the host, so without this check any lease-holder could ask it to fetch them.
 pub fn is_forbidden_gateway_target(raw_host: &str) -> bool {
+    // Reject authority userinfo (e.g. `foo@127.0.0.1:8788` or `foo@[::1]:8788`) immediately so
+    // it can never mask a host-local address or confuse downstream host parsing.
+    if raw_host.contains('@') {
+        return true;
+    }
     let normalized = normalize_host(raw_host);
     let host = normalized
         .strip_prefix('[')
