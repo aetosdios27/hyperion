@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::{
     CompositeVault, DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX,
     HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretValue,
-    SecretVault, env_key_to_ghost_placeholder, is_valid_placeholder, parse_dotenv,
+    SecretVault, env_key_to_ghost_placeholder, is_valid_placeholder, parse_config_toml,
+    parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -614,21 +615,21 @@ pub fn load_policy_engine_with_options(
     let (base_config, loaded_path) = if let Some(path) = explicit_config {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read policy config {}", path.display()))?;
-        let cfg: HyperionConfig = toml::from_str(&raw)
+        let cfg = parse_config_toml(&raw)
             .with_context(|| format!("failed to parse policy config {}", path.display()))?;
         (cfg, Some(path.to_path_buf()))
     } else if PathBuf::from(CONFIG_FILENAME).is_file() {
         let cwd_config = PathBuf::from(CONFIG_FILENAME);
         let raw = fs::read_to_string(&cwd_config)
             .with_context(|| format!("failed to read policy config {}", cwd_config.display()))?;
-        let cfg: HyperionConfig = toml::from_str(&raw)
+        let cfg = parse_config_toml(&raw)
             .with_context(|| format!("failed to parse policy config {}", cwd_config.display()))?;
         (cfg, Some(cwd_config))
     } else if data_dir.join(CONFIG_FILENAME).is_file() {
         let dir_config = data_dir.join(CONFIG_FILENAME);
         let raw = fs::read_to_string(&dir_config)
             .with_context(|| format!("failed to read policy config {}", dir_config.display()))?;
-        let cfg: HyperionConfig = toml::from_str(&raw)
+        let cfg = parse_config_toml(&raw)
             .with_context(|| format!("failed to parse policy config {}", dir_config.display()))?;
         (cfg, Some(dir_config))
     } else {
@@ -639,6 +640,7 @@ pub fn load_policy_engine_with_options(
                 rules: Vec::new(),
                 secrets: std::collections::BTreeMap::new(),
                 leases: hyperion_core::LeasesConfig::default(),
+                notifications: None,
             },
             None,
         )
@@ -660,4 +662,38 @@ pub fn load_policy_engine_with_options(
         presets,
         default_preset_auto_applied,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_config_errors_report_position_without_echoing_source() {
+        let canary = "https://hooks.slack.com/services/T0/B0/SECRETCANARY";
+        let cases = [
+            // Syntax error: unterminated string on the line holding the webhook URL.
+            format!("version = 1\n[notifications]\nslack_webhook_url = \"{canary}\n"),
+            // Type mismatch: a string where a number is expected.
+            format!("version = 1\n[notifications]\ntimeout_secs = \"{canary}\"\n"),
+        ];
+        for toml in &cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(CONFIG_FILENAME);
+            fs::write(&path, toml).expect("write config");
+            // Explicit --config, then data-dir discovery.
+            for explicit in [Some(path.as_path()), None] {
+                let Err(err) = load_policy_engine_with_options(explicit, dir.path(), &[], true)
+                else {
+                    panic!("malformed config must fail: {toml}");
+                };
+                let rendered = format!("{err:#} | {err:?}");
+                assert!(!rendered.contains("SECRETCANARY"), "leaked: {rendered}");
+                assert!(
+                    rendered.contains("line 3, column"),
+                    "no position: {rendered}"
+                );
+            }
+        }
+    }
 }

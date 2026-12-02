@@ -16,9 +16,10 @@ use http_body_util::combinators::BoxBody;
 use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
 use hyperion_core::{
-    AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, StreamScrubber, is_hop_by_hop_header, is_llm_api_host,
-    is_unscoped_custom_placeholder, normalize_host, validate_response_encoding,
+    AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
+    NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault,
+    StreamScrubber, is_hop_by_hop_header, is_llm_api_host, is_unscoped_custom_placeholder,
+    normalize_host, validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -35,6 +36,7 @@ use crate::gateway::{
     is_forbidden_gateway_target, not_a_proxy_request_response, proxy_auth_required_response,
 };
 use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
+use crate::notify::EscalationNotifier;
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
 /// via an operator's session-scoped approval.
@@ -1499,6 +1501,7 @@ pub struct HyperionDaemon {
     config: DaemonConfig,
     static_fallback: Option<Router>,
     upstream_tls_config: Option<Arc<hudsucker::rustls::ClientConfig>>,
+    public_base_url: Option<String>,
 }
 
 impl HyperionDaemon {
@@ -1514,6 +1517,7 @@ impl HyperionDaemon {
             config,
             static_fallback,
             upstream_tls_config: None,
+            public_base_url: None,
         }
     }
 
@@ -1524,6 +1528,13 @@ impl HyperionDaemon {
         tls_config: Arc<hudsucker::rustls::ClientConfig>,
     ) -> Self {
         self.upstream_tls_config = Some(tls_config);
+        self
+    }
+
+    /// Configures the public base URL used to construct approval links in outbound
+    /// escalation notifications (defaults to `http://<control_addr>` when unset).
+    pub fn with_public_base_url(mut self, public_base_url: impl Into<String>) -> Self {
+        self.public_base_url = Some(public_base_url.into());
         self
     }
 
@@ -1562,7 +1573,50 @@ impl HyperionDaemon {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        // Fail closed: a configured webhook without its vault-held signing secret refuses to
+        // start rather than send unsigned notifications.
+        let notifier = match self.shared.policy.notifications() {
+            Some(cfg) if cfg.has_any_sink() => {
+                let base_url = self.public_base_url.clone().or_else(|| {
+                    control_listener
+                        .local_addr()
+                        .ok()
+                        .map(|addr| format!("http://{addr}"))
+                });
+                let signing_secret = cfg
+                    .webhook_url
+                    .as_ref()
+                    .and_then(|_| self.shared.vault.get(NOTIFY_SIGNING_SECRET_KEY).ok());
+                Some(EscalationNotifier::from_config(
+                    cfg.clone(),
+                    base_url,
+                    signing_secret,
+                )?)
+            }
+            _ => None,
+        };
+
         let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let mut control_rx = shutdown_tx.subscribe();
+        let mut proxy_rx = shutdown_tx.subscribe();
+        let relay_rx = relay_listener.as_ref().map(|_| shutdown_tx.subscribe());
+
+        let notifier_fut = {
+            let started = notifier.map(|notifier| {
+                (
+                    notifier,
+                    Arc::clone(&self.shared.coordinator),
+                    self.shared.coordinator.subscribe(),
+                    shutdown_tx.subscribe(),
+                )
+            });
+            async move {
+                if let Some((notifier, coordinator, events_rx, shutdown_rx)) = started {
+                    notifier.run(coordinator, events_rx, shutdown_rx).await;
+                }
+            }
+        };
+
         let coordinator_for_shutdown = Arc::clone(&self.shared.coordinator);
         let shutdown_tx_trigger = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -1574,7 +1628,6 @@ impl HyperionDaemon {
         let control_state = ControlState::new(Arc::clone(&self.shared.coordinator));
         let local_app = local_router(control_state.clone(), self.static_fallback.clone());
 
-        let mut control_rx = shutdown_tx.subscribe();
         let control_fut = async move {
             axum::serve(control_listener, local_app)
                 .with_graceful_shutdown(async move {
@@ -1584,7 +1637,6 @@ impl HyperionDaemon {
                 .map_err(ProxyError::ControlServer)
         };
 
-        let mut proxy_rx = shutdown_tx.subscribe();
         let handler = HyperionProxyHandler::new(Arc::clone(&self.shared));
         let cache_size = if self.config.ca_cache_size == 0 {
             DEFAULT_CA_CACHE_SIZE
@@ -1602,9 +1654,8 @@ impl HyperionDaemon {
             },
         );
 
-        if let Some(relay_listener) = relay_listener {
+        if let (Some(relay_listener), Some(mut relay_rx)) = (relay_listener, relay_rx) {
             let relay_app = relay_router(control_state, self.static_fallback);
-            let mut relay_rx = shutdown_tx.subscribe();
             let relay_fut = async move {
                 axum::serve(relay_listener, relay_app)
                     .with_graceful_shutdown(async move {
@@ -1614,13 +1665,13 @@ impl HyperionDaemon {
                     .map_err(ProxyError::ControlServer)
             };
 
-            let (proxy_res, control_res, relay_res) =
-                tokio::join!(proxy_fut, control_fut, relay_fut);
+            let (proxy_res, control_res, relay_res, ()) =
+                tokio::join!(proxy_fut, control_fut, relay_fut, notifier_fut);
             proxy_res?;
             control_res?;
             relay_res?;
         } else {
-            let (proxy_res, control_res) = tokio::join!(proxy_fut, control_fut);
+            let (proxy_res, control_res, ()) = tokio::join!(proxy_fut, control_fut, notifier_fut);
             proxy_res?;
             control_res?;
         }

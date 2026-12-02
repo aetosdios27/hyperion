@@ -28,8 +28,10 @@ pub use lease::{
 };
 pub use ledger::{AuditLedger, LedgerError};
 pub use policy::{
-    DefaultsConfig, HyperionConfig, PolicyEngine, PolicyError, PolicyMatch, PolicyRule,
-    RequestMeta, SecretScopeConfig, normalize_host, normalize_secret_scope_key,
+    DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,
+    MAX_NOTIFICATION_TIMEOUT_SECS, NotificationsConfig, PolicyEngine, PolicyError, PolicyMatch,
+    PolicyRule, RequestMeta, SecretScopeConfig, normalize_host, normalize_secret_scope_key,
+    parse_config_toml, validate_notifications_config,
 };
 pub use presets::PolicyPreset;
 pub use protocol::{
@@ -42,5 +44,6 @@ pub use protocol::{
 };
 pub use token::{CapabilityTokenService, TokenError, VerifiedToken};
 pub use vault::{
-    EncryptedFileVault, FallbackVault, InMemoryVault, KeyringVault, SecretVault, VaultError,
+    EncryptedFileVault, FallbackVault, InMemoryVault, KeyringVault, NOTIFY_SIGNING_SECRET_KEY,
+    SecretVault, VaultError,
 };

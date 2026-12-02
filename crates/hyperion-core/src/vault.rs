@@ -18,6 +18,11 @@ const FILE_MAGIC: &[u8; 8] = b"HYPV1\0\0\0";
 const NONCE_LEN: usize = 12;
 const KEYRING_INDEX_KEY: &str = "__hyperion_secret_index__";
 
+/// Vault key of the webhook signing secret (`hyperion notify set-secret`). It sits outside the
+/// `HYP_GHOST_*` namespace, so Ghost substitution, which only resolves placeholders, can never
+/// put it into an agent's request.
+pub const NOTIFY_SIGNING_SECRET_KEY: &str = "HYPERION_NOTIFY_SIGNING_SECRET";
+
 #[derive(Debug, Error)]
 pub enum VaultError {
     #[error("invalid ghost placeholder name '{0}'")]
@@ -86,7 +91,7 @@ impl<T: SecretVault + ?Sized> SecretVault for std::sync::Arc<T> {
 }
 
 fn validate_placeholder(placeholder: &str) -> Result<(), VaultError> {
-    if is_valid_placeholder(placeholder) {
+    if is_valid_placeholder(placeholder) || placeholder == NOTIFY_SIGNING_SECRET_KEY {
         Ok(())
     } else {
         Err(VaultError::InvalidPlaceholder(placeholder.to_owned()))

@@ -6,6 +6,7 @@ pub mod error;
 pub mod escalate;
 pub mod gateway;
 pub mod lease;
+pub mod notify;
 pub mod proxy;
 
 pub use ca::{CA_CERT_FILENAME, CA_KEY_FILENAME, DEFAULT_CA_CACHE_SIZE, LocalCa};
@@ -23,6 +24,11 @@ pub use hyperion_core as core;
 pub use lease::{
     LEASE_AUDIT_RULE_ID, LEASE_DENIED_ERROR, LEASE_HEADER, LeaseGate, LeaseGrant,
     LeaseRejectReason, LeaseRejection, PresentedLease,
+};
+pub use notify::{
+    EVENT_ESCALATION_CREATED, EscalationNotifier, EscalationWebhookPayload,
+    MAX_CONCURRENT_NOTIFICATIONS, NOTIFIER_USER_AGENT, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    build_slack_payload, build_webhook_payload, compute_webhook_signature, redact_url_for_log,
 };
 pub use proxy::{
     DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,

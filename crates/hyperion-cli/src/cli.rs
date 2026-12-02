@@ -33,6 +33,9 @@ pub enum Command {
     /// Convert .env files into committable Ghost .env files and inspect their vault status.
     Env(EnvArgs),
 
+    /// Manage the vault-held secret that signs escalation webhooks.
+    Notify(NotifyArgs),
+
     /// Start the long-running Hyperion proxy and control-plane dashboard.
     Up(UpArgs),
 
@@ -105,6 +108,28 @@ pub struct SecretSetArgs {
 pub struct SecretRmArgs {
     /// Secret name (e.g. STRIPE_API_KEY or HYP_GHOST_STRIPE_API_KEY).
     pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct NotifyArgs {
+    #[command(subcommand)]
+    pub command: NotifyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyCommand {
+    /// Store the HMAC secret that signs `[notifications].webhook_url` posts.
+    SetSecret(NotifySetSecretArgs),
+
+    /// Remove the webhook signing secret from the vault.
+    RmSecret,
+}
+
+#[derive(Debug, Args)]
+pub struct NotifySetSecretArgs {
+    /// Read the secret from stdin (trailing newline trimmed) instead of a hidden prompt.
+    #[arg(long)]
+    pub from_stdin: bool,
 }
 
 #[derive(Debug, Args)]
