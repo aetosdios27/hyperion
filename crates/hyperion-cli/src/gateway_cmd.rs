@@ -209,6 +209,9 @@ fn validate_public_url(raw: &str) -> Result<()> {
         let port_str = after_host
             .strip_prefix(':')
             .ok_or_else(|| anyhow::anyhow!("invalid --public-url: malformed authority"))?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            anyhow::bail!("invalid --public-url: invalid port");
+        }
         let port_u16 = port_str
             .parse::<u16>()
             .map_err(|_| anyhow::anyhow!("invalid --public-url: invalid port"))?;
@@ -256,6 +259,7 @@ mod tests {
         assert!(validate_public_url("http://[::1]:8788").is_ok());
         for bad in [
             "https://example.test:abc",
+            "https://example.test:+443",
             "https://example.test:65536",
             "https://example.test:0",
             "https://example.test:",

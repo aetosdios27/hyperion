@@ -382,7 +382,8 @@ impl HttpHandler for HyperionProxyHandler {
         _prefix: &[u8],
     ) -> bool {
         let msg = "CONNECT tunnel payload is neither TLS nor HTTP/1; closed";
-        warn!(host = %req.uri(), "{msg}");
+        let sanitized = sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers()));
+        warn!(host = %sanitized, "{msg}");
         self.record_and_publish(connect_audit_event(
             req,
             PolicyAction::Deny,
