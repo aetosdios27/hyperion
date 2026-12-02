@@ -186,10 +186,28 @@ jobs:
           kani-version: "0.68.0"
           args: "-p hyperion-core --output-format terse"
 
+  windows-check:
+    name: Windows Build Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-check
+
+      - name: Check workspace compiles on Windows
+        run: cargo check --workspace --all-targets
+
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [pr-title, hygiene, rust, ui, formal-verification]
+    needs: [pr-title, hygiene, rust, ui, formal-verification, windows-check]
     if: always()
     env:
       EVENT_NAME: ${{ github.event_name }}
@@ -198,14 +216,15 @@ jobs:
       RUST_RESULT: ${{ needs.rust.result }}
       UI_RESULT: ${{ needs.ui.result }}
       KANI_RESULT: ${{ needs.formal-verification.result }}
+      WINDOWS_RESULT: ${{ needs.windows-check.result }}
     steps:
       - name: Verify all required checks passed
         shell: bash
         run: |
           set -euo pipefail
-          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT"
+          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT windows-check=$WINDOWS_RESULT"
 
-          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ] || [ "$KANI_RESULT" != "success" ]; then
+          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ] || [ "$KANI_RESULT" != "success" ] || [ "$WINDOWS_RESULT" != "success" ]; then
             echo "error: one or more required jobs failed or did not succeed." >&2
             exit 1
           fi

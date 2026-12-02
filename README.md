@@ -18,7 +18,13 @@ Hyperion sits on the local wire between your agents (`claude`, `codex`, `opencod
 ### Prebuilt binary (Linux & macOS)
 
 ```bash
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
 ```
 
 ### Build from source

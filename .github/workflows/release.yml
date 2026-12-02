@@ -48,12 +48,24 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            bin: hyperion
+            archive_ext: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            bin: hyperion
+            archive_ext: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
+            bin: hyperion
+            archive_ext: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
+            bin: hyperion
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin: hyperion.exe
+            archive_ext: zip
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -82,6 +94,8 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -94,16 +108,22 @@ jobs:
             VERSION="v0.0.0-${GITHUB_SHA::7}"
           fi
 
-          ARCHIVE="hyperion-${VERSION}-${TARGET}.tar.gz"
+          ARCHIVE="hyperion-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
 
-          cp "target/${TARGET}/release/hyperion" "${STAGE_DIR}/hyperion"
-          chmod 0755 "${STAGE_DIR}/hyperion"
+          cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
+          if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
+            chmod 0755 "${STAGE_DIR}/${BIN_NAME}"
+          fi
           cp LICENSE README.md "${STAGE_DIR}/"
 
           mkdir -p dist
-          tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE}" hyperion LICENSE README.md
+          if [[ "${ARCHIVE_EXT}" == "zip" ]]; then
+            7z a -tzip "dist/${ARCHIVE}" "${STAGE_DIR}/${BIN_NAME}" "${STAGE_DIR}/LICENSE" "${STAGE_DIR}/README.md"
+          else
+            tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md
+          fi
 
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
@@ -151,6 +171,7 @@ jobs:
           gh release create "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             release-artifacts/*.tar.gz \
+            release-artifacts/*.zip \
             release-artifacts/*.sha256 \
             release-artifacts/SHA256SUMS.txt \
             --title "${TAG}" \
