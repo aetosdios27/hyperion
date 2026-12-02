@@ -273,6 +273,18 @@ impl HyperionProxyHandler {
         // request (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
         // by `should_tunnel_unknown`, so nothing is ever blindly forwarded.
         if req.method() == http::Method::CONNECT {
+            let connect_leased = self.shared.session_lease_id().is_some()
+                || req.headers().contains_key(crate::lease::LEASE_HEADER);
+            if connect_leased && is_protocol_upgrade_headermap(req.headers()) {
+                let msg = "protocol upgrades (such as WebSocket) are not permitted under capability leases";
+                self.record_and_publish(connect_audit_event(
+                    &req,
+                    PolicyAction::Deny,
+                    None,
+                    Some(msg.to_owned()),
+                ));
+                return plain_error_response(StatusCode::FORBIDDEN, msg).into();
+            }
             self.record_and_publish(connect_audit_event(&req, PolicyAction::Allow, None, None));
             return req.into();
         }
@@ -285,6 +297,8 @@ impl HyperionProxyHandler {
         // CRITICAL: strip `X-Hyperion-Lease` before anything reads the headers, so the raw
         // lease token can never reach upstream, a persisted escalation, or an audit row.
         let presented_lease = PresentedLease::take_from(&mut parts.headers);
+        let lease_gate = self.shared.lease_gate();
+        let lease_required = lease_gate.applies_to(&presented_lease);
 
         let method = parts.method.as_str().to_owned();
         let host = extract_request_host(&parts.uri, &parts.headers);
@@ -293,6 +307,31 @@ impl HyperionProxyHandler {
             .path_and_query()
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
+
+        // Reject protocol upgrades under capability leases BEFORE body buffering so an upgrade
+        // request can never exit early with 400/413 or bypass lease checks.
+        if lease_required && is_protocol_upgrade_headermap(&parts.headers) {
+            let msg =
+                "protocol upgrades (such as WebSocket) are not permitted under capability leases";
+            let lease_id = self.shared.session_lease_id().map(ToOwned::to_owned);
+            self.record_and_publish(AuditEvent {
+                id: request_id,
+                ts_ms,
+                method,
+                host,
+                path,
+                action: PolicyAction::Deny,
+                rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                ghost_placeholders: Vec::new(),
+                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                escalation_id: None,
+                escalation_status: None,
+                latency_ms: Some(elapsed_ms(started_at)),
+                error: Some(msg.to_owned()),
+                lease_id,
+            });
+            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
+        }
 
         let max_request_body_bytes = self.shared.policy.defaults().max_request_body_bytes;
         let mut body_bytes = match read_body_bounded(body, max_request_body_bytes).await {
@@ -356,8 +395,6 @@ impl HyperionProxyHandler {
         // CRITICAL SECURITY INVARIANT: Capability Leases are checked BEFORE policy evaluation,
         // Freeze-and-Escalate, Ghost Credential substitution, and upstream forwarding. A lease
         // can only veto; an allowed request still goes through the policy below.
-        let lease_gate = self.shared.lease_gate();
-        let lease_required = lease_gate.applies_to(&presented_lease);
         let active_lease_id = match lease_gate.authorize(&presented_lease, &meta, current_time_ms())
         {
             Ok(grant) => grant.map(|g| g.lease_id),
@@ -381,30 +418,6 @@ impl HyperionProxyHandler {
                 return lease_denied_response(&rejection).into();
             }
         };
-
-        // WebSocket / HTTP protocol upgrades bypass per-message scope enforcement, lease
-        // revocation/expiry checks after the handshake, and response scrubbing. Fail closed.
-        if lease_required && is_protocol_upgrade_headers(&headers_vec) {
-            let msg =
-                "protocol upgrades (such as WebSocket) are not permitted under capability leases";
-            self.record_and_publish(AuditEvent {
-                id: request_id,
-                ts_ms,
-                method,
-                host,
-                path,
-                action: PolicyAction::Deny,
-                rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
-                ghost_placeholders: placeholders,
-                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
-                escalation_id: None,
-                escalation_status: None,
-                latency_ms: Some(elapsed_ms(started_at)),
-                error: Some(msg.to_owned()),
-                lease_id: active_lease_id,
-            });
-            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
-        }
 
         let policy_match = self.shared.policy.evaluate(&meta);
 
@@ -1499,6 +1512,22 @@ pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
     }
 
     !headers.contains_key(header::CONTENT_LENGTH)
+}
+
+fn is_protocol_upgrade_headermap(headers: &HeaderMap) -> bool {
+    if headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .any(|v| v.to_str().map_or(true, |s| !s.trim().is_empty()))
+    {
+        return true;
+    }
+    headers.get_all(header::CONNECTION).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
 }
 
 fn is_protocol_upgrade_headers(headers: &[(String, String)]) -> bool {

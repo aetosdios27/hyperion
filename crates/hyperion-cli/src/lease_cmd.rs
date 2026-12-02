@@ -361,23 +361,26 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
 
     if ledger
         .revoke_lease(id, now)
-        .with_context(|| format!("failed to revoke lease {id}"))?
+        .context("failed to revoke lease")?
     {
+        let confirmed_id = ledger
+            .get_lease(id)
+            .ok()
+            .flatten()
+            .map(|l| l.id)
+            .unwrap_or_else(|| id.to_owned());
         anstream::println!(
             "{}",
             term::success(format!(
                 "revoked {} {}",
-                paint(BOLD, id),
+                paint(BOLD, &confirmed_id),
                 paint(DIM, "· denied from the next request on")
             ))
         );
         return Ok(ExitCode::SUCCESS);
     }
 
-    match ledger
-        .get_lease(id)
-        .with_context(|| format!("failed to look up lease {id}"))?
-    {
+    match ledger.get_lease(id).context("failed to look up lease")? {
         Some(lease) => {
             let when = lease
                 .revoked_at_ms
@@ -386,13 +389,13 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
             anstream::println!(
                 "  {} {} {}",
                 paint(DIM, "·"),
-                paint(BOLD, id),
+                paint(BOLD, &lease.id),
                 paint(DIM, format!("was already revoked ({when})"))
             );
             Ok(ExitCode::SUCCESS)
         }
         None => Err(Hint::new(
-            format!("no lease with id {id}"),
+            "no matching lease found",
             "list every lease with: hyperion lease list --all",
         )
         .into()),
