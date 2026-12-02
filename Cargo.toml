@@ -8,7 +8,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -26,8 +26,10 @@ base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 crossterm = "0.28"
 dirs = "6"
+flate2 = "1"
 futures-util = "0.3"
 globset = "0.4"
 hmac = "0.12"
@@ -51,6 +53,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
+tar = "0.4"
 tempfile = "3"
 time = { version = "0.3.55", features = ["local-offset"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
@@ -61,6 +64,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1.8", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Vendored hudsucker with a fail-closed CONNECT tunnel path. See vendor/hudsucker/HYPERION_PATCHES.md.
 [patch.crates-io]

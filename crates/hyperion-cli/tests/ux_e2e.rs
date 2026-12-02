@@ -1,0 +1,298 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use hyperion_cli::popup::NO_POPUP_ENV;
+use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
+use serde_json::Value;
+use tempfile::tempdir;
+
+fn hyperion_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hyperion")
+}
+
+fn cli_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(hyperion_bin());
+    cmd.env("HYPERION_HOME", home);
+    cmd.env(DISABLE_KEYRING_ENV, "1");
+    cmd.env(NO_POPUP_ENV, "1");
+    cmd.env(NO_ENV_FILE_ENV, "1");
+    cmd
+}
+
+#[test]
+fn no_arg_and_help_render_grouped_overview() {
+    let tmp = tempdir().expect("tempdir");
+
+    for args in [&[][..], &["--help"][..], &["-h"][..]] {
+        let out = cli_cmd(tmp.path())
+            .args(args)
+            .output()
+            .expect("run hyperion");
+        assert!(out.status.success(), "args {args:?} should exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for section in [
+            "USAGE",
+            "QUICK START",
+            "RUN",
+            "SECRETS & POLICY",
+            "APPROVALS & INTEGRATIONS",
+            "SETUP & DIAGNOSTICS",
+            "status",
+            "doctor",
+            "update",
+            "completion",
+        ] {
+            assert!(
+                stdout.contains(section),
+                "expected section/command '{section}' in output:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn version_human_and_json() {
+    let tmp = tempdir().expect("tempdir");
+
+    let human = cli_cmd(tmp.path())
+        .arg("version")
+        .output()
+        .expect("run version");
+    assert!(human.status.success());
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains(env!("CARGO_PKG_VERSION")));
+
+    let json_out = cli_cmd(tmp.path())
+        .args(["version", "--json"])
+        .output()
+        .expect("run version --json");
+    assert!(json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("valid version json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+    assert!(parsed["target"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn status_on_uninitialized_dir_is_strictly_readonly() {
+    let tmp = tempdir().expect("tempdir");
+    let uninit = tmp.path().join("fresh-home");
+    assert!(!uninit.exists());
+
+    let out = cli_cmd(&uninit)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status --json");
+    assert!(out.status.success());
+    assert!(
+        !uninit.exists(),
+        "hyp status must not create an uninitialized data dir"
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid status json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["initialized"], false);
+    assert_eq!(parsed["data_dir"]["exists"], false);
+}
+
+#[test]
+fn status_on_initialized_dir_reports_state_and_redacts_secrets() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let real_secret = "sk_live_SUPER_SECRET_VALUE_999";
+    let mut set_child = cli_cmd(&home)
+        .args(["secret", "set", "STRIPE_API_KEY", "--from-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn secret set");
+    set_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(real_secret.as_bytes())
+        .expect("write secret");
+    assert!(set_child.wait().expect("wait secret set").success());
+
+    let signing_secret = "whsec_TOP_SECRET_HMAC_KEY_777";
+    let mut notify_child = cli_cmd(&home)
+        .args(["notify", "set-secret", "--from-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn notify set-secret");
+    notify_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(signing_secret.as_bytes())
+        .expect("write signing secret");
+    assert!(
+        notify_child
+            .wait()
+            .expect("wait notify set-secret")
+            .success()
+    );
+
+    let secret_webhook_token = "SECRET_WEBHOOK_PATH_TOKEN_42";
+    fs::write(
+        home.join("hyperion.toml"),
+        format!(
+            r#"version = 1
+
+[notifications]
+webhook_url = "https://hooks.example.com/v1/incoming/{secret_webhook_token}?auth=bearer123"
+slack_webhook_url = "https://hooks.slack.com/services/T000/B000/SLACKSECRET999"
+"#
+        ),
+    )
+    .expect("write hyperion.toml");
+
+    let out = cli_cmd(&home)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status --json");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        !stdout.contains(real_secret),
+        "real Ghost secret leaked in status output"
+    );
+    assert!(
+        !stdout.contains(signing_secret),
+        "webhook signing secret leaked in status output"
+    );
+    assert!(
+        !stdout.contains(secret_webhook_token),
+        "webhook URL path token leaked in status output"
+    );
+    assert!(
+        !stdout.contains("SLACKSECRET999"),
+        "Slack webhook secret leaked in status output"
+    );
+
+    let parsed: Value = serde_json::from_str(&stdout).expect("valid status json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["initialized"], true);
+    assert_eq!(parsed["vault"]["ghost_secret_count"], 1);
+    assert_eq!(parsed["vault"]["webhook_signing_secret_configured"], true);
+    assert_eq!(
+        parsed["policy"]["webhook_sink_host"],
+        "https://hooks.example.com"
+    );
+    assert_eq!(parsed["policy"]["slack_sink_configured"], true);
+}
+
+#[test]
+fn doctor_reports_failures_and_passes_after_init() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+
+    // Before init: doctor fails with remediation hints and does not create home.
+    let before = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor before init");
+    assert!(
+        !before.status.success(),
+        "doctor should exit non-zero before init"
+    );
+    assert!(!home.exists(), "doctor must stay read-only");
+    let before_json: Value = serde_json::from_slice(&before.stdout).expect("valid doctor json");
+    assert_eq!(before_json["schema_version"], 1);
+    assert_eq!(before_json["healthy"], false);
+    assert!(before_json["summary"]["fail"].as_u64().unwrap_or(0) >= 2);
+
+    // Initialize and re-run doctor: must be healthy.
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let after = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor after init");
+    assert!(
+        after.status.success(),
+        "doctor should exit 0 after init: {}",
+        String::from_utf8_lossy(&after.stdout)
+    );
+    let after_json: Value = serde_json::from_slice(&after.stdout).expect("valid doctor json");
+    assert_eq!(after_json["healthy"], true);
+    assert_eq!(after_json["summary"]["fail"], 0);
+
+    // Plaintext secret in ./.env triggers warn with `hyp env ghost` fix hint and never leaks value.
+    let exposed_val = "sk_live_EXPOSED_DOTENV_SECRET_123456";
+    fs::write(
+        tmp.path().join(".env"),
+        format!("STRIPE_API_KEY={exposed_val}\n"),
+    )
+    .expect("write .env");
+    let with_env = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor with .env");
+    assert!(with_env.status.success(), "warnings alone still exit 0");
+    let with_env_str = String::from_utf8_lossy(&with_env.stdout);
+    assert!(
+        !with_env_str.contains(exposed_val),
+        "doctor must never print plaintext .env values"
+    );
+    let with_env_json: Value = serde_json::from_str(&with_env_str).expect("valid json");
+    let dotenv_check = with_env_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "dotenv")
+        .expect("dotenv check present");
+    assert_eq!(dotenv_check["status"], "warn");
+    assert_eq!(dotenv_check["remediation"], "hyp env ghost");
+
+    // Corrupted hyperion.toml triggers a hard failure.
+    fs::write(home.join("hyperion.toml"), "this is = [not valid toml").expect("corrupt toml");
+    let bad_policy = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor with bad policy");
+    assert!(
+        !bad_policy.status.success(),
+        "invalid policy must fail doctor"
+    );
+    let bad_json: Value = serde_json::from_slice(&bad_policy.stdout).expect("valid json");
+    assert_eq!(bad_json["healthy"], false);
+}
+
+#[test]
+fn completion_generates_scripts_for_major_shells() {
+    let tmp = tempdir().expect("tempdir");
+
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = cli_cmd(tmp.path())
+            .args(["completion", shell, "--bin", "hyp"])
+            .output()
+            .expect("run completion");
+        assert!(
+            out.status.success(),
+            "completion {shell} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            script.len() > 200 && script.contains("hyp"),
+            "completion {shell} output unexpectedly short"
+        );
+    }
+}

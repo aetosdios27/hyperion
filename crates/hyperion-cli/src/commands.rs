@@ -147,6 +147,23 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Prompt(args) => cmd_prompt(args).await,
+        Command::Status(args) => {
+            crate::ux_cmd::cmd_status(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor(args) => crate::ux_cmd::cmd_doctor(&data_dir, args),
+        Command::Version(args) => {
+            crate::ux_cmd::cmd_version(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Update(args) => {
+            crate::update_cmd::cmd_update(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Completion(args) => {
+            crate::ux_cmd::cmd_completion(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::External(cmd) => {
             if cmd.is_empty() {
                 bail!("missing command to execute");

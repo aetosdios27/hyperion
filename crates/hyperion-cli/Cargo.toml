@@ -17,21 +17,26 @@ anstream.workspace = true
 anstyle.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util.workspace = true
+hyper-rustls = { workspace = true, features = ["webpki-roots", "aws-lc-rs"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 hyperion-core = { path = "../hyperion-core" }
 hyperion-proxy = { path = "../hyperion-proxy" }
 mime_guess.workspace = true
 portable-pty.workspace = true
 rand.workspace = true
 rust-embed.workspace = true
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -41,7 +46,12 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+flate2.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
+tar.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zip.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

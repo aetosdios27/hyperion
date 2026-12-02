@@ -110,6 +110,11 @@ main() {
       echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
       ;;
   esac
+
+  echo ""
+  echo "Installation complete! Get started with:"
+  echo "  hyp init && hyp doctor"
+  echo "  hyp claude"
 }
 
 main "$@"

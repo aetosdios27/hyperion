@@ -20,6 +20,14 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() <= 1
+        || (raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-h" | "--help")))
+    {
+        hyperion_cli::ux_cmd::print_root_help(raw_args.first().and_then(|s| s.to_str()));
+        return ExitCode::SUCCESS;
+    }
+
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
