@@ -421,23 +421,34 @@ impl SessionLease {
         scopes: Vec<CapabilityScope>,
         ttl: Duration,
     ) -> Result<Self> {
+        let (lease, _token) =
+            Self::mint_with_token(data_dir, session_subject(program), scopes, ttl)?;
+        // `_token` (zeroizing) is dropped here and never shown to anyone.
+        Ok(lease)
+    }
+
+    /// Mints and stores a lease for `subject` with `scopes`, valid for `ttl`, returning both
+    /// the RAII guard (which revokes on drop) and the zeroizing raw bearer token.
+    pub fn mint_with_token(
+        data_dir: &Path,
+        subject: String,
+        scopes: Vec<CapabilityScope>,
+        ttl: Duration,
+    ) -> Result<(Self, hyperion_core::SecretValue)> {
         let ledger = open_ledger(data_dir)?;
-        let minted = mint_lease(
-            session_subject(program),
-            dedupe_scopes(scopes),
-            ttl_ms(ttl),
-            term::now_ms(),
-        )
-        .context("failed to mint session lease")?;
+        let minted = mint_lease(subject, dedupe_scopes(scopes), ttl_ms(ttl), term::now_ms())
+            .context("failed to mint session lease")?;
         ledger
             .insert_lease(&minted.lease)
             .context("failed to store session lease")?;
-        // `minted.token` (zeroizing) is dropped here and never shown to anyone.
-        Ok(Self {
-            ledger,
-            lease: minted.lease,
-            revoked: false,
-        })
+        Ok((
+            Self {
+                ledger,
+                lease: minted.lease,
+                revoked: false,
+            },
+            minted.token,
+        ))
     }
 
     pub fn id(&self) -> &str {

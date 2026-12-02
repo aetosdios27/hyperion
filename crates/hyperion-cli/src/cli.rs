@@ -51,6 +51,9 @@ pub enum Command {
     /// Run a split-plane, lease-authenticated egress gateway for containers and sandboxes.
     Gateway(GatewayArgs),
 
+    /// Run a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
+    Docker(DockerArgs),
+
     /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
     Mcp(McpArgs),
 
@@ -362,6 +365,126 @@ pub struct GatewayArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub no_popup: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DockerArgs {
+    #[command(subcommand)]
+    pub command: DockerCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DockerCommand {
+    /// Run a Docker container with zero host secrets behind an ephemeral Hyperion egress gateway.
+    Run(DockerRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DockerRunArgs {
+    /// Capability scope(s) granted to the container's ephemeral lease (repeatable, required).
+    #[arg(
+        long = "lease-scope",
+        visible_alias = "scope",
+        value_name = "SCOPE",
+        required = true,
+        value_parser = parse_scope_arg
+    )]
+    pub lease_scopes: Vec<CapabilityScope>,
+
+    /// Lifetime of the container's ephemeral lease, e.g. 15m, 1h, 8h (default 8h, max 7d).
+    /// The lease is always revoked when the container exits; the TTL bounds a crash of `hyp`.
+    #[arg(
+        long = "lease-ttl",
+        value_name = "DURATION",
+        default_value = "8h",
+        value_parser = parse_lease_ttl
+    )]
+    pub lease_ttl: Duration,
+
+    /// Address to bind the lease-authenticated proxy data plane (default 0.0.0.0:0 so
+    /// host.docker.internal:host-gateway reaches it on an ephemeral port).
+    #[arg(long, default_value = "0.0.0.0:0")]
+    pub listen: SocketAddr,
+
+    /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
+    #[arg(long, default_value = "127.0.0.1:0")]
+    pub control_addr: SocketAddr,
+
+    /// Path to hyperion.toml policy configuration.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Built-in dangerous-write policy preset(s) to merge (default, stripe, github, cloud, messaging, demo).
+    #[arg(long = "preset", value_name = "NAME")]
+    pub presets: Vec<String>,
+
+    /// Disable automatically applying the built-in `default` preset when no custom rules or --preset are given.
+    #[arg(long = "no-default-preset")]
+    pub no_default_preset: bool,
+
+    /// Load .env file(s) ephemerally: secrets become HYP_GHOST_* placeholders (never written
+    /// to disk) and non-secret config such as PORT passes to the container as plaintext.
+    #[arg(long = "env-file", value_name = "PATH")]
+    pub env_files: Vec<PathBuf>,
+
+    /// Disable automatically loading ./.env from the current working directory.
+    #[arg(
+        long = "no-env-file",
+        env = "HYPERION_NO_ENV_FILE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_env_file: bool,
+
+    /// Inject a Ghost Credential placeholder as an environment variable (ENV_VAR=SECRET_NAME).
+    #[arg(short = 's', long = "secret", value_name = "ENV_VAR=SECRET_NAME")]
+    pub secrets: Vec<String>,
+
+    /// Optional address to bind an isolated public escalation relay server.
+    #[arg(long)]
+    pub relay_addr: Option<SocketAddr>,
+
+    /// Public base URL used when printing escalation capability links (e.g. https://relay.example.com).
+    #[arg(long, value_name = "URL", conflicts_with = "tunnel")]
+    pub public_url: Option<String>,
+
+    /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
+    #[arg(long = "tunnel", conflicts_with = "public_url")]
+    pub tunnel: bool,
+
+    /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
+    #[arg(
+        long = "surface",
+        env = "HYPERION_SURFACE",
+        value_enum,
+        default_value_t = ApprovalSurface::Auto
+    )]
+    pub surface: ApprovalSurface,
+
+    /// Disable automatically opening the permission card popup on frozen requests.
+    #[arg(
+        long = "no-popup",
+        env = "HYPERION_NO_POPUP",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_popup: bool,
+
+    /// Path to the `docker` binary to invoke.
+    #[arg(
+        long = "docker-bin",
+        env = "HYPERION_DOCKER_BIN",
+        default_value = "docker",
+        value_name = "PATH"
+    )]
+    pub docker_bin: String,
+
+    /// Arguments passed through to `docker run` (e.g. `-- --rm alpine curl ...`).
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "DOCKER_ARGS"
+    )]
+    pub docker_args: Vec<String>,
 }
 
 #[derive(Debug, Args)]

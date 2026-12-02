@@ -177,7 +177,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
     Ok(())
 }
 
-fn validate_public_url(raw: &str) -> Result<()> {
+pub(crate) fn validate_public_url(raw: &str) -> Result<()> {
     let parsed: http::Uri = raw
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid --public-url (expected http(s)://host[:port])"))?;
