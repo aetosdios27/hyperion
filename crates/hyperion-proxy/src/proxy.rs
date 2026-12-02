@@ -1727,7 +1727,21 @@ fn extract_request_host(uri: &http::Uri, headers: &HeaderMap) -> String {
 
 fn extract_request_scheme_and_port(uri: &http::Uri, host: &str) -> (Option<String>, Option<u16>) {
     let scheme = uri.scheme_str().map(|s| s.to_ascii_lowercase());
-    let explicit_port = uri.port_u16().or_else(|| extract_port_from_host(host));
+    let uri_port = uri.port_u16();
+    let host_port = match extract_port_from_host(host) {
+        Ok(p) => p,
+        Err(()) => {
+            // Malformed or out-of-range explicit port in Host/authority: emit port 0 so
+            // lease evaluation fails closed instead of falling back to the scheme default.
+            return (scheme, Some(0));
+        }
+    };
+    if let (Some(up), Some(hp)) = (uri_port, host_port)
+        && up != hp
+    {
+        return (scheme, Some(0));
+    }
+    let explicit_port = uri_port.or(host_port);
     let port = explicit_port.or(match scheme.as_deref() {
         Some("https") => Some(443),
         Some("http") => Some(80),
@@ -1736,19 +1750,33 @@ fn extract_request_scheme_and_port(uri: &http::Uri, host: &str) -> (Option<Strin
     (scheme, port)
 }
 
-fn extract_port_from_host(raw: &str) -> Option<u16> {
+fn extract_port_from_host(raw: &str) -> Result<Option<u16>, ()> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
-        let end = trimmed.find(']')?;
-        let rest = trimmed.get(end + 1..)?;
-        let port_str = rest.strip_prefix(':')?;
-        return port_str.parse::<u16>().ok();
+        let end = trimmed.find(']').ok_or(())?;
+        let rest = &trimmed[end + 1..];
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let port_str = rest.strip_prefix(':').ok_or(())?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        return match port_str.parse::<u16>() {
+            Ok(p) if p > 0 => Ok(Some(p)),
+            _ => Err(()),
+        };
     }
-    let (_, port_str) = trimmed.split_once(':')?;
+    let Some((_, port_str)) = trimmed.split_once(':') else {
+        return Ok(None);
+    };
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(());
     }
-    port_str.parse::<u16>().ok()
+    match port_str.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(Some(p)),
+        _ => Err(()),
+    }
 }
 
 fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {

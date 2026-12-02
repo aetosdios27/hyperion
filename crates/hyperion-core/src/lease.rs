@@ -151,8 +151,10 @@ impl CustomLeaseScope {
         let Some(host) = validate_request_host(&req.host) else {
             return false;
         };
-        let method = req.method.trim().to_ascii_uppercase();
-        if !is_valid_http_method(&method) {
+        // Exact case-sensitive match against the validated uppercase allowlist so a
+        // lowercase/mixed-case forwarded HTTP method token can never be authorized.
+        let method = req.method.as_str();
+        if !is_valid_http_method(method) {
             return false;
         }
         let Some(clean_path) = validate_request_path(&req.path) else {
@@ -168,26 +170,19 @@ impl CustomLeaseScope {
             return false;
         }
 
-        let scheme_ok = match req.scheme.as_deref() {
-            Some(s) => self
-                .schemes
-                .iter()
-                .any(|allowed| is_valid_lease_scheme(allowed) && allowed.eq_ignore_ascii_case(s)),
-            None => self
-                .schemes
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case("https")),
+        let Some((scheme, effective_port)) = resolve_scheme_and_port(req) else {
+            return false;
         };
+
+        let scheme_ok = self
+            .schemes
+            .iter()
+            .any(|allowed| is_valid_lease_scheme(allowed) && allowed.eq_ignore_ascii_case(scheme));
         if !scheme_ok {
             return false;
         }
 
-        let effective_port = req.port.or_else(|| extract_port_from_host(&req.host));
-        let port_ok = match effective_port {
-            Some(p) => p != 0 && self.ports.contains(&p),
-            None => self.ports.contains(&443),
-        };
-        if !port_ok {
+        if !self.ports.contains(&effective_port) {
             return false;
         }
 
@@ -201,7 +196,7 @@ impl CustomLeaseScope {
         let method_ok = self
             .methods
             .iter()
-            .any(|m| is_valid_http_method(m) && m.eq_ignore_ascii_case(&method));
+            .any(|m| is_valid_http_method(m) && m == method);
         if !method_ok {
             return false;
         }
@@ -871,35 +866,70 @@ fn is_valid_lease_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
+fn resolve_scheme_and_port(req: &RequestMeta) -> Option<(&str, u16)> {
+    let scheme = req.scheme.as_deref()?;
+    if !is_valid_lease_scheme(scheme) {
+        return None;
+    }
+
+    let host_port = extract_port_from_host(&req.host).ok()?;
+    if req.port == Some(0) {
+        return None;
+    }
+    if let (Some(req_port), Some(authority_port)) = (req.port, host_port)
+        && req_port != authority_port
+    {
+        return None;
+    }
+
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let effective_port = req.port.or(host_port).unwrap_or(default_port);
+    if effective_port == 0 {
+        return None;
+    }
+    Some((scheme, effective_port))
+}
+
 fn is_https_443(req: &RequestMeta) -> bool {
-    if let Some(scheme) = req.scheme.as_deref()
-        && !scheme.eq_ignore_ascii_case("https")
-    {
-        return false;
-    }
-    let effective_port = req.port.or_else(|| extract_port_from_host(&req.host));
-    if let Some(port) = effective_port
-        && port != 443
-    {
-        return false;
-    }
-    true
+    matches!(
+        resolve_scheme_and_port(req),
+        Some((scheme, 443)) if scheme.eq_ignore_ascii_case("https")
+    )
 }
 
 /// Extracts an explicit `:port` suffix from a host/authority string (IPv4, DNS, or `[IPv6]:port`).
-pub(crate) fn extract_port_from_host(raw: &str) -> Option<u16> {
+///
+/// Returns `Ok(None)` if no port suffix is present, `Ok(Some(port))` for a valid port in
+/// `1..=65535`, and `Err(())` for any malformed or out-of-range port suffix.
+pub(crate) fn extract_port_from_host(raw: &str) -> Result<Option<u16>, ()> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
-        let end = trimmed.find(']')?;
-        let rest = trimmed.get(end + 1..)?;
-        let port_str = rest.strip_prefix(':')?;
-        return port_str.parse::<u16>().ok();
+        let end = trimmed.find(']').ok_or(())?;
+        let rest = &trimmed[end + 1..];
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let port_str = rest.strip_prefix(':').ok_or(())?;
+        return parse_valid_port(port_str).map(Some);
     }
-    let (_, port_str) = trimmed.split_once(':')?;
+    let Some((_, port_str)) = trimmed.split_once(':') else {
+        return Ok(None);
+    };
+    parse_valid_port(port_str).map(Some)
+}
+
+fn parse_valid_port(port_str: &str) -> Result<u16, ()> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(());
     }
-    port_str.parse::<u16>().ok()
+    match port_str.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(()),
+    }
 }
 
 fn validate_custom_host_pattern(raw: &str) -> Result<String, String> {
@@ -981,15 +1011,8 @@ fn validate_request_host(raw: &str) -> Option<String> {
         return None;
     }
 
-    if trimmed.starts_with('[') && !trimmed.contains(']') {
-        return None;
-    }
-
-    // Reject host:non-numeric-port (e.g., "api.github.com:abc")
-    if !trimmed.starts_with('[')
-        && let Some((_, port)) = trimmed.split_once(':')
-        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
-    {
+    // Reject malformed or out-of-range explicit `:port` suffixes (for both DNS and `[IPv6]` hosts).
+    if extract_port_from_host(trimmed).is_err() {
         return None;
     }
 
@@ -1056,10 +1079,38 @@ fn validate_request_path(raw: &str) -> Option<&str> {
 }
 
 fn has_path_traversal(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+    // Reject path/matrix parameters (`;`) which some upstreams strip before normalizing dot segments
+    // (e.g., `/v1/..;/admin`).
+    if path.contains(';') {
         return true;
     }
+
+    // Reject malformed percent-encodings, nested percent-encoding (`%25`), encoded dots (`%2e`),
+    // slashes (`%2f`), backslashes (`%5c`), and NUL bytes (`%00`).
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return true;
+            }
+            let hi = bytes[i + 1].to_ascii_lowercase();
+            let lo = bytes[i + 2].to_ascii_lowercase();
+            if matches!(
+                (hi, lo),
+                (b'2', b'5') | (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'0', b'0')
+            ) {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+
     path.split('/').any(|seg| seg == "." || seg == "..")
 }
 
@@ -1121,7 +1172,7 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: None,
-            scheme: None,
+            scheme: Some("https".to_owned()),
             port: None,
         }
     }
@@ -1133,7 +1184,7 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: Some(body.to_owned()),
-            scheme: None,
+            scheme: Some("https".to_owned()),
             port: None,
         }
     }
@@ -1743,5 +1794,118 @@ mod tests {
                 reason: LeaseDenyReason::ScopeMismatch
             }
         );
+    }
+
+    #[test]
+    fn scheme_port_path_and_method_fail_closed_hardening() {
+        let mut custom_scopes = BTreeMap::new();
+        custom_scopes.insert(
+            "linear_read".to_owned(),
+            CustomLeaseScope {
+                hosts: vec!["api.linear.app".to_owned()],
+                methods: vec!["GET".to_owned()],
+                paths: vec!["/graphql".to_owned()],
+                schemes: vec!["https".to_owned()],
+                ports: vec![443],
+            },
+        );
+        custom_scopes.insert(
+            "http_80".to_owned(),
+            CustomLeaseScope {
+                hosts: vec!["api.linear.app".to_owned()],
+                methods: vec!["GET".to_owned()],
+                paths: vec!["/graphql".to_owned()],
+                schemes: vec!["http".to_owned()],
+                ports: vec![80],
+            },
+        );
+        custom_scopes.insert(
+            "both_443_only".to_owned(),
+            CustomLeaseScope {
+                hosts: vec!["api.linear.app".to_owned()],
+                methods: vec!["GET".to_owned()],
+                paths: vec!["/graphql".to_owned()],
+                schemes: vec!["http".to_owned(), "https".to_owned()],
+                ports: vec![443],
+            },
+        );
+
+        let linear = CapabilityScope::parse("policy:linear_read").expect("parse");
+        let http_80 = CapabilityScope::parse("policy:http_80").expect("parse");
+        let both_443 = CapabilityScope::parse("policy:both_443_only").expect("parse");
+
+        // 1. Missing scheme (None) MUST fail closed for both built-in and declarative scopes.
+        let mut schemeless_gh = req("GET", "api.github.com", "/repos/a/b");
+        schemeless_gh.scheme = None;
+        assert!(!CapabilityScope::GithubRead.matches(&schemeless_gh));
+
+        let mut schemeless_custom = req("GET", "api.linear.app", "/graphql");
+        schemeless_custom.scheme = None;
+        assert!(!linear.matches_with_scopes(&schemeless_custom, &custom_scopes));
+
+        // 2. http with omitted port defaults to port 80, NOT 443.
+        let mut http_default = req("GET", "api.linear.app", "/graphql");
+        http_default.scheme = Some("http".to_owned());
+        http_default.port = None;
+        assert!(http_80.matches_with_scopes(&http_default, &custom_scopes));
+        assert!(!both_443.matches_with_scopes(&http_default, &custom_scopes));
+
+        // 3. Out-of-range or malformed ports in host fail closed (never fall back to default 443).
+        for bad_host in [
+            "api.github.com:99999",
+            "api.github.com:0",
+            "api.github.com:abc",
+            "[::1]:99999",
+            "[::1]:abc",
+            "[::1]junk",
+        ] {
+            let bad = req("GET", bad_host, "/repos/a/b");
+            assert!(
+                !CapabilityScope::GithubRead.matches(&bad),
+                "expected {bad_host} to fail closed"
+            );
+        }
+        let bad_custom_port = req("GET", "api.linear.app:99999", "/graphql");
+        assert!(!linear.matches_with_scopes(&bad_custom_port, &custom_scopes));
+
+        // 4. Conflicting req.port vs host port fails closed.
+        let mut conflicting = req("GET", "api.github.com:8443", "/repos/a/b");
+        conflicting.port = Some(443);
+        assert!(!CapabilityScope::GithubRead.matches(&conflicting));
+
+        let mut conflicting_custom = req("GET", "api.linear.app:8443", "/graphql");
+        conflicting_custom.port = Some(443);
+        assert!(!linear.matches_with_scopes(&conflicting_custom, &custom_scopes));
+
+        // 5. Ambiguous path forms (nested percent encoding, path parameters, bad %, NUL) fail closed
+        //    in BOTH policy validation and request matching.
+        for bad_path in [
+            "/graphql/%252e%252e/admin",
+            "/graphql/%252fadmin",
+            "/graphql/..;/admin",
+            "/graphql/.;/admin",
+            "/graphql/foo;bar=1",
+            "/graphql/%2",
+            "/graphql/%00",
+        ] {
+            let mut r = req("GET", "api.linear.app", bad_path);
+            r.port = Some(443);
+            assert!(
+                !linear.matches_with_scopes(&r, &custom_scopes),
+                "expected request path {bad_path} to fail closed"
+            );
+            assert!(
+                validate_custom_path_prefix(bad_path).is_err(),
+                "expected policy path {bad_path} to be rejected"
+            );
+        }
+
+        // 6. Declarative method matching is case-sensitive against the uppercase allowlist.
+        let mut lower_method = req("get", "api.linear.app", "/graphql");
+        lower_method.port = Some(443);
+        assert!(!linear.matches_with_scopes(&lower_method, &custom_scopes));
+        let mut mixed_method = req("Get", "api.linear.app", "/graphql");
+        mixed_method.port = Some(443);
+        assert!(!linear.matches_with_scopes(&mixed_method, &custom_scopes));
     }
 }

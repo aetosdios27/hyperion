@@ -196,6 +196,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start() -> Self {
+        Self::start_with_policy(|_, _| "version = 1".to_owned()).await
+    }
+
+    async fn start_with_policy(build_policy_toml: impl FnOnce(u16, u16) -> String) -> Self {
         let (server_tls, upstream_client_tls) = upstream_tls();
 
         let https_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -221,7 +225,8 @@ impl Gateway {
         let ca = LocalCa::load_or_generate(ca_dir.path()).expect("ca");
         let ca_pem = ca.cert_pem_path().to_path_buf();
 
-        let policy = Arc::new(PolicyEngine::from_toml("version = 1").expect("policy"));
+        let policy_toml = build_policy_toml(https_port, http_port);
+        let policy = Arc::new(PolicyEngine::from_toml(&policy_toml).expect("policy"));
         let vault = Arc::new(InMemoryVault::new());
         vault
             .set("HYP_GHOST_GITHUB", SecretValue::new(GITHUB_SECRET))
@@ -853,6 +858,92 @@ async fn absolute_form_plain_http_is_authenticated_and_never_forwards_proxy_auth
         .expect("allowed row");
     assert_eq!(allowed.lease_id.as_deref(), Some(lease_id.as_str()));
     gw.assert_audit_clean(&[&token]);
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn declarative_policy_scope_and_builtin_https_443_enforced_at_gateway_upstream_boundary() {
+    let gw = Gateway::start_with_policy(|https_port, _http_port| {
+        format!(
+            r#"
+version = 1
+
+[leases.scopes.gw_https_read]
+hosts = ["{UPSTREAM_HOST}"]
+methods = ["GET"]
+paths = ["/repos"]
+schemes = ["https"]
+ports = [{https_port}]
+"#
+        )
+    })
+    .await;
+
+    // 1. Built-in `github:read` strictly enforces HTTPS/443: both plain HTTP and non-443 HTTPS
+    //    must be denied with 403 `scope_mismatch` before reaching upstream.
+    let (_gh_id, gh_token) = gw.mint(vec![CapabilityScope::GithubRead]);
+    let http_target = format!("{UPSTREAM_HOST}:{}", gw.http_port);
+    let mut tcp = TcpStream::connect(gw.addr).await.expect("connect");
+    let res = send_raw(
+        &mut tcp,
+        &format!(
+            "GET http://{http_target}/repos/a/b HTTP/1.1\r\nHost: {http_target}\r\n\
+             Proxy-Authorization: {}\r\n\r\n",
+            basic_lease(&gh_token)
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.head);
+    assert_lease_denial(&res.body, "scope_mismatch");
+
+    let mut gh_sender = open_tunnel(&gw, &gh_token).await;
+    let (status, body) = send_inner(&mut gh_sender, Method::GET, "/repos/a/b", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_lease_denial(&body, "scope_mismatch");
+
+    assert_eq!(gw.http_upstream.requests().len(), 0);
+    assert_eq!(gw.https_upstream.requests().len(), 0);
+
+    // 2. Declarative `policy:gw_https_read` allows HTTPS on `gw.https_port` under `/repos`,
+    //    and rejects plain HTTP, non-GET, and ambiguous traversal paths at the upstream boundary.
+    let scope = CapabilityScope::parse("policy:gw_https_read").expect("parse");
+    let (_pol_id, pol_token) = gw.mint(vec![scope]);
+
+    let mut pol_sender = open_tunnel(&gw, &pol_token).await;
+
+    let (status, _) = send_inner(&mut pol_sender, Method::GET, "/repos/a/b", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = send_inner(&mut pol_sender, Method::POST, "/repos/a/b", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_lease_denial(&body, "scope_mismatch");
+
+    let (status, body) = send_inner(&mut pol_sender, Method::GET, "/repos/..;/admin", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_lease_denial(&body, "scope_mismatch");
+
+    // Plain HTTP against the same host is also rejected by the HTTPS-only declarative scope.
+    let mut tcp = TcpStream::connect(gw.addr).await.expect("connect");
+    let res = send_raw(
+        &mut tcp,
+        &format!(
+            "GET http://{http_target}/repos/a/b HTTP/1.1\r\nHost: {http_target}\r\n\
+             Proxy-Authorization: {}\r\n\r\n",
+            basic_lease(&pol_token)
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.head);
+    assert_lease_denial(&res.body, "scope_mismatch");
+
+    // Upstream saw ONLY the single authorized HTTPS GET /repos/a/b request.
+    assert_eq!(gw.http_upstream.requests().len(), 0);
+    let seen = gw.https_upstream.requests();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].method, "GET");
+    assert_eq!(seen[0].path, "/repos/a/b");
+
+    gw.assert_audit_clean(&[&gh_token, &pol_token]);
     gw.shutdown().await;
 }
 
