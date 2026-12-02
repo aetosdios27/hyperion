@@ -9,7 +9,7 @@
 //! - Versioned machine output: every `--json` payload includes `"schema_version": 1`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,12 +17,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::CommandFactory;
 use hyperion_core::{
-    AuditLedger, GHOST_PLACEHOLDER_PREFIX, NOTIFY_SIGNING_SECRET_KEY, PolicyEngine,
-    parse_config_toml, parse_dotenv,
+    AuditLedger, GHOST_PLACEHOLDER_PREFIX, LedgerError, NOTIFY_SIGNING_SECRET_KEY, PolicyEngine,
+    PolicyError, parse_config_toml, parse_dotenv,
 };
-use hyperion_proxy::{CA_CERT_FILENAME, CA_KEY_FILENAME};
+use hyperion_proxy::{CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::cli::{Cli, CompletionArgs, DoctorArgs, StatusArgs, VersionArgs};
 use crate::env_cmd::{Classification, classify};
@@ -35,18 +36,18 @@ use crate::term::{self, ACCENT, BOLD, DIM, ERR, ERR_BOLD, GHOST, OK, WARN, WARN_
 /// JSON schema version emitted by `status --json`, `doctor --json`, and `version --json`.
 pub const CLI_JSON_SCHEMA_VERSION: u32 = 1;
 
-const STATUS_LIST_LIMIT: usize = 10_000;
+const MAX_CA_CERT_READ_BYTES: u64 = 256 * 1024; // 256 KiB
+const MAX_POLICY_READ_BYTES: u64 = 1024 * 1024; // 1 MiB
+const MAX_DOTENV_READ_BYTES: u64 = 1024 * 1024; // 1 MiB
 
-/// Returns the release target triple for the current build platform.
+/// Returns the exact Cargo build target triple for this binary.
 pub fn current_target_triple() -> String {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("x86_64", "linux") => "x86_64-unknown-linux-gnu".to_owned(),
-        ("aarch64", "linux") => "aarch64-unknown-linux-gnu".to_owned(),
-        ("x86_64", "macos") => "x86_64-apple-darwin".to_owned(),
-        ("aarch64", "macos") => "aarch64-apple-darwin".to_owned(),
-        ("x86_64", "windows") => "x86_64-pc-windows-msvc".to_owned(),
-        (arch, os) => format!("{arch}-{os}"),
+    if let Some(target) = option_env!("HYPERION_BUILD_TARGET")
+        && !target.is_empty()
+    {
+        return target.to_owned();
     }
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// Resolves the preferred binary name (`hyp` or `hyperion`) from `argv[0]`.
@@ -318,9 +319,9 @@ pub struct PolicyStatus {
 #[derive(Debug, Serialize)]
 pub struct LedgerStatus {
     pub present: bool,
-    pub audit_event_count: Option<usize>,
-    pub active_lease_count: Option<usize>,
-    pub total_lease_count: Option<usize>,
+    pub audit_event_count: Option<u64>,
+    pub active_lease_count: Option<u64>,
+    pub total_lease_count: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -333,7 +334,9 @@ pub fn collect_status(data_dir: &Path) -> StatusReport {
     let cert_present = cert_path.is_file();
     let key_present = key_path.is_file();
     let sha256_fingerprint = if cert_present {
-        fs::read(&cert_path).ok().map(|bytes| sha256_hex(&bytes))
+        read_bounded_bytes(&cert_path, MAX_CA_CERT_READ_BYTES)
+            .ok()
+            .map(|bytes| sha256_hex(&bytes))
     } else {
         None
     };
@@ -588,8 +591,8 @@ fn inspect_policy(config_path: &Path, present: bool) -> PolicyStatus {
         };
     }
 
-    let raw = match fs::read_to_string(config_path) {
-        Ok(text) => text,
+    let raw_bytes = match read_bounded_bytes(config_path, MAX_POLICY_READ_BYTES) {
+        Ok(bytes) => bytes,
         Err(err) => {
             return PolicyStatus {
                 config_path: config_path.display().to_string(),
@@ -600,7 +603,23 @@ fn inspect_policy(config_path: &Path, present: bool) -> PolicyStatus {
                 custom_lease_scopes: Vec::new(),
                 webhook_sink_host: None,
                 slack_sink_configured: false,
-                error: Some(err.to_string()),
+                error: Some(err),
+            };
+        }
+    };
+    let raw = match String::from_utf8(raw_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return PolicyStatus {
+                config_path: config_path.display().to_string(),
+                present: true,
+                valid: false,
+                rule_count: 0,
+                default_preset_active: false,
+                custom_lease_scopes: Vec::new(),
+                webhook_sink_host: None,
+                slack_sink_configured: false,
+                error: Some("policy file is not valid UTF-8".to_owned()),
             };
         }
     };
@@ -617,7 +636,7 @@ fn inspect_policy(config_path: &Path, present: bool) -> PolicyStatus {
                 custom_lease_scopes: Vec::new(),
                 webhook_sink_host: None,
                 slack_sink_configured: false,
-                error: Some(err.to_string()),
+                error: Some(sanitize_policy_error(&err)),
             };
         }
     };
@@ -632,7 +651,7 @@ fn inspect_policy(config_path: &Path, present: bool) -> PolicyStatus {
             custom_lease_scopes: Vec::new(),
             webhook_sink_host: None,
             slack_sink_configured: false,
-            error: Some(err.to_string()),
+            error: Some(sanitize_policy_error(&err)),
         };
     }
 
@@ -673,49 +692,89 @@ fn inspect_ledger(ledger_path: &Path) -> LedgerStatus {
         };
     }
 
-    let ledger = match AuditLedger::open(ledger_path) {
-        Ok(ledger) => ledger,
-        Err(err) => {
-            return LedgerStatus {
-                present: true,
-                audit_event_count: None,
-                active_lease_count: None,
-                total_lease_count: None,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-
-    let events = match ledger.list_audit_events(STATUS_LIST_LIMIT) {
-        Ok(list) => list.len(),
-        Err(err) => {
-            return LedgerStatus {
-                present: true,
-                audit_event_count: None,
-                active_lease_count: None,
-                total_lease_count: None,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
 
-    let active_leases = ledger
-        .list_active_leases(now_ms, STATUS_LIST_LIMIT)
-        .map(|v| v.len())
-        .ok();
-    let total_leases = ledger.list_leases(STATUS_LIST_LIMIT).map(|v| v.len()).ok();
+    match AuditLedger::inspect_counts_readonly(ledger_path, now_ms) {
+        Ok(counts) => LedgerStatus {
+            present: true,
+            audit_event_count: Some(counts.audit_events),
+            active_lease_count: Some(counts.active_leases),
+            total_lease_count: Some(counts.total_leases),
+            error: None,
+        },
+        Err(err) => LedgerStatus {
+            present: true,
+            audit_event_count: None,
+            active_lease_count: None,
+            total_lease_count: None,
+            error: Some(sanitize_ledger_error(&err).to_owned()),
+        },
+    }
+}
 
-    LedgerStatus {
-        present: true,
-        audit_event_count: Some(events),
-        active_lease_count: active_leases,
-        total_lease_count: total_leases,
-        error: None,
+fn sanitize_policy_error(err: &PolicyError) -> String {
+    match err {
+        PolicyError::TomlParse(msg) => format!("invalid TOML syntax ({msg})"),
+        PolicyError::UnsupportedVersion { found, expected } => {
+            format!("unsupported policy version {found}; expected {expected}")
+        }
+        PolicyError::InvalidDefaultTimeout { .. } => {
+            "invalid defaults.escalation_timeout_secs".to_owned()
+        }
+        PolicyError::InvalidMaxRequestBodyBytes { .. } => {
+            "invalid defaults.max_request_body_bytes".to_owned()
+        }
+        PolicyError::InvalidMaxResponseBodyBytes { .. } => {
+            "invalid defaults.max_response_body_bytes".to_owned()
+        }
+        PolicyError::EmptyRuleId { index } => format!("rule at index {index} has an empty id"),
+        PolicyError::DuplicateRuleId { .. } => "duplicate policy rule id".to_owned(),
+        PolicyError::EmptyHosts { .. } => "policy rule must specify at least one host".to_owned(),
+        PolicyError::InvalidHostGlob { .. } | PolicyError::EmptyHostGlob { .. } => {
+            "invalid host glob pattern in policy rule".to_owned()
+        }
+        PolicyError::InvalidPathGlob { .. } | PolicyError::EmptyPathGlob { .. } => {
+            "invalid path glob pattern in policy rule".to_owned()
+        }
+        PolicyError::InvalidMethods { .. } => "invalid HTTP methods list in policy rule".to_owned(),
+        PolicyError::InvalidHeaderPresent { .. } => {
+            "invalid header_present entry in policy rule".to_owned()
+        }
+        PolicyError::InvalidBodyContains { .. } => {
+            "invalid body_contains entry in policy rule".to_owned()
+        }
+        PolicyError::InvalidRuleTimeout { .. } => "invalid timeout_secs in policy rule".to_owned(),
+        PolicyError::GlobSetBuild { .. } => {
+            "failed to compile glob matcher for policy rule".to_owned()
+        }
+        PolicyError::UnknownPreset { .. } => "unknown policy preset name".to_owned(),
+        PolicyError::InvalidSecretName { .. }
+        | PolicyError::DuplicateSecretScope { .. }
+        | PolicyError::EmptySecretHostPattern { .. } => {
+            "invalid [secret_scopes] configuration".to_owned()
+        }
+        PolicyError::InvalidLeaseScope { .. } => "invalid [leases.scopes] configuration".to_owned(),
+        PolicyError::InvalidNotificationUrl { field, reason } => {
+            format!("invalid notifications.{field}: {reason}")
+        }
+        PolicyError::InvalidNotificationTimeout { .. } => {
+            "invalid notifications.timeout_secs".to_owned()
+        }
+    }
+}
+
+fn sanitize_ledger_error(err: &LedgerError) -> &'static str {
+    match err {
+        LedgerError::Sqlite(_) => "could not query SQLite audit ledger",
+        LedgerError::CorruptedData(_) => "corrupted audit ledger record",
+        LedgerError::Serialization(_) => "audit ledger serialization error",
+        LedgerError::LockPoisoned => "audit ledger lock error",
+        LedgerError::EscalationNotFound(_) | LedgerError::InvalidTransition { .. } => {
+            "audit ledger state error"
+        }
     }
 }
 
@@ -819,30 +878,28 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
             remediation: Some(format!("chmod 600 {}", key_path.display())),
         });
     } else {
-        let cert_ok = fs::read_to_string(&cert_path)
-            .map(|s| s.contains("-----BEGIN CERTIFICATE-----"))
-            .unwrap_or(false);
-        let key_ok = fs::read_to_string(&key_path)
-            .map(|s| s.contains("PRIVATE KEY-----"))
-            .unwrap_or(false);
-        if cert_ok && key_ok {
-            checks.push(DoctorCheck {
-                id: "local_ca".to_owned(),
-                status: CheckStatus::Ok,
-                message: format!("local MITM CA valid ({})", term::tilde(&cert_path)),
-                remediation: None,
-            });
-        } else {
-            checks.push(DoctorCheck {
-                id: "local_ca".to_owned(),
-                status: CheckStatus::Fail,
-                message: "local MITM CA certificate or key PEM is corrupted".to_owned(),
-                remediation: Some(format!(
-                    "rm -f {} {} && hyp init",
-                    cert_path.display(),
-                    key_path.display()
-                )),
-            });
+        match LocalCa::validate_readonly(data_dir) {
+            Ok(()) => {
+                checks.push(DoctorCheck {
+                    id: "local_ca".to_owned(),
+                    status: CheckStatus::Ok,
+                    message: format!("local MITM CA valid ({})", term::tilde(&cert_path)),
+                    remediation: None,
+                });
+            }
+            Err(_) => {
+                checks.push(DoctorCheck {
+                    id: "local_ca".to_owned(),
+                    status: CheckStatus::Fail,
+                    message: "local MITM CA certificate and private key are invalid or mismatched"
+                        .to_owned(),
+                    remediation: Some(format!(
+                        "rm -f {} {} && hyp init",
+                        cert_path.display(),
+                        key_path.display()
+                    )),
+                });
+            }
         }
     }
 
@@ -965,7 +1022,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     if let Some(dir) = cwd {
         let dotenv_path = dir.join(DEFAULT_DOTENV_FILENAME);
         if dotenv_path.is_file() {
-            match fs::read_to_string(&dotenv_path) {
+            match read_bounded_zeroizing_string(&dotenv_path, MAX_DOTENV_READ_BYTES) {
                 Ok(raw) => match parse_dotenv(&raw) {
                     Ok(entries) => {
                         let exposed = entries
@@ -1133,6 +1190,36 @@ pub fn cmd_doctor(data_dir: &Path, args: DoctorArgs) -> Result<ExitCode> {
 // ---------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|err| format!("io error ({})", err.kind()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("io error ({})", err.kind()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "file exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_zeroizing_string(path: &Path, max_bytes: u64) -> Result<Zeroizing<String>, String> {
+    let file = fs::File::open(path).map_err(|err| format!("io error ({})", err.kind()))?;
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("io error ({})", err.kind()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "file exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *buf))
+        .map_err(|_| "file is not valid UTF-8".to_owned())?;
+    Ok(Zeroizing::new(text))
+}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

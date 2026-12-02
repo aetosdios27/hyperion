@@ -176,11 +176,24 @@ impl EncryptedFileVault {
     }
 
     fn load_map(&self) -> Result<BTreeMap<String, String>, VaultError> {
-        if !self.path.exists() {
-            return Ok(BTreeMap::new());
-        }
+        use std::io::Read as _;
 
-        let raw = fs::read(&self.path).map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => return Err(VaultError::Io(err.kind().to_string())),
+        };
+        let mut raw = Vec::new();
+        file.take(MAX_VAULT_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        if (raw.len() as u64) > MAX_VAULT_FILE_BYTES {
+            return Err(VaultError::CorruptedStore(
+                "encrypted vault file exceeds maximum allowed size".to_owned(),
+            ));
+        }
         if raw.len() < FILE_MAGIC.len() + NONCE_LEN + 16 {
             return Err(VaultError::CorruptedStore(
                 "encrypted vault file is truncated".to_owned(),

@@ -36,8 +36,18 @@ const GITHUB_API_LATEST_URL: &str =
 const MAX_REDIRECTS: usize = 5;
 const MAX_METADATA_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
+#[cfg(unix)]
+const MAX_DECOMPRESSED_TAR_BYTES: u64 = 160 * 1024 * 1024; // 160 MiB total decompressed stream cap
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+const SUPPORTED_RELEASE_TARGETS: &[&str] = &[
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+];
 
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "api.github.com",
@@ -55,21 +65,31 @@ struct LatestReleaseResponse {
     html_url: Option<String>,
 }
 
-/// Parses a strict `MAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH` version string.
+/// Returns true if `target` is in the published GitHub Release asset matrix.
+pub fn is_supported_release_target(target: &str) -> bool {
+    SUPPORTED_RELEASE_TARGETS.contains(&target)
+}
+
+/// Parses a strict canonical `MAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH` version string.
+///
+/// Rejects leading/trailing whitespace and noncanonical leading zeros (e.g. `01.2.3`).
 pub fn parse_semver(raw: &str) -> Result<(u64, u64, u64)> {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if raw != raw.trim() {
+        bail!("invalid semantic version: leading or trailing whitespace is not allowed");
+    }
+    let stripped = raw.strip_prefix('v').unwrap_or(raw);
     let mut parts = stripped.split('.');
     let (Some(major), Some(minor), Some(patch), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         bail!("invalid semantic version '{raw}': expected MAJOR.MINOR.PATCH");
     };
-    if [major, minor, patch]
-        .iter()
-        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        bail!("invalid semantic version '{raw}': components must be unsigned integers");
+    if [major, minor, patch].iter().any(|p| {
+        p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || (p.len() > 1 && p.starts_with('0'))
+    }) {
+        bail!("invalid semantic version '{raw}': components must be canonical unsigned integers");
     }
     let major = major
         .parse::<u64>()
@@ -83,12 +103,18 @@ pub fn parse_semver(raw: &str) -> Result<(u64, u64, u64)> {
     Ok((major, minor, patch))
 }
 
-/// Validates a GitHub release tag strictly as `vMAJOR.MINOR.PATCH`.
-pub fn validate_release_tag(tag: &str) -> Result<(u64, u64, u64)> {
-    if !tag.starts_with('v') {
-        bail!("unexpected release tag '{tag}': expected leading 'v'");
+/// Validates a GitHub release tag strictly as canonical `vMAJOR.MINOR.PATCH` and returns
+/// both the parsed version tuple and the canonical tag string.
+pub fn validate_release_tag(tag: &str) -> Result<((u64, u64, u64), String)> {
+    if tag != tag.trim() || !tag.starts_with('v') {
+        bail!("unexpected release tag: expected canonical 'vMAJOR.MINOR.PATCH'");
     }
-    parse_semver(tag)
+    let parsed = parse_semver(tag)?;
+    let canonical = format!("v{}.{}.{}", parsed.0, parsed.1, parsed.2);
+    if tag != canonical {
+        bail!("noncanonical release tag '{tag}': expected '{canonical}'");
+    }
+    Ok((parsed, canonical))
 }
 
 /// Returns true if `exe_path` appears to live inside a Homebrew / Linuxbrew Cellar.
@@ -136,16 +162,19 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
 }
 
 /// Checks whether a URL is HTTPS and targets an explicitly allowlisted GitHub release host.
+///
+/// Never echoes credentials, paths, or query parameters in error messages.
 pub fn validate_update_url(raw: &str) -> Result<Uri> {
     let uri: Uri = raw
         .parse()
-        .with_context(|| format!("invalid update URL '{raw}'"))?;
+        .map_err(|_| anyhow!("invalid update URL syntax"))?;
     if uri.scheme_str() != Some("https") {
-        bail!("refusing non-HTTPS update URL '{raw}'");
+        let host = uri.host().unwrap_or("<unknown>");
+        bail!("refusing non-HTTPS update URL for host '{host}'");
     }
     let host = uri
         .host()
-        .ok_or_else(|| anyhow!("update URL missing host: '{raw}'"))?;
+        .ok_or_else(|| anyhow!("update URL missing host"))?;
     if !ALLOWED_UPDATE_HOSTS
         .iter()
         .any(|allowed| host.eq_ignore_ascii_case(allowed))
@@ -153,6 +182,13 @@ pub fn validate_update_url(raw: &str) -> Result<Uri> {
         bail!("refusing update download from untrusted host '{host}'");
     }
     Ok(uri)
+}
+
+/// Formats a URI safely as `https://<host>` without path, query, or credentials.
+pub fn redacted_uri_label(uri: &Uri) -> String {
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let host = uri.host().unwrap_or("<unknown>");
+    format!("{scheme}://{host}")
 }
 
 /// Returns the expected release archive filename for `(tag, target)`.
@@ -178,20 +214,23 @@ pub fn is_safe_single_member_path(path: &Path, expected_name: &str) -> bool {
     normals.len() == 1 && normals[0] == expected_name
 }
 
-/// Extracts the `hyperion` binary from a `.tar.gz` archive safely (no path traversal, bounded size).
+/// Extracts the `hyperion` binary from a `.tar.gz` archive safely (no path traversal, bounded
+/// decompressed stream across the entire archive).
 #[cfg(unix)]
 pub fn extract_binary_from_targz(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     use flate2::read::GzDecoder;
     use tar::Archive;
 
-    let decoder = GzDecoder::new(io::Cursor::new(archive_bytes));
+    // Bound the entire decompressed tar stream so skipped entries and PAX/GNU metadata
+    // cannot expand past MAX_DECOMPRESSED_TAR_BYTES.
+    let decoder = GzDecoder::new(io::Cursor::new(archive_bytes)).take(MAX_DECOMPRESSED_TAR_BYTES);
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
         .context("failed to read release tar.gz archive")?;
 
     for entry in entries {
-        let mut entry = entry.context("corrupted tar.gz entry")?;
+        let mut entry = entry.context("corrupted or oversized tar.gz entry")?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -217,7 +256,7 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     bail!("release archive did not contain a top-level 'hyperion' binary")
 }
 
-/// Extracts `hyperion.exe` from a `.zip` archive safely (no path traversal, bounded size).
+/// Extracts `hyperion.exe` from a `.zip` archive safely (no path traversal, no symlinks, bounded size).
 #[cfg(windows)]
 pub fn extract_binary_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(archive_bytes))
@@ -225,7 +264,7 @@ pub fn extract_binary_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>> {
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("corrupted zip entry")?;
-        if file.is_dir() {
+        if !file.is_file() || file.is_symlink() {
             continue;
         }
         let Some(enclosed) = file.enclosed_name() else {
@@ -234,8 +273,11 @@ pub fn extract_binary_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>> {
         if !is_safe_single_member_path(&enclosed, "hyperion.exe") {
             continue;
         }
-        let mut out = Vec::new();
         let limit = u64::try_from(MAX_ARCHIVE_BYTES).unwrap_or(u64::MAX);
+        if file.size() > limit {
+            bail!("extracted hyperion.exe exceeds maximum allowed size");
+        }
+        let mut out = Vec::new();
         let mut limited = file.by_ref().take(limit.saturating_add(1));
         limited
             .read_to_end(&mut out)
@@ -275,7 +317,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
 
     let release: LatestReleaseResponse = serde_json::from_slice(&latest_bytes)
         .context("failed to parse GitHub Releases API response")?;
-    let latest_ver = validate_release_tag(&release.tag_name)?;
+    let (latest_ver, canonical_tag) = validate_release_tag(&release.tag_name)?;
 
     if latest_ver <= current_ver {
         anstream::println!(
@@ -283,7 +325,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
             term::success(format!(
                 "hyperion {} is already up to date (latest: {})",
                 paint(GHOST, format!("v{current_str}")),
-                paint(DIM, &release.tag_name)
+                paint(DIM, &canonical_tag)
             ))
         );
         return Ok(());
@@ -293,7 +335,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         "  {} update available: {} -> {}",
         paint(GHOST, "↑"),
         paint(DIM, format!("v{current_str}")),
-        paint(BOLD, &release.tag_name)
+        paint(BOLD, &canonical_tag)
     );
     if let Some(url) = &release.html_url {
         anstream::println!("    {}  {url}", paint(DIM, "release"));
@@ -323,6 +365,13 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         return Ok(());
     }
 
+    if !is_supported_release_target(&target) {
+        return Err(anyhow::Error::new(Hint::new(
+            format!("no prebuilt release archive is published for target '{target}'"),
+            "update via `cargo install` or build from source for this target",
+        )));
+    }
+
     if !args.yes {
         if !io::stdin().is_terminal() {
             return Err(anyhow::Error::new(Hint::new(
@@ -332,7 +381,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         }
         anstream::print!(
             "  Install {} to {}? [y/N] ",
-            paint(BOLD, &release.tag_name),
+            paint(BOLD, &canonical_tag),
             term::tilde(&canonical_exe)
         );
         io::stdout().flush().ok();
@@ -346,11 +395,8 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         }
     }
 
-    let archive = archive_filename(&release.tag_name, &target);
-    let base_url = format!(
-        "https://github.com/{GITHUB_REPO}/releases/download/{}",
-        release.tag_name
-    );
+    let archive = archive_filename(&canonical_tag, &target);
+    let base_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{canonical_tag}");
     let sums_url = format!("{base_url}/SHA256SUMS.txt");
     let archive_url = format!("{base_url}/{archive}");
 
@@ -396,7 +442,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         "{}",
         term::success(format!(
             "updated hyperion to {} at {}",
-            paint(OK, &release.tag_name),
+            paint(OK, &canonical_tag),
             term::tilde(&canonical_exe)
         ))
     );
@@ -453,6 +499,56 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
 }
 
 #[cfg(windows)]
+fn replace_windows_exe(dest: &Path, binary_bytes: &[u8]) -> Result<()> {
+    let install_dir = dest
+        .parent()
+        .ok_or_else(|| anyhow!("cannot determine parent directory of {}", dest.display()))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hyperion.exe");
+
+    let mut staged = tempfile::NamedTempFile::new_in(install_dir)
+        .with_context(|| format!("failed to stage update in {}", install_dir.display()))?;
+    staged
+        .write_all(binary_bytes)
+        .with_context(|| format!("failed to write staged {file_name}"))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to flush staged {file_name}"))?;
+
+    let backup_path = install_dir.join(format!("{file_name}.old.{}", std::process::id()));
+    let _ = fs::remove_file(&backup_path);
+    fs::rename(dest, &backup_path).with_context(|| {
+        format!(
+            "failed to move current binary {} aside before replacement",
+            dest.display()
+        )
+    })?;
+
+    if let Err(persist_err) = staged.persist(dest) {
+        if let Err(rollback_err) = fs::rename(&backup_path, dest) {
+            bail!(
+                "failed to replace {} ({}) and rollback from {} also failed ({})",
+                dest.display(),
+                persist_err.error,
+                backup_path.display(),
+                rollback_err
+            );
+        }
+        bail!(
+            "failed to move new binary into {} (restored previous binary): {}",
+            dest.display(),
+            persist_err.error
+        );
+    }
+
+    let _ = fs::remove_file(&backup_path);
+    Ok(())
+}
+
+#[cfg(windows)]
 fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<()> {
     let binary_bytes = extract_binary_from_zip(archive_bytes)?;
     let install_dir = target_exe.parent().ok_or_else(|| {
@@ -462,40 +558,26 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
         )
     })?;
 
-    let mut staged = tempfile::NamedTempFile::new_in(install_dir)
-        .with_context(|| format!("failed to stage update in {}", install_dir.display()))?;
-    staged
-        .write_all(&binary_bytes)
-        .context("failed to write staged hyperion.exe")?;
-    staged
-        .as_file()
-        .sync_all()
-        .context("failed to flush staged hyperion.exe")?;
+    replace_windows_exe(target_exe, &binary_bytes)?;
 
-    let backup_path = install_dir.join("hyperion.exe.old");
-    let _ = fs::remove_file(&backup_path);
-    fs::rename(target_exe, &backup_path).with_context(|| {
-        format!(
-            "failed to move current binary {} aside before replacement",
-            target_exe.display()
-        )
-    })?;
-
-    if let Err(err) = staged.persist(target_exe) {
-        let _ = fs::rename(&backup_path, target_exe);
-        bail!(
-            "failed to move new binary into {}: {}",
-            target_exe.display(),
-            err.error
-        );
+    // Also update sibling `hyp.exe` or `hyperion.exe` alias copy if present, surfacing any failure.
+    let sibling_name = match target_exe.file_name().and_then(|n| n.to_str()) {
+        Some(name) if name.eq_ignore_ascii_case("hyp.exe") => Some("hyperion.exe"),
+        Some(name) if name.eq_ignore_ascii_case("hyperion.exe") => Some("hyp.exe"),
+        _ => None,
+    };
+    if let Some(sibling) = sibling_name {
+        let sibling_path = install_dir.join(sibling);
+        if sibling_path.is_file() {
+            replace_windows_exe(&sibling_path, &binary_bytes).with_context(|| {
+                format!(
+                    "updated {}, but failed to update sibling alias {}",
+                    target_exe.display(),
+                    sibling_path.display()
+                )
+            })?;
+        }
     }
-
-    // Best-effort update of sibling `hyp.exe` copy if present and not the running target.
-    let hyp_exe = install_dir.join("hyp.exe");
-    if hyp_exe.is_file() && hyp_exe != target_exe {
-        let _ = fs::copy(target_exe, &hyp_exe);
-    }
-    let _ = fs::remove_file(&backup_path);
 
     Ok(())
 }
@@ -549,7 +631,10 @@ async fn fetch_https_bounded(
         }
 
         if status != StatusCode::OK {
-            bail!("unexpected HTTP status {status} from {uri}");
+            bail!(
+                "unexpected HTTP status {status} from {}",
+                redacted_uri_label(&uri)
+            );
         }
 
         let collected =
@@ -561,7 +646,7 @@ async fn fetch_https_bounded(
         return Ok(collected.to_bytes().to_vec());
     }
 
-    bail!("too many redirects while fetching {initial_url}")
+    bail!("too many redirects while fetching release asset")
 }
 
 #[cfg(test)]
@@ -583,6 +668,15 @@ mod tests {
 
         assert!(validate_release_tag("v0.2.0").is_ok());
         assert!(validate_release_tag("0.2.0").is_err());
+        assert!(validate_release_tag("v0.2.0 ").is_err());
+        assert!(validate_release_tag(" v0.2.0").is_err());
+        assert!(validate_release_tag("v01.2.0").is_err());
+        assert!(validate_release_tag("v1.02.0").is_err());
+
+        assert!(is_supported_release_target("x86_64-unknown-linux-gnu"));
+        assert!(is_supported_release_target("x86_64-pc-windows-msvc"));
+        assert!(!is_supported_release_target("x86_64-unknown-linux-musl"));
+        assert!(!is_supported_release_target("x86_64-pc-windows-gnu"));
     }
 
     #[test]

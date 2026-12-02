@@ -3,7 +3,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token};
@@ -40,12 +40,76 @@ pub enum LedgerError {
     LockPoisoned,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerCounts {
+    pub audit_events: u64,
+    pub active_leases: u64,
+    pub total_leases: u64,
+}
+
 #[derive(Debug)]
 pub struct AuditLedger {
     conn: Mutex<Connection>,
 }
 
 impl AuditLedger {
+    /// Opens an existing ledger strictly read-only (no file creation, no WAL pragma write,
+    /// no migrations) and returns exact aggregate counts via SQL `COUNT(*)`.
+    pub fn inspect_counts_readonly(
+        path: impl AsRef<Path>,
+        now_ms: u64,
+    ) -> Result<LedgerCounts, LedgerError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA busy_timeout = 2000;
+            ",
+        )?;
+
+        let table_exists = |name: &str| -> Result<bool, LedgerError> {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        };
+
+        let audit_events = if table_exists("audit_events")? {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))?;
+            u64::try_from(count).unwrap_or(0)
+        } else {
+            0
+        };
+
+        let (total_leases, active_leases) = if table_exists("leases")? {
+            let total: i64 = conn.query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))?;
+            let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            let active: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM leases WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+                params![now_i64],
+                |row| row.get(0),
+            )?;
+            (
+                u64::try_from(total).unwrap_or(0),
+                u64::try_from(active).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+
+        Ok(LedgerCounts {
+            audit_events,
+            active_leases,
+            total_leases,
+        })
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(

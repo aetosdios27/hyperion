@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use hyperion_cli::popup::NO_POPUP_ENV;
-use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
+use hyperion_cli::storage::{
+    DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV, VAULT_FILE_FILENAME, VAULT_KEY_FILENAME,
+};
+use hyperion_core::{EncryptedFileVault, NOTIFY_SIGNING_SECRET_KEY, SecretValue, SecretVault};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -107,41 +109,33 @@ fn status_on_initialized_dir_reports_state_and_redacts_secrets() {
     assert!(init.status.success());
 
     let real_secret = "sk_live_SUPER_SECRET_VALUE_999";
-    let mut set_child = cli_cmd(&home)
-        .args(["secret", "set", "STRIPE_API_KEY", "--from-stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn secret set");
-    set_child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(real_secret.as_bytes())
-        .expect("write secret");
-    assert!(set_child.wait().expect("wait secret set").success());
-
     let signing_secret = "whsec_TOP_SECRET_HMAC_KEY_777";
-    let mut notify_child = cli_cmd(&home)
-        .args(["notify", "set-secret", "--from-stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn notify set-secret");
-    notify_child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(signing_secret.as_bytes())
-        .expect("write signing secret");
-    assert!(
-        notify_child
-            .wait()
-            .expect("wait notify set-secret")
-            .success()
-    );
+
+    // Seed the encrypted file vault directly so this test runs identically on Windows and Unix.
+    let key = [0x42u8; 32];
+    fs::write(home.join(VAULT_KEY_FILENAME), key).expect("write vault key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            home.join(VAULT_KEY_FILENAME),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod vault key");
+    }
+    let vault = EncryptedFileVault::new(home.join(VAULT_FILE_FILENAME), key);
+    vault
+        .set(
+            "HYP_GHOST_STRIPE_API_KEY",
+            SecretValue::new(real_secret.to_owned()),
+        )
+        .expect("seed ghost secret");
+    vault
+        .set(
+            NOTIFY_SIGNING_SECRET_KEY,
+            SecretValue::new(signing_secret.to_owned()),
+        )
+        .expect("seed signing secret");
 
     let secret_webhook_token = "SECRET_WEBHOOK_PATH_TOKEN_42";
     fs::write(
@@ -157,11 +151,19 @@ slack_webhook_url = "https://hooks.slack.com/services/T000/B000/SLACKSECRET999"
     )
     .expect("write hyperion.toml");
 
+    let db_before = fs::read(home.join("audit.db")).expect("read audit.db before status");
+
     let out = cli_cmd(&home)
         .args(["status", "--json"])
         .output()
         .expect("run status --json");
     assert!(out.status.success());
+
+    let db_after = fs::read(home.join("audit.db")).expect("read audit.db after status");
+    assert_eq!(
+        db_before, db_after,
+        "hyp status must not modify an existing audit.db"
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     assert!(
@@ -260,8 +262,23 @@ fn doctor_reports_failures_and_passes_after_init() {
     assert_eq!(dotenv_check["status"], "warn");
     assert_eq!(dotenv_check["remediation"], "hyp env ghost");
 
-    // Corrupted hyperion.toml triggers a hard failure.
-    fs::write(home.join("hyperion.toml"), "this is = [not valid toml").expect("corrupt toml");
+    // Corrupted hyperion.toml with an invalid glob containing a secret token triggers a hard
+    // failure and must NEVER echo the token in diagnostics.
+    let secret_glob_token = "SECRET_GLOB_TOKEN_LEAK_CHECK_888";
+    fs::write(
+        home.join("hyperion.toml"),
+        format!(
+            r#"version = 1
+[[rules]]
+id = "bad-glob"
+action = "deny"
+hosts = ["api.example.com"]
+methods = ["POST"]
+paths = ["/[unclosed/{secret_glob_token}"]
+"#
+        ),
+    )
+    .expect("write invalid glob policy");
     let bad_policy = cli_cmd(&home)
         .args(["doctor", "--json"])
         .current_dir(tmp.path())
@@ -271,8 +288,39 @@ fn doctor_reports_failures_and_passes_after_init() {
         !bad_policy.status.success(),
         "invalid policy must fail doctor"
     );
-    let bad_json: Value = serde_json::from_slice(&bad_policy.stdout).expect("valid json");
+    let bad_policy_str = String::from_utf8_lossy(&bad_policy.stdout);
+    assert!(
+        !bad_policy_str.contains(secret_glob_token),
+        "doctor leaked invalid glob pattern containing secret token"
+    );
+    let bad_json: Value = serde_json::from_str(&bad_policy_str).expect("valid json");
     assert_eq!(bad_json["healthy"], false);
+
+    // Fake PEM markers without valid cryptographic CA material must fail doctor.
+    fs::write(
+        home.join("ca.pem"),
+        "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write fake ca.pem");
+    fs::write(
+        home.join("ca-key.pem"),
+        "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("write fake ca-key.pem");
+    let bad_ca = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor with fake CA");
+    assert!(!bad_ca.status.success());
+    let bad_ca_json: Value = serde_json::from_slice(&bad_ca.stdout).expect("valid json");
+    let ca_check = bad_ca_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "local_ca")
+        .expect("local_ca check present");
+    assert_eq!(ca_check["status"], "fail");
 }
 
 #[test]
