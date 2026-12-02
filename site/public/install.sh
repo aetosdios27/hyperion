@@ -114,7 +114,7 @@ main() {
   echo ""
   echo "Installation complete! Get started with:"
   echo "  hyp init && hyp doctor"
-  echo "  hyp claude"
+  echo "  hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py"
 }
 
 main "$@"

@@ -86,7 +86,7 @@ try {
     Write-Host ''
     Write-Host 'Installation complete! Get started with:'
     Write-Host '  hyp init; hyp doctor'
-    Write-Host '  hyp claude'
+    Write-Host '  hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py'
 } finally {
     if (Test-Path $TempDir) {
         Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

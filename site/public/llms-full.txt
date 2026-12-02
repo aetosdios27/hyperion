@@ -43,7 +43,7 @@ cargo build --release --bin hyperion
 ### Zero-Flag Run (Recommended)
 
 ```bash
-hyp claude
+hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py
 # or: hyp codex / hyp opencode / hyperion run -- <cmd>
 ```
 
