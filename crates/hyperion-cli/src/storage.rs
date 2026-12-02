@@ -638,6 +638,7 @@ pub fn load_policy_engine_with_options(
                 defaults: DefaultsConfig::default(),
                 rules: Vec::new(),
                 secrets: std::collections::BTreeMap::new(),
+                leases: hyperion_core::LeasesConfig::default(),
             },
             None,
         )

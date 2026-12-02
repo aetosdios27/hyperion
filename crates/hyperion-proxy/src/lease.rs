@@ -16,13 +16,14 @@
 //! as proxy credentials, [`LeaseGate::authenticate`] checks it is live, and every request on
 //! that connection is then checked against it with [`LeaseGate::authorize_bound`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use http::HeaderMap;
 use http::header::HeaderName;
 use hyperion_core::{
-    AuditLedger, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, RequestMeta,
+    AuditLedger, CustomLeaseScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, RequestMeta,
     is_well_formed_lease_token,
 };
 use serde::Serialize;
@@ -220,6 +221,7 @@ pub struct LeaseGrant {
 pub struct LeaseGate {
     ledger: Arc<AuditLedger>,
     session_lease_id: Option<String>,
+    custom_scopes: Arc<BTreeMap<String, CustomLeaseScope>>,
 }
 
 impl LeaseGate {
@@ -227,7 +229,15 @@ impl LeaseGate {
         Self {
             ledger,
             session_lease_id: None,
+            custom_scopes: Arc::new(BTreeMap::new()),
         }
+    }
+
+    /// Configures declarative `[leases.scopes.<name>]` definitions from `hyperion.toml`
+    /// so `policy:<name>` lease scopes resolve against the active policy.
+    pub fn with_custom_scopes(mut self, custom_scopes: BTreeMap<String, CustomLeaseScope>) -> Self {
+        self.custom_scopes = Arc::new(custom_scopes);
+        self
     }
 
     /// Binds a lease to every request through this gate, whether or not the client sends
@@ -338,7 +348,7 @@ impl LeaseGate {
                     return Err(rejection(Some(lease_id), LeaseRejectReason::Unverifiable));
                 }
             };
-            grant = Some(evaluate(&lease, meta, now_ms)?);
+            grant = Some(evaluate(&lease, meta, now_ms, &self.custom_scopes)?);
         }
 
         match presented {
@@ -355,7 +365,7 @@ impl LeaseGate {
                         return Err(rejection(None, LeaseRejectReason::Unverifiable));
                     }
                 };
-                grant = Some(evaluate(&lease, meta, now_ms)?);
+                grant = Some(evaluate(&lease, meta, now_ms, &self.custom_scopes)?);
             }
         }
 
@@ -371,8 +381,13 @@ impl fmt::Debug for LeaseGate {
     }
 }
 
-fn evaluate(lease: &Lease, meta: &RequestMeta, now_ms: u64) -> Result<LeaseGrant, LeaseRejection> {
-    match lease.evaluate(meta, now_ms) {
+fn evaluate(
+    lease: &Lease,
+    meta: &RequestMeta,
+    now_ms: u64,
+    custom_scopes: &BTreeMap<String, CustomLeaseScope>,
+) -> Result<LeaseGrant, LeaseRejection> {
+    match lease.evaluate_with_scopes(meta, now_ms, custom_scopes) {
         LeaseDecision::Allow { matched_scope } => Ok(LeaseGrant {
             lease_id: lease.id.clone(),
             matched_scope,
@@ -406,6 +421,8 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: None,
+            scheme: Some("https".to_owned()),
+            port: Some(443),
         }
     }
 

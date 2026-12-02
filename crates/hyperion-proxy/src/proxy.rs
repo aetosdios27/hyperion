@@ -67,12 +67,14 @@ impl ProxyShared {
         coordinator: Arc<EscalationCoordinator>,
         ledger: Arc<AuditLedger>,
     ) -> Self {
+        let lease_gate =
+            LeaseGate::new(Arc::clone(&ledger)).with_custom_scopes(policy.lease_scopes().clone());
         Self {
             policy,
             vault,
             ghost: GhostEngine::new(),
             coordinator,
-            lease_gate: LeaseGate::new(Arc::clone(&ledger)),
+            lease_gate,
             gateway: false,
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
@@ -625,12 +627,15 @@ impl HyperionProxyHandler {
         let header_map = headers_to_btreemap(&headers_vec);
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
+        let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
             path: path.clone(),
             headers: header_map.clone(),
             body_text,
+            scheme,
+            port,
         };
 
         let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
@@ -1718,6 +1723,60 @@ fn extract_request_host(uri: &http::Uri, headers: &HeaderMap) -> String {
         .map(str::trim)
         .unwrap_or_default()
         .to_owned()
+}
+
+fn extract_request_scheme_and_port(uri: &http::Uri, host: &str) -> (Option<String>, Option<u16>) {
+    let scheme = uri.scheme_str().map(|s| s.to_ascii_lowercase());
+    let uri_port = uri.port_u16();
+    let host_port = match extract_port_from_host(host) {
+        Ok(p) => p,
+        Err(()) => {
+            // Malformed or out-of-range explicit port in Host/authority: emit port 0 so
+            // lease evaluation fails closed instead of falling back to the scheme default.
+            return (scheme, Some(0));
+        }
+    };
+    if let (Some(up), Some(hp)) = (uri_port, host_port)
+        && up != hp
+    {
+        return (scheme, Some(0));
+    }
+    let explicit_port = uri_port.or(host_port);
+    let port = explicit_port.or(match scheme.as_deref() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    });
+    (scheme, port)
+}
+
+fn extract_port_from_host(raw: &str) -> Result<Option<u16>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']').ok_or(())?;
+        let rest = &trimmed[end + 1..];
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let port_str = rest.strip_prefix(':').ok_or(())?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        return match port_str.parse::<u16>() {
+            Ok(p) if p > 0 => Ok(Some(p)),
+            _ => Err(()),
+        };
+    }
+    let Some((_, port_str)) = trimmed.split_once(':') else {
+        return Ok(None);
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    match port_str.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(Some(p)),
+        _ => Err(()),
+    }
 }
 
 fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {

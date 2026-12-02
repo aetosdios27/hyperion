@@ -1052,6 +1052,8 @@ mod tests {
             path: "/repos/org/repo".to_owned(),
             headers: BTreeMap::new(),
             body_text: None,
+            scheme: Some("https".to_owned()),
+            port: Some(443),
         };
         assert_eq!(
             revoked_lease.evaluate(&gh_req, now + 10_000),

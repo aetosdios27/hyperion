@@ -956,3 +956,114 @@ async fn lease_revoked_while_frozen_does_not_record_session_allow() {
         "lease-vetoed approval must not mutate session_allow state"
     );
 }
+
+#[tokio::test]
+async fn builtin_scope_rejects_cleartext_http_and_non_443_ports_through_proxy() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness("version = 1", None, ledger);
+
+    // HTTPS on default 443 and explicit :443 are allowed.
+    for uri in [
+        "https://api.github.com/repos/org/repo",
+        "https://api.github.com:443/repos/org/repo",
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let out = forwarded(
+            &mut handler,
+            request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&token)),
+        )
+        .await;
+        assert!(out.headers().get(LEASE_HEADER).is_none());
+        complete_ok(&mut handler).await;
+    }
+
+    // Cleartext HTTP and non-443 HTTPS ports MUST fail closed.
+    for uri in [
+        "http://api.github.com/repos/org/repo",
+        "http://api.github.com:443/repos/org/repo",
+        "https://api.github.com:8443/repos/org/repo",
+        "https://api.github.com:80/repos/org/repo",
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let json = lease_denial(
+            &mut handler,
+            request(Method::GET, uri, "HYP_GHOST_GITHUB", Some(&token)),
+        )
+        .await;
+        assert_eq!(json["reason"], "scope_mismatch", "{uri}");
+        assert_eq!(json["lease_id"], lease_id.as_str(), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn declarative_policy_scope_in_hyperion_toml_enforced_end_to_end() {
+    let policy_toml = r#"
+        version = 1
+
+        [leases.scopes.linear_read]
+        hosts = ["api.linear.app"]
+        methods = ["GET", "HEAD"]
+        paths = ["/graphql"]
+    "#;
+
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let linear_scope = CapabilityScope::parse("policy:linear_read").expect("parse policy scope");
+    let undefined_scope =
+        CapabilityScope::parse("policy:missing_scope").expect("parse undefined scope");
+
+    let (linear_id, linear_token) = mint_into(&ledger, vec![linear_scope], 60_000, now_ms());
+    let (missing_id, missing_token) = mint_into(&ledger, vec![undefined_scope], 60_000, now_ms());
+
+    let h = harness(policy_toml, None, ledger);
+
+    let build_req = |method: Method, uri: &str, token: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(LEASE_HEADER, token)
+            .body(Body::empty())
+            .expect("build request")
+    };
+
+    // Matching request (HTTPS, port 443, GET, api.linear.app, /graphql) is allowed.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let out = forwarded(
+        &mut handler,
+        build_req(Method::GET, "https://api.linear.app/graphql", &linear_token),
+    )
+    .await;
+    assert!(out.headers().get(LEASE_HEADER).is_none());
+    complete_ok(&mut handler).await;
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.action, PolicyAction::Allow);
+    assert_eq!(event.lease_id.as_deref(), Some(linear_id.as_str()));
+
+    // Out-of-scope method, path, scheme, port, and host all fail closed.
+    for (method, uri) in [
+        (Method::POST, "https://api.linear.app/graphql"),
+        (Method::GET, "https://api.linear.app/admin"),
+        (Method::GET, "http://api.linear.app/graphql"),
+        (Method::GET, "https://api.linear.app:8443/graphql"),
+        (Method::GET, "https://evil.linear.app/graphql"),
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let json = lease_denial(&mut handler, build_req(method.clone(), uri, &linear_token)).await;
+        assert_eq!(json["reason"], "scope_mismatch", "{method} {uri}");
+        assert_eq!(json["lease_id"], linear_id.as_str());
+    }
+
+    // Undefined policy:<name> scope fails closed even on a valid HTTPS request.
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let json = lease_denial(
+        &mut handler,
+        build_req(
+            Method::GET,
+            "https://api.linear.app/graphql",
+            &missing_token,
+        ),
+    )
+    .await;
+    assert_eq!(json["reason"], "scope_mismatch");
+    assert_eq!(json["lease_id"], missing_id.as_str());
+}
