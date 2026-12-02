@@ -30,6 +30,24 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
         .into());
     }
 
+    if let Some(public_url) = &args.public_url {
+        validate_public_url(public_url)?;
+    }
+
+    if !args.listen.ip().is_loopback() {
+        anstream::eprintln!(
+            "  {} {}",
+            paint(crate::term::WARN, "!"),
+            paint(
+                DIM,
+                format!(
+                    "binding plaintext proxy data plane on non-loopback {} — only expose this on a trusted container bridge or encrypted tunnel",
+                    args.listen
+                )
+            )
+        );
+    }
+
     ensure_initialized(data_dir, false)?;
 
     let base_vault = open_vault(data_dir)?;
@@ -134,6 +152,27 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
             }
         )
     );
+    Ok(())
+}
+
+fn validate_public_url(raw: &str) -> Result<()> {
+    let parsed: http::Uri = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --public-url (expected http(s)://host[:port])"))?;
+    let Some(scheme) = parsed.scheme_str() else {
+        anyhow::bail!("invalid --public-url: missing http/https scheme");
+    };
+    if !matches!(scheme, "http" | "https") {
+        anyhow::bail!("invalid --public-url: scheme must be http or https");
+    }
+    let Some(authority) = parsed.authority() else {
+        anyhow::bail!("invalid --public-url: missing host");
+    };
+    if authority.as_str().contains('@') || parsed.query().is_some() || raw.contains('#') {
+        anyhow::bail!(
+            "invalid --public-url: must not contain userinfo, query parameters, or fragments"
+        );
+    }
     Ok(())
 }
 

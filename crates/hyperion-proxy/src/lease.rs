@@ -277,6 +277,25 @@ impl LeaseGate {
         }
     }
 
+    /// Checks whether a previously authenticated bound lease (`lease_id`) is still active
+    /// in the ledger at `now_ms`. Used before body buffering on inner tunnel requests so a
+    /// revoked or expired tunnel cannot force the proxy to buffer request bodies.
+    pub fn check_lease_liveness(&self, lease_id: &str, now_ms: u64) -> Result<(), LeaseRejection> {
+        let lease = match self.ledger.get_lease(lease_id) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Err(rejection(Some(lease_id), LeaseRejectReason::Unknown)),
+            Err(err) => {
+                error!(lease_id = %lease_id, error = %err, "bound lease liveness check failed; failing closed");
+                return Err(rejection(Some(lease_id), LeaseRejectReason::Unverifiable));
+            }
+        };
+        match lease.status_at(now_ms) {
+            LeaseStatus::Active => Ok(()),
+            LeaseStatus::Revoked => Err(rejection(Some(&lease.id), LeaseRejectReason::Revoked)),
+            LeaseStatus::Expired => Err(rejection(Some(&lease.id), LeaseRejectReason::Expired)),
+        }
+    }
+
     /// Checks `meta` against the session lease (if bound) and the presented lease (if any).
     ///
     /// Both must allow the request; neither can widen what the other permits. Returns

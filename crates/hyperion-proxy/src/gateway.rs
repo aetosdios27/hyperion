@@ -138,7 +138,7 @@ pub fn is_forbidden_gateway_target(raw_host: &str) -> bool {
     is_numeric_host(host)
 }
 
-fn is_host_local_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_host_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -149,6 +149,62 @@ fn is_host_local_ip(ip: IpAddr) -> bool {
                     .to_ipv4_mapped()
                     .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local())
         }
+    }
+}
+
+/// Dial-time DNS resolver wrapper for gateway mode that blocks DNS rebinding to host-local
+/// addresses (loopback, unspecified, link-local, or IPv4-mapped equivalents) even when the
+/// hostname string itself passed [`is_forbidden_gateway_target`].
+#[derive(Clone)]
+pub(crate) struct GatewayDnsResolver {
+    inner: hudsucker::hyper_util::client::legacy::connect::dns::GaiResolver,
+}
+
+impl GatewayDnsResolver {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: hudsucker::hyper_util::client::legacy::connect::dns::GaiResolver::new(),
+        }
+    }
+}
+
+impl tower::Service<hudsucker::hyper_util::client::legacy::connect::dns::Name>
+    for GatewayDnsResolver
+{
+    type Response = std::vec::IntoIter<std::net::SocketAddr>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(
+        &mut self,
+        name: hudsucker::hyper_util::client::legacy::connect::dns::Name,
+    ) -> Self::Future {
+        let fut = self.inner.call(name);
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = fut.await?.collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS resolution returned no addresses",
+                ));
+            }
+            if addrs.iter().any(|addr| is_host_local_ip(addr.ip())) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "gateway refuses to dial host-local address (loopback, unspecified, or link-local)",
+                ));
+            }
+            Ok(addrs.into_iter())
+        })
     }
 }
 

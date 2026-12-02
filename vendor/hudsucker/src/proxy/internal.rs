@@ -499,22 +499,47 @@ where
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
-        let service = service_fn(|mut req| {
+        let service = service_fn(|mut req: Request<Incoming>| {
+            if req.method() == hyper::Method::CONNECT {
+                let res = Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(Body::from("nested CONNECT is not allowed"))
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                return Box::pin(async move { Ok::<_, Infallible>(res) })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = Result<Response<Body>, Infallible>>
+                                + Send,
+                        >,
+                    >;
+            }
+
             if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
             {
                 let (mut parts, body) = req.into_parts();
 
-                parts.uri = {
-                    let mut parts = parts.uri.into_parts();
-                    parts.scheme = Some(scheme.clone());
-                    parts.authority = Some(authority.clone());
-                    Uri::from_parts(parts).expect("Failed to build URI")
+                let rebuilt = {
+                    let mut uri_parts = parts.uri.into_parts();
+                    uri_parts.scheme = Some(scheme.clone());
+                    uri_parts.authority = Some(authority.clone());
+                    Uri::from_parts(uri_parts)
                 };
+                match rebuilt {
+                    Ok(uri) => parts.uri = uri,
+                    Err(_) => {
+                        let res = Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Body::from("invalid request URI"))
+                            .unwrap_or_else(|_| Response::new(Body::empty()));
+                        return Box::pin(async move { Ok::<_, Infallible>(res) });
+                    }
+                }
 
                 req = Request::from_parts(parts, body);
             };
 
-            self.clone().proxy(req)
+            let this = self.clone();
+            Box::pin(async move { this.proxy(req).await })
         });
 
         self.server

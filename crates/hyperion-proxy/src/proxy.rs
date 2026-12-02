@@ -439,6 +439,17 @@ impl HyperionProxyHandler {
         // request (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
         // by `should_tunnel_unknown`, so nothing is ever blindly forwarded.
         if req.method() == http::Method::CONNECT {
+            if self.tunnel_lease_id.is_some() {
+                let msg = "nested CONNECT is not permitted inside an active gateway tunnel";
+                self.record_and_publish(connect_audit_event(
+                    &req,
+                    PolicyAction::Deny,
+                    None,
+                    Some(msg.to_owned()),
+                    self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
+                ));
+                return plain_error_response(StatusCode::METHOD_NOT_ALLOWED, msg).into();
+            }
             let connect_leased = self.shared.is_gateway()
                 || self.shared.session_lease_id().is_some()
                 || req.headers().contains_key(crate::lease::LEASE_HEADER);
@@ -495,7 +506,14 @@ impl HyperionProxyHandler {
                         lease_id: tunnel_lease.to_owned(),
                     })
                 }
-                Some(tunnel_lease) => Ok(tunnel_lease.to_owned()),
+                Some(tunnel_lease) => {
+                    // Check bound-lease liveness BEFORE body buffering so a revoked or expired
+                    // tunnel cannot force the gateway to buffer a request body.
+                    match lease_gate.check_lease_liveness(tunnel_lease, current_time_ms()) {
+                        Ok(()) => Ok(tunnel_lease.to_owned()),
+                        Err(rejection) => Err(IngressDenial::Lease(rejection)),
+                    }
+                }
                 None => {
                     self.admit_gateway_request(parts.uri.authority().is_some(), &host, credentials)
                 }
@@ -1388,6 +1406,21 @@ where
             .https_or_http()
             .enable_http1()
             .build();
+        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+    } else if handler.shared.is_gateway() {
+        // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
+        // host-local addresses (loopback, unspecified, link-local) fails closed.
+        let mut http_connector =
+            hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
+                crate::gateway::GatewayDnsResolver::new(),
+            );
+        http_connector.enforce_http(false);
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector);
         start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     } else {
         let authority = ca.build_authority(cache_size)?;

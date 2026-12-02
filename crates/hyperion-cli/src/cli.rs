@@ -300,8 +300,9 @@ pub struct GatewayArgs {
     )]
     pub no_env_file: bool,
 
-    /// Address to bind the container-reachable, lease-authenticated proxy data plane.
-    #[arg(long, default_value = "0.0.0.0:8787")]
+    /// Address to bind the lease-authenticated proxy data plane (defaults to loopback; pass a
+    /// trusted bridge IP like 172.17.0.1:8787 for containers).
+    #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
     pub listen: SocketAddr,
 
     /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
