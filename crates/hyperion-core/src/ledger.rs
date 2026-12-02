@@ -14,25 +14,94 @@ use crate::protocol::{
 const MAX_LIST_LIMIT: usize = 10_000;
 const MAX_LEDGER_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per file cap
 
-fn copy_bounded_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), LedgerError> {
-    use std::io::Read as _;
+fn copy_bounded_and_hash(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<Option<[u8; 32]>, LedgerError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
 
-    let file = std::fs::File::open(src).map_err(|e| {
-        LedgerError::CorruptedData(format!("failed to open ledger file: {}", e.kind()))
-    })?;
+    let mut file = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(LedgerError::CorruptedData(format!(
+                "failed to open ledger file: {}",
+                err.kind()
+            )));
+        }
+    };
     let mut dst_file = std::fs::File::create(dst).map_err(|e| {
         LedgerError::CorruptedData(format!("failed to create snapshot file: {}", e.kind()))
     })?;
-    let mut limited = file.take(max_bytes.saturating_add(1));
-    let copied = std::io::copy(&mut limited, &mut dst_file).map_err(|e| {
-        LedgerError::CorruptedData(format!("failed to copy ledger snapshot: {}", e.kind()))
-    })?;
-    if copied > max_bytes {
-        return Err(LedgerError::CorruptedData(
-            "ledger file exceeds maximum inspection snapshot size".to_owned(),
-        ));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to read ledger snapshot: {}", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > max_bytes {
+            return Err(LedgerError::CorruptedData(
+                "ledger file exceeds maximum inspection snapshot size".to_owned(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst_file.write_all(&buf[..n]).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to write ledger snapshot: {}", e.kind()))
+        })?;
     }
-    Ok(())
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(Some(out))
+}
+
+fn hash_bounded_file(src: &Path, max_bytes: u64) -> Result<Option<[u8; 32]>, LedgerError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let mut file = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(LedgerError::CorruptedData(format!(
+                "failed to verify ledger file: {}",
+                err.kind()
+            )));
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to verify ledger file: {}", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > max_bytes {
+            return Err(LedgerError::CorruptedData(
+                "ledger file exceeds maximum inspection snapshot size".to_owned(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(Some(out))
 }
 
 fn query_ledger_counts(conn: &Connection, now_ms: u64) -> Result<LedgerCounts, LedgerError> {
@@ -124,11 +193,6 @@ pub struct AuditLedger {
     conn: Mutex<Connection>,
 }
 
-fn file_fingerprint(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
-}
-
 impl AuditLedger {
     /// Inspects an existing ledger without ever writing to or creating sidecar files
     /// (`-wal` / `-shm`) in the source directory, even if another writer starts or exits
@@ -146,8 +210,8 @@ impl AuditLedger {
         let wal_path = std::path::PathBuf::from(wal_os);
 
         // Stage a bounded read-only snapshot into a private 0700 TempDir (auto-cleaned on drop).
-        // Verify source metadata before and after copying so a concurrent checkpoint or write
-        // cannot produce a torn or stale snapshot.
+        // Verify exact SHA-256 content hashes of both `audit.db` and `audit.db-wal` before and
+        // after copying so same-size writes or concurrent checkpoints cannot yield stale counts.
         let scratch = tempfile::Builder::new()
             .prefix("hyperion-ledger-inspect-")
             .tempdir()
@@ -172,19 +236,18 @@ impl AuditLedger {
             let _ = std::fs::remove_file(&staged_db);
             let _ = std::fs::remove_file(&staged_wal);
 
-            let db_before = file_fingerprint(path);
-            let wal_before = file_fingerprint(&wal_path);
+            let db_copied_hash =
+                copy_bounded_and_hash(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
+            let wal_copied_hash =
+                copy_bounded_and_hash(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES)?;
 
-            copy_bounded_file(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
-            if wal_before.is_some()
-                && copy_bounded_file(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES).is_err()
+            let db_verify_hash = hash_bounded_file(path, MAX_LEDGER_SNAPSHOT_BYTES)?;
+            let wal_verify_hash = hash_bounded_file(&wal_path, MAX_LEDGER_SNAPSHOT_BYTES)?;
+
+            if db_copied_hash.is_some()
+                && db_copied_hash == db_verify_hash
+                && wal_copied_hash == wal_verify_hash
             {
-                continue;
-            }
-
-            let db_after = file_fingerprint(path);
-            let wal_after = file_fingerprint(&wal_path);
-            if db_before.is_some() && db_before == db_after && wal_before == wal_after {
                 consistent = true;
                 break;
             }

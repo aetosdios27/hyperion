@@ -31,7 +31,7 @@ use crate::cli::UpdateArgs;
 #[cfg(unix)]
 use crate::term::{self, BOLD, DIM, GHOST, Hint, OK, WARN, paint};
 #[cfg(not(unix))]
-use crate::term::{self, BOLD, DIM, GHOST, WARN, paint};
+use crate::term::{self, BOLD, DIM, GHOST, Hint, WARN, paint};
 use crate::ux_cmd::current_target_triple;
 
 #[cfg(unix)]
@@ -340,22 +340,26 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
 
     #[cfg(not(unix))]
     {
-        let _ = args.check;
         let _ = args.yes;
-        anstream::println!();
-        anstream::println!(
-            "  {} In-place self-replacement of a running executable is not performed on Windows.",
-            paint(WARN, "!")
-        );
-        anstream::println!(
-            "    {} Run {}",
-            paint(GHOST, "hint"),
-            paint(
-                BOLD,
-                "irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex"
-            )
-        );
-        return Ok(());
+        let release_url =
+            format!("https://github.com/aetosdios27/hyperion/releases/tag/{canonical_tag}");
+        if args.check {
+            anstream::println!(
+                "    {} Download the verified Windows archive and SHA256SUMS.txt from {release_url}",
+                paint(GHOST, "hint")
+            );
+            return Ok(());
+        }
+        let install_dir = canonical_exe
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| canonical_exe.display().to_string());
+        return Err(anyhow::Error::new(Hint::new(
+            "in-place self-update is only supported on Linux and macOS",
+            format!(
+                "download hyperion-{canonical_tag}-x86_64-pc-windows-msvc.zip and SHA256SUMS.txt from {release_url}, verify SHA-256, and extract into {install_dir}"
+            ),
+        )));
     }
 
     #[cfg(unix)]

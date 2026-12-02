@@ -72,7 +72,7 @@ pub enum Command {
     /// Print Hyperion version and build target metadata.
     Version(VersionArgs),
 
-    /// Check for and install the latest verified Hyperion release.
+    /// Check for and (on Linux/macOS) install the latest verified Hyperion release.
     Update(UpdateArgs),
 
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
@@ -774,7 +774,7 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub check: bool,
 
-    /// Skip the interactive confirmation prompt and install the update immediately.
+    /// Skip the interactive confirmation prompt and install the update immediately (Linux/macOS).
     #[arg(short = 'y', long)]
     pub yes: bool,
 }
