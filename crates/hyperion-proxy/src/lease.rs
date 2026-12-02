@@ -11,6 +11,10 @@
 //!
 //! Leases only ever narrow authority: an `Ok` from the gate means "not vetoed by a lease",
 //! after which the normal `allow` / `freeze` / `deny` policy still applies.
+//!
+//! In gateway mode a lease also authenticates the connection itself: the client presents it
+//! as proxy credentials, [`LeaseGate::authenticate`] checks it is live, and every request on
+//! that connection is then checked against it with [`LeaseGate::authorize_bound`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -18,7 +22,8 @@ use std::sync::Arc;
 use http::HeaderMap;
 use http::header::HeaderName;
 use hyperion_core::{
-    AuditLedger, Lease, LeaseDecision, LeaseDenyReason, RequestMeta, is_well_formed_lease_token,
+    AuditLedger, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, RequestMeta,
+    is_well_formed_lease_token,
 };
 use serde::Serialize;
 use tracing::error;
@@ -94,7 +99,7 @@ impl fmt::Debug for PresentedLease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseRejectReason {
-    /// The `X-Hyperion-Lease` header was repeated, non-ASCII, oversized, or not a lease token.
+    /// The presented lease credential was repeated, non-ASCII, oversized, or not a lease token.
     Malformed,
     /// No lease matches the presented token (or the session lease ID no longer exists).
     Unknown,
@@ -138,7 +143,7 @@ impl LeaseRejectReason {
     /// Human-readable explanation. Never contains token material.
     pub const fn message(self) -> &'static str {
         match self {
-            Self::Malformed => "X-Hyperion-Lease header is not a single valid lease token",
+            Self::Malformed => "presented lease credential is not a single valid lease token",
             Self::Unknown => "capability lease not recognized",
             Self::Revoked => "capability lease has been revoked",
             Self::Expired => "capability lease has expired",
@@ -238,7 +243,38 @@ impl LeaseGate {
 
     /// Returns `true` if a request through this gate must be lease-checked.
     pub fn applies_to(&self, presented: &PresentedLease) -> bool {
-        self.session_lease_id.is_some() || !presented.is_absent()
+        self.applies_to_bound(None, presented)
+    }
+
+    /// Like [`LeaseGate::applies_to`], for a request that also carries a connection-bound
+    /// lease (`bound_lease_id`, from gateway proxy credentials).
+    pub fn applies_to_bound(
+        &self,
+        bound_lease_id: Option<&str>,
+        presented: &PresentedLease,
+    ) -> bool {
+        self.session_lease_id.is_some() || bound_lease_id.is_some() || !presented.is_absent()
+    }
+
+    /// Authenticates a lease token presented as gateway proxy credentials and returns its ID.
+    ///
+    /// The lease must exist and be neither revoked nor expired at `now_ms`. Scopes are not
+    /// checked here because a `CONNECT` carries no method or path; every request later sent
+    /// on the connection is checked against the lease with [`LeaseGate::authorize_bound`].
+    pub fn authenticate(&self, token: &str, now_ms: u64) -> Result<String, LeaseRejection> {
+        let lease = match self.ledger.find_lease_by_token(token) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Err(rejection(None, LeaseRejectReason::Unknown)),
+            Err(err) => {
+                error!(error = %err, "gateway credential lease lookup failed; failing closed");
+                return Err(rejection(None, LeaseRejectReason::Unverifiable));
+            }
+        };
+        match lease.status_at(now_ms) {
+            LeaseStatus::Active => Ok(lease.id),
+            LeaseStatus::Revoked => Err(rejection(Some(&lease.id), LeaseRejectReason::Revoked)),
+            LeaseStatus::Expired => Err(rejection(Some(&lease.id), LeaseRejectReason::Expired)),
+        }
     }
 
     /// Checks `meta` against the session lease (if bound) and the presented lease (if any).
@@ -253,14 +289,33 @@ impl LeaseGate {
         meta: &RequestMeta,
         now_ms: u64,
     ) -> Result<Option<LeaseGrant>, LeaseRejection> {
+        self.authorize_bound(None, presented, meta, now_ms)
+    }
+
+    /// Like [`LeaseGate::authorize`], additionally requiring the connection-bound lease
+    /// (`bound_lease_id`, the lease that authenticated a gateway connection) to allow `meta`.
+    ///
+    /// Every applicable lease is read live from the ledger, so a revocation takes effect on
+    /// the next request even inside an already-open tunnel. The most specific lease that
+    /// allowed the request is credited: presented, then bound, then session.
+    pub fn authorize_bound(
+        &self,
+        bound_lease_id: Option<&str>,
+        presented: &PresentedLease,
+        meta: &RequestMeta,
+        now_ms: u64,
+    ) -> Result<Option<LeaseGrant>, LeaseRejection> {
         let mut grant = None;
 
-        if let Some(lease_id) = self.session_lease_id.as_deref() {
+        for lease_id in [self.session_lease_id.as_deref(), bound_lease_id]
+            .into_iter()
+            .flatten()
+        {
             let lease = match self.ledger.get_lease(lease_id) {
                 Ok(Some(lease)) => lease,
                 Ok(None) => return Err(rejection(Some(lease_id), LeaseRejectReason::Unknown)),
                 Err(err) => {
-                    error!(lease_id = %lease_id, error = %err, "session lease lookup failed; failing closed");
+                    error!(lease_id = %lease_id, error = %err, "bound lease lookup failed; failing closed");
                     return Err(rejection(Some(lease_id), LeaseRejectReason::Unverifiable));
                 }
             };

@@ -4,6 +4,7 @@ pub mod adapter;
 pub mod cli;
 pub mod commands;
 pub mod env_cmd;
+pub mod gateway_cmd;
 pub mod lease_cmd;
 pub mod mcp;
 pub mod popup;

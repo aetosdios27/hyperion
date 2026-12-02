@@ -124,6 +124,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Lease(args) => cmd_lease(&data_dir, args),
+        Command::Gateway(args) => {
+            crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Mcp(args) => {
             cmd_mcp(args).await?;
             Ok(ExitCode::SUCCESS)
@@ -436,12 +440,12 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
     }
 }
 
-struct RunningDaemon {
-    proxy_addr: SocketAddr,
-    control_addr: SocketAddr,
+pub(crate) struct RunningDaemon {
+    pub(crate) proxy_addr: SocketAddr,
+    pub(crate) control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
     tunnel: Option<TunnelHandle>,
-    ca_cert_path: PathBuf,
+    pub(crate) ca_cert_path: PathBuf,
     coordinator: Arc<EscalationCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
     server_task: JoinHandle<Result<()>>,
@@ -465,7 +469,7 @@ impl RunningDaemon {
     }
 
     /// Stops the daemon and returns the session stats once the feed has drained.
-    async fn shutdown(self) -> Result<SessionStats> {
+    pub(crate) async fn shutdown(self) -> Result<SessionStats> {
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
         }
@@ -503,9 +507,31 @@ impl RunningDaemon {
 
     /// Prints the session banner (addresses, policy, optional ghost bindings, plaintext config
     /// names from `.env`, and optional session lease).
-    fn print_banner(
+    pub(crate) fn print_banner(
         &self,
         title: &str,
+        ghosts: &[(String, String)],
+        config_env: &[(String, SecretValue)],
+        auto_env_loaded: bool,
+        lease: Option<&SessionLease>,
+    ) {
+        let proxy = format!("http://{}", self.proxy_addr);
+        let dashboard = paint(LINK, format!("http://{}", self.control_addr));
+        self.print_banner_with(
+            title,
+            &[("proxy", proxy), ("dashboard", dashboard)],
+            ghosts,
+            config_env,
+            auto_env_loaded,
+            lease,
+        );
+    }
+
+    /// Like [`RunningDaemon::print_banner`], with caller-chosen address rows.
+    pub(crate) fn print_banner_with(
+        &self,
+        title: &str,
+        address_rows: &[(&str, String)],
         ghosts: &[(String, String)],
         config_env: &[(String, SecretValue)],
         auto_env_loaded: bool,
@@ -514,17 +540,9 @@ impl RunningDaemon {
         anstream::eprintln!();
         anstream::eprintln!("{}", term::header(title));
         anstream::eprintln!();
-        anstream::eprintln!(
-            "{}",
-            term::kv("proxy", format!("http://{}", self.proxy_addr))
-        );
-        anstream::eprintln!(
-            "{}",
-            term::kv(
-                "dashboard",
-                paint(LINK, format!("http://{}", self.control_addr))
-            )
-        );
+        for (key, value) in address_rows {
+            anstream::eprintln!("{}", term::kv(key, value));
+        }
         if let Some(relay_addr) = self.relay_addr {
             anstream::eprintln!("{}", term::kv("relay", format!("http://{relay_addr}")));
         }
@@ -610,25 +628,38 @@ impl RunningDaemon {
     }
 }
 
-struct DaemonStartParams<'a> {
-    data_dir: &'a Path,
-    config_path: Option<&'a Path>,
-    presets: &'a [String],
-    no_default_preset: bool,
-    proxy_addr: SocketAddr,
-    control_addr: SocketAddr,
-    relay_addr: Option<SocketAddr>,
-    public_url: Option<&'a str>,
-    tunnel: bool,
-    surface: ResolvedSurface,
-    vault: Arc<dyn SecretVault>,
+pub(crate) struct DaemonStartParams<'a> {
+    pub(crate) data_dir: &'a Path,
+    pub(crate) config_path: Option<&'a Path>,
+    pub(crate) presets: &'a [String],
+    pub(crate) no_default_preset: bool,
+    pub(crate) proxy_addr: SocketAddr,
+    /// Already-bound proxy listener; when set, `proxy_addr` is ignored.
+    pub(crate) proxy_listener: Option<TcpListener>,
+    pub(crate) control_addr: SocketAddr,
+    pub(crate) relay_addr: Option<SocketAddr>,
+    pub(crate) public_url: Option<&'a str>,
+    pub(crate) tunnel: bool,
+    pub(crate) surface: ResolvedSurface,
+    pub(crate) vault: Arc<dyn SecretVault>,
     /// Capability Lease every proxied request must satisfy (`hyperion run --lease-scope`).
-    session_lease_id: Option<&'a str>,
+    pub(crate) session_lease_id: Option<&'a str>,
+    /// Run the proxy as a lease-authenticated gateway data plane (`hyperion gateway`,
+    /// `hyperion docker run`). The control plane must then be on loopback.
+    pub(crate) gateway: bool,
 }
 
-async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
+pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     if params.tunnel && params.public_url.is_some() {
         bail!("--tunnel cannot be combined with --public-url");
+    }
+    // CRITICAL SECURITY INVARIANT: the gateway's data plane may face containers or the
+    // network, but its control plane (approvals, audit, events) stays on host loopback.
+    if params.gateway && !params.control_addr.ip().is_loopback() {
+        bail!(
+            "refusing to bind the gateway control plane on non-loopback address {}",
+            params.control_addr
+        );
     }
 
     ensure_data_dir(params.data_dir)?;
@@ -678,11 +709,17 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     if let Some(lease_id) = params.session_lease_id {
         shared = shared.with_session_lease(lease_id);
     }
+    if params.gateway {
+        shared = shared.with_gateway_mode();
+    }
     let shared = Arc::new(shared);
 
-    let proxy_listener = TcpListener::bind(params.proxy_addr)
-        .await
-        .with_context(|| format!("failed to bind proxy listener on {}", params.proxy_addr))?;
+    let proxy_listener = match params.proxy_listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(params.proxy_addr)
+            .await
+            .with_context(|| format!("failed to bind proxy listener on {}", params.proxy_addr))?,
+    };
     let bound_proxy_addr = proxy_listener
         .local_addr()
         .context("failed to read bound proxy address")?;
@@ -822,7 +859,7 @@ async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
     })
 }
 
-fn warn_auto_dotenv(reason: &str) {
+pub(crate) fn warn_auto_dotenv(reason: &str) {
     anstream::eprintln!(
         "  {} {}",
         paint(WARN, "!"),
@@ -850,6 +887,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         presets: &args.presets,
         no_default_preset: args.no_default_preset,
         proxy_addr: args.proxy_addr,
+        proxy_listener: None,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
@@ -857,6 +895,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         surface,
         vault: loaded_env.vault,
         session_lease_id: None,
+        gateway: false,
     })
     .await?;
 
@@ -991,6 +1030,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         presets: &args.presets,
         no_default_preset: args.no_default_preset,
         proxy_addr: args.proxy_addr,
+        proxy_listener: None,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
@@ -998,6 +1038,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         surface,
         vault,
         session_lease_id: session_lease.as_ref().map(SessionLease::id),
+        gateway: false,
     })
     .await?;
 
@@ -1260,7 +1301,7 @@ fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
 }
 
 /// Shell-ish rendering of the wrapped command for the banner.
-fn display_command(cmd: &[String], sandbox_agent: bool) -> String {
+pub(crate) fn display_command(cmd: &[String], sandbox_agent: bool) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(cmd.len() + 1);
     if sandbox_agent {
         parts.push("sandbox-agent".to_owned());
@@ -1295,7 +1336,7 @@ fn trim_trailing_newlines_in_place(s: &mut String) {
     }
 }
 
-fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+pub(crate) fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
     if let Some(code) = status.code() {
         ExitCode::from(u8::try_from(code).unwrap_or(1))
     } else {
@@ -1303,7 +1344,7 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
     }
 }
 
-async fn wait_for_shutdown_signal() {
+pub(crate) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

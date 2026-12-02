@@ -45,6 +45,9 @@ pub enum Command {
     /// Mint, list, and revoke Capability Leases that narrow what an agent may call.
     Lease(LeaseArgs),
 
+    /// Run a split-plane, lease-authenticated egress gateway for containers and sandboxes.
+    Gateway(GatewayArgs),
+
     /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
     Mcp(McpArgs),
 
@@ -238,6 +241,70 @@ pub struct UpArgs {
     pub proxy_addr: SocketAddr,
 
     /// Address to bind the localhost control-plane dashboard & API.
+    #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
+    pub control_addr: SocketAddr,
+
+    /// Optional address to bind the isolated public escalation relay server.
+    #[arg(long)]
+    pub relay_addr: Option<SocketAddr>,
+
+    /// Public base URL used when printing escalation capability links (e.g. https://relay.example.com).
+    #[arg(long, value_name = "URL", conflicts_with = "tunnel")]
+    pub public_url: Option<String>,
+
+    /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
+    #[arg(long = "tunnel", conflicts_with = "public_url")]
+    pub tunnel: bool,
+
+    /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
+    #[arg(
+        long = "surface",
+        env = "HYPERION_SURFACE",
+        value_enum,
+        default_value_t = ApprovalSurface::Auto
+    )]
+    pub surface: ApprovalSurface,
+
+    /// Disable automatically opening the permission card popup on frozen requests.
+    #[arg(
+        long = "no-popup",
+        env = "HYPERION_NO_POPUP",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_popup: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GatewayArgs {
+    /// Path to hyperion.toml policy configuration.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Built-in dangerous-write policy preset(s) to merge (default, stripe, github, cloud, messaging, demo).
+    #[arg(long = "preset", value_name = "NAME")]
+    pub presets: Vec<String>,
+
+    /// Disable automatically applying the built-in `default` preset when no custom rules or --preset are given.
+    #[arg(long = "no-default-preset")]
+    pub no_default_preset: bool,
+
+    /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
+    #[arg(long = "env-file", value_name = "PATH")]
+    pub env_files: Vec<PathBuf>,
+
+    /// Disable automatically loading ./.env from the current working directory.
+    #[arg(
+        long = "no-env-file",
+        env = "HYPERION_NO_ENV_FILE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub no_env_file: bool,
+
+    /// Address to bind the container-reachable, lease-authenticated proxy data plane.
+    #[arg(long, default_value = "0.0.0.0:8787")]
+    pub listen: SocketAddr,
+
+    /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
     #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
     pub control_addr: SocketAddr,
 
