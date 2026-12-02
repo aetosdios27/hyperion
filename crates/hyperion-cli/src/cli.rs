@@ -759,6 +759,14 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON with explicit `schema_version`.
     #[arg(long)]
     pub json: bool,
+
+    /// Run a local-only live loopback MITM wire probe across installed runtimes (curl, python3, node, bun, deno) and SSE flush latency.
+    #[arg(long)]
+    pub deep: bool,
+
+    /// Safely auto-repair deterministic issues (0700/0600 permissions, missing init, legacy 4096-01-01 root CA, broken `hyp` symlink).
+    #[arg(long)]
+    pub fix: bool,
 }
 
 #[derive(Debug, Args)]

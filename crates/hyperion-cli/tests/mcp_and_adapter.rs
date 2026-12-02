@@ -10,9 +10,11 @@ use hyperion_cli::adapter::{
     render_adapter_config,
 };
 use hyperion_cli::mcp::{minimal_approval_schema, parse_elicitation_decision, run_mcp_server};
-use hyperion_core::{AuditLedger, CapabilityTokenService};
+use hyperion_cli::storage::write_control_token;
+use hyperion_core::{AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest};
 use hyperion_proxy::{
-    ControlState, EscalationCoordinator, FreezeRequest, FreezeResolution, local_router,
+    ControlState, EscalationCoordinator, FreezeRequest, FreezeResolution, generate_operator_token,
+    local_router,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -24,10 +26,17 @@ async fn spawn_test_control_plane() -> (TempDir, Arc<EscalationCoordinator>, Str
     let ledger = Arc::new(AuditLedger::open(dir.path().join("audit.db")).expect("ledger"));
     let tokens = Arc::new(CapabilityTokenService::new([0x42u8; 32]));
     let coordinator = Arc::new(EscalationCoordinator::new(ledger, tokens));
-    let app = local_router(ControlState::new(Arc::clone(&coordinator)), None);
-
+    // Mirror `hyp up`: the operator token lives in `<data_dir>/control.token`, where the MCP
+    // server (spawned by the harness, not by Hyperion) reads it.
+    let operator_token = generate_operator_token();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
+    write_control_token(dir.path(), addr.port(), operator_token.as_str())
+        .expect("write control token");
+    let app = local_router(
+        ControlState::new(Arc::clone(&coordinator)).with_operator_token(operator_token),
+        None,
+    );
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -65,13 +74,14 @@ async fn read_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
 
 #[tokio::test]
 async fn mcp_initialize_and_tools_list_exposes_three_tools() {
-    let (_dir, _coord, control_url) = spawn_test_control_plane().await;
+    let (dir, _coord, control_url) = spawn_test_control_plane().await;
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
     let mut client_reader = BufReader::new(client_rx);
 
+    let data_dir = dir.path().to_path_buf();
     let server_task = tokio::spawn(async move {
-        run_mcp_server(BufReader::new(server_rx), server_tx, control_url).await
+        run_mcp_server(BufReader::new(server_rx), server_tx, control_url, data_dir).await
     });
 
     send_line(
@@ -134,11 +144,8 @@ async fn mcp_initialize_and_tools_list_exposes_three_tools() {
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
         names,
-        vec![
-            "hyperion_list_pending",
-            "hyperion_request_approval",
-            "hyperion_resolve_escalation"
-        ]
+        vec!["hyperion_list_pending", "hyperion_request_approval"],
+        "agents must never get an MCP tool that can approve their own escalations"
     );
 
     drop(client_tx);
@@ -147,7 +154,7 @@ async fn mcp_initialize_and_tools_list_exposes_three_tools() {
 
 #[tokio::test]
 async fn mcp_t3_elicitation_accept_approves_pending_escalation() {
-    let (_dir, coordinator, control_url) = spawn_test_control_plane().await;
+    let (dir, coordinator, control_url) = spawn_test_control_plane().await;
     let freeze_coord = Arc::clone(&coordinator);
     let freeze_task =
         tokio::spawn(async move { freeze_coord.freeze(sample_freeze_request()).await });
@@ -159,8 +166,9 @@ async fn mcp_t3_elicitation_accept_approves_pending_escalation() {
     let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
     let mut client_reader = BufReader::new(client_rx);
 
+    let data_dir = dir.path().to_path_buf();
     let server_task = tokio::spawn(async move {
-        run_mcp_server(BufReader::new(server_rx), server_tx, control_url).await
+        run_mcp_server(BufReader::new(server_rx), server_tx, control_url, data_dir).await
     });
 
     send_line(
@@ -249,7 +257,7 @@ async fn mcp_elicitation_fail_closed_on_decline_cancel_and_false() {
             json!({ "action": "accept", "content": { "approve": false } }),
         ),
     ] {
-        let (_dir, coordinator, control_url) = spawn_test_control_plane().await;
+        let (dir, coordinator, control_url) = spawn_test_control_plane().await;
         let freeze_coord = Arc::clone(&coordinator);
         let freeze_task =
             tokio::spawn(async move { freeze_coord.freeze(sample_freeze_request()).await });
@@ -259,8 +267,9 @@ async fn mcp_elicitation_fail_closed_on_decline_cancel_and_false() {
         let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
         let mut client_reader = BufReader::new(client_rx);
 
+        let data_dir = dir.path().to_path_buf();
         let server_task = tokio::spawn(async move {
-            run_mcp_server(BufReader::new(server_rx), server_tx, control_url).await
+            run_mcp_server(BufReader::new(server_rx), server_tx, control_url, data_dir).await
         });
 
         send_line(
@@ -336,7 +345,7 @@ async fn mcp_elicitation_fail_closed_on_decline_cancel_and_false() {
 
 #[tokio::test]
 async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
-    let (_dir, coordinator, control_url) = spawn_test_control_plane().await;
+    let (dir, coordinator, control_url) = spawn_test_control_plane().await;
     let freeze_coord = Arc::clone(&coordinator);
     let freeze_task =
         tokio::spawn(async move { freeze_coord.freeze(sample_freeze_request()).await });
@@ -347,8 +356,9 @@ async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
     let mut client_reader = BufReader::new(client_rx);
 
     let url_clone = control_url.clone();
+    let data_dir = dir.path().to_path_buf();
     let server_task = tokio::spawn(async move {
-        run_mcp_server(BufReader::new(server_rx), server_tx, url_clone).await
+        run_mcp_server(BufReader::new(server_rx), server_tx, url_clone, data_dir).await
     });
 
     send_line(
@@ -418,7 +428,14 @@ async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
     assert_eq!(req_json["escalation_id"], esc_id);
     assert_eq!(req_json["control_url"], control_url);
 
-    // 3. hyperion_resolve_escalation resolves it directly.
+    assert!(
+        req_json["instructions"]
+            .as_str()
+            .is_some_and(|t| t.contains("out-of-band") && t.contains("cannot approve")),
+        "{req_json}"
+    );
+
+    // 3. The removed self-approval tool is rejected and the escalation stays pending.
     send_line(
         &mut client_tx,
         &json!({
@@ -427,17 +444,35 @@ async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
             "method": "tools/call",
             "params": {
                 "name": "hyperion_resolve_escalation",
-                "arguments": {
-                    "escalation_id": esc_id,
-                    "decision": "approve",
-                    "reason": "manual approval"
-                }
+                "arguments": { "escalation_id": esc_id, "decision": "approve" }
             }
         }),
     )
     .await;
     let resolve_resp = read_line(&mut client_reader).await;
-    assert_eq!(resolve_resp["result"]["isError"], false);
+    assert_eq!(resolve_resp["result"]["isError"], true, "{resolve_resp}");
+    assert!(!freeze_task.is_finished(), "escalation must remain pending");
+
+    // 4. Only an out-of-band operator decision resolves it.
+    coordinator
+        .decide_as_operator(
+            &esc_id,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: Some("approved out-of-band".to_owned()),
+                remember_session: false,
+            },
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_millis(),
+            )
+            .expect("ms"),
+        )
+        .expect("operator decide");
 
     let outcome = freeze_task.await.expect("join freeze").expect("freeze ok");
     assert!(matches!(outcome.resolution, FreezeResolution::Approve));

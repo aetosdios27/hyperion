@@ -277,7 +277,7 @@ function renderCardContent<M>(
   expired: boolean
 ) {
   const terminal = isTerminalStatus(detail.status);
-  const canDecide = !terminal && !expired && props.token !== null;
+  const canDecide = !terminal && !expired;
   const intent =
     detail.rule_id === "tofu-secret-host-pin" && detail.ghost_placeholders.length > 0
       ? {

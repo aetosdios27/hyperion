@@ -215,6 +215,11 @@ pub enum GhostError {
     #[error("non-UTF-8 request body contains ghost credential marker; failing closed")]
     NonUtf8BodyWithPlaceholder,
 
+    #[error(
+        "secret for ghost placeholder '{placeholder}' contains characters that are not safe to place in a URI"
+    )]
+    UnsafeUriSecret { placeholder: String },
+
     #[error("missing secret for ghost placeholder '{placeholder}'")]
     MissingSecret { placeholder: String },
 
@@ -389,12 +394,10 @@ impl StreamScrubber {
 
         self.buf.extend_from_slice(chunk);
 
-        let max_needle_len = self.holdback + 1;
-        if self.buf.len() < max_needle_len {
-            return Vec::new();
-        }
-
-        let safe_end = self.buf.len() - self.holdback;
+        // Hold back only the longest trailing suffix that could still grow into a needle
+        // (bounded by `holdback`), so a complete SSE event is flushed immediately instead of
+        // waiting for the next chunk.
+        let safe_end = self.buf.len() - self.partial_match_suffix_len();
         let mut out = Vec::with_capacity(safe_end);
         let mut pos = 0usize;
 
@@ -417,6 +420,23 @@ impl StreamScrubber {
 
         self.buf.drain(..pos);
         out
+    }
+
+    /// Length of the longest suffix of `buf` (at most `holdback`) that is a proper prefix of
+    /// some needle and therefore may complete into a secret once more bytes arrive.
+    fn partial_match_suffix_len(&self) -> usize {
+        let max = self.holdback.min(self.buf.len());
+        (1..=max)
+            .rev()
+            .find(|&len| {
+                let suffix = &self.buf[self.buf.len() - len..];
+                self.first_bytes[suffix[0] as usize]
+                    && self
+                        .rules
+                        .iter()
+                        .any(|(needle, _)| needle.len() > len && needle.starts_with(suffix))
+            })
+            .unwrap_or(0)
     }
 
     /// Scrubs and flushes any remaining held-back tail bytes on EOF.
@@ -499,6 +519,48 @@ impl GhostEngine {
         has_injected_secrets: bool,
     ) -> Result<(), GhostError> {
         validate_response_encoding(headers, has_injected_secrets)
+    }
+
+    /// Substitutes host-pinned `HYP_GHOST_*` placeholders inside a request's `PathAndQuery`
+    /// (for example `?key=HYP_GHOST_GEMINI_API_KEY` or `/botHYP_GHOST_TELEGRAM_TOKEN/...`).
+    ///
+    /// Rejects any substituted secret containing CR, LF, NUL, or ASCII whitespace so the
+    /// resulting URI cannot smuggle headers or break HTTP framing. Callers MUST still
+    /// re-validate the returned string with `http::uri::PathAndQuery::from_str`.
+    pub fn substitute_path_and_query(
+        &self,
+        path_and_query: &str,
+        host: &str,
+        vault: &dyn SecretVault,
+        secret_scopes: &BTreeMap<String, SecretScopeConfig>,
+    ) -> Result<(String, Vec<InjectedSecret>), GhostError> {
+        let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
+        let replaced =
+            replace_placeholders_in_str(path_and_query, vault, &mut resolved, |placeholder| {
+                is_placeholder_allowed_for_host(placeholder, host, false, secret_scopes)
+            })?;
+
+        // Only allow characters that cannot change URI structure (no `/ ? # & = + %`, no
+        // whitespace or controls), so the substituted URI is the one policy already evaluated.
+        for (placeholder, secret) in &resolved {
+            let value = secret.expose();
+            // A value made only of dots could form a `.`/`..` path segment that upstreams
+            // normalize to a different route than the one policy evaluated.
+            if !value.bytes().all(is_uri_safe_secret_byte) || value.bytes().all(|b| b == b'.') {
+                return Err(GhostError::UnsafeUriSecret {
+                    placeholder: placeholder.clone(),
+                });
+            }
+        }
+
+        let injected = resolved
+            .into_iter()
+            .map(|(placeholder, secret)| InjectedSecret {
+                placeholder,
+                secret,
+            })
+            .collect();
+        Ok((replaced, injected))
     }
 
     pub fn substitute_request(
@@ -678,29 +740,90 @@ impl GhostEngine {
     }
 }
 
-/// Builds `(needle, replacement)` rules for raw and percent-encoded secret variants,
-/// sorted longest-first to prevent partial prefix shadowing.
+/// RFC 3986 unreserved characters plus sub-delimiters that are inert in both a path segment
+/// and a query value (`:` `@` `!` `$` `'` `(` `)` `*` `,` `;`).
+fn is_uri_safe_secret_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b','
+                | b';'
+        )
+}
+
+/// Builds `(needle, replacement)` rules for raw, percent-encoded, Base64 (standard & URL-safe,
+/// padded & unpadded), HTTP Basic Auth (`:<secret>` & `<secret>:`), and JSON-escaped secret
+/// variants, sorted longest-first to prevent partial prefix shadowing.
 fn build_scrubber_rules(injected: &[InjectedSecret]) -> Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{
+        STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NOPAD, URL_SAFE as B64_URL,
+        URL_SAFE_NO_PAD as B64_URL_NOPAD,
+    };
+
     let mut rules: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+
+    let mut push_unique = |needle: Vec<u8>, replacement: &[u8]| {
+        if !needle.is_empty() && seen.insert(needle.clone()) {
+            rules.push((Zeroizing::new(needle), replacement.to_vec()));
+        }
+    };
 
     for item in injected {
         if item.secret.is_empty() {
             continue;
         }
-        let raw = item.secret.expose().as_bytes();
+        let raw_str = item.secret.expose();
+        let raw = raw_str.as_bytes();
         let replacement = format!("[REDACTED:{}]", item.placeholder).into_bytes();
 
-        rules.push((Zeroizing::new(raw.to_vec()), replacement.clone()));
+        // 1. Raw secret
+        push_unique(raw.to_vec(), &replacement);
 
+        // 2. Percent-encoded (upper + lower)
         let upper_pct = percent_encode(raw, true);
         if upper_pct.as_bytes() != raw {
             let lower_pct = percent_encode(raw, false);
-            let upper_bytes = upper_pct.into_bytes();
-            let lower_bytes = lower_pct.into_bytes();
-            if lower_bytes != raw && lower_bytes != upper_bytes {
-                rules.push((Zeroizing::new(lower_bytes), replacement.clone()));
-            }
-            rules.push((Zeroizing::new(upper_bytes), replacement));
+            push_unique(upper_pct.into_bytes(), &replacement);
+            push_unique(lower_pct.into_bytes(), &replacement);
+        }
+
+        // 3. Base64 variants (standard, URL-safe, padded & unpadded)
+        push_unique(B64_STD.encode(raw).into_bytes(), &replacement);
+        push_unique(B64_STD_NOPAD.encode(raw).into_bytes(), &replacement);
+        push_unique(B64_URL.encode(raw).into_bytes(), &replacement);
+        push_unique(B64_URL_NOPAD.encode(raw).into_bytes(), &replacement);
+
+        // 4. Common HTTP Basic Auth encodings (`<secret>:` and `:<secret>`)
+        let basic_user = Zeroizing::new(format!("{raw_str}:"));
+        push_unique(
+            B64_STD.encode(basic_user.as_bytes()).into_bytes(),
+            &replacement,
+        );
+        let basic_pass = Zeroizing::new(format!(":{raw_str}"));
+        push_unique(
+            B64_STD.encode(basic_pass.as_bytes()).into_bytes(),
+            &replacement,
+        );
+
+        // 5. JSON-escaped string body (stripped of surrounding quotes)
+        if let Ok(json_quoted) = serde_json::to_string(raw_str)
+            && json_quoted.len() >= 2
+        {
+            let inner = &json_quoted[1..json_quoted.len() - 1];
+            push_unique(inner.as_bytes().to_vec(), &replacement);
         }
     }
 
@@ -1296,6 +1419,54 @@ mod tests {
     }
 
     #[test]
+    fn stream_scrubber_flushes_complete_sse_event_without_waiting_for_next_chunk() {
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_OPENAI".to_owned(),
+            secret: SecretValue::new("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"),
+        }];
+        let mut scrubber = StreamScrubber::new(&injected);
+        // A whole event (with the secret and its `\n\n` terminator) must flush at once.
+        let out = scrubber.push_chunk(b"data: sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n\n");
+        assert_eq!(out, b"data: [REDACTED:HYP_GHOST_OPENAI]\n\n");
+        // A trailing partial match is still held back, then redacted once completed.
+        let out = scrubber.push_chunk(b"data: sk-proj-abc");
+        assert_eq!(out, b"data: ");
+        let out = scrubber.push_chunk(b"defghijklmnopqrstuvwxyz0123456789\n\n");
+        assert_eq!(out, b"[REDACTED:HYP_GHOST_OPENAI]\n\n");
+        assert_eq!(scrubber.finish(), b"");
+    }
+
+    #[test]
+    fn stream_scrubber_redacts_base64_basic_auth_and_json_escaped_forms() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+        let secret = "sk_live/abc+def=\"q\"";
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_STRIPE".to_owned(),
+            secret: SecretValue::new(secret),
+        }];
+        let json_escaped = serde_json::to_string(secret).expect("json");
+        let forms = [
+            STANDARD.encode(secret),
+            URL_SAFE_NO_PAD.encode(secret),
+            STANDARD.encode(format!(":{secret}")),
+            STANDARD.encode(format!("{secret}:")),
+            json_escaped[1..json_escaped.len() - 1].to_owned(),
+        ];
+        for form in forms {
+            let mut scrubber = StreamScrubber::new(&injected);
+            let mut out = scrubber.push_chunk(format!("x {form} y").as_bytes());
+            out.extend(scrubber.finish());
+            assert_eq!(
+                String::from_utf8(out).expect("utf8"),
+                "x [REDACTED:HYP_GHOST_STRIPE] y",
+                "form not redacted: {form}"
+            );
+        }
+    }
+
+    #[test]
     fn stream_scrubber_handles_empty_chunks_and_zero_secrets() {
         // Zero secrets -> immediate pass-through
         let mut passthrough = StreamScrubber::new(&[]);
@@ -1732,5 +1903,168 @@ mod tests {
             &scopes
         ));
         assert!(!is_unscoped_custom_placeholder("NOT_A_GHOST", &scopes));
+    }
+
+    fn uri_vault(secret: &str) -> InMemoryVault {
+        let vault = InMemoryVault::new();
+        vault
+            .set("HYP_GHOST_GEMINI", SecretValue::new(secret))
+            .expect("set secret");
+        vault
+            .set("HYP_GHOST_CUSTOM_API", SecretValue::new("custom-secret-1"))
+            .expect("set secret");
+        vault
+    }
+
+    #[test]
+    fn substitute_path_and_query_replaces_pinned_placeholder_in_query_and_path() {
+        let engine = GhostEngine::new();
+        let vault = uri_vault("AIzaREAL-key_123");
+        let scopes = BTreeMap::new();
+
+        let (out, injected) = engine
+            .substitute_path_and_query(
+                "/v1beta/models?key=HYP_GHOST_GEMINI&alt=json",
+                "generativelanguage.googleapis.com",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/v1beta/models?key=AIzaREAL-key_123&alt=json");
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].placeholder, "HYP_GHOST_GEMINI");
+
+        // Host matching is case-insensitive and ignores the port.
+        let (out, _) = engine
+            .substitute_path_and_query(
+                "/botHYP_GHOST_GEMINI/send",
+                "GenerativeLanguage.googleapis.com:443",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/botAIzaREAL-key_123/send");
+
+        // No placeholders -> unchanged, nothing injected.
+        let (out, injected) = engine
+            .substitute_path_and_query("/v1/models?x=1", "api.openai.com", &vault, &scopes)
+            .expect("substitute");
+        assert_eq!(out, "/v1/models?x=1");
+        assert!(injected.is_empty());
+    }
+
+    #[test]
+    fn substitute_path_and_query_leaves_placeholder_for_unpinned_host() {
+        let engine = GhostEngine::new();
+        let vault = uri_vault("AIzaREAL-key_123");
+        let scopes = BTreeMap::new();
+
+        // Built-in GEMINI pin: never substituted for an attacker host.
+        let (out, injected) = engine
+            .substitute_path_and_query(
+                "/collect?key=HYP_GHOST_GEMINI",
+                "evil.example",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/collect?key=HYP_GHOST_GEMINI");
+        assert!(injected.is_empty());
+        // Nor on a lookalike suffix host.
+        let (out, _) = engine
+            .substitute_path_and_query(
+                "/?key=HYP_GHOST_GEMINI",
+                "generativelanguage.googleapis.com.evil.example",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/?key=HYP_GHOST_GEMINI");
+
+        // Explicit [secrets.*] scope pins a custom placeholder.
+        let mut scopes = BTreeMap::new();
+        scopes.insert(
+            "CUSTOM_API".to_owned(),
+            SecretScopeConfig {
+                hosts: vec!["api.custom.example".to_owned()],
+                allow_body: None,
+            },
+        );
+        let (out, injected) = engine
+            .substitute_path_and_query(
+                "/v1?token=HYP_GHOST_CUSTOM_API",
+                "api.custom.example",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/v1?token=custom-secret-1");
+        assert_eq!(injected.len(), 1);
+        let (out, injected) = engine
+            .substitute_path_and_query(
+                "/v1?token=HYP_GHOST_CUSTOM_API",
+                "other.example",
+                &vault,
+                &scopes,
+            )
+            .expect("substitute");
+        assert_eq!(out, "/v1?token=HYP_GHOST_CUSTOM_API");
+        assert!(injected.is_empty());
+
+        // Unscoped custom placeholder on a known LLM host is skipped.
+        let (out, injected) = engine
+            .substitute_path_and_query(
+                "/v1?k=HYP_GHOST_CUSTOM_API",
+                "api.openai.com",
+                &vault,
+                &BTreeMap::new(),
+            )
+            .expect("substitute");
+        assert_eq!(out, "/v1?k=HYP_GHOST_CUSTOM_API");
+        assert!(injected.is_empty());
+    }
+
+    #[test]
+    fn substitute_path_and_query_rejects_whitespace_and_control_chars_in_secret() {
+        let engine = GhostEngine::new();
+        let scopes = BTreeMap::new();
+        for bad in [
+            "has space",
+            "crlf\r\nX-Injected: 1",
+            "lf\nonly",
+            "nul\0byte",
+            "tab\tsecret",
+            "del\u{7f}",
+        ] {
+            let vault = uri_vault(bad);
+            let res = engine.substitute_path_and_query(
+                "/v1?key=HYP_GHOST_GEMINI",
+                "generativelanguage.googleapis.com",
+                &vault,
+                &scopes,
+            );
+            assert!(res.is_err(), "secret {bad:?} must be rejected");
+            if let Err(err) = res {
+                assert!(
+                    !err.to_string().contains(bad),
+                    "error message leaked the secret"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn substitute_path_and_query_missing_secret_fails_closed() {
+        let engine = GhostEngine::new();
+        let vault = InMemoryVault::new();
+        let err = engine
+            .substitute_path_and_query(
+                "/v1?key=HYP_GHOST_GEMINI",
+                "generativelanguage.googleapis.com",
+                &vault,
+                &BTreeMap::new(),
+            )
+            .expect_err("missing secret must error");
+        assert!(matches!(err, GhostError::MissingSecret { .. }), "{err:?}");
     }
 }

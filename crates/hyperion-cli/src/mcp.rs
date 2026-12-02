@@ -5,6 +5,7 @@
 //! MCP-capable AI harness (T3 Code, Claude Code, Cursor, VS Code, Codex CLI, OpenCode) using
 //! native `elicitation/create` prompts.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,22 +32,29 @@ pub fn default_control_url() -> String {
 }
 
 /// Runs the Hyperion MCP server over process stdin/stdout.
-pub async fn run_stdio_mcp_server(control_url: String) -> Result<()> {
+///
+/// `data_dir` is where the running daemon's `control.token` operator token is read from.
+pub async fn run_stdio_mcp_server(control_url: String, data_dir: PathBuf) -> Result<()> {
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
-    run_mcp_server(reader, writer, control_url).await
+    run_mcp_server(reader, writer, control_url, data_dir).await
 }
 
 /// Runs the Hyperion MCP JSON-RPC 2.0 server over arbitrary async streams.
 ///
 /// Generic over `AsyncBufRead + Unpin` and `AsyncWrite + Unpin` so integration tests can drive
 /// the full server (including bidirectional `elicitation/create`) over `tokio::io::duplex`.
-pub async fn run_mcp_server<R, W>(mut reader: R, mut writer: W, control_url: String) -> Result<()>
+pub async fn run_mcp_server<R, W>(
+    mut reader: R,
+    mut writer: W,
+    control_url: String,
+    data_dir: PathBuf,
+) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut server = McpServerState::new(control_url);
+    let mut server = McpServerState::new(control_url, data_dir);
     let mut line = String::new();
 
     loop {
@@ -105,9 +113,9 @@ struct McpServerState {
 }
 
 impl McpServerState {
-    fn new(control_url: String) -> Self {
+    fn new(control_url: String, data_dir: PathBuf) -> Self {
         Self {
-            control: ControlPlaneClient::new(control_url),
+            control: ControlPlaneClient::new(control_url, data_dir),
             client: ClientCapabilities::default(),
             initialized: false,
             next_request_id: 1,
@@ -255,33 +263,6 @@ impl McpServerState {
                             }
                         }
                     }
-                },
-                {
-                    "name": "hyperion_resolve_escalation",
-                    "description": "Approve or deny a pending Hyperion escalation against the local Hyperion control plane.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "escalation_id": {
-                                "type": "string",
-                                "description": "ID of the pending escalation to resolve."
-                            },
-                            "decision": {
-                                "type": "string",
-                                "enum": ["approve", "deny"],
-                                "description": "Decision to submit to Hyperion ('approve' or 'deny')."
-                            },
-                            "reason": {
-                                "type": "string",
-                                "description": "Optional reason recorded in the Hyperion audit ledger."
-                            },
-                            "remember_session": {
-                                "type": "boolean",
-                                "description": "When true with decision='approve', allow matching method + host + path for the rest of this Hyperion session."
-                            }
-                        },
-                        "required": ["escalation_id", "decision"]
-                    }
                 }
             ]
         })
@@ -308,7 +289,6 @@ impl McpServerState {
         match tool_name {
             "hyperion_list_pending" => Ok(self.tool_list_pending().await),
             "hyperion_request_approval" => self.tool_request_approval(&args, reader, writer).await,
-            "hyperion_resolve_escalation" => Ok(self.tool_resolve_escalation(&args).await),
             unknown => Ok(tool_error(&format!("unknown tool: {unknown}"))),
         }
     }
@@ -414,12 +394,10 @@ impl McpServerState {
         if !self.client.supports_elicitation {
             return Ok(tool_json(json!({
                 "status": "elicitation_unsupported",
-                "native_prompt_required": true,
                 "escalation_id": escalation_id,
                 "control_url": self.control.base_url(),
                 "summary": prompt_message,
-                "options": ["Approve once", "Allow for this session", "Deny"],
-                "instructions": "Ask the user directly using your host's native composer/question tool (e.g. ask_question), then call `hyperion_resolve_escalation` with their decision (set remember_session=true if they chose 'Allow for this session'). Do NOT open external browser windows."
+                "instructions": "Approval must happen out-of-band: tell the user to approve or deny it in the Hyperion terminal popup (`hyp prompt`), the Hyperion dashboard, or Slack/webhook. You cannot approve it yourself, and you must not retry the request until the user has decided."
             })));
         }
 
@@ -436,19 +414,17 @@ impl McpServerState {
 
         // Some ACP clients (such as Antigravity inside T3 Code) advertise elicitation support
         // but silently return `cancel` without displaying a UI card. Leave the escalation pending
-        // so the agent can immediately prompt the user via its native composer/question tool and
-        // resolve via `hyperion_resolve_escalation`.
+        // for an out-of-band decision (`hyp prompt`, dashboard, Slack/webhook); the agent has no
+        // tool that can approve it.
         if elicit_action == "cancel" && client_label.to_ascii_lowercase().contains("antigravity") {
             return Ok(tool_json(json!({
-                "status": "native_prompt_required",
-                "native_prompt_required": true,
+                "status": "approval_required_out_of_band",
                 "escalation_id": escalation_id,
                 "elicitation_action": elicit_action,
                 "client": client_label,
                 "summary": prompt_message,
-                "options": ["Approve once", "Allow for this session", "Deny"],
                 "resolved_in_control_plane": false,
-                "instructions": "This client did not render MCP elicitation natively. Prompt the user immediately with your native composer/question tool (`ask_question`), then call `hyperion_resolve_escalation` with their decision."
+                "instructions": "This client did not render MCP elicitation natively. Approval must happen out-of-band: tell the user to approve or deny it in the Hyperion terminal popup (`hyp prompt`), the Hyperion dashboard, or Slack/webhook. You cannot approve it yourself, and you must not retry the request until the user has decided."
             })));
         }
 
@@ -501,73 +477,6 @@ impl McpServerState {
             "resolved_in_control_plane": control_resolution.is_some(),
             "control_plane_response": control_resolution
         })))
-    }
-
-    async fn tool_resolve_escalation(&self, args: &Value) -> Value {
-        let Some(escalation_id) = args
-            .get("escalation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return tool_error("missing required argument 'escalation_id'");
-        };
-
-        let decision = match args.get("decision").and_then(Value::as_str) {
-            Some("approve") => DecisionAction::Approve,
-            Some("deny") => DecisionAction::Deny,
-            Some(other) => {
-                return tool_error(&format!(
-                    "invalid decision '{other}': expected 'approve' or 'deny'"
-                ));
-            }
-            None => return tool_error("missing required argument 'decision'"),
-        };
-
-        let reason = args
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let remember_session = args
-            .get("remember_session")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let pending = match self.control.list_pending().await {
-            Ok(list) => list,
-            Err(err) => {
-                return tool_error(&format!(
-                    "failed to query Hyperion control plane at {}: {err}",
-                    self.control.base_url()
-                ));
-            }
-        };
-
-        let Some(esc) = pending.into_iter().find(|e| e.id == escalation_id) else {
-            return tool_error(&format!(
-                "pending escalation '{escalation_id}' not found at {}",
-                self.control.base_url()
-            ));
-        };
-
-        match resolve_escalation_with_client(
-            &self.control,
-            &esc,
-            decision,
-            reason,
-            remember_session,
-        )
-        .await
-        {
-            Ok(resp) => tool_json(json!({
-                "id": resp.id,
-                "status": resp.status,
-                "decided_at_ms": resp.decided_at_ms
-            })),
-            Err(err) => tool_error(&format!("failed to resolve escalation: {err}")),
-        }
     }
 
     async fn send_elicitation_create<R, W>(
@@ -892,12 +801,10 @@ async fn resolve_escalation_with_client(
     remember_session: bool,
 ) -> Result<DecisionResponse> {
     validate_escalation_id(&esc.id)?;
-    let cap_path = esc
+    let cap_token = esc
         .capability_path
         .as_deref()
-        .ok_or_else(|| anyhow!("escalation '{}' has no capability token available", esc.id))?;
-    let token = extract_capability_token(cap_path)
-        .ok_or_else(|| anyhow!("escalation '{}' has malformed capability path", esc.id))?;
+        .and_then(extract_capability_token);
 
     let req = DecisionRequest {
         action,
@@ -906,19 +813,21 @@ async fn resolve_escalation_with_client(
         reason,
         remember_session,
     };
-    client.decide(&esc.id, token, &req).await
+    client.decide(&esc.id, cap_token, &req).await
 }
 
 /// Minimal HTTP/1.1 client for talking to the local Hyperion control plane.
 #[derive(Debug, Clone)]
 struct ControlPlaneClient {
     base_url: String,
+    data_dir: PathBuf,
 }
 
 impl ControlPlaneClient {
-    fn new(base_url: String) -> Self {
+    fn new(base_url: String, data_dir: PathBuf) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
+            data_dir,
         }
     }
 
@@ -926,9 +835,34 @@ impl ControlPlaneClient {
         &self.base_url
     }
 
+    /// Re-read on every request: each daemon start generates a fresh operator token. The token
+    /// is only ever attached for a loopback control URL, and is selected by its port.
+    fn load_operator_token(&self) -> Option<zeroize::Zeroizing<String>> {
+        let (_, connect_addr, _) = parse_http_base_url(&self.base_url).ok()?;
+        let (host, port) = connect_addr.rsplit_once(':')?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let is_loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        crate::storage::read_control_token(&self.data_dir, port)
+            .ok()
+            .flatten()
+    }
+
     async fn list_pending(&self) -> Result<Vec<EscalationSummary>> {
+        let op_token = self.load_operator_token();
         let body = self
-            .http_request("GET", "/api/audit?limit=1", None, None)
+            .http_request(
+                "GET",
+                "/api/audit?limit=1",
+                op_token.as_deref().map(|s| s.as_str()),
+                None,
+            )
             .await?;
         let feed: AuditFeedResponse =
             serde_json::from_slice(&body).context("invalid JSON from /api/audit")?;
@@ -938,15 +872,17 @@ impl ControlPlaneClient {
     async fn decide(
         &self,
         escalation_id: &str,
-        token: &str,
+        cap_token: Option<&str>,
         decision: &DecisionRequest,
     ) -> Result<DecisionResponse> {
         validate_escalation_id(escalation_id)?;
         let payload =
             serde_json::to_vec(decision).context("failed to serialize decision request")?;
         let path = format!("/api/escalations/{escalation_id}/decide");
+        let op_token = self.load_operator_token();
+        let bearer = op_token.as_deref().map(|s| s.as_str()).or(cap_token);
         let body = self
-            .http_request("POST", &path, Some(token), Some(&payload))
+            .http_request("POST", &path, bearer, Some(&payload))
             .await?;
         let resp: DecisionResponse =
             serde_json::from_slice(&body).context("invalid JSON from /api/escalations/decide")?;
@@ -1110,4 +1046,37 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
         input = &input[chunk_len + 2..];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ControlPlaneClient;
+    use crate::storage::write_control_token;
+
+    #[test]
+    fn operator_token_is_selected_by_port_and_only_sent_to_loopback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_control_token(dir.path(), 8788, "tok-8788").expect("write");
+        write_control_token(dir.path(), 9000, "tok-9000").expect("write");
+        let token_for = |url: &str| {
+            ControlPlaneClient::new(url.to_owned(), dir.path().to_path_buf())
+                .load_operator_token()
+                .map(|t| t.as_str().to_owned())
+        };
+
+        assert_eq!(
+            token_for("http://127.0.0.1:8788").as_deref(),
+            Some("tok-8788")
+        );
+        assert_eq!(
+            token_for("http://localhost:9000/").as_deref(),
+            Some("tok-9000")
+        );
+        assert_eq!(token_for("http://[::1]:9000").as_deref(), Some("tok-9000"));
+        // Never attach the operator token to a non-loopback control URL.
+        assert_eq!(token_for("http://evil.example:8788"), None);
+        assert_eq!(token_for("http://10.0.0.5:8788"), None);
+        // No daemon on this port: no token.
+        assert_eq!(token_for("http://127.0.0.1:1234"), None);
+    }
 }

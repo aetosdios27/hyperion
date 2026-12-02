@@ -640,7 +640,9 @@ impl HyperionProxyHandler {
             port,
         };
 
-        let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
+        let request_pq = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned());
+        let mut placeholders =
+            collect_placeholders(request_pq.as_deref(), &headers_vec, &body_bytes);
 
         // CRITICAL SECURITY INVARIANT: Capability Leases are checked BEFORE policy evaluation,
         // Freeze-and-Escalate, Ghost Credential substitution, and upstream forwarding. A lease
@@ -820,7 +822,8 @@ impl HyperionProxyHandler {
                         if let Some(new_body) = edited_body {
                             body_bytes = new_body.into_bytes();
                         }
-                        placeholders = collect_placeholders(&headers_vec, &body_bytes);
+                        placeholders =
+                            collect_placeholders(request_pq.as_deref(), &headers_vec, &body_bytes);
                         pending_session_allow = outcome.remember_session;
                         pending_tofu_pin = true;
                     }
@@ -1014,7 +1017,103 @@ impl HyperionProxyHandler {
             new_headers.insert(header::CONTENT_LENGTH, len_val);
         }
 
-        let injected_placeholders = substituted.injected_placeholders();
+        // Also substitute host-pinned HYP_GHOST_* placeholders inside PathAndQuery (e.g.
+        // `?key=HYP_GHOST_GEMINI_API_KEY`), with strict `http::uri::PathAndQuery` re-validation.
+        let mut all_injected = substituted.injected;
+        if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
+            match self.shared.ghost.substitute_path_and_query(
+                &orig_pq,
+                &host,
+                self.shared.vault.as_ref(),
+                self.shared.policy.secret_scopes(),
+            ) {
+                Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
+                    let parsed_pq = match new_pq.parse::<http::uri::PathAndQuery>() {
+                        Ok(pq) => pq,
+                        Err(_) => {
+                            let msg = "ghost URI substitution produced an invalid PathAndQuery"
+                                .to_owned();
+                            self.record_and_publish(AuditEvent {
+                                id: request_id,
+                                ts_ms,
+                                method,
+                                host,
+                                path,
+                                action: effective_action,
+                                rule_id: effective_rule_id,
+                                ghost_placeholders: placeholders,
+                                status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
+                                escalation_id,
+                                escalation_status,
+                                latency_ms: Some(elapsed_ms(started_at)),
+                                error: Some(msg.clone()),
+                                lease_id: active_lease_id,
+                            });
+                            return plain_error_response(StatusCode::BAD_REQUEST, &msg).into();
+                        }
+                    };
+                    let mut uri_parts = parts.uri.into_parts();
+                    uri_parts.path_and_query = Some(parsed_pq);
+                    match http::Uri::from_parts(uri_parts) {
+                        Ok(rebuilt) => parts.uri = rebuilt,
+                        Err(_) => {
+                            let msg =
+                                "failed to rebuild request URI after ghost substitution".to_owned();
+                            self.record_and_publish(AuditEvent {
+                                id: request_id,
+                                ts_ms,
+                                method,
+                                host,
+                                path,
+                                action: effective_action,
+                                rule_id: effective_rule_id,
+                                ghost_placeholders: placeholders,
+                                status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
+                                escalation_id,
+                                escalation_status,
+                                latency_ms: Some(elapsed_ms(started_at)),
+                                error: Some(msg.clone()),
+                                lease_id: active_lease_id,
+                            });
+                            return plain_error_response(StatusCode::BAD_REQUEST, &msg).into();
+                        }
+                    }
+                    // Force `Accept-Encoding: identity` whenever URI secrets are injected too.
+                    new_headers.remove(header::ACCEPT_ENCODING);
+                    new_headers.insert(
+                        header::ACCEPT_ENCODING,
+                        HeaderValue::from_static("identity"),
+                    );
+                    all_injected.extend(uri_injected);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let msg = format!("ghost URI substitution failed closed: {err}");
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: effective_action,
+                        rule_id: effective_rule_id,
+                        ghost_placeholders: placeholders,
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(msg.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                }
+            }
+        }
+
+        let mut injected_placeholders: Vec<String> =
+            all_injected.iter().map(|i| i.placeholder.clone()).collect();
+        injected_placeholders.sort();
+        injected_placeholders.dedup();
 
         self.set_in_flight(InFlightRequest {
             request_id,
@@ -1029,7 +1128,7 @@ impl HyperionProxyHandler {
             escalation_id,
             escalation_status,
             lease_id: active_lease_id,
-            injected: substituted.injected,
+            injected: all_injected,
         });
 
         parts.headers = new_headers;
@@ -1070,9 +1169,131 @@ impl HyperionProxyHandler {
         let (mut parts, body) = res.into_parts();
         let resp_headers_vec = headers_to_vec(&parts.headers);
 
-        // CRITICAL COMPRESSION FIX: If upstream ignored `Accept-Encoding: identity`
-        // and returned any non-identity Content-Encoding, fail closed immediately!
+        // CRITICAL COMPRESSION GUARD: If upstream ignored `Accept-Encoding: identity`:
+        // - For single `gzip` or `deflate` encoding, attempt a bounded decompression + scrub
+        //   fallback (16 MiB cap, 20x max expansion ratio) and strip Content-Encoding/Length.
+        // - For any other encoding (`br`, `zstd`, stacked encodings) or decompression/cap
+        //   error, fail closed with `502 Bad Gateway`.
+        let fallback_compression = detect_supported_compression(&resp_headers_vec);
         if let Err(err) = validate_response_encoding(&resp_headers_vec, true) {
+            if let Some(kind) = fallback_compression {
+                let max_compressed = self.shared.policy.defaults().max_response_body_bytes;
+                let compressed = match read_body_bounded(body, max_compressed).await {
+                    Ok(bytes) => bytes,
+                    Err(read_err) => {
+                        let msg =
+                            format!("failed to read compressed upstream response: {read_err:?}");
+                        warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
+                        self.record_and_publish(AuditEvent {
+                            id: in_flight.request_id,
+                            ts_ms: in_flight.ts_ms,
+                            method: in_flight.method,
+                            host: in_flight.host,
+                            path: in_flight.path,
+                            action: in_flight.action,
+                            rule_id: in_flight.rule_id,
+                            ghost_placeholders: in_flight.ghost_placeholders,
+                            status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                            escalation_id: in_flight.escalation_id,
+                            escalation_status: in_flight.escalation_status,
+                            latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                            error: Some(msg.clone()),
+                            lease_id: in_flight.lease_id,
+                        });
+                        return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+                    }
+                };
+                let decompressed = match decompress_bounded(&compressed, kind) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => {
+                        warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
+                        self.record_and_publish(AuditEvent {
+                            id: in_flight.request_id,
+                            ts_ms: in_flight.ts_ms,
+                            method: in_flight.method,
+                            host: in_flight.host,
+                            path: in_flight.path,
+                            action: in_flight.action,
+                            rule_id: in_flight.rule_id,
+                            ghost_placeholders: in_flight.ghost_placeholders,
+                            status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                            escalation_id: in_flight.escalation_id,
+                            escalation_status: in_flight.escalation_status,
+                            latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                            error: Some(msg.clone()),
+                            lease_id: in_flight.lease_id,
+                        });
+                        return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+                    }
+                };
+
+                // The body is now plain bytes, so drop the encoding headers before redaction
+                // (which otherwise rejects any compressed Content-Encoding).
+                let decoded_headers: Vec<(String, String)> = resp_headers_vec
+                    .iter()
+                    .filter(|(name, _)| {
+                        !name.eq_ignore_ascii_case("content-encoding")
+                            && !name.eq_ignore_ascii_case("content-length")
+                    })
+                    .cloned()
+                    .collect();
+                let redacted = match self.shared.ghost.redact_response(
+                    &decoded_headers,
+                    &decompressed,
+                    &in_flight.injected,
+                    MAX_FALLBACK_DECOMPRESSED_BYTES,
+                ) {
+                    Ok(redacted) => redacted,
+                    Err(red_err) => {
+                        let msg = format!("compressed response redaction failed closed: {red_err}");
+                        self.record_and_publish(AuditEvent {
+                            id: in_flight.request_id,
+                            ts_ms: in_flight.ts_ms,
+                            method: in_flight.method,
+                            host: in_flight.host,
+                            path: in_flight.path,
+                            action: in_flight.action,
+                            rule_id: in_flight.rule_id,
+                            ghost_placeholders: in_flight.ghost_placeholders,
+                            status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                            escalation_id: in_flight.escalation_id,
+                            escalation_status: in_flight.escalation_status,
+                            latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                            error: Some(msg.clone()),
+                            lease_id: in_flight.lease_id,
+                        });
+                        return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
+                    }
+                };
+
+                let mut new_headers = rebuild_headers(&redacted.headers);
+                new_headers.remove(header::CONTENT_ENCODING);
+                new_headers.remove(header::CONTENT_LENGTH);
+                new_headers.remove(header::TRANSFER_ENCODING);
+                if let Ok(len_val) = HeaderValue::from_str(&redacted.body.len().to_string()) {
+                    new_headers.insert(header::CONTENT_LENGTH, len_val);
+                }
+                parts.headers = new_headers;
+
+                self.record_and_publish(AuditEvent {
+                    id: in_flight.request_id,
+                    ts_ms: in_flight.ts_ms,
+                    method: in_flight.method,
+                    host: in_flight.host,
+                    path: in_flight.path,
+                    action: in_flight.action,
+                    rule_id: in_flight.rule_id,
+                    ghost_placeholders: in_flight.ghost_placeholders,
+                    status_code: Some(status_code),
+                    escalation_id: in_flight.escalation_id,
+                    escalation_status: in_flight.escalation_status,
+                    latency_ms: Some(elapsed_ms(in_flight.started_at)),
+                    error: None,
+                    lease_id: in_flight.lease_id,
+                });
+                return Response::from_parts(parts, Body::from(Bytes::from(redacted.body)));
+            }
+
             let msg = err.to_string();
             warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
             self.record_and_publish(AuditEvent {
@@ -1335,12 +1556,14 @@ where
                             return Poll::Ready(Some(Ok(Frame::data(data))));
                         }
                     } else if let Some(scrubber) = state.scrubber.take() {
+                        // Trailers are not scrubbed and can echo credentials, so drop them
+                        // whenever secrets were injected into this request.
+                        drop(frame);
                         let tail = scrubber.finish();
                         if !tail.is_empty() {
-                            state.pending_trailers = Some(frame);
                             return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
                         }
-                        return Poll::Ready(Some(Ok(frame)));
+                        continue;
                     } else {
                         return Poll::Ready(Some(Ok(frame)));
                     }
@@ -1420,6 +1643,7 @@ where
                 .with_tls_config((*tls_config).clone())
                 .https_or_http()
                 .enable_http1()
+                .enable_http2()
                 .wrap_connector(http_connector);
             start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
         } else {
@@ -1427,6 +1651,7 @@ where
                 .with_tls_config((*tls_config).clone())
                 .https_or_http()
                 .enable_http1()
+                .enable_http2()
                 .build();
             start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
         }
@@ -1443,23 +1668,18 @@ where
             .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
             .https_or_http()
             .enable_http1()
+            .enable_http2()
             .wrap_connector(http_connector);
         start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     } else {
-        let authority = ca.build_authority(cache_size)?;
-        let proxy = Proxy::builder()
-            .with_listener(listener)
-            .with_ca(authority)
-            .with_rustls_connector(aws_lc_rs::default_provider())
-            .with_http_handler(handler)
-            .with_graceful_shutdown(shutdown)
-            .build()
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
-
-        proxy
-            .start()
-            .await
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     }
 }
 
@@ -1625,7 +1845,10 @@ impl HyperionDaemon {
             let _ = shutdown_tx_trigger.send(());
         });
 
-        let control_state = ControlState::new(Arc::clone(&self.shared.coordinator));
+        let mut control_state = ControlState::new(Arc::clone(&self.shared.coordinator));
+        if let Ok(addr) = control_listener.local_addr() {
+            control_state = control_state.with_allowed_port(addr.port());
+        }
         let local_app = local_router(control_state.clone(), self.static_fallback.clone());
 
         let control_fut = async move {
@@ -1680,6 +1903,7 @@ impl HyperionDaemon {
     }
 }
 
+#[derive(Debug)]
 enum BodyReadError {
     TooLarge { max: usize },
     Stream(String),
@@ -1882,8 +2106,19 @@ fn rebuild_headers(headers: &[(String, String)]) -> HeaderMap {
     map
 }
 
-fn collect_placeholders(headers: &[(String, String)], body: &[u8]) -> Vec<String> {
+fn collect_placeholders(
+    path_and_query: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
+    // URI placeholders are substituted too, so they must go through the same policy and
+    // first-use host pinning (TOFU) checks as header and body placeholders.
+    if let Some(pq) = path_and_query {
+        for ph in GhostEngine::find_placeholders(pq) {
+            seen.insert(ph);
+        }
+    }
     for (name, value) in headers {
         if is_hop_by_hop_header(name) {
             continue;
@@ -1953,4 +2188,294 @@ fn is_protocol_upgrade_headers(headers: &[(String, String)]) -> bool {
 
 fn elapsed_ms(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+const MAX_FALLBACK_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_FALLBACK_DECOMPRESSION_RATIO: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackCompression {
+    Gzip,
+    Deflate,
+}
+
+fn detect_supported_compression(headers: &[(String, String)]) -> Option<FallbackCompression> {
+    let mut encodings: Vec<String> = Vec::new();
+    for (name, value) in headers {
+        if name.trim().eq_ignore_ascii_case("content-encoding") {
+            for token in value.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() && t != "identity" {
+                    encodings.push(t);
+                }
+            }
+        }
+    }
+    if encodings.len() != 1 {
+        return None;
+    }
+    match encodings[0].as_str() {
+        "gzip" | "x-gzip" => Some(FallbackCompression::Gzip),
+        "deflate" => Some(FallbackCompression::Deflate),
+        _ => None,
+    }
+}
+
+fn decompress_bounded(compressed: &[u8], kind: FallbackCompression) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let ratio_cap = compressed
+        .len()
+        .max(1024)
+        .saturating_mul(MAX_FALLBACK_DECOMPRESSION_RATIO);
+    let max_out = MAX_FALLBACK_DECOMPRESSED_BYTES.min(ratio_cap);
+    let limit = u64::try_from(max_out).unwrap_or(u64::MAX);
+
+    let mut out = Vec::new();
+    let read_res = match kind {
+        FallbackCompression::Gzip => {
+            flate2::read::MultiGzDecoder::new(std::io::Cursor::new(compressed))
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut out)
+        }
+        FallbackCompression::Deflate => {
+            flate2::read::ZlibDecoder::new(std::io::Cursor::new(compressed))
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut out)
+        }
+    };
+    read_res.map_err(|err| format!("failed to decompress upstream response: {err}"))?;
+    if out.len() > max_out {
+        return Err(format!(
+            "decompressed upstream response exceeds safety cap ({max_out} bytes / {MAX_FALLBACK_DECOMPRESSION_RATIO}x ratio)"
+        ));
+    }
+    Ok(out)
+}
+
+/// Builds a `rustls::ClientConfig` trusting `ca` (used by `hyp doctor --deep` for local-only
+/// loopback HTTPS upstream probes without touching the public internet).
+pub fn build_client_tls_config_for_ca(
+    ca: &LocalCa,
+) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    let cert_der = CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).map_err(|_| {
+        ProxyError::CaIo(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failed to parse local CA PEM for doctor probe",
+        ))
+    })?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert_der)
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Starts a local-only loopback HTTPS echo + SSE server signed by `ca` for `hyp doctor --deep`.
+///
+/// - `GET /echo`: inspects `X-Doctor-Token`, returns JSON `{"swapped": bool, "echo": "<header>"}`
+/// - `GET /sse`: immediately flushes `data: chunk1\n\n`, sleeps 150ms, then flushes `data: chunk2\n\n`
+pub async fn start_doctor_echo_server(
+    ca: &LocalCa,
+    expected_secret: String,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), ProxyError> {
+    use hudsucker::certificate_authority::CertificateAuthority as _;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_rustls::TlsAcceptor;
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let addr = listener.local_addr()?;
+    let authority = ca.build_authority(4)?;
+    let server_cfg = authority
+        .gen_server_config(&http::uri::Authority::from_static("localhost"))
+        .await;
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let expected = expected_secret.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        // Read until the end of the request head; a client may split it
+                        // across several TLS records.
+                        let mut buf = [0u8; 8192];
+                        let mut n = 0;
+                        while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            if n == buf.len() {
+                                return;
+                            }
+                            match tls.read(&mut buf[n..]).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => n += read,
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        if first_line.contains(" /sse") {
+                            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if tls.write_all(header.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let c1 = format!("data: chunk1 {expected}\n\n");
+                            let frame1 = format!("{:x}\r\n{c1}\r\n", c1.len());
+                            if tls.write_all(frame1.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let _ = tls.flush().await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let c2 = "data: chunk2\n\n";
+                            let frame2 = format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len());
+                            let _ = tls.write_all(frame2.as_bytes()).await;
+                            let _ = tls.flush().await;
+                        } else {
+                            let mut token_val = String::new();
+                            for line in req_text.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("x-doctor-token")
+                                {
+                                    token_val = v.trim().to_owned();
+                                    break;
+                                }
+                            }
+                            let swapped = token_val == expected;
+                            let body = format!(r#"{{"swapped":{swapped},"echo":"{token_val}"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.flush().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok((addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    fn enc_headers(value: &str) -> Vec<(String, String)> {
+        vec![
+            ("content-type".to_owned(), "text/plain".to_owned()),
+            ("Content-Encoding".to_owned(), value.to_owned()),
+        ]
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).expect("gzip write");
+        enc.finish().expect("gzip finish")
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).expect("zlib write");
+        enc.finish().expect("zlib finish")
+    }
+
+    #[test]
+    fn detect_supported_compression_accepts_only_single_gzip_or_deflate() {
+        assert_eq!(
+            detect_supported_compression(&enc_headers("gzip")),
+            Some(FallbackCompression::Gzip)
+        );
+        assert_eq!(
+            detect_supported_compression(&enc_headers(" X-GZIP ")),
+            Some(FallbackCompression::Gzip)
+        );
+        assert_eq!(
+            detect_supported_compression(&enc_headers("deflate")),
+            Some(FallbackCompression::Deflate)
+        );
+        assert_eq!(
+            detect_supported_compression(&enc_headers("identity, gzip")),
+            Some(FallbackCompression::Gzip)
+        );
+        for unsupported in [
+            "br",
+            "zstd",
+            "compress",
+            "gzip, br",
+            "gzip, gzip",
+            "identity",
+        ] {
+            assert_eq!(
+                detect_supported_compression(&enc_headers(unsupported)),
+                None,
+                "{unsupported}"
+            );
+        }
+        // Stacked across multiple header lines is also rejected.
+        let mut stacked = enc_headers("gzip");
+        stacked.push(("content-encoding".to_owned(), "deflate".to_owned()));
+        assert_eq!(detect_supported_compression(&stacked), None);
+        assert_eq!(detect_supported_compression(&[]), None);
+    }
+
+    #[test]
+    fn decompress_bounded_roundtrips_gzip_and_deflate() {
+        let plain = b"hello sk-live-secret world".repeat(10);
+        assert_eq!(
+            decompress_bounded(&gzip(&plain), FallbackCompression::Gzip).expect("gzip"),
+            plain
+        );
+        assert_eq!(
+            decompress_bounded(&zlib(&plain), FallbackCompression::Deflate).expect("deflate"),
+            plain
+        );
+    }
+
+    #[test]
+    fn decompress_bounded_rejects_garbage_and_wrong_format() {
+        assert!(decompress_bounded(b"not gzip at all", FallbackCompression::Gzip).is_err());
+        assert!(decompress_bounded(b"not zlib at all", FallbackCompression::Deflate).is_err());
+        // gzip bytes labelled as deflate (zlib) must not decode.
+        assert!(decompress_bounded(&gzip(b"payload"), FallbackCompression::Deflate).is_err());
+    }
+
+    #[test]
+    fn decompress_bounded_enforces_ratio_cap() {
+        // Small inputs get a 1 KiB floor -> up to 20 KiB output allowed.
+        let at_floor = vec![b'a'; 20 * 1024];
+        assert_eq!(
+            decompress_bounded(&gzip(&at_floor), FallbackCompression::Gzip).expect("at cap"),
+            at_floor
+        );
+        let over_floor = vec![b'a'; 20 * 1024 + 1];
+        let err = decompress_bounded(&gzip(&over_floor), FallbackCompression::Gzip)
+            .expect_err("one byte over cap");
+        assert!(err.contains("safety cap"), "{err}");
+
+        // Classic bomb: 4 MiB of zeros compresses ~1000x.
+        let bomb = gzip(&vec![0u8; 4 * 1024 * 1024]);
+        let err = decompress_bounded(&bomb, FallbackCompression::Gzip).expect_err("bomb");
+        assert!(err.contains("safety cap"), "{err}");
+        let bomb = zlib(&vec![0u8; 4 * 1024 * 1024]);
+        assert!(decompress_bounded(&bomb, FallbackCompression::Deflate).is_err());
+    }
 }

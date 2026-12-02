@@ -70,6 +70,61 @@ async function mapHttpError(res: Response): Promise<ApiError> {
   };
 }
 
+const OPERATOR_TOKEN_KEY = "hyperion.operatorToken";
+const OPERATOR_TOKEN_HEADER = "x-hyperion-operator-token";
+
+function readOperatorToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(OPERATOR_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Adds the operator token header when this tab holds one. */
+function withOperator(headers: Record<string, string>): Record<string, string> {
+  const token = readOperatorToken();
+  return token ? { ...headers, [OPERATOR_TOKEN_HEADER]: token } : headers;
+}
+
+/**
+ * Moves a `#token=<operator_token>` URL fragment into `sessionStorage` and strips it from the
+ * URL with `history.replaceState`. No cookie: browsers send cookies to every port on a host, so
+ * any other loopback service opened in this browser could harvest one. `sessionStorage` is
+ * scoped to this exact origin (including port) and this tab.
+ */
+export async function bootstrapOperatorSession(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const hash = window.location.hash;
+  if (!hash || hash.length <= 1) return readOperatorToken() !== null;
+  const params = new URLSearchParams(hash.slice(1));
+  const token = params.get("token")?.trim();
+  if (!token) return readOperatorToken() !== null;
+
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  try {
+    window.sessionStorage.setItem(OPERATOR_TOKEN_KEY, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Mints a single-use, short-lived WebSocket ticket (browsers cannot set upgrade headers). */
+async function fetchWsTicket(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/ws-ticket", {
+      method: "POST",
+      headers: withOperator({ accept: "application/json" }),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { ticket?: unknown };
+    return typeof body.ticket === "string" ? body.ticket : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchHealth(mock: boolean): Promise<ApiResult<HealthResponse>> {
   if (mock) {
     return { ok: true, data: mockStore.getHealth() };
@@ -101,7 +156,7 @@ export async function fetchAudit(limit: number, mock: boolean): Promise<ApiResul
   }
   try {
     const res = await fetch(`/api/audit?limit=${encodeURIComponent(String(limit))}`, {
-      headers: { accept: "application/json" },
+      headers: withOperator({ accept: "application/json" }),
     });
     if (!res.ok) {
       return { ok: false, error: await mapHttpError(res) };
@@ -128,23 +183,18 @@ export async function fetchEscalation(
   if (mock) {
     return mockStore.getEscalation(id, token);
   }
-  if (!token) {
-    return {
-      ok: false,
-      error: {
-        kind: "missing_token",
-        status: 401,
-        message: "Missing capability token (?token=...) in URL.",
-      },
-    };
-  }
   try {
-    const url = `/api/escalations/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
+    const url = token
+      ? `/api/escalations/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`
+      : `/api/escalations/${encodeURIComponent(id)}`;
+    const headers: Record<string, string> = {
+      accept: "application/json",
+    };
+    if (token) {
+      headers.authorization = `Bearer ${token}`;
+    }
     const res = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${token}`,
-      },
+      headers: withOperator(headers),
     });
     if (!res.ok) {
       return { ok: false, error: await mapHttpError(res) };
@@ -165,22 +215,25 @@ export async function fetchEscalation(
 
 export async function decideEscalation(
   id: string,
-  token: string,
+  token: string | null,
   payload: DecideRequest,
   mock: boolean
 ): Promise<ApiResult<DecideResponse>> {
   if (mock) {
-    return mockStore.decideEscalation(id, token, payload);
+    return mockStore.decideEscalation(id, token ?? "", payload);
   }
   try {
     const url = `/api/escalations/${encodeURIComponent(id)}/decide`;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+    };
+    if (token) {
+      headers.authorization = `Bearer ${token}`;
+    }
     const res = await fetch(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        authorization: `Bearer ${token}`,
-      },
+      headers: withOperator(headers),
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -224,10 +277,17 @@ export function createEventsStream(): Stream.Stream<WsStreamEvent, never, never>
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       let attempt = 0;
 
-      const connect = () => {
+      const connect = async () => {
         if (closed) return;
+        // Each (re)connect mints a fresh single-use ticket; it never appears in logs or history.
+        const ticket = await fetchWsTicket();
+        if (closed) return;
+        if (ticket === null) {
+          scheduleReconnect();
+          return;
+        }
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const url = `${protocol}//${window.location.host}/api/events`;
+        const url = `${protocol}//${window.location.host}/api/events?ticket=${encodeURIComponent(ticket)}`;
         try {
           ws = new WebSocket(url);
         } catch {
@@ -271,11 +331,11 @@ export function createEventsStream(): Stream.Stream<WsStreamEvent, never, never>
         const delayMs = Math.min(5_000, 500 * Math.pow(1.6, Math.min(attempt, 6)));
         retryTimer = setTimeout(() => {
           retryTimer = null;
-          connect();
+          void connect();
         }, delayMs);
       };
 
-      connect();
+      void connect();
 
       return Effect.sync(() => {
         closed = true;

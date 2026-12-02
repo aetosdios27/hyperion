@@ -12,7 +12,7 @@ pub use openssl_authority::*;
 #[cfg(feature = "rcgen-ca")]
 pub use rcgen_authority::*;
 
-const TTL_SECS: i64 = 365 * 24 * 60 * 60;
+const TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const CACHE_TTL: u64 = TTL_SECS as u64 / 2;
 const NOT_BEFORE_OFFSET: i64 = 60;
 

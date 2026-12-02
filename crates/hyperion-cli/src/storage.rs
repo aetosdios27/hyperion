@@ -17,6 +17,10 @@ use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
+/// Operator tokens are written per control port (`control-<port>.token`) so concurrent daemons
+/// (`hyp up` plus any number of `hyp <agent>` sessions) never overwrite each other's credential.
+pub const CONTROL_TOKEN_PREFIX: &str = "control-";
+pub const CONTROL_TOKEN_SUFFIX: &str = ".token";
 pub const VAULT_FILE_FILENAME: &str = "vault.enc";
 pub const VAULT_KEY_FILENAME: &str = "vault.key";
 pub const KEYRING_SERVICE_NAME: &str = "hyperion";
@@ -62,6 +66,95 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let home = dirs::home_dir()
         .context("could not determine home directory; pass --dir or set HYPERION_HOME")?;
     Ok(home.join(".hyperion"))
+}
+
+/// Path of the operator token file for the control plane listening on `port`.
+pub fn control_token_path(dir: &Path, port: u16) -> PathBuf {
+    dir.join(format!(
+        "{CONTROL_TOKEN_PREFIX}{port}{CONTROL_TOKEN_SUFFIX}"
+    ))
+}
+
+/// All operator token files currently present in `dir`.
+pub fn list_control_token_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.strip_prefix(CONTROL_TOKEN_PREFIX)
+                    .and_then(|rest| rest.strip_suffix(CONTROL_TOKEN_SUFFIX))
+                    .is_some_and(|port| port.parse::<u16>().is_ok())
+            })
+        })
+        .collect()
+}
+
+/// Persists the 32-byte operator token for the control plane on `port` to
+/// `<dir>/control-<port>.token` with owner-only `0o600` permissions on Unix.
+pub fn write_control_token(dir: &Path, port: u16, token: &str) -> Result<PathBuf> {
+    ensure_data_dir(dir)?;
+    let path = control_token_path(dir, port);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("failed to create control token at {}", path.display()))?;
+        file.write_all(token.as_bytes())
+            .with_context(|| format!("failed to write control token at {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush control token at {}", path.display()))?;
+        enforce_file_0600(&path)?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, token.as_bytes())
+            .with_context(|| format!("failed to write control token at {}", path.display()))?;
+    }
+
+    Ok(path)
+}
+
+/// Reads `<dir>/control-<port>.token` (bounded to 256 bytes, trimmed, zeroized).
+pub fn read_control_token(dir: &Path, port: u16) -> Result<Option<Zeroizing<String>>> {
+    use std::io::Read as _;
+
+    let path = control_token_path(dir, port);
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read control token {}", path.display()));
+        }
+    };
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(257)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read control token {}", path.display()))?;
+    if raw.len() > 256 {
+        bail!(
+            "control token file {} is unexpectedly large",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .with_context(|| format!("control token file {} is not valid UTF-8", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(trimmed.to_owned())))
 }
 
 /// Ensures the data directory exists with `0o700` permissions on Unix.
@@ -451,8 +544,12 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
             | "ALL_PROXY"
             | "SSL_CERT_FILE"
             | "NODE_EXTRA_CA_CERTS"
+            | "NODE_USE_ENV_PROXY"
             | "REQUESTS_CA_BUNDLE"
             | "CURL_CA_BUNDLE"
+            | "AWS_CA_BUNDLE"
+            | "PIP_CERT"
+            | "GIT_SSL_CAINFO"
             | "DENO_CERT"
     ) || upper.starts_with("HYPERION_")
 }

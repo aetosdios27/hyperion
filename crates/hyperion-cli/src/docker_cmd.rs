@@ -370,7 +370,7 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     );
     let control = format!(
         "{} {}",
-        paint(LINK, format!("http://{}", daemon.control_addr)),
+        paint(LINK, daemon.dashboard_url()),
         paint(DIM, "· host loopback only")
     );
     let ca_mount = format!(
@@ -1730,6 +1730,7 @@ fn build_docker_env_file_content(
     for var in PROXY_ENV_VARS {
         append_env_line(&mut out, var, &proxy_url)?;
     }
+    append_env_line(&mut out, crate::commands::NODE_USE_ENV_PROXY_ENV, "1")?;
     for var in NO_PROXY_ENV_VARS {
         append_env_line(&mut out, var, CONTAINER_NO_PROXY)?;
     }

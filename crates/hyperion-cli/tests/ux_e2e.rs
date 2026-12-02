@@ -439,3 +439,88 @@ fn completion_generates_scripts_for_major_shells() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_fix_repairs_permissions_and_missing_bundle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let key_path = home.join("ca-key.pem");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("chmod home");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod key");
+    fs::remove_file(home.join("ca-bundle.pem")).expect("remove bundle");
+
+    let broken = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor");
+    assert!(!broken.status.success(), "broad perms must fail doctor");
+
+    let fixed = cli_cmd(&home)
+        .args(["doctor", "--fix", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --fix");
+    let json: Value = serde_json::from_slice(&fixed.stdout).expect("valid doctor json");
+    assert!(
+        fixed.status.success(),
+        "doctor --fix should leave a healthy install: {json}"
+    );
+    let fixes = json["fixes_applied"].as_array().expect("fixes_applied");
+    assert!(fixes.len() >= 3, "expected perms + bundle fixes: {fixes:?}");
+
+    let mode = |p: &std::path::Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode(&home), 0o700);
+    assert_eq!(mode(&key_path), 0o600);
+    assert!(home.join("ca-bundle.pem").is_file());
+
+    // Idempotent: a second --fix has nothing to do.
+    let again = cli_cmd(&home)
+        .args(["doctor", "--fix", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --fix again");
+    let again_json: Value = serde_json::from_slice(&again.stdout).expect("valid doctor json");
+    assert!(again_json.get("fixes_applied").is_none(), "{again_json}");
+}
+
+#[test]
+fn doctor_deep_runs_local_wire_probe_through_ephemeral_mitm() {
+    let curl_available = Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let out = cli_cmd(&home)
+        .args(["doctor", "--deep", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --deep");
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid doctor json");
+    let checks = json["checks"].as_array().expect("checks");
+    let status_of = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c["id"] == id)
+            .map(|c| c["status"].as_str().unwrap_or_default().to_owned())
+    };
+
+    if curl_available {
+        assert_eq!(status_of("wire_curl").as_deref(), Some("ok"), "{json}");
+        assert_eq!(status_of("wire_sse_flush").as_deref(), Some("ok"), "{json}");
+    }
+    // The probe secret must never reach output: it is swapped on the wire and scrubbed back.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("hyp_doctor_secret_probe_999"));
+}

@@ -326,6 +326,11 @@ impl EscalationCoordinator {
         now_ms: u64,
     ) -> Result<EscalationDetail, ProxyError> {
         self.token_service.verify_view(token, id, now_ms)?;
+        self.get_detail_as_operator(id)
+    }
+
+    /// Fetches escalation details for an already-authenticated local operator.
+    pub fn get_detail_as_operator(&self, id: &str) -> Result<EscalationDetail, ProxyError> {
         self.ledger
             .get_escalation(id)?
             .ok_or_else(|| ProxyError::EscalationNotFound(id.to_owned()))
@@ -342,7 +347,25 @@ impl EscalationCoordinator {
     ) -> Result<DecisionResponse, ProxyError> {
         // Single-use HMAC verification and nonce consumption.
         self.token_service.verify_and_consume(token, id, now_ms)?;
+        self.decide_verified(id, req, now_ms)
+    }
 
+    /// Decides an escalation on behalf of an already-authenticated local operator.
+    pub fn decide_as_operator(
+        &self,
+        id: &str,
+        req: DecisionRequest,
+        now_ms: u64,
+    ) -> Result<DecisionResponse, ProxyError> {
+        self.decide_verified(id, req, now_ms)
+    }
+
+    fn decide_verified(
+        &self,
+        id: &str,
+        req: DecisionRequest,
+        now_ms: u64,
+    ) -> Result<DecisionResponse, ProxyError> {
         // Validate decision payload bounds before mutating ledger state.
         validate_decision_request(&req, self.max_edit_body_bytes)?;
 
