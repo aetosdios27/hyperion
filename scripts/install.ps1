@@ -82,6 +82,11 @@ try {
         [System.Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
         Write-Host "Added $InstallDir to your user PATH. Open a new terminal to run 'hyperion' or 'hyp'."
     }
+
+    Write-Host ''
+    Write-Host 'Installation complete! Get started with:'
+    Write-Host '  hyp init; hyp doctor'
+    Write-Host '  hyp claude'
 } finally {
     if (Test-Path $TempDir) {
         Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

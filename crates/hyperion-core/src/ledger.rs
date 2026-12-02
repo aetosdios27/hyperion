@@ -3,7 +3,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token};
@@ -12,6 +12,147 @@ use crate::protocol::{
 };
 
 const MAX_LIST_LIMIT: usize = 10_000;
+const MAX_LEDGER_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per file cap
+
+fn copy_bounded_and_hash(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<Option<[u8; 32]>, LedgerError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let mut file = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(LedgerError::CorruptedData(format!(
+                "failed to open ledger file: {}",
+                err.kind()
+            )));
+        }
+    };
+    let mut dst_file = std::fs::File::create(dst).map_err(|e| {
+        LedgerError::CorruptedData(format!("failed to create snapshot file: {}", e.kind()))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to read ledger snapshot: {}", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > max_bytes {
+            return Err(LedgerError::CorruptedData(
+                "ledger file exceeds maximum inspection snapshot size".to_owned(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst_file.write_all(&buf[..n]).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to write ledger snapshot: {}", e.kind()))
+        })?;
+    }
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(Some(out))
+}
+
+fn hash_bounded_file(src: &Path, max_bytes: u64) -> Result<Option<[u8; 32]>, LedgerError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let mut file = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(LedgerError::CorruptedData(format!(
+                "failed to verify ledger file: {}",
+                err.kind()
+            )));
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to verify ledger file: {}", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > max_bytes {
+            return Err(LedgerError::CorruptedData(
+                "ledger file exceeds maximum inspection snapshot size".to_owned(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(Some(out))
+}
+
+fn query_ledger_counts(conn: &Connection, now_ms: u64) -> Result<LedgerCounts, LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA query_only = ON;
+        PRAGMA busy_timeout = 2000;
+        ",
+    )?;
+
+    let table_exists = |name: &str| -> Result<bool, LedgerError> {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    };
+
+    let audit_events = if table_exists("audit_events")? {
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))?;
+        u64::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (total_leases, active_leases) = if table_exists("leases")? {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))?;
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM leases WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+            params![now_i64],
+            |row| row.get(0),
+        )?;
+        (
+            u64::try_from(total).unwrap_or(0),
+            u64::try_from(active).unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+
+    Ok(LedgerCounts {
+        audit_events,
+        active_leases,
+        total_leases,
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -40,12 +181,89 @@ pub enum LedgerError {
     LockPoisoned,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerCounts {
+    pub audit_events: u64,
+    pub active_leases: u64,
+    pub total_leases: u64,
+}
+
 #[derive(Debug)]
 pub struct AuditLedger {
     conn: Mutex<Connection>,
 }
 
 impl AuditLedger {
+    /// Inspects an existing ledger without ever writing to or creating sidecar files
+    /// (`-wal` / `-shm`) in the source directory, even if another writer starts or exits
+    /// concurrently, while preserving visibility into committed WAL frames and supporting
+    /// relative and non-ASCII paths.
+    pub fn inspect_counts_readonly(
+        path: impl AsRef<Path>,
+        now_ms: u64,
+    ) -> Result<LedgerCounts, LedgerError> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+
+        let path = path.as_ref();
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+
+        // Stage a bounded read-only snapshot into a private 0700 TempDir (auto-cleaned on drop).
+        // Verify exact SHA-256 content hashes of both `audit.db` and `audit.db-wal` before and
+        // after copying so same-size writes or concurrent checkpoints cannot yield stale counts.
+        let scratch = tempfile::Builder::new()
+            .prefix("hyperion-ledger-inspect-")
+            .tempdir()
+            .map_err(|e| {
+                LedgerError::CorruptedData(format!(
+                    "failed to create private snapshot dir: {}",
+                    e.kind()
+                ))
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700));
+        }
+
+        let staged_db = scratch.path().join("audit.db");
+        let staged_wal = scratch.path().join("audit.db-wal");
+
+        let mut consistent = false;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let _ = std::fs::remove_file(&staged_db);
+            let _ = std::fs::remove_file(&staged_wal);
+
+            let db_copied_hash =
+                copy_bounded_and_hash(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
+            let wal_copied_hash =
+                copy_bounded_and_hash(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES)?;
+
+            let db_verify_hash = hash_bounded_file(path, MAX_LEDGER_SNAPSHOT_BYTES)?;
+            let wal_verify_hash = hash_bounded_file(&wal_path, MAX_LEDGER_SNAPSHOT_BYTES)?;
+
+            if db_copied_hash.is_some()
+                && db_copied_hash == db_verify_hash
+                && wal_copied_hash == wal_verify_hash
+            {
+                consistent = true;
+                break;
+            }
+        }
+
+        if !consistent {
+            return Err(LedgerError::CorruptedData(
+                "audit ledger is being actively modified; retry status".to_owned(),
+            ));
+        }
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&staged_db, flags)?;
+        query_ledger_counts(&conn, now_ms)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(

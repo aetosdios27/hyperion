@@ -229,19 +229,24 @@ pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
 /// Loads an existing 32-byte encryption key without creating any file or mutating permissions.
 /// Returns `Ok(None)` if `key_path` does not exist.
 fn load_vault_key_readonly(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
-    let raw = match fs::read(key_path) {
-        Ok(bytes) => Zeroizing::new(bytes),
+    use std::io::Read as _;
+
+    let file = match fs::File::open(key_path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("failed to read vault key {}", key_path.display()));
         }
     };
+    let mut raw = Zeroizing::new(Vec::with_capacity(33));
+    file.take(33)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read vault key {}", key_path.display()))?;
     if raw.len() != 32 {
         bail!(
-            "corrupted vault key at {}: expected 32 bytes, found {}",
-            key_path.display(),
-            raw.len()
+            "corrupted vault key at {}: expected 32 bytes",
+            key_path.display()
         );
     }
     let mut key = Zeroizing::new([0u8; 32]);
@@ -251,17 +256,20 @@ fn load_vault_key_readonly(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>
 
 /// Loads a 32-byte encryption key from `key_path` or creates a fresh random key with `0o600` perms.
 pub fn load_or_create_vault_key(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    use std::io::Read as _;
+
     if key_path.exists() {
         enforce_file_0600(key_path)?;
-        let raw = Zeroizing::new(
-            fs::read(key_path)
-                .with_context(|| format!("failed to read vault key {}", key_path.display()))?,
-        );
+        let file = fs::File::open(key_path)
+            .with_context(|| format!("failed to read vault key {}", key_path.display()))?;
+        let mut raw = Zeroizing::new(Vec::with_capacity(33));
+        file.take(33)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("failed to read vault key {}", key_path.display()))?;
         if raw.len() != 32 {
             bail!(
-                "corrupted vault key at {}: expected 32 bytes, found {}",
-                key_path.display(),
-                raw.len()
+                "corrupted vault key at {}: expected 32 bytes",
+                key_path.display()
             );
         }
         let mut key = Zeroizing::new([0u8; 32]);

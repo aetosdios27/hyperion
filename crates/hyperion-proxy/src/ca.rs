@@ -37,6 +37,98 @@ impl fmt::Debug for LocalCa {
 }
 
 impl LocalCa {
+    /// Validates an existing CA certificate and private key in `dir` strictly read-only
+    /// (without creating directories, generating keys, or mutating file permissions).
+    ///
+    /// Bounds PEM reads to 256 KiB, zeroizes the private key buffer, and verifies that the
+    /// certificate and key parse and cryptographically match.
+    pub fn validate_readonly(dir: impl AsRef<Path>) -> Result<(), ProxyError> {
+        use std::io::Read as _;
+
+        const MAX_CA_PEM_BYTES: u64 = 256 * 1024;
+
+        let dir = dir.as_ref();
+        let cert_pem_path = dir.join(CA_CERT_FILENAME);
+        let key_pem_path = dir.join(CA_KEY_FILENAME);
+
+        let mut cert_bytes = Vec::new();
+        fs::File::open(&cert_pem_path)
+            .map_err(ProxyError::CaIo)?
+            .take(MAX_CA_PEM_BYTES + 1)
+            .read_to_end(&mut cert_bytes)
+            .map_err(ProxyError::CaIo)?;
+        if (cert_bytes.len() as u64) > MAX_CA_PEM_BYTES {
+            return Err(ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate exceeds maximum allowed size",
+            )));
+        }
+        let cert_pem = String::from_utf8(cert_bytes).map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate is not valid UTF-8",
+            ))
+        })?;
+
+        let mut key_bytes = Zeroizing::new(Vec::new());
+        fs::File::open(&key_pem_path)
+            .map_err(ProxyError::CaIo)?
+            .take(MAX_CA_PEM_BYTES + 1)
+            .read_to_end(&mut key_bytes)
+            .map_err(ProxyError::CaIo)?;
+        if (key_bytes.len() as u64) > MAX_CA_PEM_BYTES {
+            return Err(ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA private key exceeds maximum allowed size",
+            )));
+        }
+        let key_pem = Zeroizing::new(String::from_utf8(std::mem::take(&mut *key_bytes)).map_err(
+            |_| {
+                ProxyError::CaIo(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CA private key is not valid UTF-8",
+                ))
+            },
+        )?);
+
+        let key_pair = KeyPair::from_pem(&key_pem).map_err(ProxyError::CaParse)?;
+        let _issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair).map_err(ProxyError::CaParse)?;
+
+        // Cryptographically verify that the certificate's public key matches the private key.
+        // (`Issuer::from_ca_cert_pem` parses both independently without checking key agreement.)
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate PEM could not be decoded",
+            ))
+        })?;
+        let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA private key PEM could not be decoded",
+            ))
+        })?;
+        let signing_key = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(key_der)
+            .map_err(|_| {
+                ProxyError::CaIo(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CA private key could not be loaded",
+                ))
+            })?;
+        let certified = rustls::sign::CertifiedKey::new(vec![cert_der], signing_key);
+        certified.keys_match().map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate public key does not match private key",
+            ))
+        })?;
+
+        Ok(())
+    }
+
     /// Loads an existing CA from `dir` (`ca.pem` + `ca-key.pem`) or generates a new
     /// self-signed Hyperion root CA if either file is missing.
     pub fn load_or_generate(dir: impl AsRef<Path>) -> Result<Self, ProxyError> {

@@ -22,6 +22,11 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 "#;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=TARGET");
+    if let Ok(target) = env::var("TARGET") {
+        println!("cargo:rustc-env=HYPERION_BUILD_TARGET={target}");
+    }
+
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let ui_dist = manifest_dir.join("../../ui/dist");

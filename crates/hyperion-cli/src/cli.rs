@@ -63,6 +63,21 @@ pub enum Command {
     /// Open a native terminal permission card for a frozen escalation.
     Prompt(PromptArgs),
 
+    /// Show active Hyperion state: CA, vault, policy, leases, and ledger.
+    Status(StatusArgs),
+
+    /// Diagnose Hyperion setup, permissions, and integrations with actionable fix hints.
+    Doctor(DoctorArgs),
+
+    /// Print Hyperion version and build target metadata.
+    Version(VersionArgs),
+
+    /// Check for and (on Linux/macOS) install the latest verified Hyperion release.
+    Update(UpdateArgs),
+
+    /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
+    Completion(CompletionArgs),
+
     /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyperion claude` or `hyp claude`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -730,4 +745,47 @@ pub struct PromptArgs {
     /// If omitted, the token is read from HYPERION_PROMPT_TOKEN in the environment.
     #[arg(long = "token-file", value_name = "PATH")]
     pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Emit machine-readable JSON with explicit `schema_version`.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Emit machine-readable JSON with explicit `schema_version`.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VersionArgs {
+    /// Emit machine-readable JSON with explicit `schema_version`.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Check whether a newer release is available without modifying the installed binary.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Skip the interactive confirmation prompt and install the update immediately (Linux/macOS).
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// Target shell (bash, zsh, fish, powershell, elvish).
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+
+    /// Command name to generate completions for (defaults to `hyp`).
+    #[arg(long = "bin", default_value = "hyp", value_name = "NAME")]
+    pub bin_name: String,
 }

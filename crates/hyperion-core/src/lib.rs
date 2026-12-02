@@ -26,7 +26,7 @@ pub use lease::{
     MAX_POLICY_SCOPE_NAME_LEN, MAX_SCOPES_PER_LEASE, MAX_SUBJECT_LEN, hash_lease_token,
     is_well_formed_lease_token, mint_lease, validate_policy_scope_name, verify_lease_token,
 };
-pub use ledger::{AuditLedger, LedgerError};
+pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
 pub use policy::{
     DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,
     MAX_NOTIFICATION_TIMEOUT_SECS, NotificationsConfig, PolicyEngine, PolicyError, PolicyMatch,
