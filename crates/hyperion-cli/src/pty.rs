@@ -140,6 +140,15 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 
     let mut cmd = CommandBuilder::new(config.program);
     cmd.args(config.args);
+    cmd.env_remove(hyperion_core::NOTIFY_SIGNING_SECRET_KEY);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .eq_ignore_ascii_case(hyperion_core::NOTIFY_SIGNING_SECRET_KEY)
+        {
+            cmd.env_remove(&key);
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         cmd.cwd(cwd);
     }

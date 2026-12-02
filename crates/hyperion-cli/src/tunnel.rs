@@ -87,6 +87,15 @@ impl TunnelHandle {
     ) -> Result<Self> {
         let target_url = format!("http://{relay_addr}");
         let mut cmd = TokioCommand::new(bin.as_ref());
+        cmd.env_remove(hyperion_core::NOTIFY_SIGNING_SECRET_KEY);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .eq_ignore_ascii_case(hyperion_core::NOTIFY_SIGNING_SECRET_KEY)
+            {
+                cmd.env_remove(&key);
+            }
+        }
         cmd.args(["tunnel", "--url", &target_url, "--no-autoupdate"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

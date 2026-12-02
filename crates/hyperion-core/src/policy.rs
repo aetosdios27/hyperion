@@ -14,10 +14,16 @@ use crate::protocol::{
 
 pub const SUPPORTED_POLICY_VERSION: u32 = 1;
 
+/// Default outbound notification HTTP timeout in seconds.
+pub const DEFAULT_NOTIFICATION_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum allowed outbound notification HTTP timeout in seconds.
+pub const MAX_NOTIFICATION_TIMEOUT_SECS: u64 = 30;
+
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("failed to parse policy TOML: {0}")]
-    TomlParse(#[from] toml::de::Error),
+    TomlParse(String),
 
     #[error("unsupported policy version {found}; expected {expected}")]
     UnsupportedVersion { found: u32, expected: u32 },
@@ -99,6 +105,63 @@ pub enum PolicyError {
 
     #[error("invalid custom lease scope '{name}': {reason}")]
     InvalidLeaseScope { name: String, reason: String },
+
+    #[error("invalid notifications.{field}: {reason}")]
+    InvalidNotificationUrl {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("invalid notifications.timeout_secs {value}; must be in 1..={max}")]
+    InvalidNotificationTimeout { value: u64, max: u64 },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsConfig {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub slack_webhook_url: Option<String>,
+    #[serde(default = "default_notification_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl std::fmt::Debug for NotificationsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationsConfig")
+            .field(
+                "webhook_url",
+                &self.webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "slack_webhook_url",
+                &self.slack_webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: None,
+            slack_webhook_url: None,
+            timeout_secs: default_notification_timeout_secs(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Returns `true` if at least one outbound notification sink URL is configured.
+    pub fn has_any_sink(&self) -> bool {
+        self.webhook_url.is_some() || self.slack_webhook_url.is_some()
+    }
+}
+
+const fn default_notification_timeout_secs() -> u64 {
+    DEFAULT_NOTIFICATION_TIMEOUT_SECS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -133,6 +196,8 @@ pub struct HyperionConfig {
     pub secrets: BTreeMap<String, SecretScopeConfig>,
     #[serde(default)]
     pub leases: LeasesConfig,
+    #[serde(default)]
+    pub notifications: Option<NotificationsConfig>,
 }
 
 impl HyperionConfig {
@@ -267,11 +332,33 @@ pub struct PolicyEngine {
     rules: Vec<CompiledRule>,
     secrets: BTreeMap<String, SecretScopeConfig>,
     lease_scopes: BTreeMap<String, CustomLeaseScope>,
+    notifications: Option<NotificationsConfig>,
+}
+
+/// Parses a `hyperion.toml` string into [`HyperionConfig`] without echoing raw TOML source
+/// lines or Serde type-mismatch input values in parse errors (preventing accidental secret
+/// disclosure such as Slack incoming webhook bearer URLs).
+pub fn parse_config_toml(input: &str) -> Result<HyperionConfig, PolicyError> {
+    toml::from_str(input).map_err(|err| {
+        let msg = match err.span() {
+            Some(span) => {
+                let prefix = input.get(..span.start).unwrap_or("");
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = prefix
+                    .rsplit_once('\n')
+                    .map(|(_, tail)| tail.chars().count() + 1)
+                    .unwrap_or_else(|| prefix.chars().count() + 1);
+                format!("syntax or schema error at line {line}, column {col}")
+            }
+            None => "syntax or schema error".to_owned(),
+        };
+        PolicyError::TomlParse(msg)
+    })
 }
 
 impl PolicyEngine {
     pub fn from_toml(input: &str) -> Result<Self, PolicyError> {
-        let config: HyperionConfig = toml::from_str(input)?;
+        let config = parse_config_toml(input)?;
         Self::from_config(config)
     }
 
@@ -290,6 +377,7 @@ impl PolicyEngine {
             rules: Vec::new(),
             secrets: BTreeMap::new(),
             leases: LeasesConfig::default(),
+            notifications: None,
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -513,11 +601,20 @@ impl PolicyEngine {
             compiled_lease_scopes.insert(raw_name, validated_scope);
         }
 
+        let notifications = match config.notifications {
+            Some(cfg) => {
+                validate_notifications_config(&cfg)?;
+                Some(cfg)
+            }
+            None => None,
+        };
+
         Ok(Self {
             defaults: config.defaults,
             rules: compiled_rules,
             secrets: compiled_secrets,
             lease_scopes: compiled_lease_scopes,
+            notifications,
         })
     }
 
@@ -533,6 +630,11 @@ impl PolicyEngine {
     /// Configured declarative custom lease scopes from `[leases.scopes.<name>]`.
     pub fn lease_scopes(&self) -> &BTreeMap<String, CustomLeaseScope> {
         &self.lease_scopes
+    }
+
+    /// Optional outbound escalation notification sinks (`[notifications]` in `hyperion.toml`).
+    pub fn notifications(&self) -> Option<&NotificationsConfig> {
+        self.notifications.as_ref()
     }
 
     /// Number of configured rules.
@@ -635,6 +737,160 @@ fn strip_query_and_fragment(path: &str) -> &str {
         .split('?')
         .next()
         .unwrap_or(without_fragment)
+}
+
+/// Validates a `[notifications]` configuration block.
+///
+/// Enforces:
+/// - `timeout_secs` in `1..=MAX_NOTIFICATION_TIMEOUT_SECS`
+/// - `webhook_url` and `slack_webhook_url` (when present) are valid `https://` URLs
+///   (or `http://127.0.0.1` / `http://localhost` / `http://[::1]` for local testing),
+///   contain no userinfo (`@`), and have a non-empty host
+pub fn validate_notifications_config(cfg: &NotificationsConfig) -> Result<(), PolicyError> {
+    if cfg.timeout_secs == 0 || cfg.timeout_secs > MAX_NOTIFICATION_TIMEOUT_SECS {
+        return Err(PolicyError::InvalidNotificationTimeout {
+            value: cfg.timeout_secs,
+            max: MAX_NOTIFICATION_TIMEOUT_SECS,
+        });
+    }
+
+    if let Some(ref url) = cfg.webhook_url {
+        validate_notification_url("webhook_url", url)?;
+    }
+    if let Some(ref url) = cfg.slack_webhook_url {
+        validate_notification_url("slack_webhook_url", url)?;
+    }
+    Ok(())
+}
+
+fn validate_notification_url(field: &'static str, raw: &str) -> Result<(), PolicyError> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(
+                    b,
+                    b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                )
+        })
+    {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL must be non-empty ASCII and contain no whitespace, control, or disallowed URI characters",
+        });
+    }
+
+    let Some((scheme_raw, rest)) = raw.split_once("://") else {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL must include an https:// scheme (or http:// for localhost/127.0.0.1)",
+        });
+    };
+
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL scheme must be https (or http for localhost/127.0.0.1)",
+        });
+    }
+
+    if rest.contains('#') {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL must not contain a fragment (#)",
+        });
+    }
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL must have a non-empty host",
+        });
+    }
+
+    if authority.contains('@') {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL must not contain userinfo (@)",
+        });
+    }
+
+    let is_loopback = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err(PolicyError::InvalidNotificationUrl {
+                field,
+                reason: "malformed IPv6 host literal",
+            });
+        };
+        let ipv6_addr: std::net::Ipv6Addr =
+            ipv6_host
+                .parse()
+                .map_err(|_| PolicyError::InvalidNotificationUrl {
+                    field,
+                    reason: "invalid IPv6 host literal",
+                })?;
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return Err(PolicyError::InvalidNotificationUrl {
+                    field,
+                    reason: "unexpected characters after IPv6 host literal",
+                });
+            };
+            validate_port(field, port_str)?;
+        }
+        ipv6_addr.is_loopback()
+    } else {
+        let (host_part, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host_part.is_empty()
+            || host_part.starts_with('.')
+            || host_part.ends_with('.')
+            || host_part.contains("..")
+            || !host_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(PolicyError::InvalidNotificationUrl {
+                field,
+                reason: "URL host is empty or invalid",
+            });
+        }
+        if let Some(port_str) = port_opt {
+            validate_port(field, port_str)?;
+        }
+        let host_lower = host_part.to_ascii_lowercase();
+        matches!(host_lower.as_str(), "127.0.0.1" | "localhost")
+    };
+
+    if scheme == "http" && !is_loopback {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "plain http:// is only allowed for localhost, 127.0.0.1, or [::1]",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_port(field: &'static str, port_str: &str) -> Result<(), PolicyError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL port must be numeric",
+        });
+    }
+    match port_str.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(()),
+        _ => Err(PolicyError::InvalidNotificationUrl {
+            field,
+            reason: "URL port must be in 1..=65535",
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1023,5 +1279,153 @@ mod tests {
                 "case {idx} must fail with InvalidLeaseScope:\n{toml}"
             );
         }
+    }
+
+    #[test]
+    fn notifications_config_accepts_valid_https_and_loopback_http() {
+        let https_toml = r#"
+            version = 1
+
+            [notifications]
+            webhook_url = "https://hooks.example.com/hyperion"
+            slack_webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+        "#;
+        let engine = PolicyEngine::from_toml(https_toml).expect("valid https notifications");
+        let notif = engine.notifications().expect("notifications present");
+        assert_eq!(
+            notif.webhook_url.as_deref(),
+            Some("https://hooks.example.com/hyperion")
+        );
+        assert_eq!(
+            notif.slack_webhook_url.as_deref(),
+            Some("https://hooks.slack.com/services/T000/B000/XXXX")
+        );
+        assert_eq!(notif.timeout_secs, DEFAULT_NOTIFICATION_TIMEOUT_SECS);
+        assert!(notif.has_any_sink());
+
+        let local_toml = r#"
+            version = 1
+
+            [notifications]
+            webhook_url = "http://127.0.0.1:9999/webhook"
+            slack_webhook_url = "http://localhost:9999/slack"
+            timeout_secs = 30
+        "#;
+        let local_engine = PolicyEngine::from_toml(local_toml).expect("valid localhost http");
+        let local_notif = local_engine.notifications().expect("notifications present");
+        assert_eq!(local_notif.timeout_secs, 30);
+
+        let ipv6_local_toml = r#"
+            version = 1
+
+            [notifications]
+            webhook_url = "http://[::1]:8080/hook"
+            timeout_secs = 1
+        "#;
+        PolicyEngine::from_toml(ipv6_local_toml).expect("valid ipv6 loopback http");
+    }
+
+    #[test]
+    fn notifications_config_rejects_invalid_urls_and_timeouts() {
+        let bad_urls = [
+            "http://hooks.example.com/hyperion",
+            "http://localhost.evil.com/hook",
+            "http://127.0.0.2/hook",
+            "https://user:pass@hooks.example.com/hook",
+            "https://user@hooks.example.com/hook",
+            "https:///missing-host",
+            "https://",
+            "https://:443/path",
+            "ftp://hooks.example.com/hook",
+            "hooks.example.com/no-scheme",
+            "https://hooks.example.com:0/bad-port",
+            "https://hooks.example.com:99999/bad-port",
+            "https://hooks.example.com/space here",
+        ];
+
+        for bad in bad_urls {
+            let toml = format!("version = 1\n[notifications]\nwebhook_url = {bad:?}\n");
+            assert!(
+                matches!(
+                    PolicyEngine::from_toml(&toml),
+                    Err(PolicyError::InvalidNotificationUrl {
+                        field: "webhook_url",
+                        ..
+                    })
+                ),
+                "expected InvalidNotificationUrl for {bad}"
+            );
+        }
+
+        // Also validate slack_webhook_url
+        let bad_slack = r#"
+            version = 1
+            [notifications]
+            slack_webhook_url = "http://hooks.slack.com/services/T0/B0/XX"
+        "#;
+        assert!(matches!(
+            PolicyEngine::from_toml(bad_slack),
+            Err(PolicyError::InvalidNotificationUrl {
+                field: "slack_webhook_url",
+                ..
+            })
+        ));
+
+        // Reject timeout_secs = 0 and > 30
+        for bad_timeout in [0u64, 31, 100] {
+            let toml = format!(
+                "version = 1\n[notifications]\nwebhook_url = \"https://hooks.example.com/h\"\ntimeout_secs = {bad_timeout}\n"
+            );
+            assert!(
+                matches!(
+                    PolicyEngine::from_toml(&toml),
+                    Err(PolicyError::InvalidNotificationTimeout { value, max: 30 }) if value == bad_timeout
+                ),
+                "expected InvalidNotificationTimeout for {bad_timeout}"
+            );
+        }
+
+        // Reject fragments, invalid URI characters, and invalid IPv6 literals
+        for bad_url in [
+            "https://hooks.example.com/hook#frag",
+            "https://hooks.example.com/hook<bad",
+            "https://hooks.example.com/hook\"bad",
+            "https://[::1::2]/hook",
+            "http://[::1::2]/hook",
+        ] {
+            let toml = format!("version = 1\n[notifications]\nwebhook_url = {bad_url:?}\n");
+            assert!(
+                matches!(
+                    PolicyEngine::from_toml(&toml),
+                    Err(PolicyError::InvalidNotificationUrl {
+                        field: "webhook_url",
+                        ..
+                    })
+                ),
+                "expected InvalidNotificationUrl for {bad_url}"
+            );
+        }
+
+        // Ensure TOML parse errors do not echo secret webhook URLs from the source line
+        let bad_toml = "version = 1\n[notifications]\nslack_webhook_url = \"https://hooks.slack.com/services/T1/B2/SUPER_SECRET_BEARER\"\nunknown_key = true\n";
+        let parse_err = PolicyEngine::from_toml(bad_toml).expect_err("unknown_key must fail");
+        assert!(matches!(parse_err, PolicyError::TomlParse(_)));
+        assert!(
+            !parse_err.to_string().contains("SUPER_SECRET_BEARER"),
+            "TOML parse error must not echo raw source lines containing secrets"
+        );
+
+        // Ensure NotificationsConfig Debug redacts webhook URLs
+        let cfg = NotificationsConfig {
+            webhook_url: Some("https://hooks.example.com/TOP_SECRET_PATH".to_owned()),
+            slack_webhook_url: Some(
+                "https://hooks.slack.com/services/T1/B2/SLACK_SECRET_TOKEN".to_owned(),
+            ),
+            timeout_secs: 5,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("TOP_SECRET_PATH"));
+        assert!(!dbg.contains("SLACK_SECRET_TOKEN"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

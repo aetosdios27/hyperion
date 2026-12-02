@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
     AuditEvent, AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, EscalationStatus,
-    GHOST_PLACEHOLDER_PREFIX, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault,
+    GHOST_PLACEHOLDER_PREFIX, NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue,
+    SecretVault, VaultError, is_valid_placeholder,
 };
 use hyperion_proxy::{
-    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler,
-    LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, local_router, relay_router, start_proxy,
+    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
+    HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, local_router, relay_router,
+    start_proxy,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -27,8 +29,8 @@ use zeroize::Zeroizing;
 use crate::adapter::{detect_harnesses, install_adapter_config, render_adapter_config};
 use crate::cli::{
     AdapterArgs, AdapterCommand, AdapterInstallArgs, AdapterShowArgs, AuditArgs, Cli, Command,
-    InitArgs, McpArgs, PromptArgs, RunArgs, SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs,
-    UpArgs,
+    InitArgs, McpArgs, NotifyArgs, NotifyCommand, NotifySetSecretArgs, PromptArgs, RunArgs,
+    SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs, UpArgs,
 };
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
@@ -48,6 +50,9 @@ use crate::ui::ui_static_router;
 /// Loopback entries always included in `NO_PROXY` / `no_proxy` so local dev servers
 /// and Hyperion's own control plane never loop back through the MITM proxy.
 const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+/// How long the control plane and relay may drain after a failed tunnel start before the
+/// server task is aborted (an unfinished approval request must not hold startup open).
+const TUNNEL_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Environment variables injected into child processes to bypass the proxy for loopback targets.
 pub const NO_PROXY_ENV_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
@@ -112,6 +117,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Command::Env(args) => {
             cmd_env(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Notify(args) => {
+            cmd_notify(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Up(args) => {
@@ -316,43 +325,8 @@ fn cmd_secret(data_dir: &Path, args: SecretArgs) -> Result<()> {
 
 fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
     let (_name, placeholder) = normalize_secret_name(&args.name)?;
-
-    let raw_secret: Zeroizing<String> = if let Some(val) = args.value {
-        Zeroizing::new(val)
-    } else if args.from_stdin {
-        let mut buf = Zeroizing::new(String::new());
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("failed to read secret value from stdin")?;
-        trim_trailing_newlines_in_place(&mut buf);
-        buf
-    } else {
-        anstream::eprint!(
-            "  {} {} {} ",
-            paint(ACCENT, "?"),
-            paint(
-                BOLD,
-                format!("value for {}", term::ghost_name(&placeholder))
-            ),
-            paint(DIM, "(input hidden)")
-        );
-        io::stderr().flush().ok();
-        let mut line =
-            term::read_hidden_line().context("failed to read secret value from stdin")?;
-        trim_trailing_newlines_in_place(&mut line);
-        line
-    };
-
-    if raw_secret.is_empty() {
-        return Err(Hint::new(
-            format!(
-                "secret value for {} cannot be empty",
-                term::ghost_name(&placeholder)
-            ),
-            "paste the real key at the prompt, or pipe it in with --from-stdin",
-        )
-        .into());
-    }
+    let raw_secret =
+        read_secret_value(term::ghost_name(&placeholder), args.value, args.from_stdin)?;
 
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let vault = open_vault(data_dir)?;
@@ -379,9 +353,50 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
     Ok(())
 }
 
+/// Reads a secret from `value`, stdin, or a hidden prompt for `label`; never echoes it.
+fn read_secret_value(
+    label: &str,
+    value: Option<String>,
+    from_stdin: bool,
+) -> Result<Zeroizing<String>> {
+    let raw_secret: Zeroizing<String> = if let Some(val) = value {
+        Zeroizing::new(val)
+    } else if from_stdin {
+        let mut buf = Zeroizing::new(String::new());
+        io::stdin()
+            .read_to_string(&mut buf)
+            .context("failed to read secret value from stdin")?;
+        trim_trailing_newlines_in_place(&mut buf);
+        buf
+    } else {
+        anstream::eprint!(
+            "  {} {} {} ",
+            paint(ACCENT, "?"),
+            paint(BOLD, format!("value for {label}")),
+            paint(DIM, "(input hidden)")
+        );
+        io::stderr().flush().ok();
+        let mut line =
+            term::read_hidden_line().context("failed to read secret value from stdin")?;
+        trim_trailing_newlines_in_place(&mut line);
+        line
+    };
+
+    if raw_secret.is_empty() {
+        return Err(Hint::new(
+            format!("secret value for {label} cannot be empty"),
+            "paste the real key at the prompt, or pipe it in with --from-stdin",
+        )
+        .into());
+    }
+    Ok(raw_secret)
+}
+
 fn cmd_secret_list(data_dir: &Path) -> Result<()> {
     let vault = open_vault(data_dir)?;
-    let keys = vault.list().context("failed to list secrets from vault")?;
+    let mut keys = vault.list().context("failed to list secrets from vault")?;
+    // Only Ghost secrets; the webhook signing secret is managed by `hyp notify`.
+    keys.retain(|key| is_valid_placeholder(key));
 
     if keys.is_empty() {
         anstream::println!(
@@ -440,6 +455,72 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
     }
 }
 
+fn cmd_notify(data_dir: &Path, args: NotifyArgs) -> Result<()> {
+    match args.command {
+        NotifyCommand::SetSecret(set_args) => cmd_notify_set_secret(data_dir, set_args),
+        NotifyCommand::RmSecret => cmd_notify_rm_secret(data_dir),
+    }
+}
+
+/// Stores the webhook signing secret under [`NOTIFY_SIGNING_SECRET_KEY`], outside the Ghost
+/// namespace, so it never reaches an environment variable or an agent's request.
+fn cmd_notify_set_secret(data_dir: &Path, args: NotifySetSecretArgs) -> Result<()> {
+    let raw_secret = read_secret_value("the webhook signing secret", None, args.from_stdin)?;
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
+    let vault = open_vault(data_dir)?;
+    vault
+        .set(
+            NOTIFY_SIGNING_SECRET_KEY,
+            SecretValue::new(raw_secret.as_str()),
+        )
+        .context("failed to store the webhook signing secret")?;
+
+    // NEVER echo or log the secret value.
+    anstream::println!(
+        "{}",
+        term::success(format!(
+            "stored the webhook signing secret  {}",
+            paint(
+                DIM,
+                "webhooks are signed with it (X-Hyperion-Signature-256)"
+            )
+        ))
+    );
+    Ok(())
+}
+
+fn cmd_notify_rm_secret(data_dir: &Path) -> Result<()> {
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
+    let vault = open_vault(data_dir)?;
+    let removed = vault
+        .remove(NOTIFY_SIGNING_SECRET_KEY)
+        .context("failed to remove the webhook signing secret")?;
+    if removed {
+        anstream::println!("{}", term::success("removed the webhook signing secret"));
+        Ok(())
+    } else {
+        Err(Hint::new(
+            "no webhook signing secret is stored",
+            "store one with: hyp notify set-secret",
+        )
+        .into())
+    }
+}
+
+/// Reads the webhook signing secret from the vault. Fails closed: a configured webhook is never
+/// sent unsigned.
+fn load_notify_signing_secret(vault: &dyn SecretVault) -> Result<SecretValue> {
+    match vault.get(NOTIFY_SIGNING_SECRET_KEY) {
+        Ok(secret) if !secret.is_empty() => Ok(secret),
+        Ok(_) | Err(VaultError::NotFound(_)) => Err(Hint::new(
+            "notifications.webhook_url is set but no webhook signing secret is stored",
+            "store one with: hyp notify set-secret",
+        )
+        .into()),
+        Err(err) => Err(err).context("failed to read the webhook signing secret from the vault"),
+    }
+}
+
 pub(crate) struct RunningDaemon {
     pub(crate) proxy_addr: SocketAddr,
     pub(crate) control_addr: SocketAddr,
@@ -448,7 +529,13 @@ pub(crate) struct RunningDaemon {
     pub(crate) ca_cert_path: PathBuf,
     coordinator: Arc<EscalationCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
+    /// Sticky shutdown signal for cancelling in-flight control/relay requests without racing.
+    shutdown_watch_tx: tokio::sync::watch::Sender<bool>,
+    /// Control plane and relay.
     server_task: JoinHandle<Result<()>>,
+    /// MITM proxy (or gateway data plane), spawned after the notifier.
+    proxy_task: JoinHandle<Result<()>>,
+    notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
     policy: PolicyInfo,
     surface: ResolvedSurface,
@@ -474,7 +561,12 @@ impl RunningDaemon {
             tunnel.shutdown().await;
         }
         self.coordinator.cancel_all_pending();
+        let _ = self.shutdown_watch_tx.send(true);
         let _ = self.shutdown_tx.send(());
+        if let Some(notifier_task) = self.notifier_task {
+            let _ = notifier_task.await;
+        }
+        let proxy_result = self.proxy_task.await.context("MITM proxy task panicked")?;
         let server_result = self
             .server_task
             .await
@@ -483,7 +575,7 @@ impl RunningDaemon {
         // render any final audit rows (e.g. cancelled escalations) before it exits.
         drop(self.coordinator);
         let stats = self.feed.finish(Duration::from_millis(500)).await;
-        server_result.map(|()| stats)
+        proxy_result.and(server_result).map(|()| stats)
     }
 
     /// Builds a crisp 1-line summary title for `hyperion run` (active preset + ghost count).
@@ -682,6 +774,23 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         default_preset_auto_applied: loaded_policy.default_preset_auto_applied,
     };
     let policy = loaded_policy.engine;
+    let notifications_cfg = policy
+        .notifications()
+        .filter(|cfg| cfg.has_any_sink())
+        .cloned();
+    let notify_signing_secret = match notifications_cfg {
+        Some(ref cfg) if cfg.webhook_url.is_some() => {
+            Some(load_notify_signing_secret(params.vault.as_ref())?)
+        }
+        _ => None,
+    };
+    // Validate and initialize the outbound notifier (including http::Uri parsing and TLS setup)
+    // BEFORE binding listeners or starting servers so a malformed URL fails closed instead of
+    // silently disabling notifications.
+    let notifier = notifications_cfg
+        .map(|cfg| EscalationNotifier::from_config(cfg, None, notify_signing_secret))
+        .transpose()
+        .context("failed to initialize escalation notifier")?;
     let ca = LocalCa::load_or_generate(params.data_dir)
         .with_context(|| format!("failed to load local CA in {}", params.data_dir.display()))?;
     let ca_cert_path = ca.cert_pem_path().to_path_buf();
@@ -754,14 +863,20 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     };
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     let control_state = ControlState::new(Arc::clone(&coordinator));
     let ui_router = ui_static_router();
-    let local_app = local_router(control_state.clone(), Some(ui_router.clone()));
+    let local_app = with_shutdown_cancellation(
+        local_router(control_state.clone(), Some(ui_router.clone())),
+        shutdown_watch_rx.clone(),
+    );
 
     let mut control_rx = shutdown_tx.subscribe();
-    let mut proxy_rx = shutdown_tx.subscribe();
     let mut relay_rx = shutdown_tx.subscribe();
+    let relay_shutdown_watch_rx = shutdown_watch_rx;
 
+    // The control plane and the relay (which cloudflared points at) serve right away; the
+    // MITM proxy, the only source of escalations, serves last (see `proxy_task` below).
     let server_task = tokio::spawn(async move {
         let control_fut = async move {
             axum::serve(control_listener, local_app)
@@ -772,23 +887,11 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
                 .context("control-plane server error")
         };
 
-        let handler = HyperionProxyHandler::new(shared);
-        let proxy_fut = async move {
-            start_proxy(
-                proxy_listener,
-                &ca,
-                DEFAULT_CA_CACHE_SIZE,
-                handler,
-                async move {
-                    let _ = proxy_rx.recv().await;
-                },
-            )
-            .await
-            .context("MITM proxy server error")
-        };
-
         if let Some(relay_listener) = relay_listener {
-            let relay_app = relay_router(control_state, Some(ui_router));
+            let relay_app = with_shutdown_cancellation(
+                relay_router(control_state, Some(ui_router)),
+                relay_shutdown_watch_rx,
+            );
             let relay_fut = async move {
                 axum::serve(relay_listener, relay_app)
                     .with_graceful_shutdown(async move {
@@ -798,15 +901,11 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
                     .context("relay server error")
             };
 
-            let (proxy_res, control_res, relay_res) =
-                tokio::join!(proxy_fut, control_fut, relay_fut);
-            proxy_res?;
+            let (control_res, relay_res) = tokio::join!(control_fut, relay_fut);
             control_res?;
             relay_res?;
         } else {
-            let (proxy_res, control_res) = tokio::join!(proxy_fut, control_fut);
-            proxy_res?;
-            control_res?;
+            control_fut.await?;
         }
 
         Ok(())
@@ -818,9 +917,16 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         match TunnelHandle::start(relay_addr, DEFAULT_TUNNEL_STARTUP_TIMEOUT).await {
             Ok(handle) => Some(handle),
             Err(err) => {
-                coordinator.cancel_all_pending();
+                drop(proxy_listener);
+                let _ = shutdown_watch_tx.send(true);
                 let _ = shutdown_tx.send(());
-                let _ = server_task.await;
+                let mut server_task = server_task;
+                if tokio::time::timeout(TUNNEL_FAILURE_DRAIN_TIMEOUT, &mut server_task)
+                    .await
+                    .is_err()
+                {
+                    server_task.abort();
+                }
                 return Err(err);
             }
         }
@@ -836,6 +942,14 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     } else {
         control_url.clone()
     };
+    let notifier_task = notifier.map(|notifier| {
+        tokio::spawn(notifier.with_public_base_url(Some(base_url.clone())).run(
+            Arc::clone(&coordinator),
+            coordinator.subscribe(),
+            shutdown_tx.subscribe(),
+        ))
+    });
+
     let feed = term::Feed::spawn_with_surface(
         coordinator.subscribe(),
         base_url,
@@ -843,6 +957,25 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         params.surface,
         params.data_dir.to_path_buf(),
     );
+
+    // Serve the MITM proxy (also the gateway data plane) only once the approval base URL is
+    // known and the notifier and feed are subscribed, so no escalation is raised before they
+    // listen. Connections arriving earlier wait in the bound listener's accept backlog.
+    let mut proxy_rx = shutdown_tx.subscribe();
+    let handler = HyperionProxyHandler::new(shared);
+    let proxy_task = tokio::spawn(async move {
+        start_proxy(
+            proxy_listener,
+            &ca,
+            DEFAULT_CA_CACHE_SIZE,
+            handler,
+            async move {
+                let _ = proxy_rx.recv().await;
+            },
+        )
+        .await
+        .context("MITM proxy server error")
+    });
 
     Ok(RunningDaemon {
         proxy_addr: bound_proxy_addr,
@@ -852,7 +985,10 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         ca_cert_path,
         coordinator,
         shutdown_tx,
+        shutdown_watch_tx,
         server_task,
+        proxy_task,
+        notifier_task,
         feed,
         policy: policy_info,
         surface: params.surface,
@@ -1095,6 +1231,16 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             cmd.args(&args.cmd[1..]);
             cmd
         };
+
+        command.env_remove(NOTIFY_SIGNING_SECRET_KEY);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .eq_ignore_ascii_case(NOTIFY_SIGNING_SECRET_KEY)
+            {
+                command.env_remove(&key);
+            }
+        }
 
         // Non-secret config from .env and Ghost placeholders are applied FIRST, then Hyperion's
         // managed proxy/NO_PROXY/CA variables are applied LAST so they can never be shadowed.
@@ -1523,9 +1669,38 @@ fn cmd_adapter_install(args: AdapterInstallArgs) -> Result<()> {
     Ok(())
 }
 
+/// Wraps an Axum router so any in-flight or newly-dispatched request (including one waiting
+/// on a partial request body) is cancelled immediately once the sticky `shutdown_rx` watch
+/// channel becomes `true`, ensuring `axum::serve`'s graceful shutdown completes without leaving
+/// orphaned connection tasks on a reused runtime.
+fn with_shutdown_cancellation(
+    router: axum::Router,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> axum::Router {
+    use axum::response::IntoResponse;
+
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let mut shutdown_rx = shutdown_rx.clone();
+            async move {
+                if *shutdown_rx.borrow() {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&stopped| stopped) => {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    resp = next.run(req) => resp,
+                }
+            }
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::merge_no_proxy;
+    use super::{merge_no_proxy, with_shutdown_cancellation};
 
     #[test]
     fn merge_no_proxy_none_returns_loopback_defaults() {
@@ -1558,5 +1733,89 @@ mod tests {
             )),
             "localhost,127.0.0.1,::1,.internal,10.0.0.0/8,corp.local,192.168.0.0/16"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancellation_aborts_partial_body_request_on_reused_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::{Notify, broadcast, watch};
+
+        let handler_ran = Arc::new(AtomicBool::new(false));
+        let handler_ran_clone = Arc::clone(&handler_ran);
+        let request_entered = Arc::new(Notify::new());
+        let request_entered_layer = Arc::clone(&request_entered);
+
+        let app = axum::Router::new()
+            .route(
+                "/decide",
+                axum::routing::post(move |body: String| {
+                    let handler_ran = Arc::clone(&handler_ran_clone);
+                    async move {
+                        handler_ran.store(true, Ordering::SeqCst);
+                        body
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let entered = Arc::clone(&request_entered_layer);
+                    async move {
+                        entered.notify_one();
+                        next.run(req).await
+                    }
+                },
+            ));
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let (shutdown_watch_tx, shutdown_watch_rx) = watch::channel(false);
+        let app = with_shutdown_cancellation(app, shutdown_watch_rx);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.recv().await;
+                })
+                .await
+        });
+
+        // Open a connection and send headers promising 1024 bytes, then stall without sending them.
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(
+                b"POST /decide HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\n\r\n{\"act",
+            )
+            .await
+            .expect("write partial request");
+
+        // Synchronize deterministically on middleware entry before triggering shutdown.
+        tokio::time::timeout(Duration::from_secs(2), request_entered.notified())
+            .await
+            .expect("request must enter middleware");
+
+        let _ = shutdown_watch_tx.send(true);
+        let _ = shutdown_tx.send(());
+
+        let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server must finish graceful shutdown promptly despite partial body")
+            .expect("server join");
+        assert!(server_res.is_ok());
+
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("client connection must close on shutdown");
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_text.contains("503"),
+            "expected 503 Service Unavailable on cancelled request, got: {resp_text}"
+        );
+        assert!(!handler_ran.load(Ordering::SeqCst));
     }
 }

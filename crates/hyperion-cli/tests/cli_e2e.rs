@@ -773,6 +773,399 @@ fn e2e_run_tunnel_binds_strictly_to_relay_and_handles_errors() {
     );
 }
 
+/// Writes a policy whose notifier posts to a local webhook and denies everything else, so a
+/// probe through the proxy gets an immediate response once it is served.
+fn write_notifying_deny_config(path: &std::path::Path) {
+    fs::write(
+        path,
+        "version = 1\n\n[defaults]\nunmatched_action = \"deny\"\n\n[notifications]\n\
+         webhook_url = \"http://127.0.0.1:9/hook\"\n",
+    )
+    .expect("write notifying config");
+}
+
+fn store_notify_secret(home: &std::path::Path, secret: &str) {
+    let mut child = cli_cmd(home)
+        .args(["notify", "set-secret", "--from-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn notify set-secret");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{secret}\n").as_bytes())
+        .expect("write secret");
+    let out = child.wait_with_output().expect("wait notify set-secret");
+    assert!(
+        out.status.success(),
+        "notify set-secret failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_notify_signing_secret_vault_lifecycle_and_fail_closed() {
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    assert!(
+        cli_cmd(&home)
+            .arg("init")
+            .output()
+            .expect("init")
+            .status
+            .success()
+    );
+    let config = temp.path().join("notify.toml");
+    write_notifying_deny_config(&config);
+
+    // 1. Fail closed when webhook_url is configured without a signing secret in the vault.
+    let missing_secret_out = cli_cmd(&home)
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--", "true"])
+        .output()
+        .expect("run without signing secret");
+    assert!(
+        !missing_secret_out.status.success(),
+        "hyperion run must fail closed when webhook_url has no signing secret"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_secret_out.stderr);
+    assert!(
+        missing_stderr.contains("hyp notify set-secret"),
+        "expected hint to run hyp notify set-secret; stderr:\n{missing_stderr}"
+    );
+
+    // 2. Store the signing secret via `notify set-secret --from-stdin`; it must stay hidden
+    //    from `secret list` (outside the HYP_GHOST_* namespace).
+    let secret_value = "whsec-vault-only-must-never-leak";
+    store_notify_secret(&home, secret_value);
+
+    let list_out = cli_cmd(&home)
+        .args(["secret", "list"])
+        .output()
+        .expect("secret list");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        !list_stdout.contains("NOTIFY_SIGNING_SECRET") && !list_stdout.contains(secret_value),
+        "webhook signing secret must not appear in `secret list`: {list_stdout}"
+    );
+
+    // 3. Running with --tunnel succeeds and never exposes the signing secret (even if a caller
+    //    exported HYPERION_NOTIFY_SIGNING_SECRET) in cloudflared or child env.
+    let caller_exported_canary = "whsec-caller-exported-must-be-stripped";
+    let env_file = temp.path().join("cloudflared-env.txt");
+    let fake_bin = temp.path().join("fake-cloudflared-env.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\n\
+             env > '{}'\n\
+             echo '|  https://env-test.trycloudflare.com  |' >&2\n\
+             exec sleep 60\n",
+            env_file.display()
+        ),
+    );
+
+    let run_out = cli_cmd(&home)
+        .env(CLOUDFLARED_BIN_ENV, &fake_bin)
+        .env("HYPERION_NOTIFY_SIGNING_SECRET", caller_exported_canary)
+        .env("HYP_TEST_NORMAL_VAR", "still-here")
+        .args(["run", "--tunnel", "--config"])
+        .arg(&config)
+        .args(["--", "env"])
+        .output()
+        .expect("run --tunnel");
+    assert!(
+        run_out.status.success(),
+        "hyperion run --tunnel failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let child_env = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        !child_env.contains(secret_value)
+            && !child_env.contains(caller_exported_canary)
+            && !child_env.contains("NOTIFY_SIGNING_SECRET"),
+        "signing secret must never reach child environment"
+    );
+    let cloudflared_env = fs::read_to_string(&env_file).expect("cloudflared env dump");
+    assert!(
+        !cloudflared_env.contains(secret_value)
+            && !cloudflared_env.contains(caller_exported_canary)
+            && !cloudflared_env.contains("NOTIFY_SIGNING_SECRET"),
+        "signing secret must never reach cloudflared environment"
+    );
+    assert!(
+        cloudflared_env
+            .lines()
+            .any(|line| line == "HYP_TEST_NORMAL_VAR=still-here"),
+        "cloudflared must still inherit ordinary variables:\n{cloudflared_env}"
+    );
+
+    // 4. Removing the signing secret restores fail-closed behavior.
+    let rm_out = cli_cmd(&home)
+        .args(["notify", "rm-secret"])
+        .output()
+        .expect("notify rm-secret");
+    assert!(
+        rm_out.status.success(),
+        "notify rm-secret failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let after_rm_out = cli_cmd(&home)
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--", "true"])
+        .output()
+        .expect("run after rm-secret");
+    assert!(
+        !after_rm_out.status.success(),
+        "hyperion run must fail closed again after notify rm-secret"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_tunnel_serves_proxy_only_after_tunnel_url_and_notifier() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    fn wait_for_file(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    assert!(
+        cli_cmd(&home)
+            .arg("init")
+            .output()
+            .expect("init")
+            .status
+            .success()
+    );
+    let config = temp.path().join("notify.toml");
+    write_notifying_deny_config(&config);
+    store_notify_secret(&home, "whsec-test");
+
+    // The fake tunnel withholds its URL until the test creates `go`.
+    let started = temp.path().join("tunnel-started");
+    let go = temp.path().join("tunnel-go");
+    let done = temp.path().join("child-done");
+    let fake_bin = temp.path().join("fake-cloudflared-slow.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\n\
+             touch '{started}'\n\
+             i=0; while [ ! -f '{go}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n\
+             echo '|  https://slow-start.trycloudflare.com  |' >&2\n\
+             exec sleep 60\n",
+            started = started.display(),
+            go = go.display()
+        ),
+    );
+
+    let proxy_addr = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("pick free proxy port");
+    let child = cli_cmd(&home)
+        .env(CLOUDFLARED_BIN_ENV, &fake_bin)
+        .args([
+            "run",
+            "--tunnel",
+            "--proxy-addr",
+            &proxy_addr.to_string(),
+            "--config",
+        ])
+        .arg(&config)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "i=0; while [ ! -f \"$1\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+            "sh",
+        ])
+        .arg(&done)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hyperion run --tunnel");
+
+    // Tunnel startup is in progress: the proxy listener is bound but must not serve yet.
+    wait_for_file(&started);
+    let mut probe = TcpStream::connect(proxy_addr).expect("connect to proxy listener");
+    probe
+        .write_all(b"GET http://blocked.example/ HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n")
+        .expect("send probe request");
+    probe
+        .set_read_timeout(Some(Duration::from_millis(750)))
+        .expect("set read timeout");
+    let mut buf = [0u8; 256];
+    let early = probe.read(&mut buf);
+    assert!(
+        early.as_ref().is_err_and(|err| matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )),
+        "proxy answered before the tunnel URL was known and the notifier started: {:?}",
+        early.map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    );
+
+    // Once the URL is published the queued connection is accepted and answered.
+    fs::write(&go, b"").expect("release tunnel URL");
+    probe
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set read timeout");
+    let n = probe.read(&mut buf).expect("proxy answers after startup");
+    let response = String::from_utf8_lossy(&buf[..n]).into_owned();
+    fs::write(&done, b"").expect("release child");
+    let output = child.wait_with_output().expect("wait for hyperion run");
+
+    assert!(
+        response.starts_with("HTTP/1.1 "),
+        "unexpected proxy response: {response}"
+    );
+    assert!(
+        output.status.success(),
+        "hyperion run --tunnel failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_run_tunnel_failure_closes_proxy_and_bounds_relay_drain() {
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    let temp = tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    assert!(
+        cli_cmd(&home)
+            .arg("init")
+            .output()
+            .expect("init")
+            .status
+            .success()
+    );
+
+    // The fake tunnel records the relay URL it points at, then fails once `go` exists.
+    let relay_file = temp.path().join("relay-url");
+    let go = temp.path().join("tunnel-go");
+    let fake_bin = temp.path().join("fake-cloudflared-fail.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\n\
+             echo \"$3\" > '{relay}.tmp' && mv '{relay}.tmp' '{relay}'\n\
+             i=0; while [ ! -f '{go}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n\
+             echo 'failed to connect to edge' >&2\n\
+             exit 1\n",
+            relay = relay_file.display(),
+            go = go.display()
+        ),
+    );
+
+    let proxy_addr = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("pick free proxy port");
+    let mut child = cli_cmd(&home)
+        .env(CLOUDFLARED_BIN_ENV, &fake_bin)
+        .args([
+            "run",
+            "--tunnel",
+            "--proxy-addr",
+            &proxy_addr.to_string(),
+            "--",
+            "true",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn hyperion run --tunnel");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !relay_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tunnel start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let relay_url = fs::read_to_string(&relay_file).expect("read relay url");
+    let relay_addr = relay_url.trim().trim_start_matches("http://").to_owned();
+
+    // An approval POST whose body never finishes keeps the relay's graceful drain pending.
+    let mut approval = TcpStream::connect(&relay_addr).expect("connect to relay");
+    approval
+        .write_all(
+            b"POST /api/escalations/esc_x/decide HTTP/1.1\r\nHost: relay\r\n\
+              Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"action\"",
+        )
+        .expect("send partial approval");
+    let probe = Duration::from_millis(200);
+    assert!(
+        TcpStream::connect_timeout(&proxy_addr, probe).is_ok(),
+        "proxy listener is bound during tunnel startup"
+    );
+
+    fs::write(&go, b"").expect("fail the tunnel");
+    let failed_at = Instant::now();
+
+    // The proxy port closes immediately, the held partial-body approval request is cancelled
+    // (503 / closed), and the command exits non-zero promptly without hanging on the drain.
+    loop {
+        match TcpStream::connect_timeout(&proxy_addr, probe) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            _ => {
+                assert!(
+                    failed_at.elapsed() < Duration::from_secs(10),
+                    "proxy port still accepts connections after the tunnel failed"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll hyperion run") {
+            break status;
+        }
+        if failed_at.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("hyperion run did not return after the tunnel failed");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "a failed tunnel must fail the command");
+
+    use std::io::Read as _;
+    approval
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let mut approval_resp = Vec::new();
+    let _ = approval.read_to_end(&mut approval_resp);
+    let approval_text = String::from_utf8_lossy(&approval_resp);
+    assert!(
+        approval_text.is_empty() || approval_text.contains("503"),
+        "expected cancelled/closed approval response on shutdown, got: {approval_text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn e2e_run_with_env_file_and_presets_injects_ghosts_without_leaking_real_values() {

@@ -152,6 +152,13 @@ impl EscalationCoordinator {
         self.pending.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
+    /// `true` while escalation `id` still awaits a decision (`false` on a poisoned lock).
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.pending
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(id))
+    }
+
     /// Cancels all currently parked escalations by dropping their senders.
     pub fn cancel_all_pending(&self) {
         if let Ok(mut guard) = self.pending.lock() {
