@@ -15,11 +15,14 @@ Hyperion sits on the local wire between your agents (`claude`, `codex`, `opencod
 
 ## Install
 
-### Prebuilt binary (Linux & macOS)
+### Prebuilt binary (Linux, macOS & Windows)
 
 ```bash
-# macOS / Linux
+# macOS / Linux (curl)
 curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+
+# macOS / Linux (Homebrew)
+brew install aetosdios27/tap/hyperion
 ```
 
 ```powershell
@@ -188,7 +191,57 @@ hyperion run --lease-scope policy:linear_read -- claude
 
 Custom scopes fail closed: an unknown scheme, a non-matching port, a mismatched method, or an ambiguous path (`..`, `;`, or encoded forms like `%2F` and `%3B`) is denied.
 
-## Audit & Compliance
+---
+
+## Committable Ghost `.env` (`hyp env`)
+
+Convert plaintext `.env` secrets into vault-backed `HYP_GHOST_*` placeholders while leaving non-secret config (`PORT`, `NODE_ENV`, etc.) untouched:
+
+```bash
+hyp env ghost              # smart-filter secrets into vault, rewrite .env with HYP_GHOST_*
+hyp env status             # inspect ready, missing, plaintext, and config entries
+hyp env unghost            # restore non-secret config values (refuses secrets unless --allow-secret)
+```
+
+---
+
+## Container Egress Gateway & `hyp docker run`
+
+Run containers with **zero host secrets** behind Hyperion's split-plane egress gateway (data plane is lease-authenticated proxy *only*; control plane stays strictly on host loopback):
+
+```bash
+# One-command zero-secret container (ephemeral gateway + lease + 0600 temp --env-file + auto-cleanup)
+hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
+
+# Or run a long-lived split-plane gateway for multiple containers
+hyp gateway --listen 172.17.0.1:8787 --control-addr 127.0.0.1:8788
+```
+
+`hyp docker run` enforces a fail-closed Docker flag allowlist (blocking `--network=host`, `--privileged`, `--cap-add`, `--env-file`, `--sig-proxy`, sensitive bind mounts / Docker socket / `~/.hyperion`, and host-backed named volumes), pins the active Docker daemon (`DOCKER_HOST`/`DOCKER_CONTEXT`), tracks containers via `--cidfile` + a reserved `hyperion.run_id` label, stops/kills them on every exit, and revokes the lease before tearing down.
+
+---
+
+## Multiplayer Approvals (Slack & Signed Webhooks)
+
+Send Freeze-and-Escalate approval cards to Slack or any HTTPS webhook endpoint with HMAC-SHA256 signatures (`X-Hyperion-Signature-256` + `X-Hyperion-Timestamp`):
+
+```bash
+# Store the webhook signing secret in the vault (outside HYP_GHOST_*; never in any process env)
+hyp notify set-secret
+```
+
+```toml
+[notifications]
+webhook_url = "https://hooks.example.com/hyperion"
+slack_webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+timeout_secs = 5
+```
+
+Each sink runs with independent concurrency permits and bounded queues so a hung webhook never delays Slack.
+
+---
+
+## Audit, Verification & Compliance
 
 Every policy decision, Ghost Credential substitution (placeholder name only—never secret values), and human approval outcome is recorded locally in a SQLite WAL ledger:
 
@@ -198,6 +251,7 @@ hyperion audit --json
 ```
 
 - **Memory safety:** `#![forbid(unsafe_code)]` across all workspace crates.
+- **Formal verification:** 4 Kani (CBMC) bounded model-checking harnesses on `hyperion-core` run as a required CI gate, proving Ghost host-scoping isolation, streaming response scrubbing across arbitrary chunk boundaries, and escalation terminal-state invariants.
 - **Zero-trust boundaries:** Localhost-only `/api/audit` and `/api/events`, single-use HMAC-SHA256 capability tokens, bounded request/response/queue limits, and fail-closed `CONNECT` tunnels.
 - **Security disclosures:** See [`SECURITY.md`](./SECURITY.md).
 - **License:** [Apache-2.0](./LICENSE).

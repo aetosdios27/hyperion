@@ -5,13 +5,19 @@
 - Repository: https://github.com/aetosdios27/hyperion
 - Releases: https://github.com/aetosdios27/hyperion/releases
 - License: Apache-2.0
-- Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`)
-- Safety: `#![forbid(unsafe_code)]`, fail-closed policy and response scrubbing, zero cloud account or telemetry
+- Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`)
+- Safety: `#![forbid(unsafe_code)]`, 4 Kani formal verification proofs in CI, fail-closed policy and response scrubbing, zero cloud account or telemetry
 
 ## Quickstart
 
 ```bash
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+# or: brew install aetosdios27/tap/hyperion
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+
 hyp claude
 ```
 
@@ -19,10 +25,12 @@ hyp claude
 
 ## Core Primitives
 
-1. **Ghost Credentials Proxy:** Child agents only receive placeholder tokens (`HYP_GHOST_*`). Hyperion swaps real secrets in memory on outbound requests and scrubs them back to `[REDACTED:HYP_GHOST_*]` on responses, including rolling-window streaming SSE/chunked responses (with fail-closed compressed-response rejection).
+1. **Ghost Credentials Proxy & Committable `.env`:** Child agents only receive placeholder tokens (`HYP_GHOST_*`). `hyp env ghost` moves secrets from `.env` into the vault and writes safe `HYP_GHOST_*` placeholders back. Hyperion swaps real secrets in memory on outbound requests and scrubs them back to `[REDACTED:HYP_GHOST_*]` on responses, including rolling-window streaming SSE/chunked responses (with fail-closed compressed-response rejection).
 2. **Host Scoping, LLM Body Protection & TOFU Pinning:** Built-in host bindings restrict known keys (`STRIPE_*`, `GITHUB_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) to their real API hosts. Non-LLM secrets never substitute on LLM inference hosts (`api.anthropic.com`, `api.openai.com`, etc.), LLM request bodies are never substituted, and unscoped custom `.env` secrets freeze on first contact with an unseen host before pinning for the session.
-3. **Freeze-and-Escalate:** Policy-matched outbound requests pause in-flight and surface in the host's native UI — bottom-docked inline terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), or an isolated `cloudflared` tunnel (`--tunnel`) for mobile approval.
-4. **Local Audit Trail:** Every proxied request, policy match, escalation decision, and ghost placeholder name (never secret values) is logged to a local SQLite WAL database (`hyperion audit`).
+3. **Freeze-and-Escalate & Multiplayer Notifications:** Policy-matched outbound requests pause in-flight and surface in the host's native UI — bottom-docked inline terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), an isolated `cloudflared` tunnel (`--tunnel`), or Slack Block Kit + HMAC-SHA256 signed webhooks (`[notifications]` + `hyp notify set-secret`).
+4. **Capability Leases & Custom Scopes:** Mint scoped, TTL-bounded, instantly revocable leases (`hyp lease mint`, `hyp run --lease-scope ...`) using 8 HTTPS/443-pinned built-in scopes or declarative `[leases.scopes.<name>]` (`policy:<name>`) rules in `hyperion.toml`.
+5. **Split-Plane Container Egress Gateway & `hyp docker run`:** Run zero-secret Docker containers in one command (`hyp docker run --lease-scope github:read -- --rm alpine ...`) or serve a long-lived gateway (`hyp gateway`) with the control plane strictly on host loopback.
+6. **Local Audit Trail:** Every proxied request, policy match, lease ID, escalation decision, and ghost placeholder name (never secret values) is logged to a local SQLite WAL database (`hyperion audit`).
 
 ## Measured Numbers (Release Binary, Linux Loopback)
 
@@ -34,9 +42,9 @@ hyp claude
 
 - AWS SigV4 / HMAC request signing (cannot swap credentials after signature computation)
 - Raw non-HTTP TCP connections (closed fail-closed)
-- Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY` environment variables
+- Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY` environment variables (default Docker bridge is credential isolation, not L3 firewalling)
 - Binaries with hardcoded TLS certificate pinning
-- No Windows build in v0.1.0
+- `hyp docker run` requires Linux or macOS (for synchronous pre-mint Unix signal handling)
 
 ## Documentation for Agents
 

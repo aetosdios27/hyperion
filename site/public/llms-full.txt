@@ -11,13 +11,22 @@
 
 ## 1. Installation
 
-### Prebuilt Binary (Linux `x86_64`/`aarch64`, macOS `aarch64`/`x86_64`)
+### Prebuilt Binary (Linux `x86_64`/`aarch64`, macOS `aarch64`/`x86_64`, Windows `x86_64`)
 
 ```bash
+# macOS / Linux (curl)
 curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+
+# macOS / Linux (Homebrew)
+brew install aetosdios27/tap/hyperion
 ```
 
-Installs `hyperion` (and the `hyp` symlink) to `~/.local/bin` and verifies the SHA-256 checksum against `SHA256SUMS.txt`.
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+```
+
+Installs `hyperion` (and `hyp`) and verifies the SHA-256 checksum against `SHA256SUMS.txt`.
 
 ### From Source (Rust 1.88+)
 
@@ -65,6 +74,11 @@ The request freezes on `POST https://httpbin.org/post`. Pressing `a` approves it
 | `hyperion up [OPTIONS]` | Start a long-running local proxy + control plane (default `127.0.0.1:8788`) |
 | `hyperion init [--force]` | Explicitly initialize `~/.hyperion` |
 | `hyperion secret set\|ls\|rm` | Manage secrets in the OS keyring / encrypted fallback vault |
+| `hyperion env ghost\|status\|unghost` | Convert `.env` secrets into committable `HYP_GHOST_*` placeholders and inspect/restore config |
+| `hyperion lease mint\|list\|revoke` | Mint, list, and revoke scoped, TTL-bounded Capability Leases |
+| `hyperion gateway [OPTIONS]` | Start the split-plane lease-authenticated container egress gateway |
+| `hyperion docker run --lease-scope ... -- <ARGS>` | One-command zero-secret Docker container wrapper over an ephemeral gateway |
+| `hyperion notify set-secret\|rm-secret` | Manage the vault-held HMAC signing secret for `[notifications].webhook_url` |
 | `hyperion audit [--limit N] [--json]` | Inspect the local SQLite WAL audit ledger |
 | `hyperion mcp [--control-url URL]` | Run Hyperion's stdio MCP server (`elicitation/create`) |
 | `hyperion adapter detect\|show\|install` | Auto-detect and configure Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code |
@@ -144,4 +158,4 @@ Measured on release build (`hyperion 0.1.0`), Linux x86_64 loopback:
 - **Raw TCP:** Non-HTTP/HTTPS protocols inside `CONNECT` tunnels are rejected fail-closed.
 - **Proxy-ignoring tools:** Binaries that bypass `HTTP_PROXY` / `HTTPS_PROXY` are not intercepted.
 - **Certificate pinning:** Clients that pin upstream TLS certificates reject the local MITM CA.
-- **Windows:** Linux and macOS only in v0.1.0.
+- **`hyp docker run`:** Requires Linux or macOS (synchronous pre-mint Unix signal handling). Windows supports `hyperion run`, `up`, `gateway`, `lease`, `env`, `secret`, `notify`, `audit`, and `mcp`.

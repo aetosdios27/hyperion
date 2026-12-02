@@ -5,26 +5,35 @@
 ## Install
 
 ```bash
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+# or: brew install aetosdios27/tap/hyperion
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
 ```
 
 ## Run
 
 ```bash
 hyp claude
+hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```
 
 - Auto-initializes `~/.hyperion` (local CA, policy, SQLite WAL audit log) on first run.
-- Auto-loads `./.env` ephemerally: secrets become `HYP_GHOST_*` placeholders without being written to disk, and non-secret config such as `PORT` passes through as plaintext.
+- Auto-loads `./.env` ephemerally: secrets become `HYP_GHOST_*` placeholders without being written to disk, and non-secret config such as `PORT` passes through as plaintext. Use `hyp env ghost` to rewrite `.env` with committable `HYP_GHOST_*` placeholders.
 - Auto-applies the built-in `default` dangerous-write policy preset (Stripe, GitHub, Cloud, Messaging).
 
 ## What It Does
 
 - **Key on the wire, never in the prompt:** Placeholders are bound to their real API hosts. Non-LLM secrets never substitute on LLM API hosts (`api.anthropic.com`, `api.openai.com`, etc.), and LLM request bodies are never substituted.
-- **TOFU host pinning:** Unscoped custom `.env` keys freeze on first contact with an unseen host before pinning for the session.
-- **Inline approvals:** Bottom-docked terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), or mobile web card (`--tunnel`).
+- **Capability Leases & custom scopes:** Mint scoped, TTL-bounded, instantly revocable leases (`hyp lease mint`, `hyp run --lease-scope ...`) using 8 HTTPS/443-pinned built-in scopes or declarative `[leases.scopes.<name>]` (`policy:<name>`) rules.
+- **Zero-secret containers:** `hyp docker run` and `hyp gateway` expose a lease-authenticated proxy data plane while keeping the control plane strictly on host loopback.
+- **Inline & multiplayer approvals:** Bottom-docked terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), mobile web card (`--tunnel`), or Slack Block Kit + HMAC-SHA256 signed webhooks (`[notifications]` + `hyp notify set-secret`).
 - **Streaming response scrubbing:** Rolling-window redaction strips echoed secrets from SSE/chunked responses and rejects compressed responses fail-closed when secrets are injected.
-- **Zero-unsafe local binary:** Written in Rust (`#![forbid(unsafe_code)]`), Apache-2.0 licensed, no cloud account, no telemetry.
+- **Formally verified zero-unsafe binary:** Written in Rust (`#![forbid(unsafe_code)]`), 4 Kani formal proofs in CI, Apache-2.0 licensed, no cloud account, no telemetry.
 
 ## By the Numbers
 
@@ -40,7 +49,7 @@ hyp claude
 - Raw non-HTTP TCP connections
 - Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY`
 - Hardcoded TLS certificate pinning
-- No Windows build yet
+- `hyp docker run` requires Linux or macOS (pre-mint Unix signal handling)
 
 ## Links
 
