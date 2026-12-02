@@ -357,7 +357,7 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         return Err(anyhow::Error::new(Hint::new(
             "in-place self-update is only supported on Linux and macOS",
             format!(
-                "download hyperion-{canonical_tag}-x86_64-pc-windows-msvc.zip and SHA256SUMS.txt from {release_url}, verify SHA-256, and extract into {install_dir}"
+                "download hyperion-{canonical_tag}-x86_64-pc-windows-msvc.zip and SHA256SUMS.txt from {release_url}, verify SHA-256, close running Hyperion processes, and replace both hyperion.exe and hyp.exe in {install_dir}"
             ),
         )));
     }
