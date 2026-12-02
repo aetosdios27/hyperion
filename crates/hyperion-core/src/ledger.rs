@@ -12,24 +12,27 @@ use crate::protocol::{
 };
 
 const MAX_LIST_LIMIT: usize = 10_000;
+const MAX_LEDGER_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per file cap
 
-fn sqlite_immutable_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 24);
-    encoded.push_str("file:");
-    if !raw.starts_with('/') {
-        encoded.push('/');
+fn copy_bounded_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), LedgerError> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(src).map_err(|e| {
+        LedgerError::CorruptedData(format!("failed to open ledger file: {}", e.kind()))
+    })?;
+    let mut dst_file = std::fs::File::create(dst).map_err(|e| {
+        LedgerError::CorruptedData(format!("failed to create snapshot file: {}", e.kind()))
+    })?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut dst_file).map_err(|e| {
+        LedgerError::CorruptedData(format!("failed to copy ledger snapshot: {}", e.kind()))
+    })?;
+    if copied > max_bytes {
+        return Err(LedgerError::CorruptedData(
+            "ledger file exceeds maximum inspection snapshot size".to_owned(),
+        ));
     }
-    for byte in raw.as_bytes() {
-        match *byte {
-            b'?' => encoded.push_str("%3F"),
-            b'#' => encoded.push_str("%23"),
-            b'%' => encoded.push_str("%25"),
-            _ => encoded.push(char::from(*byte)),
-        }
-    }
-    encoded.push_str("?immutable=1");
-    encoded
+    Ok(())
 }
 
 fn query_ledger_counts(conn: &Connection, now_ms: u64) -> Result<LedgerCounts, LedgerError> {
@@ -122,62 +125,55 @@ pub struct AuditLedger {
 }
 
 impl AuditLedger {
-    /// Opens an existing ledger strictly read-only without creating `-wal` / `-shm` sidecar
-    /// files, while still reflecting committed WAL data if a `-wal` file already exists.
+    /// Inspects an existing ledger without ever writing to or creating sidecar files
+    /// (`-wal` / `-shm`) in the source directory, even if another writer starts or exits
+    /// concurrently, while preserving visibility into committed WAL frames and supporting
+    /// relative and non-ASCII paths.
     pub fn inspect_counts_readonly(
         path: impl AsRef<Path>,
         now_ms: u64,
     ) -> Result<LedgerCounts, LedgerError> {
         let path = path.as_ref();
-        let wal_path = std::ffi::OsString::from(format!("{}-wal", path.display()));
-        let shm_path = std::ffi::OsString::from(format!("{}-shm", path.display()));
-        let wal_has_data = std::fs::metadata(&wal_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-        let shm_exists = Path::new(&shm_path).exists();
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
 
-        if !wal_has_data {
-            let uri = sqlite_immutable_uri(path);
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(uri, flags)?;
-            return query_ledger_counts(&conn, now_ms);
+        // Stage a bounded read-only snapshot into a private 0700 TempDir (auto-cleaned on drop).
+        // The source directory is only ever opened for reading, so SQLite can never create
+        // `-wal` or `-shm` sidecars in the user's data directory.
+        let scratch = tempfile::Builder::new()
+            .prefix("hyperion-ledger-inspect-")
+            .tempdir()
+            .map_err(|e| {
+                LedgerError::CorruptedData(format!(
+                    "failed to create private snapshot dir: {}",
+                    e.kind()
+                ))
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700));
         }
 
-        if shm_exists {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(path, flags)?;
-            return query_ledger_counts(&conn, now_ms);
-        }
+        let staged_db = scratch.path().join("audit.db");
+        copy_bounded_file(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
 
-        let scratch_dir = std::env::temp_dir().join(format!(
-            "hyperion-ledger-inspect-{}-{}",
-            std::process::id(),
-            now_ms
-        ));
-        let _ = std::fs::remove_dir_all(&scratch_dir);
-        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
-            LedgerError::CorruptedData(format!("failed to stage readonly inspection: {}", e.kind()))
-        })?;
-        let staged_db = scratch_dir.join("audit.db");
-        let staged_wal = scratch_dir.join("audit.db-wal");
-        let copy_res =
-            std::fs::copy(path, &staged_db).and_then(|_| std::fs::copy(&wal_path, &staged_wal));
-        let result = match copy_res {
-            Ok(_) => {
-                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                Connection::open_with_flags(&staged_db, flags)
-                    .map_err(LedgerError::from)
-                    .and_then(|conn| query_ledger_counts(&conn, now_ms))
+        if wal_path.is_file() {
+            let staged_wal = scratch.path().join("audit.db-wal");
+            // Best-effort WAL copy: if a writer checkpoints/removes `-wal` concurrently,
+            // fall through to querying the already-copied main DB snapshot.
+            if let Err(err) = copy_bounded_file(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES)
+                && wal_path.is_file()
+            {
+                return Err(err);
             }
-            Err(err) => Err(LedgerError::CorruptedData(format!(
-                "failed to copy ledger for readonly inspection: {}",
-                err.kind()
-            ))),
-        };
-        let _ = std::fs::remove_dir_all(&scratch_dir);
-        result
+        }
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&staged_db, flags)?;
+        query_ledger_counts(&conn, now_ms)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {

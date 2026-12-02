@@ -162,7 +162,8 @@ impl fmt::Debug for EncryptedFileVault {
     }
 }
 
-const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VAULT_WRITE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VAULT_READ_BYTES: usize = 64 * 1024 * 1024;
 
 impl EncryptedFileVault {
     pub fn new(path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
@@ -180,7 +181,7 @@ impl EncryptedFileVault {
     fn load_map(&self) -> Result<BTreeMap<String, String>, VaultError> {
         use std::io::Read as _;
 
-        let max_bytes = u64::try_from(MAX_VAULT_FILE_BYTES).unwrap_or(u64::MAX);
+        let max_bytes = u64::try_from(MAX_VAULT_READ_BYTES).unwrap_or(u64::MAX);
         let file = match fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -190,7 +191,7 @@ impl EncryptedFileVault {
         file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|e| VaultError::Io(e.kind().to_string()))?;
-        if raw.len() > MAX_VAULT_FILE_BYTES {
+        if raw.len() > MAX_VAULT_READ_BYTES {
             return Err(VaultError::CorruptedStore(
                 "encrypted vault file exceeds maximum allowed size".to_owned(),
             ));
@@ -222,7 +223,11 @@ impl EncryptedFileVault {
         Ok(map)
     }
 
-    fn save_map(&self, map: &BTreeMap<String, String>) -> Result<(), VaultError> {
+    fn save_map(
+        &self,
+        map: &BTreeMap<String, String>,
+        enforce_write_cap: bool,
+    ) -> Result<(), VaultError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -247,9 +252,10 @@ impl EncryptedFileVault {
             .len()
             .saturating_add(NONCE_LEN)
             .saturating_add(ciphertext.len());
-        if total_len > MAX_VAULT_FILE_BYTES {
+        if enforce_write_cap && total_len > MAX_VAULT_WRITE_BYTES {
             return Err(VaultError::Io(
-                "encrypted vault exceeds maximum allowed size (16 MiB)".to_owned(),
+                "encrypted vault exceeds maximum allowed size (16 MiB); remove unused secrets first"
+                    .to_owned(),
             ));
         }
 
@@ -308,7 +314,7 @@ impl SecretVault for EncryptedFileVault {
         let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let mut map = self.load_map()?;
         map.insert(placeholder.to_owned(), value.expose().to_owned());
-        self.save_map(&map)
+        self.save_map(&map, true)
     }
 
     fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
@@ -317,7 +323,7 @@ impl SecretVault for EncryptedFileVault {
         let mut map = self.load_map()?;
         let removed = map.remove(placeholder).is_some();
         if removed {
-            self.save_map(&map)?;
+            self.save_map(&map, false)?;
         }
         Ok(removed)
     }

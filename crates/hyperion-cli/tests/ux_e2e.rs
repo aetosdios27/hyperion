@@ -372,6 +372,53 @@ paths = ["/[unclosed/{secret_glob_token}"]
 }
 
 #[test]
+fn status_supports_relative_and_unicode_data_dir_without_creating_sidecars() {
+    let tmp = tempdir().expect("tempdir");
+    let rel = "./state-über";
+    let abs = tmp.path().join("state-über");
+
+    let init = cli_cmd(&abs).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let mut before_entries: Vec<String> = fs::read_dir(&abs)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    before_entries.sort();
+
+    let mut cmd = Command::new(hyperion_bin());
+    cmd.current_dir(tmp.path())
+        .env(DISABLE_KEYRING_ENV, "1")
+        .env(NO_POPUP_ENV, "1")
+        .env(NO_ENV_FILE_ENV, "1")
+        .args(["--dir", rel, "status", "--json"]);
+    let out = cmd.output().expect("run status with relative unicode dir");
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid status json");
+    assert_eq!(parsed["initialized"], true);
+    assert_eq!(parsed["ledger"]["present"], true);
+    assert_eq!(parsed["ledger"]["error"], Value::Null);
+    assert_eq!(parsed["ledger"]["audit_event_count"], 0);
+
+    let mut after_entries: Vec<String> = fs::read_dir(&abs)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    after_entries.sort();
+    assert_eq!(
+        before_entries, after_entries,
+        "status on relative/unicode dir must not create sidecars"
+    );
+}
+
+#[test]
 fn completion_generates_scripts_for_major_shells() {
     let tmp = tempdir().expect("tempdir");
 

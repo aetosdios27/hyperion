@@ -330,6 +330,10 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
     let (latest_ver, canonical_tag) = validate_release_tag(&release.tag_name)?;
 
     if latest_ver <= current_ver {
+        #[cfg(windows)]
+        if !homebrew && !args.check {
+            repair_windows_sibling_if_diverged(&canonical_exe)?;
+        }
         anstream::println!(
             "{}",
             term::success(format!(
@@ -570,34 +574,68 @@ fn replace_windows_exe(dest: &Path, binary_bytes: &[u8], is_running_exe: bool) -
 }
 
 #[cfg(windows)]
+fn windows_sibling_path(exe: &Path) -> Option<std::path::PathBuf> {
+    let install_dir = exe.parent()?;
+    let sibling_name = match exe.file_name().and_then(|n| n.to_str()) {
+        Some(name) if name.eq_ignore_ascii_case("hyp.exe") => "hyperion.exe",
+        Some(name) if name.eq_ignore_ascii_case("hyperion.exe") => "hyp.exe",
+        _ => return None,
+    };
+    Some(install_dir.join(sibling_name))
+}
+
+#[cfg(windows)]
+fn repair_windows_sibling_if_diverged(current_exe: &Path) -> Result<()> {
+    let Some(sibling_path) = windows_sibling_path(current_exe) else {
+        return Ok(());
+    };
+    let current_bytes = fs::read(current_exe)
+        .with_context(|| format!("failed to read running binary {}", current_exe.display()))?;
+    let needs_repair = match fs::read(&sibling_path) {
+        Ok(sibling_bytes) => sibling_bytes != current_bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect sibling alias {}", sibling_path.display())
+            });
+        }
+    };
+    if needs_repair {
+        replace_windows_exe(&sibling_path, &current_bytes, false).with_context(|| {
+            format!(
+                "failed to repair diverged sibling alias {}",
+                sibling_path.display()
+            )
+        })?;
+        anstream::println!(
+            "{}",
+            term::success(format!(
+                "repaired sibling alias at {}",
+                term::tilde(&sibling_path)
+            ))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<()> {
     let binary_bytes = extract_binary_from_zip(archive_bytes)?;
-    let install_dir = target_exe.parent().ok_or_else(|| {
-        anyhow!(
-            "cannot determine parent directory of {}",
-            target_exe.display()
-        )
-    })?;
 
     // Update the non-running sibling alias (`hyp.exe` / `hyperion.exe`) FIRST so that if it
     // fails, the running executable remains at the previous version and `hyp update` stays
-    // cleanly retryable.
-    let sibling_name = match target_exe.file_name().and_then(|n| n.to_str()) {
-        Some(name) if name.eq_ignore_ascii_case("hyp.exe") => Some("hyperion.exe"),
-        Some(name) if name.eq_ignore_ascii_case("hyperion.exe") => Some("hyp.exe"),
-        _ => None,
-    };
-    if let Some(sibling) = sibling_name {
-        let sibling_path = install_dir.join(sibling);
-        if sibling_path.is_file() {
-            replace_windows_exe(&sibling_path, &binary_bytes, false).with_context(|| {
-                format!(
-                    "failed to update sibling alias {} (leaving {} untouched so update can be retried)",
-                    sibling_path.display(),
-                    target_exe.display()
-                )
-            })?;
-        }
+    // cleanly retryable. If interrupted after updating the sibling, running `hyp update`
+    // from the upgraded sibling automatically repairs the diverged counterpart.
+    if let Some(sibling_path) = windows_sibling_path(target_exe)
+        && sibling_path.is_file()
+    {
+        replace_windows_exe(&sibling_path, &binary_bytes, false).with_context(|| {
+            format!(
+                "failed to update sibling alias {} (leaving {} untouched so update can be retried)",
+                sibling_path.display(),
+                target_exe.display()
+            )
+        })?;
     }
 
     replace_windows_exe(target_exe, &binary_bytes, true)?;
