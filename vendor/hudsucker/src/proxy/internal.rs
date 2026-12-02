@@ -60,6 +60,27 @@ async fn read_prefix<R: tokio::io::AsyncRead + Unpin>(
 
 /// Hyperion patch: whether a 4-byte tunnel prefix looks like the start of an HTTP/1
 /// request line (an uppercase method token, optionally followed by a space).
+fn redact_uri_userinfo(uri: &Uri) -> String {
+    let Some(authority) = uri.authority() else {
+        return uri.to_string();
+    };
+    let auth_str = authority.as_str();
+    let Some((_, host_part)) = auth_str.rsplit_once('@') else {
+        return uri.to_string();
+    };
+    let mut out = String::new();
+    if let Some(scheme) = uri.scheme_str() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    out.push_str("<redacted>@");
+    out.push_str(host_part);
+    if let Some(pq) = uri.path_and_query() {
+        out.push_str(pq.as_str());
+    }
+    out
+}
+
 fn looks_like_http_method(prefix: &[u8]) -> bool {
     prefix.len() == 4
         && prefix[..3].iter().all(u8::is_ascii_uppercase)
@@ -149,7 +170,7 @@ where
         fields(
             version = ?req.version(),
             method = %req.method(),
-            uri=%req.uri(),
+            uri = %redact_uri_userinfo(req.uri()),
             client_addr = %self.client_addr,
         )
     )]
@@ -499,22 +520,49 @@ where
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
-        let service = service_fn(|mut req| {
-            if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
+        let service = service_fn(|mut req: Request<Incoming>| {
+            if req.method() == hyper::Method::CONNECT {
+                let res = Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(Body::from("nested CONNECT is not allowed"))
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                return Box::pin(async move { Ok::<_, Infallible>(res) })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = Result<Response<Body>, Infallible>>
+                                + Send,
+                        >,
+                    >;
+            }
+
+            // Always pin the inner request's scheme and authority to the CONNECT tunnel's
+            // target (including HTTP/2 prior-knowledge inside a tunnel), so a client cannot
+            // smuggle a different `:authority` or downgrade `:scheme` to cleartext `http`.
             {
                 let (mut parts, body) = req.into_parts();
 
-                parts.uri = {
-                    let mut parts = parts.uri.into_parts();
-                    parts.scheme = Some(scheme.clone());
-                    parts.authority = Some(authority.clone());
-                    Uri::from_parts(parts).expect("Failed to build URI")
+                let rebuilt = {
+                    let mut uri_parts = parts.uri.into_parts();
+                    uri_parts.scheme = Some(scheme.clone());
+                    uri_parts.authority = Some(authority.clone());
+                    Uri::from_parts(uri_parts)
                 };
+                match rebuilt {
+                    Ok(uri) => parts.uri = uri,
+                    Err(_) => {
+                        let res = Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Body::from("invalid request URI"))
+                            .unwrap_or_else(|_| Response::new(Body::empty()));
+                        return Box::pin(async move { Ok::<_, Infallible>(res) });
+                    }
+                }
 
                 req = Request::from_parts(parts, body);
-            };
+            }
 
-            self.clone().proxy(req)
+            let this = self.clone();
+            Box::pin(async move { this.proxy(req).await })
         });
 
         self.server

@@ -1,0 +1,278 @@
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::Result;
+
+use crate::cli::GatewayArgs;
+use crate::commands::{
+    DaemonStartParams, ensure_initialized, start_daemon, wait_for_shutdown_signal, warn_auto_dotenv,
+};
+use crate::popup::{SurfaceContext, resolve_surface};
+use crate::storage::{load_env_file_vault_with_auto, open_vault};
+use crate::term::{self, BOLD, DIM, LINK, OK, paint};
+
+/// Runs Hyperion's split-plane egress gateway (`hyp gateway`).
+///
+/// The data plane (`--listen`, default `0.0.0.0:8787`) accepts ONLY lease-authenticated HTTP/S
+/// proxy traffic (`Proxy-Authorization: Basic base64("lease:<token>")`), rejects host-local
+/// targets, and never exposes `/api/audit`, `/api/events`, or the vault. The control plane
+/// (`--control-addr`, default `127.0.0.1:8788`) stays strictly on host loopback.
+pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
+    // Enforce the split-plane invariant immediately before touching disk or sockets.
+    if !args.control_addr.ip().is_loopback() {
+        return Err(term::Hint::new(
+            format!(
+                "refusing to bind gateway control plane on non-loopback address {}",
+                args.control_addr
+            ),
+            "keep --control-addr on 127.0.0.1 / ::1; only --listen faces containers",
+        )
+        .into());
+    }
+
+    if let Some(public_url) = &args.public_url {
+        validate_public_url(public_url)?;
+    }
+
+    if !args.listen.ip().is_loopback() {
+        anstream::eprintln!(
+            "  {} {}",
+            paint(crate::term::WARN, "!"),
+            paint(
+                DIM,
+                format!(
+                    "binding plaintext proxy data plane on non-loopback {} — only expose this on a trusted container bridge or encrypted tunnel",
+                    args.listen
+                )
+            )
+        );
+    }
+
+    ensure_initialized(data_dir, false)?;
+
+    let base_vault = open_vault(data_dir)?;
+    let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    if let Some(reason) = &loaded_env.auto_dotenv_warning {
+        warn_auto_dotenv(reason);
+    }
+
+    let surface_ctx = SurfaceContext::detect(args.no_popup, false);
+    let surface = resolve_surface(args.surface, &surface_ctx);
+    let started = Instant::now();
+    let daemon = start_daemon(DaemonStartParams {
+        data_dir,
+        config_path: args.config.as_deref(),
+        presets: &args.presets,
+        no_default_preset: args.no_default_preset,
+        proxy_addr: args.listen,
+        proxy_listener: None,
+        control_addr: args.control_addr,
+        relay_addr: args.relay_addr,
+        public_url: args.public_url.as_deref(),
+        tunnel: args.tunnel,
+        surface,
+        vault: loaded_env.vault,
+        session_lease_id: None,
+        gateway: true,
+    })
+    .await?;
+
+    let proxy_port = daemon.proxy_addr.port();
+    let data_plane = format!(
+        "http://{} {}",
+        daemon.proxy_addr,
+        paint(DIM, "· lease-authenticated proxy only")
+    );
+    let control = format!(
+        "{} {}",
+        paint(LINK, format!("http://{}", daemon.control_addr)),
+        paint(DIM, "· host loopback only")
+    );
+    let ca_cert = format!(
+        "{} {}",
+        term::tilde(&daemon.ca_cert_path),
+        paint(DIM, "· mount read-only into container")
+    );
+    daemon.print_banner_with(
+        &paint(OK, "gateway ready"),
+        &[
+            ("data plane", data_plane),
+            ("control", control),
+            ("ca cert", ca_cert),
+        ],
+        &loaded_env.bindings,
+        &[],
+        loaded_env.auto_loaded_dotenv,
+        None,
+    );
+
+    if let Some(public_url) = &args.public_url {
+        anstream::eprintln!(
+            "{}",
+            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+        );
+    }
+
+    let ca_display = daemon.ca_cert_path.display();
+    anstream::eprintln!("  {}", paint(BOLD, "Container wiring (Docker / sandbox)"));
+    anstream::eprintln!(
+        "  {}",
+        paint(
+            DIM,
+            "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
+        )
+    );
+    if daemon.proxy_addr.ip().is_loopback() {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
+                    daemon.proxy_addr
+                )
+            )
+        );
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                )
+            )
+        );
+    } else {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                )
+            )
+        );
+    }
+    anstream::eprintln!();
+    anstream::eprintln!(
+        "  {}",
+        paint(DIM, "watching gateway traffic · ctrl-c to stop")
+    );
+    anstream::eprintln!("{}", term::rule());
+
+    wait_for_shutdown_signal().await;
+
+    anstream::eprintln!();
+    anstream::eprintln!("  {}", paint(DIM, "shutting down gateway…"));
+    let stats = daemon.shutdown().await?;
+    anstream::eprintln!(
+        "{}",
+        term::session_summary(
+            &stats,
+            &term::SessionEnd::Daemon {
+                elapsed: started.elapsed()
+            }
+        )
+    );
+    Ok(())
+}
+
+fn validate_public_url(raw: &str) -> Result<()> {
+    let parsed: http::Uri = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --public-url (expected http(s)://host[:port])"))?;
+    let Some(scheme) = parsed.scheme_str() else {
+        anyhow::bail!("invalid --public-url: missing http/https scheme");
+    };
+    if !matches!(scheme, "http" | "https") {
+        anyhow::bail!("invalid --public-url: scheme must be http or https");
+    }
+    let Some(authority) = parsed.authority() else {
+        anyhow::bail!("invalid --public-url: missing host");
+    };
+    let auth_str = authority.as_str();
+    if auth_str.contains('@') || parsed.query().is_some() || raw.contains('#') {
+        anyhow::bail!(
+            "invalid --public-url: must not contain userinfo, query parameters, or fragments"
+        );
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        anyhow::bail!("invalid --public-url: empty host");
+    }
+    // Validate the raw port suffix directly because `http::uri::Authority::port()` returns
+    // `None` for both absent and malformed/out-of-range ports (e.g. `:abc` or `:65536`).
+    let after_host = auth_str
+        .strip_prefix(host)
+        .ok_or_else(|| anyhow::anyhow!("invalid --public-url: malformed authority"))?;
+    if !after_host.is_empty() {
+        let port_str = after_host
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid --public-url: malformed authority"))?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            anyhow::bail!("invalid --public-url: invalid port");
+        }
+        let port_u16 = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("invalid --public-url: invalid port"))?;
+        if port_u16 == 0 {
+            anyhow::bail!("invalid --public-url: port must be 1..=65535");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use crate::cli::{Cli, Command};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn gateway_refuses_non_loopback_control_addr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli = Cli::try_parse_from([
+            "hyperion",
+            "gateway",
+            "--listen",
+            "0.0.0.0:8787",
+            "--control-addr",
+            "0.0.0.0:8788",
+        ])
+        .expect("parse gateway args");
+        let Command::Gateway(args) = cli.command else {
+            panic!("expected Gateway command");
+        };
+        let err = cmd_gateway(dir.path(), args)
+            .await
+            .expect_err("non-loopback control_addr must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("non-loopback"), "{msg}");
+    }
+
+    #[test]
+    fn validate_public_url_rejects_bad_ports_and_credentials() {
+        assert!(validate_public_url("https://relay.example.com").is_ok());
+        assert!(validate_public_url("https://relay.example.com:8443/base").is_ok());
+        assert!(validate_public_url("http://[::1]:8788").is_ok());
+        for bad in [
+            "https://example.test:abc",
+            "https://example.test:+443",
+            "https://example.test:65536",
+            "https://example.test:0",
+            "https://example.test:",
+            "https://:8443",
+            "https://user:pass@example.test",
+            "https://example.test?token=secret",
+            "https://example.test#frag",
+            "ftp://example.test",
+        ] {
+            assert!(
+                validate_public_url(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+}

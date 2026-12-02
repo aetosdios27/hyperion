@@ -30,6 +30,10 @@ use crate::escalate::{
     ABANDONED_REASON, AbandonHook, EscalationCoordinator, FreezeRequest, FreezeResolution,
     current_time_ms, generate_id,
 };
+use crate::gateway::{
+    GATEWAY_AUDIT_RULE_ID, ProxyCredentials, forbidden_target_response,
+    is_forbidden_gateway_target, not_a_proxy_request_response, proxy_auth_required_response,
+};
 use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
@@ -51,6 +55,7 @@ pub struct ProxyShared {
     pub coordinator: Arc<EscalationCoordinator>,
     pub ledger: Arc<AuditLedger>,
     lease_gate: LeaseGate,
+    gateway: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
 }
@@ -68,6 +73,7 @@ impl ProxyShared {
             ghost: GhostEngine::new(),
             coordinator,
             lease_gate: LeaseGate::new(Arc::clone(&ledger)),
+            gateway: false,
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
@@ -80,6 +86,21 @@ impl ProxyShared {
     pub fn with_session_lease(mut self, lease_id: impl Into<String>) -> Self {
         self.lease_gate = self.lease_gate.with_session_lease(lease_id);
         self
+    }
+
+    /// Turns this proxy into a split-plane gateway data plane: every `CONNECT` and every
+    /// absolute-form request must authenticate with a Capability Lease in its proxy
+    /// credentials (`http://lease:<token>@host:port`), and the lease is bound to that
+    /// connection so each request it carries is checked live against it. Requests that are
+    /// not proxy requests get `404`, and the gateway never proxies to host-local addresses.
+    pub fn with_gateway_mode(mut self) -> Self {
+        self.gateway = true;
+        self
+    }
+
+    /// Returns `true` when running as a lease-authenticated gateway data plane.
+    pub fn is_gateway(&self) -> bool {
+        self.gateway
     }
 
     /// Returns the session-bound Capability Lease ID, if configured.
@@ -169,10 +190,30 @@ struct InFlightRequest {
 
 /// Hudsucker MITM HTTP handler implementing policy evaluation, Freeze-and-Escalate,
 /// Ghost credential substitution, compression guards, and streaming response redaction.
+///
+/// Hudsucker gives each request its own clone of the handler. For a `CONNECT`, the clone that
+/// handled the `CONNECT` is moved into the tunnel task and cloned again for every request
+/// decrypted from that tunnel, so state set while handling the `CONNECT` (`tunnel_lease_id`)
+/// travels with exactly that tunnel and no other connection.
 #[derive(Clone)]
 pub struct HyperionProxyHandler {
     shared: Arc<ProxyShared>,
     in_flight: Option<Arc<Mutex<Option<InFlightRequest>>>>,
+    /// Gateway mode: the lease that authenticated the `CONNECT` this handler's tunnel was
+    /// opened with. Every inner request is authorized live against it.
+    tunnel_lease_id: Option<Arc<str>>,
+}
+
+/// Why gateway ingress refused a request before it reached lease scopes or policy.
+enum IngressDenial {
+    /// `407`: no usable `lease:<token>` proxy credentials.
+    AuthRequired(&'static str),
+    /// `403`: credentials named a lease that is malformed, unknown, revoked, or expired.
+    Lease(LeaseRejection),
+    /// `404`: not a proxy request (origin-form request to the data plane itself).
+    NotProxy,
+    /// `403`: authenticated, but the target is the gateway host itself.
+    ForbiddenTarget { lease_id: String },
 }
 
 impl HyperionProxyHandler {
@@ -180,6 +221,125 @@ impl HyperionProxyHandler {
         Self {
             shared,
             in_flight: None,
+            tunnel_lease_id: None,
+        }
+    }
+
+    /// Gateway ingress for a `CONNECT` or an absolute-form request outside any tunnel:
+    /// the request must be a proxy request, carry usable lease credentials naming a live
+    /// lease, and not target the gateway host. Returns the authenticated lease ID.
+    fn admit_gateway_request(
+        &self,
+        has_authority: bool,
+        host: &str,
+        credentials: ProxyCredentials,
+    ) -> Result<String, IngressDenial> {
+        if !has_authority {
+            return Err(IngressDenial::NotProxy);
+        }
+        let token = match credentials {
+            ProxyCredentials::Absent => {
+                return Err(IngressDenial::AuthRequired(
+                    "no lease credentials; set HTTPS_PROXY=http://lease:<lease token>@<gateway>",
+                ));
+            }
+            ProxyCredentials::Unusable => {
+                return Err(IngressDenial::AuthRequired(
+                    "Proxy-Authorization must be a single Basic credential for user 'lease'",
+                ));
+            }
+            ProxyCredentials::Lease(PresentedLease::Token(token)) => token,
+            ProxyCredentials::Lease(PresentedLease::Absent | PresentedLease::Malformed) => {
+                return Err(IngressDenial::Lease(LeaseRejection {
+                    lease_id: None,
+                    reason: crate::lease::LeaseRejectReason::Malformed,
+                }));
+            }
+        };
+        let lease_id = self
+            .shared
+            .lease_gate()
+            .authenticate(&token, current_time_ms())
+            .map_err(IngressDenial::Lease)?;
+        if is_forbidden_gateway_target(host) {
+            return Err(IngressDenial::ForbiddenTarget { lease_id });
+        }
+        Ok(lease_id)
+    }
+
+    /// Records the audit row for an ingress denial and builds the client response.
+    fn deny_at_ingress(&self, denial: IngressDenial, row: AuditEvent) -> Response<Body> {
+        let (event, response) = match denial {
+            IngressDenial::AuthRequired(detail) => (
+                AuditEvent {
+                    rule_id: Some(GATEWAY_AUDIT_RULE_ID.to_owned()),
+                    status_code: Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED.as_u16()),
+                    error: Some(format!("proxy authentication required: {detail}")),
+                    ..row
+                },
+                proxy_auth_required_response(detail),
+            ),
+            IngressDenial::Lease(rejection) => (
+                AuditEvent {
+                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    error: Some(rejection.audit_message()),
+                    lease_id: rejection.lease_id.clone(),
+                    ..row
+                },
+                lease_denied_response(&rejection),
+            ),
+            IngressDenial::NotProxy => (
+                AuditEvent {
+                    rule_id: Some(GATEWAY_AUDIT_RULE_ID.to_owned()),
+                    status_code: Some(StatusCode::NOT_FOUND.as_u16()),
+                    error: Some(
+                        "not a proxy request; the gateway data plane serves proxy traffic only"
+                            .to_owned(),
+                    ),
+                    ..row
+                },
+                not_a_proxy_request_response(),
+            ),
+            IngressDenial::ForbiddenTarget { lease_id } => (
+                AuditEvent {
+                    rule_id: Some(GATEWAY_AUDIT_RULE_ID.to_owned()),
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    error: Some("gateway refuses host-local targets".to_owned()),
+                    lease_id: Some(lease_id),
+                    ..row
+                },
+                forbidden_target_response(),
+            ),
+        };
+        self.record_and_publish(event);
+        response
+    }
+
+    /// Gateway `CONNECT`: authenticate, then bind the lease to this handler, which hudsucker
+    /// clones into every request decrypted from the tunnel.
+    fn open_gateway_tunnel(
+        &mut self,
+        req: Request<Body>,
+        credentials: ProxyCredentials,
+    ) -> RequestOrResponse {
+        let host = extract_request_host(req.uri(), req.headers());
+        match self.admit_gateway_request(req.uri().authority().is_some(), &host, credentials) {
+            Ok(lease_id) => {
+                self.record_and_publish(connect_audit_event(
+                    &req,
+                    PolicyAction::Allow,
+                    None,
+                    None,
+                    Some(lease_id.clone()),
+                ));
+                self.tunnel_lease_id = Some(Arc::from(lease_id));
+                req.into()
+            }
+            Err(denial) => {
+                let row = connect_audit_event(&req, PolicyAction::Deny, None, None, None);
+                self.deny_at_ingress(denial, row).into()
+            }
         }
     }
 
@@ -222,12 +382,14 @@ impl HttpHandler for HyperionProxyHandler {
         _prefix: &[u8],
     ) -> bool {
         let msg = "CONNECT tunnel payload is neither TLS nor HTTP/1; closed";
-        warn!(host = %req.uri(), "{msg}");
+        let sanitized = sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers()));
+        warn!(host = %sanitized, "{msg}");
         self.record_and_publish(connect_audit_event(
             req,
             PolicyAction::Deny,
             None,
             Some(msg.to_owned()),
+            self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
         ));
         false
     }
@@ -267,14 +429,32 @@ impl HyperionProxyHandler {
     /// Processes an outbound HTTP request (capability lease enforcement, policy check,
     /// freeze/escalate, Ghost substitution, `Accept-Encoding: identity` enforcement,
     /// and `Content-Length` recomputation).
-    pub async fn process_request(&mut self, req: Request<Body>) -> RequestOrResponse {
+    pub async fn process_request(&mut self, mut req: Request<Body>) -> RequestOrResponse {
+        // CRITICAL: proxy credentials are for this hop only. Strip them before anything else
+        // reads the request, in every mode, so a lease token in `Proxy-Authorization` can
+        // never reach upstream, a persisted escalation, or an audit row.
+        let credentials = ProxyCredentials::take_from(req.headers_mut());
+
         // Pass HTTP CONNECT tunnels to Hudsucker's upgrade path. Capability lease enforcement,
         // policy evaluation, Freeze-and-Escalate, and Ghost substitution run on each inner HTTP
         // request (decrypted TLS or plaintext HTTP/1). Tunnels carrying anything else are closed
         // by `should_tunnel_unknown`, so nothing is ever blindly forwarded.
         if req.method() == http::Method::CONNECT {
-            let connect_leased = self.shared.session_lease_id().is_some()
+            if self.tunnel_lease_id.is_some() {
+                let msg = "nested CONNECT is not permitted inside an active gateway tunnel";
+                self.record_and_publish(connect_audit_event(
+                    &req,
+                    PolicyAction::Deny,
+                    None,
+                    Some(msg.to_owned()),
+                    self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
+                ));
+                return plain_error_response(StatusCode::METHOD_NOT_ALLOWED, msg).into();
+            }
+            let connect_leased = self.shared.is_gateway()
+                || self.shared.session_lease_id().is_some()
                 || req.headers().contains_key(crate::lease::LEASE_HEADER);
+            drop(PresentedLease::take_from(req.headers_mut()));
             if connect_leased && is_protocol_upgrade_headermap(req.headers()) {
                 let msg = "protocol upgrades (such as WebSocket) are not permitted under capability leases";
                 self.record_and_publish(connect_audit_event(
@@ -282,10 +462,20 @@ impl HyperionProxyHandler {
                     PolicyAction::Deny,
                     None,
                     Some(msg.to_owned()),
+                    self.shared.session_lease_id().map(ToOwned::to_owned),
                 ));
                 return plain_error_response(StatusCode::FORBIDDEN, msg).into();
             }
-            self.record_and_publish(connect_audit_event(&req, PolicyAction::Allow, None, None));
+            if self.shared.is_gateway() {
+                return self.open_gateway_tunnel(req, credentials);
+            }
+            self.record_and_publish(connect_audit_event(
+                &req,
+                PolicyAction::Allow,
+                None,
+                None,
+                None,
+            ));
             return req.into();
         }
 
@@ -298,7 +488,6 @@ impl HyperionProxyHandler {
         // lease token can never reach upstream, a persisted escalation, or an audit row.
         let presented_lease = PresentedLease::take_from(&mut parts.headers);
         let lease_gate = self.shared.lease_gate();
-        let lease_required = lease_gate.applies_to(&presented_lease);
 
         let method = parts.method.as_str().to_owned();
         let host = extract_request_host(&parts.uri, &parts.headers);
@@ -308,12 +497,66 @@ impl HyperionProxyHandler {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
-        // Reject protocol upgrades under capability leases BEFORE body buffering so an upgrade
-        // request can never exit early with 400/413 or bypass lease checks.
+        // Gateway ingress runs before the body is read, so an unauthenticated client cannot
+        // make the gateway buffer anything. Inside a tunnel, the lease that authenticated the
+        // CONNECT is bound to every request; any credentials sent inside are ignored.
+        let bound_lease_id: Option<String> = if self.shared.is_gateway() {
+            let admitted = match self.tunnel_lease_id.as_deref() {
+                Some(tunnel_lease) if is_forbidden_gateway_target(&host) => {
+                    Err(IngressDenial::ForbiddenTarget {
+                        lease_id: tunnel_lease.to_owned(),
+                    })
+                }
+                Some(tunnel_lease) => {
+                    // Check bound-lease liveness BEFORE body buffering so a revoked or expired
+                    // tunnel cannot force the gateway to buffer a request body.
+                    match lease_gate.check_lease_liveness(tunnel_lease, current_time_ms()) {
+                        Ok(()) => Ok(tunnel_lease.to_owned()),
+                        Err(rejection) => Err(IngressDenial::Lease(rejection)),
+                    }
+                }
+                None => {
+                    self.admit_gateway_request(parts.uri.authority().is_some(), &host, credentials)
+                }
+            };
+            match admitted {
+                Ok(lease_id) => Some(lease_id),
+                Err(denial) => {
+                    let sanitized_host = sanitize_host_for_audit(&host);
+                    let row = AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host: sanitized_host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: None,
+                        ghost_placeholders: Vec::new(),
+                        status_code: None,
+                        escalation_id: None,
+                        escalation_status: None,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: None,
+                        lease_id: None,
+                    };
+                    return self.deny_at_ingress(denial, row).into();
+                }
+            }
+        } else {
+            drop(credentials);
+            None
+        };
+        let ingress_lease_id = bound_lease_id
+            .clone()
+            .or_else(|| self.shared.session_lease_id().map(ToOwned::to_owned));
+
+        // Reject protocol upgrades under capability leases (including gateway tunnels) BEFORE
+        // body buffering so an upgrade request can never exit early with 400/413 or bypass checks.
+        let lease_required =
+            lease_gate.applies_to_bound(bound_lease_id.as_deref(), &presented_lease);
         if lease_required && is_protocol_upgrade_headermap(&parts.headers) {
             let msg =
                 "protocol upgrades (such as WebSocket) are not permitted under capability leases";
-            let lease_id = self.shared.session_lease_id().map(ToOwned::to_owned);
             self.record_and_publish(AuditEvent {
                 id: request_id,
                 ts_ms,
@@ -328,7 +571,7 @@ impl HyperionProxyHandler {
                 escalation_status: None,
                 latency_ms: Some(elapsed_ms(started_at)),
                 error: Some(msg.to_owned()),
-                lease_id,
+                lease_id: ingress_lease_id,
             });
             return plain_error_response(StatusCode::FORBIDDEN, msg).into();
         }
@@ -352,7 +595,7 @@ impl HyperionProxyHandler {
                     escalation_status: None,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
-                    lease_id: self.shared.session_lease_id().map(ToOwned::to_owned),
+                    lease_id: ingress_lease_id,
                 });
                 return plain_error_response(StatusCode::PAYLOAD_TOO_LARGE, &msg).into();
             }
@@ -372,7 +615,7 @@ impl HyperionProxyHandler {
                     escalation_status: None,
                     latency_ms: Some(elapsed_ms(started_at)),
                     error: Some(msg.clone()),
-                    lease_id: self.shared.session_lease_id().map(ToOwned::to_owned),
+                    lease_id: ingress_lease_id,
                 });
                 return plain_error_response(StatusCode::BAD_REQUEST, &msg).into();
             }
@@ -395,29 +638,30 @@ impl HyperionProxyHandler {
         // CRITICAL SECURITY INVARIANT: Capability Leases are checked BEFORE policy evaluation,
         // Freeze-and-Escalate, Ghost Credential substitution, and upstream forwarding. A lease
         // can only veto; an allowed request still goes through the policy below.
-        let active_lease_id = match lease_gate.authorize(&presented_lease, &meta, current_time_ms())
-        {
-            Ok(grant) => grant.map(|g| g.lease_id),
-            Err(rejection) => {
-                self.record_and_publish(AuditEvent {
-                    id: request_id,
-                    ts_ms,
-                    method,
-                    host,
-                    path,
-                    action: PolicyAction::Deny,
-                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
-                    ghost_placeholders: placeholders,
-                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
-                    escalation_id: None,
-                    escalation_status: None,
-                    latency_ms: Some(elapsed_ms(started_at)),
-                    error: Some(rejection.audit_message()),
-                    lease_id: rejection.lease_id.clone(),
-                });
-                return lease_denied_response(&rejection).into();
-            }
-        };
+        let bound = bound_lease_id.as_deref();
+        let active_lease_id =
+            match lease_gate.authorize_bound(bound, &presented_lease, &meta, current_time_ms()) {
+                Ok(grant) => grant.map(|g| g.lease_id),
+                Err(rejection) => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                        ghost_placeholders: placeholders,
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id: None,
+                        escalation_status: None,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(rejection.audit_message()),
+                        lease_id: rejection.lease_id.clone(),
+                    });
+                    return lease_denied_response(&rejection).into();
+                }
+            };
 
         let policy_match = self.shared.policy.evaluate(&meta);
 
@@ -624,10 +868,12 @@ impl HyperionProxyHandler {
         // A frozen request may be approved minutes later; the lease must still hold at that
         // moment, so a revocation or expiry during the freeze wins over the approval.
         if lease_required && escalation_id.is_some() {
-            let recheck =
-                self.shared
-                    .lease_gate()
-                    .authorize(&presented_lease, &meta, current_time_ms());
+            let recheck = self.shared.lease_gate().authorize_bound(
+                bound,
+                &presented_lease,
+                &meta,
+                current_time_ms(),
+            );
             if let Err(rejection) = recheck {
                 self.record_and_publish(AuditEvent {
                     id: request_id,
@@ -745,8 +991,10 @@ impl HyperionProxyHandler {
         }
 
         // Defense in depth: an operator edit during Freeze-and-Escalate could re-add the lease
-        // header; it must never be forwarded upstream regardless of where it came from.
+        // header or proxy credentials; neither may be forwarded upstream regardless of where
+        // it came from.
         new_headers.remove(LEASE_HEADER);
+        new_headers.remove(header::PROXY_AUTHORIZATION);
 
         // Recompute Content-Length cleanly since we buffered/possibly modified the body.
         // Note: `GhostEngine::substitute_request` already enforces `Accept-Encoding: identity`
@@ -1154,29 +1402,44 @@ pub async fn start_proxy_with_tls_config<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let authority = ca.build_authority(cache_size)?;
-
     if let Some(tls_config) = upstream_tls_config {
-        let proxy = Proxy::builder()
-            .with_listener(listener)
-            .with_ca(authority)
-            .with_http_connector(
-                hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config((*tls_config).clone())
-                    .https_or_http()
-                    .enable_http1()
-                    .build(),
-            )
-            .with_http_handler(handler)
-            .with_graceful_shutdown(shutdown)
-            .build()
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
-
-        proxy
-            .start()
-            .await
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))
+        if handler.shared.is_gateway() {
+            let mut http_connector =
+                hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
+                    crate::gateway::GatewayDnsResolver::new(),
+                );
+            http_connector.enforce_http(false);
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_config).clone())
+                .https_or_http()
+                .enable_http1()
+                .wrap_connector(http_connector);
+            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        } else {
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_config).clone())
+                .https_or_http()
+                .enable_http1()
+                .build();
+            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        }
+    } else if handler.shared.is_gateway() {
+        // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
+        // host-local addresses (loopback, unspecified, link-local) fails closed.
+        let mut http_connector =
+            hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
+                crate::gateway::GatewayDnsResolver::new(),
+            );
+        http_connector.enforce_http(false);
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
+            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector);
+        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     } else {
+        let authority = ca.build_authority(cache_size)?;
         let proxy = Proxy::builder()
             .with_listener(listener)
             .with_ca(authority)
@@ -1191,6 +1454,36 @@ where
             .await
             .map_err(|err| ProxyError::ProxyServer(err.to_string()))
     }
+}
+
+/// Starts the Hudsucker MITM proxy on an already-bound `TcpListener` with a caller-supplied
+/// upstream connector (for example, one with a custom DNS resolver or TLS roots).
+pub async fn start_proxy_with_connector<C, F>(
+    listener: TcpListener,
+    ca: &LocalCa,
+    cache_size: u64,
+    handler: HyperionProxyHandler,
+    connector: C,
+    shutdown: F,
+) -> Result<(), ProxyError>
+where
+    C: hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let authority = ca.build_authority(cache_size)?;
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(authority)
+        .with_http_connector(connector)
+        .with_http_handler(handler)
+        .with_graceful_shutdown(shutdown)
+        .build()
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
+
+    proxy
+        .start()
+        .await
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))
 }
 
 /// High-level daemon orchestrating the MITM proxy, localhost control plane,
@@ -1381,19 +1674,27 @@ fn plain_error_response(status: StatusCode, message: &str) -> Response<Body> {
     res
 }
 
+fn sanitize_host_for_audit(raw_host: &str) -> String {
+    match raw_host.rsplit_once('@') {
+        Some((_, host_part)) => format!("<redacted>@{host_part}"),
+        None => raw_host.to_owned(),
+    }
+}
+
 /// Builds the audit row for a CONNECT tunnel (opened or refused). Only the target
-/// authority is recorded; tunnel payload bytes are never logged.
+/// authority (with any userinfo redacted) is recorded; tunnel payload bytes are never logged.
 fn connect_audit_event(
     req: &Request<Body>,
     action: PolicyAction,
     status_code: Option<u16>,
     error: Option<String>,
+    lease_id: Option<String>,
 ) -> AuditEvent {
     AuditEvent {
         id: generate_id("req"),
         ts_ms: current_time_ms(),
         method: http::Method::CONNECT.as_str().to_owned(),
-        host: extract_request_host(req.uri(), req.headers()),
+        host: sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers())),
         path: String::new(),
         action,
         rule_id: None,
@@ -1403,7 +1704,7 @@ fn connect_audit_event(
         escalation_status: None,
         latency_ms: None,
         error,
-        lease_id: None,
+        lease_id,
     }
 }
 
