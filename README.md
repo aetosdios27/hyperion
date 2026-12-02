@@ -149,6 +149,39 @@ methods = ["DELETE"]
 
 ---
 
+## Capability Leases
+
+A lease gives an agent narrow, time-limited authority. Requests outside the lease are denied with `403` before any real key is swapped in. Revoking a lease takes effect on the next request.
+
+```bash
+# Scope a whole agent session; the lease is revoked when the command exits.
+hyperion run --lease-scope github:read -- claude
+
+# Or mint one by hand (the token is printed once) and revoke it later.
+hyperion lease mint --subject ci-bot --scope stripe:read --ttl 1h
+hyperion lease list
+hyperion lease revoke <lease_id>
+```
+
+Built-in scopes are `github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read` and `resend:send`. They only match HTTPS on port 443.
+
+Define your own scopes in `hyperion.toml` and reference them as `policy:<name>`:
+
+```toml
+[leases.scopes.linear_read]
+hosts = ["api.linear.app"]
+methods = ["POST"]
+paths = ["/graphql"]
+# schemes = ["https"]   # default
+# ports = [443]         # default
+```
+
+```bash
+hyperion run --lease-scope policy:linear_read -- claude
+```
+
+Custom scopes fail closed: an unknown scheme, a non-matching port, a mismatched method, or an ambiguous path (`..`, `;`, or encoded forms like `%2F` and `%3B`) is denied.
+
 ## Audit & Compliance
 
 Every policy decision, Ghost Credential substitution (placeholder name only—never secret values), and human approval outcome is recorded locally in a SQLite WAL ledger:
