@@ -1086,7 +1086,8 @@ fn has_path_traversal(path: &str) -> bool {
     }
 
     // Reject malformed percent-encodings, nested percent-encoding (`%25`), encoded dots (`%2e`),
-    // slashes (`%2f`), backslashes (`%5c`), and NUL bytes (`%00`).
+    // slashes (`%2f`), backslashes (`%5c`), semicolons (`%3b`, which an upstream that decodes before
+    // stripping path parameters treats as `;`), and NUL bytes (`%00`).
     let bytes = path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1101,7 +1102,12 @@ fn has_path_traversal(path: &str) -> bool {
             let lo = bytes[i + 2].to_ascii_lowercase();
             if matches!(
                 (hi, lo),
-                (b'2', b'5') | (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'0', b'0')
+                (b'2', b'5')
+                    | (b'2', b'e')
+                    | (b'2', b'f')
+                    | (b'3', b'b')
+                    | (b'5', b'c')
+                    | (b'0', b'0')
             ) {
                 return true;
             }
@@ -1907,5 +1913,65 @@ mod tests {
         let mut mixed_method = req("Get", "api.linear.app", "/graphql");
         mixed_method.port = Some(443);
         assert!(!linear.matches_with_scopes(&mixed_method, &custom_scopes));
+    }
+
+    #[test]
+    fn percent_encoded_semicolons_fail_closed_in_validation_and_matching() {
+        let valid = CustomLeaseScope {
+            hosts: vec!["api.linear.app".to_owned()],
+            methods: vec!["GET".to_owned()],
+            paths: vec!["/graphql".to_owned()],
+            schemes: vec!["https".to_owned()],
+            ports: vec![443],
+        };
+        let mut custom_scopes = BTreeMap::new();
+        custom_scopes.insert("linear_read".to_owned(), valid.clone());
+        let linear = CapabilityScope::parse("policy:linear_read").expect("parse");
+
+        for bad_path in [
+            "/graphql/..%3B/admin",
+            "/graphql/..%3b/admin",
+            "/graphql/foo%3Bbar=1",
+            "/graphql/foo%3bbar=1",
+            "/graphql%3B",
+            "/graphql%3b",
+        ] {
+            // Policy validation: a `[leases.scopes.*]` path in hyperion.toml is rejected.
+            let scope = CustomLeaseScope {
+                paths: vec![bad_path.to_owned()],
+                ..valid.clone()
+            };
+            assert!(
+                scope.validate_and_normalize().is_err(),
+                "expected policy path {bad_path} to be rejected"
+            );
+
+            // Request matching: both declarative and built-in scopes fail closed.
+            let mut r = req("GET", "api.linear.app", bad_path);
+            r.port = Some(443);
+            assert!(
+                !linear.matches_with_scopes(&r, &custom_scopes),
+                "expected request path {bad_path} to fail closed"
+            );
+            assert!(
+                !valid.matches(&r),
+                "expected request path {bad_path} to fail closed"
+            );
+            let gh = req("GET", "api.github.com", &format!("/repos/a/b{bad_path}"));
+            assert!(
+                !CapabilityScope::GithubRead.matches(&gh),
+                "expected github path {bad_path} to fail closed"
+            );
+        }
+
+        // Sanity: the unencoded neighbour of the rejected forms still matches.
+        let mut ok = req("GET", "api.linear.app", "/graphql/foo");
+        ok.port = Some(443);
+        assert!(linear.matches_with_scopes(&ok, &custom_scopes));
+        assert!(CapabilityScope::GithubRead.matches(&req(
+            "GET",
+            "api.github.com",
+            "/repos/a/b/graphql/foo"
+        )));
     }
 }
