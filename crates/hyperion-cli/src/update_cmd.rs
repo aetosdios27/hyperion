@@ -9,6 +9,7 @@
 //! - Atomic same-directory replacement on Unix; Homebrew installs are detected and never clobbered.
 
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -27,18 +28,24 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::UpdateArgs;
+#[cfg(unix)]
 use crate::term::{self, BOLD, DIM, GHOST, Hint, OK, WARN, paint};
+#[cfg(not(unix))]
+use crate::term::{self, BOLD, DIM, GHOST, WARN, paint};
 use crate::ux_cmd::current_target_triple;
 
+#[cfg(unix)]
 const GITHUB_REPO: &str = "aetosdios27/hyperion";
 const GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/aetosdios27/hyperion/releases/latest";
 const MAX_REDIRECTS: usize = 5;
 const MAX_METADATA_BYTES: usize = 1024 * 1024; // 1 MiB
+#[cfg(unix)]
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 #[cfg(unix)]
 const MAX_DECOMPRESSED_TAR_BYTES: u64 = 160 * 1024 * 1024; // 160 MiB total decompressed stream cap
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(unix)]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SUPPORTED_RELEASE_TARGETS: &[&str] = &[
@@ -266,48 +273,13 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     bail!("release archive did not contain a top-level 'hyperion' binary")
 }
 
-/// Extracts `hyperion.exe` from a `.zip` archive safely (no path traversal, no symlinks, bounded size).
-#[cfg(windows)]
-pub fn extract_binary_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut archive = zip::ZipArchive::new(io::Cursor::new(archive_bytes))
-        .context("failed to read release zip archive")?;
-
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).context("corrupted zip entry")?;
-        if !file.is_file() || file.is_symlink() {
-            continue;
-        }
-        let Some(enclosed) = file.enclosed_name() else {
-            continue;
-        };
-        if !is_safe_single_member_path(&enclosed, "hyperion.exe") {
-            continue;
-        }
-        let limit = u64::try_from(MAX_ARCHIVE_BYTES).unwrap_or(u64::MAX);
-        if file.size() > limit {
-            bail!("extracted hyperion.exe exceeds maximum allowed size");
-        }
-        let mut out = Vec::new();
-        let mut limited = file.by_ref().take(limit.saturating_add(1));
-        limited
-            .read_to_end(&mut out)
-            .context("failed to read hyperion.exe from archive")?;
-        if out.len() > MAX_ARCHIVE_BYTES {
-            bail!("extracted hyperion.exe exceeds maximum allowed size");
-        }
-        if out.is_empty() {
-            bail!("extracted hyperion.exe is empty");
-        }
-        return Ok(out);
-    }
-
-    bail!("release archive did not contain a top-level 'hyperion.exe' binary")
-}
-
 pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
     let current_str = env!("CARGO_PKG_VERSION");
     let current_ver = parse_semver(current_str)?;
+    #[cfg(unix)]
     let target = current_target_triple();
+    #[cfg(not(unix))]
+    let _target = current_target_triple();
 
     let current_exe =
         std::env::current_exe().context("failed to locate current hyperion executable")?;
@@ -330,10 +302,6 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
     let (latest_ver, canonical_tag) = validate_release_tag(&release.tag_name)?;
 
     if latest_ver <= current_ver {
-        #[cfg(windows)]
-        if !homebrew && !args.check {
-            repair_windows_sibling_if_diverged(&canonical_exe)?;
-        }
         anstream::println!(
             "{}",
             term::success(format!(
@@ -370,97 +338,121 @@ pub async fn cmd_update(args: UpdateArgs) -> Result<()> {
         return Ok(());
     }
 
-    if args.check {
+    #[cfg(not(unix))]
+    {
+        let _ = args.check;
+        let _ = args.yes;
+        anstream::println!();
         anstream::println!(
-            "    {} Run {} to install.",
+            "  {} In-place self-replacement of a running executable is not performed on Windows.",
+            paint(WARN, "!")
+        );
+        anstream::println!(
+            "    {} Run {}",
             paint(GHOST, "hint"),
-            paint(BOLD, "hyp update")
+            paint(
+                BOLD,
+                "irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex"
+            )
         );
         return Ok(());
     }
 
-    if !is_supported_release_target(&target) {
-        return Err(anyhow::Error::new(Hint::new(
-            format!("no prebuilt release archive is published for target '{target}'"),
-            "update via `cargo install` or build from source for this target",
-        )));
-    }
-
-    if !args.yes {
-        if !io::stdin().is_terminal() {
-            return Err(anyhow::Error::new(Hint::new(
-                "refusing to overwrite binary in non-interactive mode without --yes",
-                "re-run with `hyp update --yes` or `hyp update --check`",
-            )));
-        }
-        anstream::print!(
-            "  Install {} to {}? [y/N] ",
-            paint(BOLD, &canonical_tag),
-            term::tilde(&canonical_exe)
-        );
-        io::stdout().flush().ok();
-        let mut answer = String::new();
-        io::stdin()
-            .read_line(&mut answer)
-            .context("failed to read confirmation from stdin")?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            anstream::println!("  {}", paint(DIM, "update cancelled"));
+    #[cfg(unix)]
+    {
+        if args.check {
+            anstream::println!(
+                "    {} Run {} to install.",
+                paint(GHOST, "hint"),
+                paint(BOLD, "hyp update")
+            );
             return Ok(());
         }
+
+        if !is_supported_release_target(&target) {
+            return Err(anyhow::Error::new(Hint::new(
+                format!("no prebuilt release archive is published for target '{target}'"),
+                "update via `cargo install` or build from source for this target",
+            )));
+        }
+
+        if !args.yes {
+            if !io::stdin().is_terminal() {
+                return Err(anyhow::Error::new(Hint::new(
+                    "refusing to overwrite binary in non-interactive mode without --yes",
+                    "re-run with `hyp update --yes` or `hyp update --check`",
+                )));
+            }
+            anstream::print!(
+                "  Install {} to {}? [y/N] ",
+                paint(BOLD, &canonical_tag),
+                term::tilde(&canonical_exe)
+            );
+            io::stdout().flush().ok();
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .context("failed to read confirmation from stdin")?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                anstream::println!("  {}", paint(DIM, "update cancelled"));
+                return Ok(());
+            }
+        }
+
+        let archive = archive_filename(&canonical_tag, &target);
+        let base_url =
+            format!("https://github.com/{GITHUB_REPO}/releases/download/{canonical_tag}");
+        let sums_url = format!("{base_url}/SHA256SUMS.txt");
+        let archive_url = format!("{base_url}/{archive}");
+
+        anstream::println!(
+            "  Downloading {} and SHA256SUMS.txt...",
+            paint(DIM, &archive)
+        );
+        let sums_bytes = fetch_https_bounded(
+            &client,
+            &sums_url,
+            MAX_METADATA_BYTES,
+            METADATA_TIMEOUT,
+            None,
+        )
+        .await
+        .context("failed to download SHA256SUMS.txt")?;
+        let sums_text =
+            std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+        let expected_sha = lookup_expected_sha256(sums_text, &archive)?;
+
+        let archive_bytes = fetch_https_bounded(
+            &client,
+            &archive_url,
+            MAX_ARCHIVE_BYTES,
+            DOWNLOAD_TIMEOUT,
+            None,
+        )
+        .await
+        .with_context(|| format!("failed to download {archive}"))?;
+
+        verify_sha256(&archive_bytes, &expected_sha)?;
+        anstream::println!(
+            "{}",
+            term::success(format!(
+                "verified SHA-256 {}",
+                paint(DIM, &expected_sha[..16])
+            ))
+        );
+
+        install_verified_archive(&archive_bytes, &canonical_exe)?;
+
+        anstream::println!(
+            "{}",
+            term::success(format!(
+                "updated hyperion to {} at {}",
+                paint(OK, &canonical_tag),
+                term::tilde(&canonical_exe)
+            ))
+        );
+        Ok(())
     }
-
-    let archive = archive_filename(&canonical_tag, &target);
-    let base_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{canonical_tag}");
-    let sums_url = format!("{base_url}/SHA256SUMS.txt");
-    let archive_url = format!("{base_url}/{archive}");
-
-    anstream::println!(
-        "  Downloading {} and SHA256SUMS.txt...",
-        paint(DIM, &archive)
-    );
-    let sums_bytes = fetch_https_bounded(
-        &client,
-        &sums_url,
-        MAX_METADATA_BYTES,
-        METADATA_TIMEOUT,
-        None,
-    )
-    .await
-    .context("failed to download SHA256SUMS.txt")?;
-    let sums_text =
-        std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
-    let expected_sha = lookup_expected_sha256(sums_text, &archive)?;
-
-    let archive_bytes = fetch_https_bounded(
-        &client,
-        &archive_url,
-        MAX_ARCHIVE_BYTES,
-        DOWNLOAD_TIMEOUT,
-        None,
-    )
-    .await
-    .with_context(|| format!("failed to download {archive}"))?;
-
-    verify_sha256(&archive_bytes, &expected_sha)?;
-    anstream::println!(
-        "{}",
-        term::success(format!(
-            "verified SHA-256 {}",
-            paint(DIM, &expected_sha[..16])
-        ))
-    );
-
-    install_verified_archive(&archive_bytes, &canonical_exe)?;
-
-    anstream::println!(
-        "{}",
-        term::success(format!(
-            "updated hyperion to {} at {}",
-            paint(OK, &canonical_tag),
-            term::tilde(&canonical_exe)
-        ))
-    );
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -509,136 +501,6 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
         }
     }
 
-    Ok(())
-}
-
-#[cfg(windows)]
-fn replace_windows_exe(dest: &Path, binary_bytes: &[u8], is_running_exe: bool) -> Result<()> {
-    let install_dir = dest
-        .parent()
-        .ok_or_else(|| anyhow!("cannot determine parent directory of {}", dest.display()))?;
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("hyperion.exe");
-
-    let mut staged = tempfile::NamedTempFile::new_in(install_dir)
-        .with_context(|| format!("failed to stage update in {}", install_dir.display()))?;
-    staged
-        .write_all(binary_bytes)
-        .with_context(|| format!("failed to write staged {file_name}"))?;
-    staged
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("failed to flush staged {file_name}"))?;
-
-    if !is_running_exe {
-        // Non-running sibling executable: replace in a single MoveFileExW call so `dest` is
-        // never absent on disk.
-        staged
-            .persist(dest)
-            .map_err(|err| anyhow!("failed to replace {}: {}", dest.display(), err.error))?;
-        return Ok(());
-    }
-
-    // Running executable on Windows cannot be overwritten in place; move it aside into a
-    // unique backup and persist the staged replacement, rolling back explicitly on failure.
-    let backup_path = install_dir.join(format!("{file_name}.old.{}", std::process::id()));
-    let _ = fs::remove_file(&backup_path);
-    fs::rename(dest, &backup_path).with_context(|| {
-        format!(
-            "failed to move current binary {} aside before replacement",
-            dest.display()
-        )
-    })?;
-
-    if let Err(persist_err) = staged.persist(dest) {
-        if let Err(rollback_err) = fs::rename(&backup_path, dest) {
-            bail!(
-                "failed to replace {} ({}) and rollback from {} also failed ({})",
-                dest.display(),
-                persist_err.error,
-                backup_path.display(),
-                rollback_err
-            );
-        }
-        bail!(
-            "failed to move new binary into {} (restored previous binary): {}",
-            dest.display(),
-            persist_err.error
-        );
-    }
-
-    let _ = fs::remove_file(&backup_path);
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_sibling_path(exe: &Path) -> Option<std::path::PathBuf> {
-    let install_dir = exe.parent()?;
-    let sibling_name = match exe.file_name().and_then(|n| n.to_str()) {
-        Some(name) if name.eq_ignore_ascii_case("hyp.exe") => "hyperion.exe",
-        Some(name) if name.eq_ignore_ascii_case("hyperion.exe") => "hyp.exe",
-        _ => return None,
-    };
-    Some(install_dir.join(sibling_name))
-}
-
-#[cfg(windows)]
-fn repair_windows_sibling_if_diverged(current_exe: &Path) -> Result<()> {
-    let Some(sibling_path) = windows_sibling_path(current_exe) else {
-        return Ok(());
-    };
-    let current_bytes = fs::read(current_exe)
-        .with_context(|| format!("failed to read running binary {}", current_exe.display()))?;
-    let needs_repair = match fs::read(&sibling_path) {
-        Ok(sibling_bytes) => sibling_bytes != current_bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("failed to inspect sibling alias {}", sibling_path.display())
-            });
-        }
-    };
-    if needs_repair {
-        replace_windows_exe(&sibling_path, &current_bytes, false).with_context(|| {
-            format!(
-                "failed to repair diverged sibling alias {}",
-                sibling_path.display()
-            )
-        })?;
-        anstream::println!(
-            "{}",
-            term::success(format!(
-                "repaired sibling alias at {}",
-                term::tilde(&sibling_path)
-            ))
-        );
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<()> {
-    let binary_bytes = extract_binary_from_zip(archive_bytes)?;
-
-    // Update the non-running sibling alias (`hyp.exe` / `hyperion.exe`) FIRST so that if it
-    // fails, the running executable remains at the previous version and `hyp update` stays
-    // cleanly retryable. If interrupted after updating the sibling, running `hyp update`
-    // from the upgraded sibling automatically repairs the diverged counterpart.
-    if let Some(sibling_path) = windows_sibling_path(target_exe)
-        && sibling_path.is_file()
-    {
-        replace_windows_exe(&sibling_path, &binary_bytes, false).with_context(|| {
-            format!(
-                "failed to update sibling alias {} (leaving {} untouched so update can be retried)",
-                sibling_path.display(),
-                target_exe.display()
-            )
-        })?;
-    }
-
-    replace_windows_exe(target_exe, &binary_bytes, true)?;
     Ok(())
 }
 

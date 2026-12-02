@@ -64,7 +64,6 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1.8", features = ["derive"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Vendored hudsucker with a fail-closed CONNECT tunnel path. See vendor/hudsucker/HYPERION_PATCHES.md.
 [patch.crates-io]

@@ -124,6 +124,11 @@ pub struct AuditLedger {
     conn: Mutex<Connection>,
 }
 
+fn file_fingerprint(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 impl AuditLedger {
     /// Inspects an existing ledger without ever writing to or creating sidecar files
     /// (`-wal` / `-shm`) in the source directory, even if another writer starts or exits
@@ -133,14 +138,16 @@ impl AuditLedger {
         path: impl AsRef<Path>,
         now_ms: u64,
     ) -> Result<LedgerCounts, LedgerError> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+
         let path = path.as_ref();
         let mut wal_os = path.as_os_str().to_os_string();
         wal_os.push("-wal");
         let wal_path = std::path::PathBuf::from(wal_os);
 
         // Stage a bounded read-only snapshot into a private 0700 TempDir (auto-cleaned on drop).
-        // The source directory is only ever opened for reading, so SQLite can never create
-        // `-wal` or `-shm` sidecars in the user's data directory.
+        // Verify source metadata before and after copying so a concurrent checkpoint or write
+        // cannot produce a torn or stale snapshot.
         let scratch = tempfile::Builder::new()
             .prefix("hyperion-ledger-inspect-")
             .tempdir()
@@ -158,17 +165,35 @@ impl AuditLedger {
         }
 
         let staged_db = scratch.path().join("audit.db");
-        copy_bounded_file(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
+        let staged_wal = scratch.path().join("audit.db-wal");
 
-        if wal_path.is_file() {
-            let staged_wal = scratch.path().join("audit.db-wal");
-            // Best-effort WAL copy: if a writer checkpoints/removes `-wal` concurrently,
-            // fall through to querying the already-copied main DB snapshot.
-            if let Err(err) = copy_bounded_file(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES)
-                && wal_path.is_file()
+        let mut consistent = false;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let _ = std::fs::remove_file(&staged_db);
+            let _ = std::fs::remove_file(&staged_wal);
+
+            let db_before = file_fingerprint(path);
+            let wal_before = file_fingerprint(&wal_path);
+
+            copy_bounded_file(path, &staged_db, MAX_LEDGER_SNAPSHOT_BYTES)?;
+            if wal_before.is_some()
+                && copy_bounded_file(&wal_path, &staged_wal, MAX_LEDGER_SNAPSHOT_BYTES).is_err()
             {
-                return Err(err);
+                continue;
             }
+
+            let db_after = file_fingerprint(path);
+            let wal_after = file_fingerprint(&wal_path);
+            if db_before.is_some() && db_before == db_after && wal_before == wal_after {
+                consistent = true;
+                break;
+            }
+        }
+
+        if !consistent {
+            return Err(LedgerError::CorruptedData(
+                "audit ledger is being actively modified; retry status".to_owned(),
+            ));
         }
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;

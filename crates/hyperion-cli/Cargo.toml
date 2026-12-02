@@ -50,9 +50,6 @@ flate2.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 tar.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-zip.workspace = true
-
 [dev-dependencies]
 http-body-util.workspace = true
 rusqlite.workspace = true
