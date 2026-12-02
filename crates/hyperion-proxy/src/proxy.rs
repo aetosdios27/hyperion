@@ -1515,24 +1515,20 @@ pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
 }
 
 fn is_protocol_upgrade_headermap(headers: &HeaderMap) -> bool {
-    if headers
-        .get_all(header::UPGRADE)
-        .iter()
-        .any(|v| v.to_str().map_or(true, |s| !s.trim().is_empty()))
-    {
+    if headers.contains_key(header::UPGRADE) {
         return true;
     }
     headers.get_all(header::CONNECTION).iter().any(|v| {
-        v.to_str().is_ok_and(|s| {
-            s.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        v.as_bytes().split(|&b| b == b',').any(|token| {
+            let trimmed = token.trim_ascii();
+            trimmed.eq_ignore_ascii_case(b"upgrade")
         })
     })
 }
 
 fn is_protocol_upgrade_headers(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, value)| {
-        if name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty() {
+        if name.eq_ignore_ascii_case("upgrade") {
             return true;
         }
         if name.eq_ignore_ascii_case("connection") {

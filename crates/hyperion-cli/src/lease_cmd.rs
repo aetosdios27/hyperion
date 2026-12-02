@@ -365,10 +365,9 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
     {
         let confirmed_id = ledger
             .get_lease(id)
-            .ok()
-            .flatten()
+            .context("lease revoked, but failed to read back confirmed lease id")?
             .map(|l| l.id)
-            .unwrap_or_else(|| id.to_owned());
+            .unwrap_or_else(|| "lease".to_owned());
         anstream::println!(
             "{}",
             term::success(format!(
