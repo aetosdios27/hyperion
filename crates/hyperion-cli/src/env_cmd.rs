@@ -736,8 +736,22 @@ fn classify_ghosted_entry(key: &str, placeholder: &str, real_value: &str) -> Cla
 /// same `.env` file with different `--dir` vaults cannot overwrite each other with stale snapshots.
 #[cfg(unix)]
 fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Hint::new(
+                format!("env file not found: {}", path.display()),
+                "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
+            )
+            .into());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to canonicalize {}", path.display()));
+        }
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in canonical.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(b);
@@ -745,17 +759,36 @@ fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
     }
     let hex = format!("{hash:016x}");
     let uid = rustix::process::getuid().as_raw();
-    let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
-    let lock_path = if runtime_dir.is_dir() {
-        runtime_dir.join(format!("hyperion-env-{hex}.lock"))
-    } else {
-        PathBuf::from(format!("/tmp/hyperion-env-{uid}-{hex}.lock"))
+
+    let is_verified_owner_dir = |dir: &Path| -> bool {
+        fs::symlink_metadata(dir).is_ok_and(|m| {
+            m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid && (m.mode() & 0o077) == 0
+        })
     };
+
+    let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
+    let lock_dir = if is_verified_owner_dir(&runtime_dir) {
+        runtime_dir
+    } else {
+        let fallback_dir = PathBuf::from(format!("/tmp/hyperion-locks-{uid}"));
+        let _ = fs::DirBuilder::new().mode(0o700).create(&fallback_dir);
+        if !is_verified_owner_dir(&fallback_dir) {
+            anyhow::bail!(
+                "refusing to use untrusted lock directory {} (must be an owner-only 0700 directory)",
+                fallback_dir.display()
+            );
+        }
+        fallback_dir
+    };
+
+    let lock_path = lock_dir.join(format!("hyperion-env-{hex}.lock"));
     let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&lock_path)
         .with_context(|| format!("failed to open env file lock {}", lock_path.display()))?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).with_context(|| {
