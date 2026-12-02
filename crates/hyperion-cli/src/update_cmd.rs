@@ -238,8 +238,18 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8]) -> Result<Vec<u8>> {
         if !is_safe_single_member_path(&path, "hyperion") {
             continue;
         }
-        let mut out = Vec::new();
+        let declared_size = entry
+            .header()
+            .size()
+            .context("invalid tar.gz entry size header")?;
         let limit = u64::try_from(MAX_ARCHIVE_BYTES).unwrap_or(u64::MAX);
+        if declared_size == 0 {
+            bail!("extracted hyperion binary is empty");
+        }
+        if declared_size > limit {
+            bail!("extracted hyperion binary exceeds maximum allowed size");
+        }
+        let mut out = Vec::new();
         let mut limited = entry.by_ref().take(limit.saturating_add(1));
         limited
             .read_to_end(&mut out)
@@ -247,8 +257,8 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8]) -> Result<Vec<u8>> {
         if out.len() > MAX_ARCHIVE_BYTES {
             bail!("extracted hyperion binary exceeds maximum allowed size");
         }
-        if out.is_empty() {
-            bail!("extracted hyperion binary is empty");
+        if u64::try_from(out.len()).ok() != Some(declared_size) {
+            bail!("extracted hyperion binary was truncated (archive stream size limit exceeded)");
         }
         return Ok(out);
     }
@@ -499,7 +509,7 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
 }
 
 #[cfg(windows)]
-fn replace_windows_exe(dest: &Path, binary_bytes: &[u8]) -> Result<()> {
+fn replace_windows_exe(dest: &Path, binary_bytes: &[u8], is_running_exe: bool) -> Result<()> {
     let install_dir = dest
         .parent()
         .ok_or_else(|| anyhow!("cannot determine parent directory of {}", dest.display()))?;
@@ -518,6 +528,17 @@ fn replace_windows_exe(dest: &Path, binary_bytes: &[u8]) -> Result<()> {
         .sync_all()
         .with_context(|| format!("failed to flush staged {file_name}"))?;
 
+    if !is_running_exe {
+        // Non-running sibling executable: replace in a single MoveFileExW call so `dest` is
+        // never absent on disk.
+        staged
+            .persist(dest)
+            .map_err(|err| anyhow!("failed to replace {}: {}", dest.display(), err.error))?;
+        return Ok(());
+    }
+
+    // Running executable on Windows cannot be overwritten in place; move it aside into a
+    // unique backup and persist the staged replacement, rolling back explicitly on failure.
     let backup_path = install_dir.join(format!("{file_name}.old.{}", std::process::id()));
     let _ = fs::remove_file(&backup_path);
     fs::rename(dest, &backup_path).with_context(|| {
@@ -558,9 +579,9 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
         )
     })?;
 
-    replace_windows_exe(target_exe, &binary_bytes)?;
-
-    // Also update sibling `hyp.exe` or `hyperion.exe` alias copy if present, surfacing any failure.
+    // Update the non-running sibling alias (`hyp.exe` / `hyperion.exe`) FIRST so that if it
+    // fails, the running executable remains at the previous version and `hyp update` stays
+    // cleanly retryable.
     let sibling_name = match target_exe.file_name().and_then(|n| n.to_str()) {
         Some(name) if name.eq_ignore_ascii_case("hyp.exe") => Some("hyperion.exe"),
         Some(name) if name.eq_ignore_ascii_case("hyperion.exe") => Some("hyp.exe"),
@@ -569,16 +590,17 @@ fn install_verified_archive(archive_bytes: &[u8], target_exe: &Path) -> Result<(
     if let Some(sibling) = sibling_name {
         let sibling_path = install_dir.join(sibling);
         if sibling_path.is_file() {
-            replace_windows_exe(&sibling_path, &binary_bytes).with_context(|| {
+            replace_windows_exe(&sibling_path, &binary_bytes, false).with_context(|| {
                 format!(
-                    "updated {}, but failed to update sibling alias {}",
-                    target_exe.display(),
-                    sibling_path.display()
+                    "failed to update sibling alias {} (leaving {} untouched so update can be retried)",
+                    sibling_path.display(),
+                    target_exe.display()
                 )
             })?;
         }
     }
 
+    replace_windows_exe(target_exe, &binary_bytes, true)?;
     Ok(())
 }
 

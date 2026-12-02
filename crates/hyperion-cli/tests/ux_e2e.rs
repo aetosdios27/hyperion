@@ -151,6 +151,16 @@ slack_webhook_url = "https://hooks.slack.com/services/T000/B000/SLACKSECRET999"
     )
     .expect("write hyperion.toml");
 
+    let list_dir = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries_before = list_dir(&home);
     let db_before = fs::read(home.join("audit.db")).expect("read audit.db before status");
 
     let out = cli_cmd(&home)
@@ -159,6 +169,11 @@ slack_webhook_url = "https://hooks.slack.com/services/T000/B000/SLACKSECRET999"
         .expect("run status --json");
     assert!(out.status.success());
 
+    let entries_after = list_dir(&home);
+    assert_eq!(
+        entries_before, entries_after,
+        "hyp status must not create sidecar files (e.g. audit.db-wal / audit.db-shm)"
+    );
     let db_after = fs::read(home.join("audit.db")).expect("read audit.db after status");
     assert_eq!(
         db_before, db_after,
@@ -295,6 +310,39 @@ paths = ["/[unclosed/{secret_glob_token}"]
     );
     let bad_json: Value = serde_json::from_str(&bad_policy_str).expect("valid json");
     assert_eq!(bad_json["healthy"], false);
+
+    // Swapping a valid CA private key from a second initialized directory into `home` must
+    // fail doctor because the certificate's public key no longer matches the private key.
+    let home2 = tmp.path().join("home2");
+    assert!(
+        cli_cmd(&home2)
+            .arg("init")
+            .output()
+            .expect("init home2")
+            .status
+            .success()
+    );
+    fs::copy(home2.join("ca-key.pem"), home.join("ca-key.pem")).expect("swap mismatched ca key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home.join("ca-key.pem"), fs::Permissions::from_mode(0o600))
+            .expect("chmod swapped key");
+    }
+    let mismatched_ca = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor with mismatched CA key");
+    assert!(!mismatched_ca.status.success());
+    let mismatched_json: Value = serde_json::from_slice(&mismatched_ca.stdout).expect("valid json");
+    let mismatched_check = mismatched_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "local_ca")
+        .expect("local_ca check present");
+    assert_eq!(mismatched_check["status"], "fail");
 
     // Fake PEM markers without valid cryptographic CA material must fail doctor.
     fs::write(

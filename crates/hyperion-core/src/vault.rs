@@ -162,6 +162,8 @@ impl fmt::Debug for EncryptedFileVault {
     }
 }
 
+const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 impl EncryptedFileVault {
     pub fn new(path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
         Self {
@@ -178,18 +180,17 @@ impl EncryptedFileVault {
     fn load_map(&self) -> Result<BTreeMap<String, String>, VaultError> {
         use std::io::Read as _;
 
-        const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
+        let max_bytes = u64::try_from(MAX_VAULT_FILE_BYTES).unwrap_or(u64::MAX);
         let file = match fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(err) => return Err(VaultError::Io(err.kind().to_string())),
         };
         let mut raw = Vec::new();
-        file.take(MAX_VAULT_FILE_BYTES + 1)
+        file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|e| VaultError::Io(e.kind().to_string()))?;
-        if (raw.len() as u64) > MAX_VAULT_FILE_BYTES {
+        if raw.len() > MAX_VAULT_FILE_BYTES {
             return Err(VaultError::CorruptedStore(
                 "encrypted vault file exceeds maximum allowed size".to_owned(),
             ));
@@ -242,7 +243,17 @@ impl EncryptedFileVault {
             .encrypt(nonce, plaintext.as_slice())
             .map_err(|_| VaultError::Crypto("encryption failed".to_owned()))?;
 
-        let mut blob = Vec::with_capacity(FILE_MAGIC.len() + NONCE_LEN + ciphertext.len());
+        let total_len = FILE_MAGIC
+            .len()
+            .saturating_add(NONCE_LEN)
+            .saturating_add(ciphertext.len());
+        if total_len > MAX_VAULT_FILE_BYTES {
+            return Err(VaultError::Io(
+                "encrypted vault exceeds maximum allowed size (16 MiB)".to_owned(),
+            ));
+        }
+
+        let mut blob = Vec::with_capacity(total_len);
         blob.extend_from_slice(FILE_MAGIC);
         blob.extend_from_slice(&nonce_bytes);
         blob.extend_from_slice(&ciphertext);

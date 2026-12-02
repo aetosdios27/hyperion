@@ -13,6 +13,75 @@ use crate::protocol::{
 
 const MAX_LIST_LIMIT: usize = 10_000;
 
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 24);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'?' => encoded.push_str("%3F"),
+            b'#' => encoded.push_str("%23"),
+            b'%' => encoded.push_str("%25"),
+            _ => encoded.push(char::from(*byte)),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    encoded
+}
+
+fn query_ledger_counts(conn: &Connection, now_ms: u64) -> Result<LedgerCounts, LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA query_only = ON;
+        PRAGMA busy_timeout = 2000;
+        ",
+    )?;
+
+    let table_exists = |name: &str| -> Result<bool, LedgerError> {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    };
+
+    let audit_events = if table_exists("audit_events")? {
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))?;
+        u64::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (total_leases, active_leases) = if table_exists("leases")? {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))?;
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM leases WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+            params![now_i64],
+            |row| row.get(0),
+        )?;
+        (
+            u64::try_from(total).unwrap_or(0),
+            u64::try_from(active).unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+
+    Ok(LedgerCounts {
+        audit_events,
+        active_leases,
+        total_leases,
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum LedgerError {
     #[error("sqlite error: {0}")]
@@ -53,61 +122,62 @@ pub struct AuditLedger {
 }
 
 impl AuditLedger {
-    /// Opens an existing ledger strictly read-only (no file creation, no WAL pragma write,
-    /// no migrations) and returns exact aggregate counts via SQL `COUNT(*)`.
+    /// Opens an existing ledger strictly read-only without creating `-wal` / `-shm` sidecar
+    /// files, while still reflecting committed WAL data if a `-wal` file already exists.
     pub fn inspect_counts_readonly(
         path: impl AsRef<Path>,
         now_ms: u64,
     ) -> Result<LedgerCounts, LedgerError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.execute_batch(
-            "
-            PRAGMA query_only = ON;
-            PRAGMA busy_timeout = 2000;
-            ",
-        )?;
+        let path = path.as_ref();
+        let wal_path = std::ffi::OsString::from(format!("{}-wal", path.display()));
+        let shm_path = std::ffi::OsString::from(format!("{}-shm", path.display()));
+        let wal_has_data = std::fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let shm_exists = Path::new(&shm_path).exists();
 
-        let table_exists = |name: &str| -> Result<bool, LedgerError> {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-                    params![name],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(exists.is_some())
+        if !wal_has_data {
+            let uri = sqlite_immutable_uri(path);
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(uri, flags)?;
+            return query_ledger_counts(&conn, now_ms);
+        }
+
+        if shm_exists {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(path, flags)?;
+            return query_ledger_counts(&conn, now_ms);
+        }
+
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "hyperion-ledger-inspect-{}-{}",
+            std::process::id(),
+            now_ms
+        ));
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
+            LedgerError::CorruptedData(format!("failed to stage readonly inspection: {}", e.kind()))
+        })?;
+        let staged_db = scratch_dir.join("audit.db");
+        let staged_wal = scratch_dir.join("audit.db-wal");
+        let copy_res =
+            std::fs::copy(path, &staged_db).and_then(|_| std::fs::copy(&wal_path, &staged_wal));
+        let result = match copy_res {
+            Ok(_) => {
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                Connection::open_with_flags(&staged_db, flags)
+                    .map_err(LedgerError::from)
+                    .and_then(|conn| query_ledger_counts(&conn, now_ms))
+            }
+            Err(err) => Err(LedgerError::CorruptedData(format!(
+                "failed to copy ledger for readonly inspection: {}",
+                err.kind()
+            ))),
         };
-
-        let audit_events = if table_exists("audit_events")? {
-            let count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))?;
-            u64::try_from(count).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let (total_leases, active_leases) = if table_exists("leases")? {
-            let total: i64 = conn.query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))?;
-            let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-            let active: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM leases WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
-                params![now_i64],
-                |row| row.get(0),
-            )?;
-            (
-                u64::try_from(total).unwrap_or(0),
-                u64::try_from(active).unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-
-        Ok(LedgerCounts {
-            audit_events,
-            active_leases,
-            total_leases,
-        })
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+        result
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {

@@ -93,6 +93,39 @@ impl LocalCa {
 
         let key_pair = KeyPair::from_pem(&key_pem).map_err(ProxyError::CaParse)?;
         let _issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair).map_err(ProxyError::CaParse)?;
+
+        // Cryptographically verify that the certificate's public key matches the private key.
+        // (`Issuer::from_ca_cert_pem` parses both independently without checking key agreement.)
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate PEM could not be decoded",
+            ))
+        })?;
+        let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA private key PEM could not be decoded",
+            ))
+        })?;
+        let signing_key = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(key_der)
+            .map_err(|_| {
+                ProxyError::CaIo(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CA private key could not be loaded",
+                ))
+            })?;
+        let certified = rustls::sign::CertifiedKey::new(vec![cert_der], signing_key);
+        certified.keys_match().map_err(|_| {
+            ProxyError::CaIo(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CA certificate public key does not match private key",
+            ))
+        })?;
+
         Ok(())
     }
 
