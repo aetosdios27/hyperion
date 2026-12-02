@@ -135,8 +135,21 @@ impl AuditLedger {
             ",
         )?;
 
-        if !table_has_column(&conn, "audit_events", "lease_id")? {
-            conn.execute_batch("ALTER TABLE audit_events ADD COLUMN lease_id TEXT;")?;
+        // Serialize the additive `lease_id` migration inside a write transaction so concurrent
+        // first-opens on an older database cannot race and fail with a duplicate-column error.
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let migration_result = (|| -> Result<(), LedgerError> {
+            if !table_has_column(&conn, "audit_events", "lease_id")? {
+                conn.execute_batch("ALTER TABLE audit_events ADD COLUMN lease_id TEXT;")?;
+            }
+            Ok(())
+        })();
+        match migration_result {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -661,6 +674,34 @@ impl AuditLedger {
         )?;
 
         let rows = stmt.query_map(params![capped], read_lease_row)?;
+        let mut leases = Vec::new();
+        for row_res in rows {
+            leases.push(decode_lease_row(row_res?)?);
+        }
+        Ok(leases)
+    }
+
+    /// Lists only currently active leases (`revoked_at_ms IS NULL` and `expires_at_ms > now_ms`),
+    /// filtering in SQL before applying `LIMIT` so inactive history cannot hide active leases.
+    pub fn list_active_leases(&self, now_ms: u64, limit: usize) -> Result<Vec<Lease>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now_i64 = to_sqlite_i64(now_ms, "now_ms")?;
+        let capped = i64::try_from(limit.min(MAX_LIST_LIMIT)).unwrap_or(MAX_LIST_LIMIT as i64);
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+            FROM leases
+            WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1
+            ORDER BY created_at_ms DESC, id ASC
+            LIMIT ?2
+            ",
+        )?;
+
+        let rows = stmt.query_map(params![now_i64, capped], read_lease_row)?;
         let mut leases = Vec::new();
         for row_res in rows {
             leases.push(decode_lease_row(row_res?)?);

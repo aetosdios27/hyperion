@@ -382,6 +382,30 @@ impl HyperionProxyHandler {
             }
         };
 
+        // WebSocket / HTTP protocol upgrades bypass per-message scope enforcement, lease
+        // revocation/expiry checks after the handshake, and response scrubbing. Fail closed.
+        if lease_required && is_protocol_upgrade_headers(&headers_vec) {
+            let msg =
+                "protocol upgrades (such as WebSocket) are not permitted under capability leases";
+            self.record_and_publish(AuditEvent {
+                id: request_id,
+                ts_ms,
+                method,
+                host,
+                path,
+                action: PolicyAction::Deny,
+                rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                ghost_placeholders: placeholders,
+                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                escalation_id: None,
+                escalation_status: None,
+                latency_ms: Some(elapsed_ms(started_at)),
+                error: Some(msg.to_owned()),
+                lease_id: active_lease_id,
+            });
+            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
+        }
+
         let policy_match = self.shared.policy.evaluate(&meta);
 
         let mut effective_action = policy_match.action;
@@ -417,6 +441,8 @@ impl HyperionProxyHandler {
 
         let mut escalation_id: Option<String> = None;
         let mut escalation_status: Option<EscalationStatus> = None;
+        let mut pending_session_allow = false;
+        let mut pending_tofu_pin = false;
 
         match effective_action {
             PolicyAction::Deny => {
@@ -517,17 +543,8 @@ impl HyperionProxyHandler {
 
                 match outcome.resolution {
                     FreezeResolution::Approve => {
-                        if outcome.remember_session {
-                            self.shared.record_session_allow(&method, &host, &path);
-                        }
-                        if !is_llm_api_host(&host) {
-                            let secret_scopes = self.shared.policy.secret_scopes();
-                            for ph in &placeholders {
-                                if is_unscoped_custom_placeholder(ph, secret_scopes) {
-                                    self.shared.record_tofu_pin(ph, &host);
-                                }
-                            }
-                        }
+                        pending_session_allow = outcome.remember_session;
+                        pending_tofu_pin = true;
                     }
                     FreezeResolution::Edit {
                         headers: edited_headers,
@@ -540,17 +557,8 @@ impl HyperionProxyHandler {
                             body_bytes = new_body.into_bytes();
                         }
                         placeholders = collect_placeholders(&headers_vec, &body_bytes);
-                        if outcome.remember_session {
-                            self.shared.record_session_allow(&method, &host, &path);
-                        }
-                        if !is_llm_api_host(&host) {
-                            let secret_scopes = self.shared.policy.secret_scopes();
-                            for ph in &placeholders {
-                                if is_unscoped_custom_placeholder(ph, secret_scopes) {
-                                    self.shared.record_tofu_pin(ph, &host);
-                                }
-                            }
-                        }
+                        pending_session_allow = outcome.remember_session;
+                        pending_tofu_pin = true;
                     }
                     FreezeResolution::Deny { reason } => {
                         let msg = reason
@@ -626,8 +634,42 @@ impl HyperionProxyHandler {
                 });
                 return lease_denied_response(&rejection).into();
             }
+            if is_protocol_upgrade_headers(&headers_vec) {
+                let msg = "protocol upgrades (such as WebSocket) are not permitted under capability leases";
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host,
+                    path,
+                    action: PolicyAction::Deny,
+                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                    ghost_placeholders: placeholders,
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    escalation_id,
+                    escalation_status,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(msg.to_owned()),
+                    lease_id: active_lease_id,
+                });
+                return plain_error_response(StatusCode::FORBIDDEN, msg).into();
+            }
         }
         drop(presented_lease);
+
+        // Apply remembered session approvals and TOFU pins ONLY after final lease authorization
+        // succeeds, so a lease-vetoed escalation cannot mutate session state.
+        if pending_session_allow {
+            self.shared.record_session_allow(&method, &host, &path);
+        }
+        if pending_tofu_pin && !is_llm_api_host(&host) {
+            let secret_scopes = self.shared.policy.secret_scopes();
+            for ph in &placeholders {
+                if is_unscoped_custom_placeholder(ph, secret_scopes) {
+                    self.shared.record_tofu_pin(ph, &host);
+                }
+            }
+        }
 
         let substituted = match self.shared.ghost.substitute_request_for_host(
             &host,
@@ -1457,6 +1499,20 @@ pub(crate) fn is_streaming_response(headers: &HeaderMap) -> bool {
     }
 
     !headers.contains_key(header::CONTENT_LENGTH)
+}
+
+fn is_protocol_upgrade_headers(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        if name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty() {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            return value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+        }
+        false
+    })
 }
 
 fn elapsed_ms(started_at: Instant) -> u64 {

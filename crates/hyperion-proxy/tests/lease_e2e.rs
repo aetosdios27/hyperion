@@ -856,3 +856,103 @@ async fn real_upstream_never_sees_the_lease_header_or_a_denied_request() {
     let _ = tokio::time::timeout(Duration::from_secs(5), proxy_task).await;
     upstream_task.abort();
 }
+
+#[tokio::test]
+async fn websocket_upgrade_fails_closed_under_capability_lease() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness("version = 1", None, ledger);
+
+    let mut req = request(
+        Method::GET,
+        "https://api.github.com/repos/org/repo/events",
+        "HYP_GHOST_GITHUB",
+        Some(&token),
+    );
+    req.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    req.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    match handler.process_request(req).await {
+        RequestOrResponse::Response(res) => {
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let bytes = res.into_body().collect().await.expect("body").to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("protocol upgrades"),
+                "expected upgrade denial message, got: {text}"
+            );
+            assert!(!text.contains(GITHUB_SECRET));
+            assert!(!text.contains(&token));
+        }
+        RequestOrResponse::Request(_) => {
+            panic!("WebSocket upgrade must be denied under a capability lease");
+        }
+    }
+
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.action, PolicyAction::Deny);
+    assert_eq!(event.rule_id.as_deref(), Some(LEASE_AUDIT_RULE_ID));
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id.as_str()));
+}
+
+#[tokio::test]
+async fn lease_revoked_while_frozen_does_not_record_session_allow() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
+    let h = harness(DENY_AND_FREEZE_POLICY, None, ledger);
+    let mut rx = h.shared.coordinator.subscribe();
+
+    let shared_for_task = Arc::clone(&h.shared);
+    let token_for_task = token.clone();
+    let req_task = tokio::spawn(async move {
+        let mut handler = HyperionProxyHandler::new(shared_for_task);
+        let req = request(
+            Method::GET,
+            "https://api.github.com/repos/org/admin-repo",
+            "HYP_GHOST_GITHUB",
+            Some(&token_for_task),
+        );
+        handler.process_request(req).await
+    });
+
+    let created = recv_created(&mut rx).await;
+    let cap_token = created
+        .capability_path
+        .as_deref()
+        .expect("capability_path")
+        .split_once("token=")
+        .expect("token query param")
+        .1;
+
+    // Revoke the lease while frozen, then approve with `remember_session: true`.
+    assert!(h.ledger.revoke_lease(&lease_id, now_ms()).expect("revoke"));
+    h.shared
+        .coordinator
+        .decide(
+            &created.id,
+            cap_token,
+            hyperion_core::DecisionRequest {
+                action: hyperion_core::DecisionAction::Approve,
+                reason: Some("approved after revoke".to_owned()),
+                edited_headers: None,
+                edited_body: None,
+                remember_session: true,
+            },
+            now_ms(),
+        )
+        .expect("decide");
+
+    match req_task.await.expect("join") {
+        RequestOrResponse::Response(res) => assert_eq!(res.status(), StatusCode::FORBIDDEN),
+        RequestOrResponse::Request(_) => panic!("revoked lease must not be forwarded"),
+    }
+
+    assert!(
+        !h.shared
+            .is_session_allowed("GET", "api.github.com", "/repos/org/admin-repo"),
+        "lease-vetoed approval must not mutate session_allow state"
+    );
+}
