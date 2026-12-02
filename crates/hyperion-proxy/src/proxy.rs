@@ -521,11 +521,12 @@ impl HyperionProxyHandler {
             match admitted {
                 Ok(lease_id) => Some(lease_id),
                 Err(denial) => {
+                    let sanitized_host = sanitize_host_for_audit(&host);
                     let row = AuditEvent {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
+                        host: sanitized_host,
                         path,
                         action: PolicyAction::Deny,
                         rule_id: None,
@@ -1672,8 +1673,15 @@ fn plain_error_response(status: StatusCode, message: &str) -> Response<Body> {
     res
 }
 
+fn sanitize_host_for_audit(raw_host: &str) -> String {
+    match raw_host.rsplit_once('@') {
+        Some((_, host_part)) => format!("<redacted>@{host_part}"),
+        None => raw_host.to_owned(),
+    }
+}
+
 /// Builds the audit row for a CONNECT tunnel (opened or refused). Only the target
-/// authority is recorded; tunnel payload bytes are never logged.
+/// authority (with any userinfo redacted) is recorded; tunnel payload bytes are never logged.
 fn connect_audit_event(
     req: &Request<Body>,
     action: PolicyAction,
@@ -1685,7 +1693,7 @@ fn connect_audit_event(
         id: generate_id("req"),
         ts_ms: current_time_ms(),
         method: http::Method::CONNECT.as_str().to_owned(),
-        host: extract_request_host(req.uri(), req.headers()),
+        host: sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers())),
         path: String::new(),
         action,
         rule_id: None,

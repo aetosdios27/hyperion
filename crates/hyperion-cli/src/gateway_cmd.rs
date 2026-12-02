@@ -128,7 +128,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
             paint(
                 DIM,
                 format!(
-                    "2. Listening on loopback ({}) — for bridged containers, re-run with `--listen 172.17.0.1:{proxy_port}` (or pass `--network=host` to Docker):",
+                    "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
                     daemon.proxy_addr
                 )
             )
@@ -138,8 +138,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
             paint(
                 DIM,
                 format!(
-                    "   docker run --network=host \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@{} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@{} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>",
-                    daemon.proxy_addr, daemon.proxy_addr
+                    "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
                 )
             )
         );
@@ -191,25 +190,31 @@ fn validate_public_url(raw: &str) -> Result<()> {
     let Some(authority) = parsed.authority() else {
         anyhow::bail!("invalid --public-url: missing host");
     };
-    if authority.host().is_empty() {
+    let auth_str = authority.as_str();
+    if auth_str.contains('@') || parsed.query().is_some() || raw.contains('#') {
+        anyhow::bail!(
+            "invalid --public-url: must not contain userinfo, query parameters, or fragments"
+        );
+    }
+    let host = authority.host();
+    if host.is_empty() {
         anyhow::bail!("invalid --public-url: empty host");
     }
-    if authority.as_str().ends_with(':') {
-        anyhow::bail!("invalid --public-url: empty port");
-    }
-    if let Some(port) = authority.port() {
-        let port_u16 = port
-            .as_str()
+    // Validate the raw port suffix directly because `http::uri::Authority::port()` returns
+    // `None` for both absent and malformed/out-of-range ports (e.g. `:abc` or `:65536`).
+    let after_host = auth_str
+        .strip_prefix(host)
+        .ok_or_else(|| anyhow::anyhow!("invalid --public-url: malformed authority"))?;
+    if !after_host.is_empty() {
+        let port_str = after_host
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid --public-url: malformed authority"))?;
+        let port_u16 = port_str
             .parse::<u16>()
             .map_err(|_| anyhow::anyhow!("invalid --public-url: invalid port"))?;
         if port_u16 == 0 {
             anyhow::bail!("invalid --public-url: port must be 1..=65535");
         }
-    }
-    if authority.as_str().contains('@') || parsed.query().is_some() || raw.contains('#') {
-        anyhow::bail!(
-            "invalid --public-url: must not contain userinfo, query parameters, or fragments"
-        );
     }
     Ok(())
 }
@@ -242,5 +247,28 @@ mod tests {
             .expect_err("non-loopback control_addr must be refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("non-loopback"), "{msg}");
+    }
+
+    #[test]
+    fn validate_public_url_rejects_bad_ports_and_credentials() {
+        assert!(validate_public_url("https://relay.example.com").is_ok());
+        assert!(validate_public_url("https://relay.example.com:8443/base").is_ok());
+        assert!(validate_public_url("http://[::1]:8788").is_ok());
+        for bad in [
+            "https://example.test:abc",
+            "https://example.test:65536",
+            "https://example.test:0",
+            "https://example.test:",
+            "https://:8443",
+            "https://user:pass@example.test",
+            "https://example.test?token=secret",
+            "https://example.test#frag",
+            "ftp://example.test",
+        ] {
+            assert!(
+                validate_public_url(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 }

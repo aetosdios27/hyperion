@@ -60,6 +60,27 @@ async fn read_prefix<R: tokio::io::AsyncRead + Unpin>(
 
 /// Hyperion patch: whether a 4-byte tunnel prefix looks like the start of an HTTP/1
 /// request line (an uppercase method token, optionally followed by a space).
+fn redact_uri_userinfo(uri: &Uri) -> String {
+    let Some(authority) = uri.authority() else {
+        return uri.to_string();
+    };
+    let auth_str = authority.as_str();
+    let Some((_, host_part)) = auth_str.rsplit_once('@') else {
+        return uri.to_string();
+    };
+    let mut out = String::new();
+    if let Some(scheme) = uri.scheme_str() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    out.push_str("<redacted>@");
+    out.push_str(host_part);
+    if let Some(pq) = uri.path_and_query() {
+        out.push_str(pq.as_str());
+    }
+    out
+}
+
 fn looks_like_http_method(prefix: &[u8]) -> bool {
     prefix.len() == 4
         && prefix[..3].iter().all(u8::is_ascii_uppercase)
@@ -149,7 +170,7 @@ where
         fields(
             version = ?req.version(),
             method = %req.method(),
-            uri=%req.uri(),
+            uri = %redact_uri_userinfo(req.uri()),
             client_addr = %self.client_addr,
         )
     )]
