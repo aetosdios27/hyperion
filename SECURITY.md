@@ -43,7 +43,7 @@ Every guarantee below corresponds to active enforcement in `hyperion-core`, `hyp
 
 ## 2. Trust Boundaries
 
-### Local Mode (`hyp claude` / `hyperion up`)
+### Local Mode (`hyp <agent>` / `hyperion up`)
 
 | Threat | Protected? | Notes |
 | --- | --- | --- |
@@ -53,7 +53,9 @@ Every guarantee below corresponds to active enforcement in `hyperion-core`, `hyp
 | Host-hopping credential exfiltration to attacker domains | **Yes** | Built-in provider bindings, `[secrets.*]` scopes, and TOFU host pinning block substitution to unapproved hosts. |
 | Hostile `root` (or same-UID `ptrace`-capable) process on the **same OS kernel** | **No** | A privileged local attacker on the same kernel can read Hyperion's process memory, inspect local vault/CA material, or open direct sockets bypassing `HTTP_PROXY`. |
 
-Defending against a compromised local host kernel or hostile same-machine privileged process requires **split-plane gateway isolation** (running Hyperion on a separate host, VM, or network namespace with kernel-enforced egress routing). Split-plane isolation is planned for **v0.4**.
+> **Trust boundary note:** Local `hyp run` shares your host UID (protecting against accidental leaks, LLM context exfiltration, and unapproved writes), whereas `hyp docker run` / Split-Plane Gateway isolates the agent in a sterile container with zero secrets on disk or in RAM while trusting the host Docker daemon socket.
+
+> **Approvals are out-of-band:** each daemon mints a random operator token (`~/.hyperion/control-<port>.token`, `0600`, never in child env). The local control plane requires it (header/bearer only; no cookies, which browsers share across loopback ports) for the audit feed, and authenticates dashboard WebSockets with single-use, ~20 s tickets from `POST /api/ws-ticket`. Host/Origin are restricted to loopback. `hyp mcp` is notify-only: the agent harness and its MCP client pipe are inside the untrusted zone (a compromised client, a rogue script speaking JSON-RPC, or a harness that auto-accepts elicitations could forge any answer), so the MCP server has no decide path at all, sends no elicitation prompts, and only lists pending escalations. Decisions come only from `hyp prompt`, the dashboard, or Slack/webhook. Agent-controlled text shown on those surfaces (request fields, body-derived descriptions such as a refund `reason`, MCP tool arguments) is stripped of ANSI/terminal escapes, control and bidi characters, length-capped, and labeled as untrusted agent context.
 
 ---
 

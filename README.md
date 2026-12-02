@@ -104,7 +104,7 @@ Hyperion auto-detects the most native approval surface (`--surface auto|terminal
   `[a]` Approve · `[s]` Allow for session · `[d]` Deny · `[e]` Edit · `[v]` Details.
   When running inside tmux, Hyperion automatically opens a centered `tmux display-popup`.
 - **AI Harnesses & ADEs (T3 Code, Claude Code, Cursor, VS Code, Codex, OpenCode):**
-  Run `hyperion mcp` for native MCP `elicitation/create` approvals, and auto-configure any installed harness with:
+  Run `hyperion mcp` so the agent can see pending escalations and tell you where to approve them (it is notify-only: no MCP tool can approve, because the harness is untrusted), and auto-configure any installed harness with:
   ```bash
   hyperion adapter detect
   hyperion adapter show cursor

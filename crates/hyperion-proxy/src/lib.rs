@@ -9,8 +9,14 @@ pub mod lease;
 pub mod notify;
 pub mod proxy;
 
-pub use ca::{CA_CERT_FILENAME, CA_KEY_FILENAME, DEFAULT_CA_CACHE_SIZE, LocalCa};
-pub use control::{ControlState, local_router, relay_router};
+pub use ca::{
+    CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
+    CaInspection, CaLock, DEFAULT_CA_CACHE_SIZE, LocalCa,
+};
+pub use control::{
+    ControlState, OPERATOR_TOKEN_HEADER, WS_PROTOCOL, WS_TICKET_TTL_MS, generate_operator_token,
+    local_router, relay_router,
+};
 pub use error::ProxyError;
 pub use escalate::{
     ABANDONED_REASON, AbandonHook, EscalationCoordinator, FreezeDecision, FreezeOutcome,
@@ -32,5 +38,6 @@ pub use notify::{
 };
 pub use proxy::{
     DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
-    start_proxy, start_proxy_with_connector, start_proxy_with_tls_config,
+    build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
+    start_proxy_with_connector, start_proxy_with_tls_config,
 };

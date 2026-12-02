@@ -54,7 +54,7 @@ pub enum Command {
     /// Run a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
     Docker(DockerArgs),
 
-    /// Run Hyperion's stdio MCP server (with native `elicitation/create` approvals).
+    /// Run Hyperion's stdio MCP server (notify-only: lists pending escalations; approvals stay out-of-band).
     Mcp(McpArgs),
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
@@ -759,6 +759,14 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON with explicit `schema_version`.
     #[arg(long)]
     pub json: bool,
+
+    /// Run a local-only live loopback MITM wire probe across installed runtimes (curl, python3, node, bun, deno) and SSE flush latency.
+    #[arg(long)]
+    pub deep: bool,
+
+    /// Safely auto-repair deterministic issues (0700/0600 permissions, missing init, legacy 4096-01-01 root CA, broken `hyp` symlink).
+    #[arg(long)]
+    pub fix: bool,
 }
 
 #[derive(Debug, Args)]

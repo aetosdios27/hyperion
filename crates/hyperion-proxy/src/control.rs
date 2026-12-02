@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, HOST, ORIGIN};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,9 +17,13 @@ use hyperion_core::{
     AuditFeedResponse, DecisionRequest, DecisionResponse, EscalationDetail, HealthResponse,
     WsServerEvent, is_relay_allowed_path,
 };
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::error::RecvError;
 use tower::ServiceExt as _;
+use zeroize::Zeroizing;
 
 use crate::error::ProxyError;
 use crate::escalate::{EscalationCoordinator, current_time_ms};
@@ -24,11 +31,46 @@ use crate::escalate::{EscalationCoordinator, current_time_ms};
 const DEFAULT_AUDIT_LIMIT: usize = 100;
 const MAX_AUDIT_LIMIT: usize = 500;
 
+/// Lifetime of a WebSocket ticket minted by `POST /api/ws-ticket`.
+pub const WS_TICKET_TTL_MS: u64 = 20_000;
+
+/// WebSocket subprotocol the dashboard negotiates. The ticket rides in a second offered
+/// subprotocol (`hyperion.ticket.<hex>`) so it never appears in a URL that browsers log.
+pub const WS_PROTOCOL: &str = "hyperion.v1";
+const WS_TICKET_PROTOCOL_PREFIX: &str = "hyperion.ticket.";
+
+/// Upper bound on outstanding (unconsumed, unexpired) WebSocket tickets.
+const MAX_OUTSTANDING_WS_TICKETS: usize = 64;
+
+/// Header name for explicit local operator authentication alongside a per-escalation capability token.
+pub const OPERATOR_TOKEN_HEADER: &str = "x-hyperion-operator-token";
+
+fn ticket_digest(ticket: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(ticket.as_bytes()).into()
+}
+
+/// Generates a cryptographically random 32-byte (64 lowercase hex chars) operator token.
+pub fn generate_operator_token() -> Zeroizing<String> {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let mut hex = Zeroizing::new(String::with_capacity(64));
+    for byte in raw {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Shared state for both the local control plane and the public relay router.
 #[derive(Clone)]
 pub struct ControlState {
     pub coordinator: Arc<EscalationCoordinator>,
     pub version: String,
+    operator_token: Arc<Zeroizing<String>>,
+    allowed_port: Option<u16>,
+    /// Single-use WebSocket tickets, keyed by SHA-256 of the ticket (never the raw value) ->
+    /// expiry ms. Never logged.
+    ws_tickets: Arc<Mutex<HashMap<[u8; 32], u64>>>,
 }
 
 impl ControlState {
@@ -36,7 +78,68 @@ impl ControlState {
         Self {
             coordinator,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            operator_token: Arc::new(generate_operator_token()),
+            allowed_port: None,
+            ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_operator_token(mut self, token: Zeroizing<String>) -> Self {
+        self.operator_token = Arc::new(token);
+        self
+    }
+
+    pub fn with_allowed_port(mut self, port: u16) -> Self {
+        self.allowed_port = Some(port);
+        self
+    }
+
+    /// Returns the active local operator token (never log or pass to agent child env).
+    pub fn operator_token(&self) -> &str {
+        self.operator_token.as_str()
+    }
+
+    /// Constant-time verification of a presented local operator token.
+    pub fn verify_operator_token(&self, candidate: &str) -> bool {
+        let expected = self.operator_token.as_bytes();
+        let actual = candidate.as_bytes();
+        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    }
+
+    /// True if ANY presented credential (operator header or bearer) is the operator token.
+    /// Checking every candidate matters: the dashboard sends the operator token in its header
+    /// while a per-escalation capability token may ride in the bearer.
+    fn is_authorized_operator(&self, headers: &HeaderMap) -> bool {
+        operator_token_candidates(headers)
+            .iter()
+            .any(|tok| self.verify_operator_token(tok))
+    }
+
+    /// Mints a random single-use WebSocket ticket valid for [`WS_TICKET_TTL_MS`].
+    /// Returns `None` when too many unexpired tickets are outstanding (or the lock is poisoned).
+    fn mint_ws_ticket(&self, now_ms: u64) -> Option<Zeroizing<String>> {
+        let mut tickets = self.ws_tickets.lock().ok()?;
+        tickets.retain(|_, expires_at| *expires_at > now_ms);
+        if tickets.len() >= MAX_OUTSTANDING_WS_TICKETS {
+            return None;
+        }
+        let ticket = generate_operator_token();
+        tickets.insert(
+            ticket_digest(&ticket),
+            now_ms.saturating_add(WS_TICKET_TTL_MS),
+        );
+        Some(ticket)
+    }
+
+    /// Atomically consumes `ticket`: it is removed under the lock whether or not it is still
+    /// valid, so it can never be redeemed twice.
+    fn consume_ws_ticket(&self, ticket: &str, now_ms: u64) -> bool {
+        let Ok(mut tickets) = self.ws_tickets.lock() else {
+            return false;
+        };
+        tickets
+            .remove(&ticket_digest(ticket))
+            .is_some_and(|expires_at| expires_at > now_ms)
     }
 }
 
@@ -48,6 +151,12 @@ struct AuditQuery {
 #[derive(Debug, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WsTicketResponse {
+    ticket: String,
+    expires_in_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,31 +206,53 @@ impl IntoResponse for ApiError {
 }
 
 /// Builds the full localhost control-plane router (intended ONLY for loopback e.g. `127.0.0.1:8788`).
+///
+/// Enforces:
+/// - Strict `Origin` and `Host` allowlist (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`)
+///   to block DNS rebinding and Cross-Site WebSocket Hijacking (CSWSH).
+/// - Operator authentication (`X-Hyperion-Operator-Token` header or Bearer) on `/api/audit`,
+///   `/api/ws-ticket`, and `/api/escalations/{id}/decide`. No cookies: browsers send cookies to
+///   every port on a host, so any other loopback service could harvest one.
+/// - `/api/events` WebSocket upgrades authenticate with a single-use, short-lived ticket from
+///   `POST /api/ws-ticket`, offered as a `hyperion.ticket.<hex>` subprotocol (browsers cannot set
+///   upgrade headers, and URLs get logged), or the operator header for non-browser clients.
+/// - CSP with `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, and `nosniff` on every
+///   response.
+/// - Stripping of raw `?token=` `capability_path` values from `EscalationSummary` HTTP/WS responses.
 pub fn local_router(state: ControlState, static_fallback: Option<Router>) -> Router {
+    let guard_state = state.clone();
     let router = Router::new()
         .route("/api/health", get(get_health))
+        .route("/api/ws-ticket", post(post_ws_ticket))
         .route("/api/audit", get(get_audit))
         .route("/api/events", get(ws_events))
-        .route("/api/escalations/{id}", get(get_escalation))
-        .route("/api/escalations/{id}/decide", post(post_decide))
+        .route("/api/escalations/{id}", get(get_escalation_local))
+        .route("/api/escalations/{id}/decide", post(post_decide_local))
         .with_state(state);
 
-    match static_fallback {
+    let router = match static_fallback {
         Some(fallback) => router.fallback_service(fallback),
         None => router.fallback(not_found_handler),
-    }
+    };
+
+    router
+        .layer(middleware::from_fn_with_state(
+            guard_state,
+            local_origin_host_guard,
+        ))
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Builds the strictly scoped public `--relay` router.
 ///
 /// ONLY exposes token-gated escalation endpoints and static escalation UI assets.
-/// Explicitly rejects `/api/audit`, `/api/events`, `/api/health`, `/`, and any other
-/// path with `403 Forbidden` so no one with the relay hostname can scrape pending
+/// Explicitly rejects `/api/audit`, `/api/events`, `/api/health`, `/api/ws-ticket`, `/`, and any
+/// other path with `403 Forbidden` so no one with the relay hostname can scrape pending
 /// capability tokens.
 pub fn relay_router(state: ControlState, static_fallback: Option<Router>) -> Router {
     let mut router = Router::new()
-        .route("/api/escalations/{id}", get(get_escalation))
-        .route("/api/escalations/{id}/decide", post(post_decide))
+        .route("/api/escalations/{id}", get(get_escalation_relay))
+        .route("/api/escalations/{id}/decide", post(post_decide_relay))
         .with_state(state);
 
     if let Some(fallback) = static_fallback {
@@ -159,6 +290,84 @@ pub fn relay_router(state: ControlState, static_fallback: Option<Router>) -> Rou
         .layer(middleware::from_fn(relay_path_guard))
 }
 
+async fn local_origin_host_guard(
+    State(state): State<ControlState>,
+    req: Request<AxumBody>,
+    next: Next,
+) -> Response {
+    if let Some(host_hdr) = req.headers().get(HOST) {
+        let Ok(host_str) = host_hdr.to_str() else {
+            return ApiError::new(StatusCode::FORBIDDEN, "invalid Host header").into_response();
+        };
+        if !is_allowed_loopback_host(host_str, state.allowed_port) {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Host header is not an allowed loopback control-plane address",
+            )
+            .into_response();
+        }
+    }
+
+    if let Some(origin_hdr) = req.headers().get(ORIGIN) {
+        let Ok(origin_str) = origin_hdr.to_str() else {
+            return ApiError::new(StatusCode::FORBIDDEN, "invalid Origin header").into_response();
+        };
+        if !is_allowed_loopback_origin(origin_str, state.allowed_port) {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "cross-origin requests to the local control plane are forbidden",
+            )
+            .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+fn is_allowed_loopback_host(raw: &str, allowed_port: Option<u16>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let uri_str = format!("http://{trimmed}");
+    let Ok(uri) = uri_str.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    if auth.as_str().contains('@') {
+        return false;
+    }
+    let host = auth.host();
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+    if !is_loopback {
+        return false;
+    }
+    match allowed_port {
+        Some(expected) => auth.port_u16() == Some(expected),
+        None => true,
+    }
+}
+
+fn is_allowed_loopback_origin(raw: &str, allowed_port: Option<u16>) -> bool {
+    let trimmed = raw.trim();
+    let Ok(uri) = trimmed.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    if uri.path_and_query().is_some_and(|pq| pq.as_str() != "/") {
+        return false;
+    }
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    is_allowed_loopback_host(auth.as_str(), allowed_port)
+}
+
 async fn relay_path_guard(req: Request<AxumBody>, next: Next) -> Response {
     if !is_relay_allowed_path(req.uri().path()) {
         return relay_forbidden_handler().await.into_response();
@@ -174,10 +383,40 @@ async fn get_health(State(state): State<ControlState>) -> Json<HealthResponse> {
     })
 }
 
+async fn post_ws_ticket(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if !state.is_authorized_operator(&headers) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "operator authentication required")
+            .into_response();
+    }
+    let Some(ticket) = state.mint_ws_ticket(current_time_ms()) else {
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many outstanding WebSocket tickets",
+        )
+        .into_response();
+    };
+    let mut resp = Json(WsTicketResponse {
+        ticket: ticket.as_str().to_owned(),
+        expires_in_ms: WS_TICKET_TTL_MS,
+    })
+    .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn get_audit(
     State(state): State<ControlState>,
+    headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditFeedResponse>, ApiError> {
+    if !state.is_authorized_operator(&headers) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "operator authentication required",
+        ));
+    }
+
     let limit = query
         .limit
         .unwrap_or(DEFAULT_AUDIT_LIMIT)
@@ -186,9 +425,13 @@ async fn get_audit(
     let events = ledger
         .list_audit_events(limit)
         .map_err(ProxyError::Ledger)?;
-    let pending_escalations = ledger
+    let mut pending_escalations = ledger
         .list_pending_escalations()
         .map_err(ProxyError::Ledger)?;
+    // Never expose raw `?token=` capability URLs in EscalationSummary HTTP responses.
+    for esc in &mut pending_escalations {
+        esc.capability_path = None;
+    }
 
     Ok(Json(AuditFeedResponse {
         events,
@@ -196,7 +439,55 @@ async fn get_audit(
     }))
 }
 
-async fn get_escalation(
+async fn get_escalation_local(
+    State(state): State<ControlState>,
+    Path(id): Path<String>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+) -> Result<Json<EscalationDetail>, ApiError> {
+    if state.is_authorized_operator(&headers) {
+        let detail = state.coordinator.get_detail_as_operator(&id)?;
+        return Ok(Json(detail));
+    }
+
+    let token = extract_token_query_first(&headers, &query)
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing capability token"))?;
+    let detail = state
+        .coordinator
+        .get_detail(&id, &token, current_time_ms())?;
+    Ok(Json(detail))
+}
+
+async fn post_decide_local(
+    State(state): State<ControlState>,
+    Path(id): Path<String>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    Json(body): Json<DecisionRequest>,
+) -> Result<Json<DecisionResponse>, ApiError> {
+    // An authenticated operator decides directly (a stale capability link alongside the session
+    // cookie must not lock them out). Otherwise a per-escalation capability token (signed,
+    // single-use, short-lived, never exposed by `/api/audit` or `/api/events`) authorizes the
+    // decision on its own, exactly like the relay, so terminal-printed `/escalate/{id}?token=`
+    // links and `hyp prompt` keep working.
+    let response = if state.is_authorized_operator(&headers) {
+        state
+            .coordinator
+            .decide_as_operator(&id, body, current_time_ms())?
+    } else if let Some(cap_token) = extract_token_header_first(&headers, &query) {
+        state
+            .coordinator
+            .decide(&id, &cap_token, body, current_time_ms())?
+    } else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "operator authentication required",
+        ));
+    };
+    Ok(Json(response))
+}
+
+async fn get_escalation_relay(
     State(state): State<ControlState>,
     Path(id): Path<String>,
     Query(query): Query<TokenQuery>,
@@ -211,7 +502,7 @@ async fn get_escalation(
     Ok(Json(detail))
 }
 
-async fn post_decide(
+async fn post_decide_relay(
     State(state): State<ControlState>,
     Path(id): Path<String>,
     Query(query): Query<TokenQuery>,
@@ -227,8 +518,62 @@ async fn post_decide(
     Ok(Json(response))
 }
 
-async fn ws_events(State(state): State<ControlState>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+async fn ws_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // Ticket upgrades are browser-only, so they must carry an Origin (already validated as
+    // loopback by the guard). The ticket is consumed atomically here, before the upgrade.
+    let ticket_ok = headers.contains_key(ORIGIN)
+        && offered_ws_ticket(&headers)
+            .is_some_and(|t| state.consume_ws_ticket(&t, current_time_ms()));
+    if !ticket_ok && !state.is_authorized_operator(&headers) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "operator authentication required")
+            .into_response();
+    }
+    // Only ever select the fixed protocol name, so the ticket is never echoed back.
+    ws.protocols([WS_PROTOCOL])
+        .on_upgrade(move |socket| handle_ws_connection(socket, state))
+}
+
+fn offered_ws_ticket(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|p| p.trim().strip_prefix(WS_TICKET_PROTOCOL_PREFIX))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+/// Security headers for every local control-plane response (dashboard and API): no framing,
+/// no referrer leakage, scripts and connections only from this origin.
+async fn security_headers(req: Request<AxumBody>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: ControlState) {
@@ -238,11 +583,19 @@ async fn handle_ws_connection(socket: WebSocket, state: ControlState) {
     loop {
         tokio::select! {
             recv = rx.recv() => {
-                let event = match recv {
+                let mut event = match recv {
                     Ok(ev) => ev,
                     Err(RecvError::Lagged(skipped)) => WsServerEvent::Lagged { skipped },
                     Err(RecvError::Closed) => break,
                 };
+
+                // Strip raw `?token=` capability URLs from WebSocket EscalationSummary broadcasts.
+                if let WsServerEvent::EscalationCreated {
+                    escalation: ref mut summary,
+                } = event
+                {
+                    summary.capability_path = None;
+                }
 
                 let Ok(json) = serde_json::to_string(&event) else {
                     continue;
@@ -285,11 +638,21 @@ async fn relay_forbidden_handler() -> impl IntoResponse {
     )
 }
 
+fn operator_token_candidates(headers: &HeaderMap) -> Vec<String> {
+    let explicit = headers
+        .get(OPERATOR_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    explicit
+        .into_iter()
+        .chain(extract_bearer_token(headers))
+        .collect()
+}
+
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let trimmed = raw.trim();
     if trimmed.len() < 7 {
         return None;
@@ -321,4 +684,45 @@ fn extract_token_query_first(headers: &HeaderMap, query: &TokenQuery) -> Option<
 
 fn extract_token_header_first(headers: &HeaderMap, query: &TokenQuery) -> Option<String> {
     extract_bearer_token(headers).or_else(|| extract_query_token(query))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hyperion_core::{AuditLedger, CapabilityTokenService};
+
+    use super::{ControlState, MAX_OUTSTANDING_WS_TICKETS, WS_TICKET_TTL_MS};
+    use crate::escalate::EscalationCoordinator;
+
+    fn state() -> ControlState {
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+        let tokens = Arc::new(CapabilityTokenService::generate());
+        ControlState::new(Arc::new(EscalationCoordinator::new(ledger, tokens)))
+    }
+
+    #[test]
+    fn ws_ticket_is_single_use_short_lived_and_bounded() {
+        let state = state();
+        let now = 1_000_000;
+
+        let ticket = state.mint_ws_ticket(now).expect("mint");
+        assert!(state.consume_ws_ticket(&ticket, now + 1));
+        assert!(
+            !state.consume_ws_ticket(&ticket, now + 2),
+            "replay must fail"
+        );
+
+        // Expired tickets are rejected (and removed even on a failed redemption).
+        let ticket = state.mint_ws_ticket(now).expect("mint");
+        assert!(!state.consume_ws_ticket(&ticket, now + WS_TICKET_TTL_MS));
+        assert!(!state.consume_ws_ticket(&ticket, now + 1));
+
+        // Outstanding tickets are capped; expired ones free their slots.
+        for _ in 0..MAX_OUTSTANDING_WS_TICKETS {
+            assert!(state.mint_ws_ticket(now).is_some());
+        }
+        assert!(state.mint_ws_ticket(now).is_none(), "cap must hold");
+        assert!(state.mint_ws_ticket(now + WS_TICKET_TTL_MS + 1).is_some());
+    }
 }

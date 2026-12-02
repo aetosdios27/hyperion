@@ -79,6 +79,7 @@ const AppMessage = UiSchema.TaggedEnum({
   FailedFetchAudit: { error: ApiErrorSchema },
   WsConnected: {},
   WsReconnecting: {},
+  WsLocked: {},
   ReceivedAuditEvent: { event: AuditEventSchema },
   ReceivedEscalationCreated: { escalation: EscalationSummarySchema },
   ReceivedEscalationResolved: {
@@ -162,7 +163,7 @@ const SubmitDecision = Command.make(
   {
     args: {
       id: Schema.String,
-      token: Schema.String,
+      token: Schema.NullOr(Schema.String),
       mock: Schema.Boolean,
       action: DecideActionSchema,
       reason: Schema.NullOr(Schema.String),
@@ -356,6 +357,8 @@ export const App = Html.component({
                 return AppMessage.WsConnected();
               case "Reconnecting":
                 return AppMessage.WsReconnecting();
+              case "Locked":
+                return AppMessage.WsLocked();
               case "Message":
                 switch (ev.payload.type) {
                   case "audit_event":
@@ -462,6 +465,9 @@ export const App = Html.component({
           connection: $.model.route.mock ? "mock" : "reconnecting",
         });
 
+      case "WsLocked":
+        return $.evolve({ connection: "locked" });
+
       case "ReceivedAuditEvent":
         return $.evolve({
           events: (prev) => upsertEvent(prev, message.event),
@@ -556,7 +562,6 @@ export const App = Html.component({
         const isPendingAndActive =
           detail.status === "pending" &&
           detail.expires_at_ms > $.model.nowMs &&
-          $.model.route.token !== null &&
           !$.model.submitting;
 
         if (!isPendingAndActive) {
@@ -567,8 +572,9 @@ export const App = Html.component({
           return $.evolve({ editMode: (v) => !v, submitError: null });
         }
 
+        // No capability token means the operator arrived from the dashboard; the HttpOnly
+        // session cookie authorizes the decision instead.
         const token = $.model.route.token;
-        if (token === null) return $.model;
 
         const trimmedReason = $.model.reason.trim();
         const action = message.key === "a" || message.key === "s" ? "approve" : "deny";
@@ -588,7 +594,7 @@ export const App = Html.component({
       }
 
       case "ClickedApprove": {
-        if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
+        if ($.model.route._tag !== "Escalate" || $.model.submitting) {
           return $.model;
         }
         const trimmedReason = $.model.reason.trim();
@@ -607,7 +613,7 @@ export const App = Html.component({
       }
 
       case "ClickedApproveSession": {
-        if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
+        if ($.model.route._tag !== "Escalate" || $.model.submitting) {
           return $.model;
         }
         const trimmedReason = $.model.reason.trim();
@@ -626,7 +632,7 @@ export const App = Html.component({
       }
 
       case "ClickedDeny": {
-        if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
+        if ($.model.route._tag !== "Escalate" || $.model.submitting) {
           return $.model;
         }
         const trimmedReason = $.model.reason.trim();
@@ -645,7 +651,7 @@ export const App = Html.component({
       }
 
       case "ClickedEditApprove": {
-        if ($.model.route._tag !== "Escalate" || !$.model.route.token || $.model.submitting) {
+        if ($.model.route._tag !== "Escalate" || $.model.submitting) {
           return $.model;
         }
         const parsedHeaders = validateHeadersJson($.model.editedHeadersText);

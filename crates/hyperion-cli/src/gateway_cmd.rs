@@ -85,7 +85,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
     );
     let control = format!(
         "{} {}",
-        paint(LINK, format!("http://{}", daemon.control_addr)),
+        paint(LINK, daemon.dashboard_url()),
         paint(DIM, "· host loopback only")
     );
     let ca_cert = format!(

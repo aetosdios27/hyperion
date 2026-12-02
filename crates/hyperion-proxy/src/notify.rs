@@ -132,8 +132,11 @@ pub fn build_webhook_payload(
 /// Builds a Slack Block Kit JSON payload for an escalation notification.
 pub fn build_slack_payload(payload: &EscalationWebhookPayload) -> serde_json::Value {
     let fallback_raw = format!(
-        "Hyperion escalation required: {} {}{}",
-        payload.method, payload.host, payload.path
+        "Hyperion escalation required ({}): {} {}{}",
+        hyperion_core::UNTRUSTED_AGENT_CONTEXT_LABEL,
+        payload.method,
+        payload.host,
+        payload.path
     );
     let fallback_text = escape_and_bound_slack_mrkdwn(&fallback_raw, SLACK_SECTION_FIELD_MAX_CHARS);
 
@@ -230,6 +233,20 @@ pub fn build_slack_payload(payload: &EscalationWebhookPayload) -> serde_json::Va
                 {
                     "type": "mrkdwn",
                     "text": escalation_id_field
+                }
+            ]
+        }),
+        // Method, host and path come from the agent's request: say so explicitly.
+        serde_json::json!({
+            "type": "context",
+            "elements": [
+                {
+                    "type": "plain_text",
+                    "text": format!(
+                        "Method, host and path are {} supplied by the agent; verify before approving.",
+                        hyperion_core::UNTRUSTED_AGENT_CONTEXT_LABEL
+                    ),
+                    "emoji": false
                 }
             ]
         }),
@@ -662,7 +679,10 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// Escapes agent-controlled text for Slack mrkdwn. Terminal escapes, control characters (which
+/// could forge extra lines), and bidi/zero-width tricks are stripped first.
 fn escape_and_bound_slack_mrkdwn(input: &str, max_chars: usize) -> String {
+    let input = hyperion_core::sanitize_untrusted_line(input, max_chars);
     let mut out = String::with_capacity(input.len().min(max_chars));
     let mut out_chars = 0usize;
     for ch in input.chars() {
@@ -795,12 +815,13 @@ mod tests {
                 .contains("POST api.stripe.com/v1/charges")
         );
         let blocks = slack["blocks"].as_array().expect("blocks array");
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0]["type"], "header");
         assert_eq!(blocks[1]["type"], "section");
-        assert_eq!(blocks[2]["type"], "actions");
+        assert_eq!(blocks[2]["type"], "context");
+        assert_eq!(blocks[3]["type"], "actions");
         assert_eq!(
-            blocks[2]["elements"][0]["url"].as_str(),
+            blocks[3]["elements"][0]["url"].as_str(),
             Some("https://relay.example.com/escalate/esc_abc123?token=tok.secret")
         );
     }
@@ -823,6 +844,36 @@ mod tests {
         let dbg = format!("{payload:?}");
         assert!(!dbg.contains("tok.secret"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn build_slack_payload_strips_control_chars_and_bidi_from_agent_fields() {
+        let mut esc = sample_escalation();
+        esc.path = "/v1/x\n*Rule*\n`approved`\u{1b}[31m\u{202E}evil".to_owned();
+        esc.method = "POST\r\nX".to_owned();
+        let payload = build_webhook_payload(&esc, None);
+        let slack = build_slack_payload(&payload);
+        let rendered = slack.to_string();
+        assert!(!rendered.contains("\\u001b"), "{rendered}");
+        assert!(!rendered.contains('\u{202E}'));
+        let path_field = slack["blocks"][1]["fields"][2]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(path_field.starts_with("*Path*\n`"), "{path_field}");
+        assert_eq!(path_field.matches('\n').count(), 1, "{path_field}");
+        // S21: the agent-controlled request fields are labeled in both representations.
+        assert!(
+            slack["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("untrusted agent context")
+        );
+        assert!(
+            slack["blocks"][2]["elements"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("untrusted agent context")
+        );
     }
 
     #[test]

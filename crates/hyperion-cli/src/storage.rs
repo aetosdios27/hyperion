@@ -17,6 +17,10 @@ use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
+/// Operator tokens are written per control port (`control-<port>.token`) so concurrent daemons
+/// (`hyp up` plus any number of `hyp <agent>` sessions) never overwrite each other's credential.
+pub const CONTROL_TOKEN_PREFIX: &str = "control-";
+pub const CONTROL_TOKEN_SUFFIX: &str = ".token";
 pub const VAULT_FILE_FILENAME: &str = "vault.enc";
 pub const VAULT_KEY_FILENAME: &str = "vault.key";
 pub const KEYRING_SERVICE_NAME: &str = "hyperion";
@@ -62,6 +66,215 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let home = dirs::home_dir()
         .context("could not determine home directory; pass --dir or set HYPERION_HOME")?;
     Ok(home.join(".hyperion"))
+}
+
+/// Path of the operator token file for the control plane listening on `port`.
+pub fn control_token_path(dir: &Path, port: u16) -> PathBuf {
+    dir.join(format!(
+        "{CONTROL_TOKEN_PREFIX}{port}{CONTROL_TOKEN_SUFFIX}"
+    ))
+}
+
+/// All operator token files currently present in `dir`.
+pub fn list_control_token_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.strip_prefix(CONTROL_TOKEN_PREFIX)
+                    .and_then(|rest| rest.strip_suffix(CONTROL_TOKEN_SUFFIX))
+                    .is_some_and(|port| port.parse::<u16>().is_ok())
+            })
+        })
+        .collect()
+}
+
+/// Persists the 32-byte operator token for the control plane on `port` to
+/// `<dir>/control-<port>.token` with owner-only `0o600` permissions on Unix.
+pub fn write_control_token(dir: &Path, port: u16, token: &str) -> Result<PathBuf> {
+    ensure_data_dir(dir)?;
+    let path = control_token_path(dir, port);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("failed to create control token at {}", path.display()))?;
+        file.write_all(token.as_bytes())
+            .with_context(|| format!("failed to write control token at {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush control token at {}", path.display()))?;
+        enforce_file_0600(&path)?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, token.as_bytes())
+            .with_context(|| format!("failed to write control token at {}", path.display()))?;
+    }
+
+    Ok(path)
+}
+
+/// Data-dir-wide liveness lock: every daemon holds it *shared* from before it loads the CA
+/// until it exits, so `hyp doctor` can tell whether any daemon of this data dir is live or
+/// starting (S27). Only ever probed exclusively for an instant.
+pub const DAEMON_LIVENESS_LOCK_FILENAME: &str = "daemon.lock";
+
+fn open_lock_file(path: &Path) -> Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .with_context(|| format!("failed to open lock {}", path.display()))
+}
+
+/// Locks `<dir>/<name>` (shared or exclusive), retrying for at most `timeout`. Fails closed.
+fn lock_with_timeout(
+    dir: &Path,
+    name: &str,
+    shared: bool,
+    timeout: std::time::Duration,
+) -> Result<fs::File> {
+    ensure_data_dir(dir)?;
+    let path = dir.join(name);
+    let file = open_lock_file(&path)?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let attempt = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match attempt {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("timed out waiting for lock {}", path.display())
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+    }
+}
+
+/// Registers a daemon as live for this data dir (shared liveness lock; hold for its lifetime).
+pub fn acquire_daemon_liveness_lock(dir: &Path, timeout: std::time::Duration) -> Result<fs::File> {
+    lock_with_timeout(dir, DAEMON_LIVENESS_LOCK_FILENAME, true, timeout)
+}
+
+/// Whether any daemon of this data dir is live or starting. Indeterminate results count as
+/// live, so callers err on the side of warning.
+pub fn any_daemon_live(dir: &Path) -> bool {
+    let Ok(file) = open_lock_file(&dir.join(DAEMON_LIVENESS_LOCK_FILENAME)) else {
+        return true;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Path of the liveness lock held by the daemon whose control plane listens on `port`.
+pub fn control_lock_path(dir: &Path, port: u16) -> PathBuf {
+    dir.join(format!("{CONTROL_TOKEN_PREFIX}{port}.lock"))
+}
+
+/// Takes the exclusive per-daemon liveness lock `<dir>/control-<port>.lock` and returns the
+/// open handle; the lock is held for as long as the handle lives and is released by the OS
+/// when the daemon exits or crashes. Lets `hyp doctor` tell whether *this* data dir's daemon is
+/// running without any network probe (and so without ever sending the operator token).
+pub fn acquire_daemon_lock(dir: &Path, port: u16) -> Result<fs::File> {
+    ensure_data_dir(dir)?;
+    let path = control_lock_path(dir, port);
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("failed to open daemon lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "another Hyperion daemon for this data dir already holds {}",
+            path.display()
+        ),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("failed to lock {}", path.display()))
+        }
+    }
+}
+
+/// Whether a live daemon for this data dir holds the liveness lock for `port`. A missing lock
+/// file or an unheld lock (crashed daemon) is not live; an indeterminate lock error is
+/// reported as live so callers err on the side of warning.
+pub fn is_daemon_lock_held(dir: &Path, port: u16) -> bool {
+    let Ok(file) = fs::File::open(control_lock_path(dir, port)) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => true,
+    }
+}
+
+/// Reads `<dir>/control-<port>.token` (bounded to 256 bytes, trimmed, zeroized).
+pub fn read_control_token(dir: &Path, port: u16) -> Result<Option<Zeroizing<String>>> {
+    use std::io::Read as _;
+
+    let path = control_token_path(dir, port);
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read control token {}", path.display()));
+        }
+    };
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(257)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read control token {}", path.display()))?;
+    if raw.len() > 256 {
+        bail!(
+            "control token file {} is unexpectedly large",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .with_context(|| format!("control token file {} is not valid UTF-8", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(trimmed.to_owned())))
 }
 
 /// Ensures the data directory exists with `0o700` permissions on Unix.
@@ -451,8 +664,12 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
             | "ALL_PROXY"
             | "SSL_CERT_FILE"
             | "NODE_EXTRA_CA_CERTS"
+            | "NODE_USE_ENV_PROXY"
             | "REQUESTS_CA_BUNDLE"
             | "CURL_CA_BUNDLE"
+            | "AWS_CA_BUNDLE"
+            | "PIP_CERT"
+            | "GIT_SSL_CAINFO"
             | "DENO_CERT"
     ) || upper.starts_with("HYPERION_")
 }
@@ -703,5 +920,25 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_lock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn liveness_lock_is_shared_and_probe_leaves_no_lock_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!any_daemon_live(dir.path()));
+
+        // Liveness: shared holders are visible to the probe, and the probe leaves no lock behind.
+        let d1 = acquire_daemon_liveness_lock(dir.path(), Duration::from_millis(100)).expect("d1");
+        let d2 = acquire_daemon_liveness_lock(dir.path(), Duration::from_millis(100)).expect("d2");
+        assert!(any_daemon_live(dir.path()));
+        drop((d1, d2));
+        assert!(!any_daemon_live(dir.path()));
+        assert!(acquire_daemon_liveness_lock(dir.path(), Duration::from_millis(100)).is_ok());
     }
 }

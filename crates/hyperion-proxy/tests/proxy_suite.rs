@@ -290,7 +290,9 @@ async fn control_plane_local_router_endpoints_and_token_enforcement() {
         Arc::clone(&ledger),
         Arc::clone(&tokens),
     ));
-    let app = local_router(ControlState::new(Arc::clone(&coord)), None);
+    let control_state = ControlState::new(Arc::clone(&coord));
+    let operator_token = control_state.operator_token().to_owned();
+    let app = local_router(control_state, None);
 
     // GET /api/health
     let res = app
@@ -320,12 +322,14 @@ async fn control_plane_local_router_endpoints_and_token_enforcement() {
     let token =
         extract_token_from_path(created.capability_path.as_deref().expect("capability_path"));
 
-    // GET /api/audit includes pending escalation with capability_path
+    // GET /api/audit (operator-authenticated) includes the pending escalation but never its
+    // raw capability_path.
     let res = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/audit?limit=50")
+                .header("x-hyperion-operator-token", operator_token.as_str())
                 .body(AxumBody::empty())
                 .expect("req"),
         )
@@ -336,7 +340,7 @@ async fn control_plane_local_router_endpoints_and_token_enforcement() {
     let feed: AuditFeedResponse = serde_json::from_slice(&body).expect("json");
     assert_eq!(feed.pending_escalations.len(), 1);
     assert_eq!(feed.pending_escalations[0].id, created.id);
-    assert!(feed.pending_escalations[0].capability_path.is_some());
+    assert!(feed.pending_escalations[0].capability_path.is_none());
 
     // GET /api/escalations/{id} without token -> 401
     let res = app

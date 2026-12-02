@@ -1,6 +1,7 @@
 import type { Html } from "@effect/ui/html";
 import { HyperionLogo } from "../components/Logo.ts";
 import { decodeRequestIntent } from "../decode.ts";
+import { MAX_HEADLINE_CHARS, sanitizeUntrustedLine } from "../untrusted.ts";
 import {
   buildEscalationHref,
   formatRemainingMs,
@@ -85,6 +86,16 @@ function ConnectionIndicator<M>(h: Html.H<M>, connection: ConnectionStatus) {
       .children(
         h.span.class("h-1.5 w-1.5 rounded-full bg-[#8B909A]"),
         "Demo"
+      );
+  }
+  if (connection === "locked") {
+    return h.span
+      .class(
+        "inline-flex items-center gap-1.5 rounded-md border border-[#23262D] bg-[#171A1F] px-2.5 py-1 text-xs text-[#8B909A]"
+      )
+      .children(
+        h.span.class("h-1.5 w-1.5 rounded-full bg-[#8B909A]"),
+        "Locked · open the dashboard link printed by hyp up"
       );
   }
   if (connection === "connected") {
@@ -307,7 +318,7 @@ export function CommandStreamView<M>(h: Html.H<M>, props: CommandStreamViewProps
                         h.div.class("space-y-1").children(
                           h.h3
                             .class("text-sm font-medium text-[#ECEAE4] leading-snug")
-                            .children(intent.headline),
+                            .children(sanitizeUntrustedLine(intent.headline, MAX_HEADLINE_CHARS)),
                           h.div
                             .class("font-mono text-[11px] text-[#8B909A] break-all line-clamp-2")
                             .children(`${esc.host}${esc.path}`)

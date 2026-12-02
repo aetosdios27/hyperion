@@ -15,12 +15,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
-use hyperion_core::{CA_BUNDLE_ENV_VARS, PROXY_ENV_VARS, SecretValue, WsServerEvent};
+use hyperion_core::{PROXY_ENV_VARS, SecretValue, WsServerEvent};
 use hyperion_proxy::EscalationCoordinator;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
-use crate::commands::{EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS};
+use crate::commands::{
+    ADDITIVE_CA_CERT_ENV_VARS, NO_PROXY_ENV_VARS, NODE_USE_ENV_PROXY_ENV,
+    REPLACEMENT_CA_BUNDLE_ENV_VARS, STRIPPED_CHILD_ENV_VARS,
+};
 use crate::prompt::{extract_token_from_capability_path, run_prompt_in_process};
 use crate::term;
 
@@ -31,6 +34,7 @@ pub struct PtyRunConfig<'a> {
     pub proxy_url: &'a str,
     pub no_proxy: &'a str,
     pub ca_cert_path: &'a Path,
+    pub ca_bundle_path: &'a Path,
     /// Non-secret `.env` config passed to the child as plaintext.
     pub config_env: &'a [(String, SecretValue)],
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
@@ -162,16 +166,20 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
             cmd.env(env_var, placeholder);
         }
     }
+    for var in STRIPPED_CHILD_ENV_VARS {
+        cmd.env_remove(var);
+    }
     for var in PROXY_ENV_VARS {
         cmd.env(var, config.proxy_url);
     }
+    cmd.env(NODE_USE_ENV_PROXY_ENV, "1");
     for var in NO_PROXY_ENV_VARS {
         cmd.env(var, config.no_proxy);
     }
-    for var in CA_BUNDLE_ENV_VARS {
-        cmd.env(var, config.ca_cert_path);
+    for var in REPLACEMENT_CA_BUNDLE_ENV_VARS {
+        cmd.env(var, config.ca_bundle_path);
     }
-    for var in EXTRA_CA_BUNDLE_ENV_VARS {
+    for var in ADDITIVE_CA_CERT_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
     }
 

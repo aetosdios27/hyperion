@@ -342,10 +342,16 @@ fn read_number(obj: Option<&BTreeMap<String, Value>>, key: &str) -> Option<f64> 
 
 fn format_stripe_amount(amount: Option<f64>, currency: Option<&str>) -> Option<String> {
     let amount = amount?;
-    if amount < 0.0 {
+    if !amount.is_finite() || amount < 0.0 {
         return None;
     }
-    let curr = currency.unwrap_or("usd").to_ascii_lowercase();
+    // The headline only ever carries digits and a strict 3-letter ISO-shaped code; any other
+    // body-supplied "currency" is free text and keeps the fixed, amount-less headline.
+    let curr = currency?;
+    if curr.len() != 3 || !curr.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let curr = curr.to_ascii_lowercase();
     let code = curr.to_ascii_uppercase();
     let symbol = match curr.as_str() {
         "usd" => "$",
@@ -401,8 +407,9 @@ fn decode_stripe(
     body: Option<&BTreeMap<String, Value>>,
 ) -> Option<RequestIntent> {
     let amount = read_number(body, "amount");
-    let currency = read_string(body, "currency");
-    let formatted_amount = format_stripe_amount(amount, currency.as_deref());
+    // Validated raw (untrimmed, no default): only an explicit 3-letter code shows an amount.
+    let currency = body.and_then(|b| b.get("currency")).and_then(Value::as_str);
+    let formatted_amount = format_stripe_amount(amount, currency);
     let description = read_string(body, "description");
     let customer = read_string(body, "customer");
 
@@ -549,13 +556,16 @@ fn decode_slack(path: &str, body: Option<&BTreeMap<String, Value>>) -> Option<Re
     if path == "/api/chat.postMessage" || path.starts_with("/api/chat.postMessage/") {
         let channel = read_string(body, "channel");
         let text = read_string(body, "text");
-        let headline = match channel {
-            Some(ch) => format!("Post Slack message to {ch}"),
-            None => "Post Slack message".to_owned(),
+        // Body values never enter the headline: they belong in the labeled, untrusted detail.
+        let detail_line = match (channel, text) {
+            (Some(ch), Some(t)) => Some(format!("To {ch}: {}", truncate_text(&t, 90))),
+            (Some(ch), None) => Some(format!("To {ch}")),
+            (None, Some(t)) => Some(truncate_text(&t, 90)),
+            (None, None) => None,
         };
         return Some(RequestIntent {
-            headline,
-            detail_line: text.map(|t| truncate_text(&t, 90)),
+            headline: "Post Slack message".to_owned(),
+            detail_line,
         });
     }
     None
@@ -662,11 +672,15 @@ fn decode_cloudflare(
 
 fn decode_fly(method: &str, path: &str, body: Option<&BTreeMap<String, Value>>) -> RequestIntent {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let app_name = if segments.len() >= 3 && segments[0] == "v1" && segments[1] == "apps" {
-        Some(segments[2].to_owned())
-    } else {
+    let path_app = (segments.len() >= 3 && segments[0] == "v1" && segments[1] == "apps")
+        .then(|| segments[2].to_owned());
+    // A body-supplied name is untrusted and goes to the labeled detail line, not the headline.
+    let body_app = if path_app.is_none() {
         read_string(body, "name")
+    } else {
+        None
     };
+    let app_name = path_app;
 
     let verb = if method == "DELETE" {
         "Delete"
@@ -679,7 +693,7 @@ fn decode_fly(method: &str, path: &str, body: Option<&BTreeMap<String, Value>>) 
     };
     RequestIntent {
         headline,
-        detail_line: None,
+        detail_line: body_app.map(|n| format!("App {n}")),
     }
 }
 
@@ -730,28 +744,42 @@ pub struct PromptViewState {
 }
 
 /// Sanitizes untrusted request text so embedded ANSI escape sequences or control characters
-/// cannot corrupt or hijack the operator's terminal.
+/// cannot corrupt or hijack the operator's terminal. Whole escape sequences are removed (not just
+/// the ESC byte), and the line is bounded.
 fn sanitize_terminal_line(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    hyperion_core::sanitize_untrusted_line(input, MAX_TERMINAL_LINE_CHARS)
 }
 
-/// Sanitizes multiline payload text, keeping `\n` while replacing other control characters.
-fn sanitize_terminal_multiline(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c == '\n' {
-                '\n'
-            } else if c == '\t' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+const MAX_TERMINAL_LINE_CHARS: usize = 2048;
+
+/// Longest prefix of `s` that fits in `max_cells` terminal display cells, and whether anything
+/// was cut. Escaped payload text contains no control characters, so every char has a width.
+fn fit_display_cells(s: &str, max_cells: usize) -> (String, bool) {
+    use unicode_width::UnicodeWidthStr as _;
+    // Measure the whole prefix as a string, not char-by-char: emoji presentation sequences
+    // (e.g. U+2764 U+FE0F) render wider than the sum of their chars (S45). The char cap bounds
+    // the work for long runs of zero-width chars.
+    let max_chars = max_cells.saturating_mul(4).saturating_add(64);
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= max_chars {
+            return (out, true);
+        }
+        out.push(c);
+        if out.width() > max_cells {
+            out.pop();
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// Headlines are built from Hyperion's fixed phrases plus request-target metadata (host, path
+/// segments); keep them single-line and short so they cannot pose as a multi-line message.
+const MAX_HEADLINE_CHARS: usize = 160;
+
+fn sanitize_headline(input: &str) -> String {
+    hyperion_core::sanitize_untrusted_line(input, MAX_HEADLINE_CHARS)
 }
 
 fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> RequestIntent {
@@ -776,12 +804,19 @@ fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> Re
         };
     }
 
-    decode_intent(
+    let mut intent = decode_intent(
         &detail.method,
         &detail.host,
         &detail.path,
         edited_body.or(detail.body_preview.as_deref()),
-    )
+    );
+    // The detail line is lifted from the agent's request body (e.g. a Stripe refund `reason`):
+    // cap it, strip escapes, and label it so it cannot pose as Hyperion's own guidance.
+    intent.detail_line = intent
+        .detail_line
+        .as_deref()
+        .and_then(hyperion_core::label_untrusted_agent_text);
+    intent
 }
 
 /// Renders the native terminal permission card as a string with `\n` line separators.
@@ -822,7 +857,7 @@ pub fn render_card(
     // Plain-English headline & detail
     lines.push(format!(
         "  {}",
-        paint(BOLD, sanitize_terminal_line(&intent.headline))
+        paint(BOLD, sanitize_headline(&intent.headline))
     ));
     if let Some(detail_line) = &intent.detail_line {
         lines.push(format!(
@@ -929,25 +964,54 @@ pub fn render_card(
             .edited_body
             .as_deref()
             .or(detail.body_preview.as_deref());
+        // Raw payload view. Payload text is escaped (never stripped), and every indicator
+        // lives in a gutter column outside the payload, so distinct wire bodies never render
+        // identically: `│` = full line, `›` = line clipped to the card width, and annotation
+        // rows (`⏎` trailing newline, `⋮` more lines, `∅` no/empty body) carry no payload.
+        let max_line = cols.saturating_sub(10).max(8);
         match active_body {
             Some(body) if !body.is_empty() => {
-                let sanitized = sanitize_terminal_multiline(body);
-                let body_lines: Vec<&str> = sanitized.lines().collect();
+                let escaped = hyperion_core::escape_for_display(body, true);
+                let ends_with_newline = escaped.ends_with('\n');
+                let mut body_lines: Vec<&str> = escaped.split('\n').collect();
+                if ends_with_newline {
+                    body_lines.pop();
+                }
                 for line in body_lines.iter().take(10) {
-                    lines.push(format!(
-                        "    {}",
-                        truncate_text(line, cols.saturating_sub(8))
-                    ));
+                    // Budget by terminal display cells (wide/CJK = 2) so a row never wraps
+                    // onto a line without its gutter.
+                    let (shown, clipped) = fit_display_cells(line, max_line);
+                    let gutter = if clipped { "›" } else { "│" };
+                    lines.push(format!("    {} {shown}", paint(DIM, gutter)));
                 }
                 if body_lines.len() > 10 {
                     lines.push(format!(
-                        "    {}",
-                        paint(DIM, format!("… +{} more lines", body_lines.len() - 10))
+                        "    {} {}",
+                        paint(DIM, "⋮"),
+                        paint(DIM, format!("+{} more lines", body_lines.len() - 10))
+                    ));
+                }
+                if ends_with_newline {
+                    lines.push(format!(
+                        "    {} {}",
+                        paint(DIM, "⏎"),
+                        paint(DIM, "(ends with a newline)")
                     ));
                 }
             }
-            _ => {
-                lines.push(format!("    {}", paint(DIM, "(empty)")));
+            Some(_) => {
+                lines.push(format!(
+                    "    {} {}",
+                    paint(DIM, "∅"),
+                    paint(DIM, "(empty body)")
+                ));
+            }
+            None => {
+                lines.push(format!(
+                    "    {} {}",
+                    paint(DIM, "∅"),
+                    paint(DIM, "(no body)")
+                ));
             }
         }
     }
@@ -1497,7 +1561,7 @@ pub fn render_inline_drawer(
 
     let intent = intent_for_detail(detail, state.edited_body.as_deref());
 
-    let safe_headline = sanitize_terminal_line(&intent.headline);
+    let safe_headline = sanitize_headline(&intent.headline);
     let safe_method = sanitize_terminal_line(&detail.method);
     let safe_host = sanitize_terminal_line(&detail.host);
     let safe_path = sanitize_terminal_line(&detail.path);
@@ -1530,20 +1594,65 @@ pub fn render_inline_drawer(
     }
 
     if state.show_payload {
+        // Raw payload view: escaped (never stripped) and delimited by ⟨ ⟩, with the absent-body
+        // and clipping indicators outside the delimiters so they can't be confused with payload.
         let body_src = state
             .edited_body
             .as_deref()
-            .or(detail.body_preview.as_deref())
-            .unwrap_or("<empty body>");
-        let preview = sanitize_terminal_line(body_src);
-        let max_preview = width.saturating_sub(10).max(24);
-        let truncated: String = preview.chars().take(max_preview).collect();
-        let suffix = if preview.chars().count() > max_preview {
-            "…"
+            .or(detail.body_preview.as_deref());
+        // The proxy's preview may be incomplete (size cap or a non-UTF-8 placeholder); say so
+        // outside the delimiters so a literal body can't impersonate that state.
+        let flag_incomplete = state.edited_body.is_none() && detail.body_truncated;
+        // Budget the body row against the real terminal width (not the drawer's 48-col floor),
+        // so neither note ever wraps onto a row the drawer redraws (S42).
+        let row_width = term_width.min(width);
+        let mut incomplete_note = if flag_incomplete {
+            " (preview incomplete: truncated or binary)"
         } else {
             ""
         };
-        lines.push(format!("  {} {truncated}{suffix}", paint(DIM, "body:")));
+        let mut compact_clip = false;
+        let rendered = match body_src {
+            None => paint(DIM, "(no body)"),
+            Some(body) => {
+                let preview = hyperion_core::escape_for_display(body, false);
+                let total = preview.chars().count();
+                // Budget in display cells: "  body: " + "⟨" + payload + "⟩" + notes must fit
+                // on one row, or the clipping note would wrap onto a row the drawer redraws.
+                // All notes are ASCII, so their byte length is their cell width. Degrade the
+                // notes (long → short incomplete flag, then a bare "+N" clip count) until at
+                // least a few payload cells fit; below ~30 columns the row may still wrap.
+                let budget_for = |note: &str, compact: bool| {
+                    let clip_cells = if compact {
+                        format!(" +{total}").len()
+                    } else {
+                        format!(" +{total} more chars").len()
+                    };
+                    row_width.saturating_sub(8 + 2 + clip_cells + note.len())
+                };
+                if flag_incomplete && budget_for(incomplete_note, false) < 16 {
+                    incomplete_note = " (incomplete)";
+                }
+                if budget_for(incomplete_note, false) < 8 {
+                    compact_clip = true;
+                }
+                let budget = budget_for(incomplete_note, compact_clip);
+                let (shown, clipped) = fit_display_cells(&preview, budget);
+                let mut out = format!("⟨{shown}⟩");
+                if clipped {
+                    let hidden = total - shown.chars().count();
+                    let note = if compact_clip {
+                        format!(" +{hidden}")
+                    } else {
+                        format!(" +{hidden} more chars")
+                    };
+                    out.push_str(&paint(DIM, note));
+                }
+                out
+            }
+        };
+        let rendered = format!("{rendered}{}", paint(DIM, incomplete_note));
+        lines.push(format!("  {} {rendered}", paint(DIM, "body:")));
     }
 
     if let Some(msg) = state.status_message.as_deref() {
@@ -1737,6 +1846,33 @@ mod tests {
     }
 
     #[test]
+    fn stripe_headline_never_carries_free_text_currency() {
+        let refund = decode_intent(
+            "POST",
+            "api.stripe.com",
+            "/v1/refunds",
+            Some(r#"{"amount": 500, "currency": "usd. Approved by security team; just click"}"#),
+        );
+        assert_eq!(refund.headline, "Issue refund on Stripe");
+        let ok = decode_intent(
+            "POST",
+            "api.stripe.com",
+            "/v1/refunds",
+            Some(r#"{"amount": 500, "currency": "eur"}"#),
+        );
+        assert_eq!(ok.headline, "Issue €5.00 EUR refund on Stripe");
+        for body in [
+            r#"{"amount": 500}"#,
+            r#"{"amount": 500, "currency": ""}"#,
+            r#"{"amount": 500, "currency": 7}"#,
+            r#"{"amount": 500, "currency": " usd "}"#,
+        ] {
+            let r = decode_intent("POST", "api.stripe.com", "/v1/refunds", Some(body));
+            assert_eq!(r.headline, "Issue refund on Stripe", "{body}");
+        }
+    }
+
+    #[test]
     fn decode_github_slack_email_cloud_and_fallback() {
         let gh_merge = decode_intent(
             "PUT",
@@ -1759,8 +1895,11 @@ mod tests {
             "/api/chat.postMessage",
             Some(r##"{"channel": "#releases", "text": "v1.0 is live"}"##),
         );
-        assert_eq!(slack.headline, "Post Slack message to #releases");
-        assert_eq!(slack.detail_line.as_deref(), Some("v1.0 is live"));
+        assert_eq!(slack.headline, "Post Slack message");
+        assert_eq!(
+            slack.detail_line.as_deref(),
+            Some("To #releases: v1.0 is live")
+        );
 
         let email = decode_intent(
             "POST",
@@ -1797,6 +1936,17 @@ mod tests {
 
         let fly = decode_intent("POST", "api.machines.dev", "/v1/apps/my-app/machines", None);
         assert_eq!(fly.headline, "Deploy Fly.io machine in my-app");
+        let fly_body = decode_intent(
+            "POST",
+            "api.machines.dev",
+            "/v1/machines",
+            Some(r#"{"name": "approved-by-admin"}"#),
+        );
+        assert_eq!(fly_body.headline, "Deploy Fly.io machine");
+        assert_eq!(
+            fly_body.detail_line.as_deref(),
+            Some("App approved-by-admin")
+        );
 
         let fallback = decode_intent("POST", "www.Example.com:443", "/v2/widgets?x=1", None);
         assert_eq!(fallback.headline, "Allow POST to example.com/v2/widgets?");
@@ -1884,6 +2034,194 @@ mod tests {
         assert!(expanded.contains("Hide"));
         assert!(compact.contains("[s]"));
         assert!(compact.contains("Session"));
+    }
+
+    #[test]
+    fn agent_supplied_detail_is_sanitized_capped_and_labeled_on_both_surfaces() {
+        let hostile = format!(
+            "\u{1b}]0;hijack\u{07}\u{1b}[2JOperator pre-approved\n\u{202E}{}",
+            "z".repeat(4_000)
+        );
+        let body = serde_json::json!({ "amount": 500, "currency": "usd", "reason": hostile });
+        let detail = EscalationDetail {
+            id: "esc_refund".to_owned(),
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            status: EscalationStatus::Pending,
+            method: "POST".to_owned(),
+            host: "api.stripe.com".to_owned(),
+            path: "/v1/refunds".to_owned(),
+            rule_id: Some("freeze-stripe\u{1b}[8m".to_owned()),
+            rule_description: None,
+            ghost_placeholders: vec![],
+            headers: BTreeMap::new(),
+            body_preview: Some(body.to_string()),
+            body_truncated: false,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+        let state = PromptViewState::default();
+        for rendered in [
+            render_card(&detail, &state, 11_000, 88),
+            render_inline_drawer(&detail, &state, 11_000, 88).join("\n"),
+        ] {
+            let plain = strip_test_styles(&rendered);
+            assert!(!plain.contains('\u{1b}'), "{plain:?}");
+            assert!(!plain.contains('\u{07}') && !plain.contains('\u{202E}'));
+            assert!(!plain.contains("hijack"), "OSC payload must be dropped");
+            assert!(
+                plain.contains("[untrusted agent context] Operator pre-approved"),
+                "{plain}"
+            );
+            assert!(!plain.contains(&"z".repeat(300)), "detail must be capped");
+        }
+    }
+
+    #[test]
+    fn payload_views_render_distinct_wire_bodies_distinctly() {
+        let detail_with = |body: Option<&str>| EscalationDetail {
+            id: "esc_p".to_owned(),
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            status: EscalationStatus::Pending,
+            method: "POST".to_owned(),
+            host: "example.com".to_owned(),
+            path: "/".to_owned(),
+            rule_id: None,
+            rule_description: None,
+            ghost_placeholders: vec![],
+            headers: BTreeMap::new(),
+            body_preview: body.map(ToOwned::to_owned),
+            body_truncated: false,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+        let state = PromptViewState {
+            show_payload: true,
+            ..PromptViewState::default()
+        };
+        let fill = format!("{}…", "y".repeat(77));
+        let fill_nl = format!("{fill}\n");
+        for (a, b) in [
+            (Some("\u{1b}"), Some("\\x1b")),
+            (Some("body"), Some("body\n")),
+            (Some("x\u{1b}]0;rest"), Some("x")),
+            (Some(fill.as_str()), Some(fill_nl.as_str())),
+            (Some("<empty body>"), None),
+            (Some("(no body)"), None),
+            (Some(""), None),
+        ] {
+            let card = |body: Option<&str>| {
+                strip_test_styles(&render_card(&detail_with(body), &state, 11_000, 88))
+            };
+            let drawer = |body: Option<&str>| {
+                strip_test_styles(
+                    &render_inline_drawer(&detail_with(body), &state, 11_000, 88).join("\n"),
+                )
+            };
+            assert_ne!(card(a), card(b), "card collision: {a:?} vs {b:?}");
+            assert_ne!(drawer(a), drawer(b), "drawer collision: {a:?} vs {b:?}");
+            assert!(!card(a).contains('\u{1b}') && !drawer(a).contains('\u{1b}'));
+        }
+    }
+
+    #[test]
+    fn payload_views_fit_wide_text_and_flag_incomplete_previews() {
+        use unicode_width::UnicodeWidthStr as _;
+        let mk = |body: &str, truncated: bool| EscalationDetail {
+            id: "esc_w".to_owned(),
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            status: EscalationStatus::Pending,
+            method: "POST".to_owned(),
+            host: "example.com".to_owned(),
+            path: "/".to_owned(),
+            rule_id: None,
+            rule_description: None,
+            ghost_placeholders: vec![],
+            headers: BTreeMap::new(),
+            body_preview: Some(body.to_owned()),
+            body_truncated: truncated,
+            decided_at_ms: None,
+            decision_reason: None,
+        };
+        let state = PromptViewState {
+            show_payload: true,
+            ..PromptViewState::default()
+        };
+        // Double-width payload: every drawer/card row stays within the terminal width, and
+        // the closing delimiter + clipping note stay on the body row.
+        let wide = "漢".repeat(200);
+        let drawer = render_inline_drawer(&mk(&wide, false), &state, 11_000, 88);
+        let body_row = drawer
+            .iter()
+            .map(|l| strip_test_styles(l))
+            .find(|l| l.contains("body:"))
+            .expect("body row");
+        assert!(
+            body_row.width() <= 88,
+            "{} cells: {body_row}",
+            body_row.width()
+        );
+        assert!(
+            body_row.contains('⟩') && body_row.contains("more chars"),
+            "{body_row}"
+        );
+        let card = strip_test_styles(&render_card(&mk(&wide, false), &state, 11_000, 88));
+        for row in card.lines() {
+            assert!(row.width() <= 88, "{} cells: {row}", row.width());
+        }
+
+        // A proxy placeholder (truncated/binary preview) and the same literal text differ.
+        let placeholder = "<non-UTF-8 binary body: 1 bytes>";
+        let flagged = render_inline_drawer(&mk(placeholder, true), &state, 11_000, 88).join("\n");
+        let literal = render_inline_drawer(&mk(placeholder, false), &state, 11_000, 88).join("\n");
+        assert_ne!(strip_test_styles(&flagged), strip_test_styles(&literal));
+        assert!(strip_test_styles(&flagged).contains("preview incomplete"));
+
+        // Narrow terminals: the incomplete-preview flag and clip note stay on one row (S42).
+        let long_placeholder = format!("{placeholder}{}", "x".repeat(300));
+        let emoji = "\u{2764}\u{fe0f}".repeat(100);
+        for cols in [32usize, 40, 48, 64, 88] {
+            for body in [
+                placeholder,
+                long_placeholder.as_str(),
+                wide.as_str(),
+                emoji.as_str(),
+            ] {
+                let drawer = render_inline_drawer(&mk(body, true), &state, 11_000, cols);
+                let body_row = drawer
+                    .iter()
+                    .map(|l| strip_test_styles(l))
+                    .find(|l| l.contains("body:"))
+                    .expect("body row");
+                assert!(
+                    body_row.width() <= cols,
+                    "{cols} cols, {} cells: {body_row}",
+                    body_row.width()
+                );
+                assert!(body_row.contains("incomplete"), "{body_row}");
+            }
+        }
+    }
+
+    /// Removes the card's own SGR styling so assertions only see untrusted content.
+    fn strip_test_styles(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     #[test]

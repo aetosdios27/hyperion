@@ -421,8 +421,16 @@ fn e2e_init_secret_lifecycle_audit_and_run_env_injection() {
             );
         }
 
+        // Trust-store-replacing vars get the combined bundle (system + webpki + Hyperion roots);
+        // additive vars get Hyperion's standalone CA.
+        let bundle_path = home.join("ca-bundle.pem").to_string_lossy().into_owned();
         for ca_var in CA_BUNDLE_ENV_VARS {
-            let expected = format!("{ca_var}={ca_path}");
+            let expected_path = if ca_var == "NODE_EXTRA_CA_CERTS" {
+                &ca_path
+            } else {
+                &bundle_path
+            };
+            let expected = format!("{ca_var}={expected_path}");
             assert!(
                 env_stdout.lines().any(|line| line == expected),
                 "missing {expected} in child env:\n{env_stdout}"
@@ -1400,14 +1408,17 @@ fn e2e_python3_runtime_smoke_env_hygiene() {
     );
 
     let ca_path = home.join("ca.pem").to_string_lossy().into_owned();
+    let bundle_path = home.join("ca-bundle.pem").to_string_lossy().into_owned();
     let py_script = r#"import json, os
-keys = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "DENO_CERT", "NO_PROXY", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+keys = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "DENO_CERT", "AWS_CA_BUNDLE", "PIP_CERT", "GIT_SSL_CAINFO", "NODE_USE_ENV_PROXY", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 print(json.dumps({k: os.environ.get(k) for k in keys}))
 "#;
 
     let run_out = cli_cmd(&home)
         .env("NO_PROXY", "internal.corp")
         .env_remove("no_proxy")
+        .env("ALL_PROXY", "socks5://127.0.0.1:1080")
+        .env("all_proxy", "socks5://127.0.0.1:1080")
         .args(["run", "--", "python3", "-c", py_script])
         .output()
         .expect("run python3 smoke");
@@ -1419,17 +1430,40 @@ print(json.dumps({k: os.environ.get(k) for k in keys}))
 
     let env_map: serde_json::Value =
         serde_json::from_slice(&run_out.stdout).expect("valid JSON from python3");
-    assert_eq!(
-        env_map["REQUESTS_CA_BUNDLE"].as_str(),
-        Some(ca_path.as_str())
-    );
-    assert_eq!(env_map["SSL_CERT_FILE"].as_str(), Some(ca_path.as_str()));
-    assert_eq!(
-        env_map["NODE_EXTRA_CA_CERTS"].as_str(),
-        Some(ca_path.as_str())
-    );
-    assert_eq!(env_map["CURL_CA_BUNDLE"].as_str(), Some(ca_path.as_str()));
-    assert_eq!(env_map["DENO_CERT"].as_str(), Some(ca_path.as_str()));
+    for var in [
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "PIP_CERT",
+        "GIT_SSL_CAINFO",
+    ] {
+        assert_eq!(
+            env_map[var].as_str(),
+            Some(bundle_path.as_str()),
+            "{var} must point at the combined bundle"
+        );
+    }
+    for var in ["NODE_EXTRA_CA_CERTS", "DENO_CERT"] {
+        assert_eq!(env_map[var].as_str(), Some(ca_path.as_str()), "{var}");
+    }
+    assert_eq!(env_map["NODE_USE_ENV_PROXY"].as_str(), Some("1"));
+    assert!(env_map["ALL_PROXY"].is_null(), "ALL_PROXY must be stripped");
+    assert!(env_map["all_proxy"].is_null(), "all_proxy must be stripped");
+    for var in ["http_proxy", "https_proxy"] {
+        assert!(
+            env_map[var]
+                .as_str()
+                .is_some_and(|v| v.starts_with("http://127.0.0.1:")),
+            "unexpected {var}: {:?}",
+            env_map[var]
+        );
+    }
+    // The bundle must hold the Hyperion root plus public roots, not just the Hyperion CA.
+    let bundle = std::fs::read_to_string(&bundle_path).expect("read ca-bundle.pem");
+    let hyperion_ca = std::fs::read_to_string(&ca_path).expect("read ca.pem");
+    assert!(bundle.contains(hyperion_ca.trim()));
+    assert!(bundle.matches("-----BEGIN CERTIFICATE-----").count() > 50);
     assert_eq!(
         env_map["NO_PROXY"].as_str(),
         Some("localhost,127.0.0.1,::1,internal.corp")

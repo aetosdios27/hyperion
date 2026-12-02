@@ -8,28 +8,31 @@
 //!   URLs (path/query/userinfo stripped to `scheme://host[:port]`), or raw lease tokens.
 //! - Versioned machine output: every `--json` payload includes `"schema_version": 1`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
+use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use clap::CommandFactory;
 use hyperion_core::{
-    AuditLedger, GHOST_PLACEHOLDER_PREFIX, LedgerError, NOTIFY_SIGNING_SECRET_KEY, PolicyEngine,
-    PolicyError, parse_config_toml, parse_dotenv,
+    AuditLedger, DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR, GHOST_PLACEHOLDER_PREFIX, LedgerError,
+    NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, parse_config_toml, parse_dotenv,
 };
-use hyperion_proxy::{CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
+use hyperion_proxy::{CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::cli::{Cli, CompletionArgs, DoctorArgs, StatusArgs, VersionArgs};
 use crate::env_cmd::{Classification, classify};
+use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, DEFAULT_DOTENV_FILENAME, DISABLE_KEYRING_ENV,
-    VAULT_FILE_FILENAME, VAULT_KEY_FILENAME, open_vault_readonly,
+    VAULT_FILE_FILENAME, VAULT_KEY_FILENAME, list_control_token_paths, open_vault_readonly,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, ERR_BOLD, GHOST, OK, WARN, WARN_BOLD, paint};
 
@@ -333,10 +336,15 @@ pub fn collect_status(data_dir: &Path) -> StatusReport {
     let key_path = data_dir.join(CA_KEY_FILENAME);
     let cert_present = cert_path.is_file();
     let key_present = key_path.is_file();
+    // Read under a shared CA lock so a concurrent rotation can't hand us a partial cert; if
+    // the lock can't be taken in time, report the fingerprint as unavailable.
     let sha256_fingerprint = if cert_present {
-        read_bounded_bytes(&cert_path, MAX_CA_CERT_READ_BYTES)
-            .ok()
-            .map(|bytes| sha256_hex(&bytes))
+        hyperion_proxy::CaLock::read_snapshot(data_dir, std::time::Duration::from_secs(2), |_| {
+            read_bounded_bytes(&cert_path, MAX_CA_CERT_READ_BYTES)
+                .map_err(|e| hyperion_proxy::ProxyError::CaIo(std::io::Error::other(e.to_string())))
+        })
+        .ok()
+        .map(|bytes| sha256_hex(&bytes))
     } else {
         None
     };
@@ -821,8 +829,34 @@ pub struct DoctorSummary {
 pub struct DoctorReport {
     pub schema_version: u32,
     pub healthy: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes_applied: Vec<String>,
     pub summary: DoctorSummary,
     pub checks: Vec<DoctorCheck>,
+}
+
+const VAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn probe_vault_with_timeout(data_dir: &Path) -> Result<(Vec<String>, bool), String> {
+    let dir = data_dir.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = open_vault_readonly(&dir)
+            .and_then(|v| {
+                let keys = v.list().map_err(anyhow::Error::from)?;
+                let has_signing = v.get(NOTIFY_SIGNING_SECRET_KEY).is_ok();
+                Ok((keys, has_signing))
+            })
+            .map_err(|err| err.to_string());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(VAULT_PROBE_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => Err(
+            "vault/keyring probe timed out after 500ms (try setting HYPERION_NO_KEYRING=1)"
+                .to_owned(),
+        ),
+    }
 }
 
 pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
@@ -845,7 +879,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                 term::tilde(data_dir),
                 unix_mode_string(data_dir).unwrap_or_else(|| "unknown".to_owned())
             ),
-            remediation: Some(format!("chmod 700 {}", data_dir.display())),
+            remediation: Some("hyp doctor --fix".to_owned()),
         });
     } else {
         checks.push(DoctorCheck {
@@ -856,15 +890,39 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         });
     }
 
-    // 2. Local MITM CA certificate and private key
+    // 2. Local MITM CA certificate, private key, ca-bundle.pem, and legacy 4096-01-01 expiry check
     let cert_path = data_dir.join(CA_CERT_FILENAME);
     let key_path = data_dir.join(CA_KEY_FILENAME);
-    if !cert_path.is_file() || !key_path.is_file() {
-        checks.push(DoctorCheck {
-            id: "local_ca".to_owned(),
-            status: CheckStatus::Fail,
-            message: "local MITM CA certificate or key is missing".to_owned(),
-            remediation: Some("hyp init".to_owned()),
+    let bundle_path = data_dir.join(CA_BUNDLE_FILENAME);
+    // Fallible presence/type classification (S46): only confirmed absence suggests `hyp init`;
+    // a wrong-type path or a failed lookup is reported as what it is. Races after this point
+    // surface from the snapshot inspection below as a "re-run" warning.
+    let ca_paths_state = [&cert_path, &key_path]
+        .into_iter()
+        .map(|p| (p, fs::metadata(p)))
+        .find_map(|(p, meta)| match meta {
+            Ok(m) if m.is_file() => None,
+            Ok(_) => Some((p, Err("is not a regular file"))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some((p, Ok(()))),
+            Err(_) => Some((p, Err("could not be inspected"))),
+        });
+    if let Some((path, state)) = ca_paths_state {
+        checks.push(match state {
+            Ok(()) => DoctorCheck {
+                id: "local_ca".to_owned(),
+                status: CheckStatus::Fail,
+                message: "local MITM CA certificate or key is missing".to_owned(),
+                remediation: Some("hyp init".to_owned()),
+            },
+            Err(what) => DoctorCheck {
+                id: "local_ca".to_owned(),
+                status: CheckStatus::Fail,
+                message: format!("local MITM CA path {} {what}", term::tilde(path)),
+                remediation: Some(format!(
+                    "check {} by hand; it must be a readable regular file",
+                    term::tilde(path)
+                )),
+            },
         });
     } else if matches!(unix_is_owner_only(&key_path), Some(false)) {
         checks.push(DoctorCheck {
@@ -875,19 +933,61 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                 term::tilde(&key_path),
                 unix_mode_string(&key_path).unwrap_or_else(|| "unknown".to_owned())
             ),
-            remediation: Some(format!("chmod 600 {}", key_path.display())),
+            remediation: Some("hyp doctor --fix".to_owned()),
         });
     } else {
-        match LocalCa::validate_readonly(data_dir) {
-            Ok(()) => {
+        // One consistent snapshot for validity + expiry. An inspection failure (lock busy,
+        // I/O) is reported as such and never as "invalid" — so doctor can never recommend
+        // deleting a healthy CA just because a rotation or daemon start held the lock.
+        match LocalCa::inspect_readonly(data_dir, std::time::Duration::from_secs(5)) {
+            Ok(inspection) if inspection.pair_valid => {
+                if inspection.legacy_expiry {
+                    checks.push(DoctorCheck {
+                        id: "local_ca".to_owned(),
+                        status: CheckStatus::Warn,
+                        message: "root CA uses legacy 4096-01-01 expiry (some strict TLS stacks reject it)".to_owned(),
+                        remediation: Some("hyp doctor --fix".to_owned()),
+                    });
+                } else if !bundle_path.is_file() {
+                    checks.push(DoctorCheck {
+                        id: "local_ca".to_owned(),
+                        status: CheckStatus::Warn,
+                        message:
+                            "combined ca-bundle.pem is missing (needed for NO_PROXY HTTPS trust)"
+                                .to_owned(),
+                        remediation: Some("hyp doctor --fix".to_owned()),
+                    });
+                } else if !data_dir.join(hyperion_proxy::CA_LOCK_FILENAME).is_file() {
+                    // Read-only doctor never creates it; any CA writer (or --fix) does.
+                    checks.push(DoctorCheck {
+                        id: "local_ca".to_owned(),
+                        status: CheckStatus::Warn,
+                        message: "ca.lock is missing (data dir predates CA locking), so CA reads are not yet serialized with rotation".to_owned(),
+                        remediation: Some("hyp doctor --fix".to_owned()),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        id: "local_ca".to_owned(),
+                        status: CheckStatus::Ok,
+                        message: format!(
+                            "local MITM CA & ca-bundle.pem valid ({})",
+                            term::tilde(&cert_path)
+                        ),
+                        remediation: None,
+                    });
+                }
+            }
+            Err(err) => {
                 checks.push(DoctorCheck {
                     id: "local_ca".to_owned(),
-                    status: CheckStatus::Ok,
-                    message: format!("local MITM CA valid ({})", term::tilde(&cert_path)),
-                    remediation: None,
+                    status: CheckStatus::Warn,
+                    message: format!(
+                        "could not inspect the local MITM CA right now ({err}); it may be mid-rotation or held by a starting daemon"
+                    ),
+                    remediation: Some("re-run hyp doctor".to_owned()),
                 });
             }
-            Err(_) => {
+            Ok(_) => {
                 checks.push(DoctorCheck {
                     id: "local_ca".to_owned(),
                     status: CheckStatus::Fail,
@@ -903,9 +1003,15 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         }
     }
 
-    // 3. Vault key & encrypted store health
+    // 3. Vault key, control.token, & encrypted store health (500ms timeout)
     let vault_key_path = data_dir.join(VAULT_KEY_FILENAME);
     let vault_file_path = data_dir.join(VAULT_FILE_FILENAME);
+    let broad_control_token = list_control_token_paths(data_dir)
+        .into_iter()
+        .find(|p| matches!(unix_is_owner_only(p), Some(false)));
+    let mut vault_keys_set: Option<HashSet<String>> = None;
+    let mut has_webhook_signing_secret = false;
+
     if vault_key_path.is_file() && matches!(unix_is_owner_only(&vault_key_path), Some(false)) {
         checks.push(DoctorCheck {
             id: "vault".to_owned(),
@@ -914,7 +1020,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                 "vault key {} has overly broad permissions",
                 term::tilde(&vault_key_path)
             ),
-            remediation: Some(format!("chmod 600 {}", vault_key_path.display())),
+            remediation: Some("hyp doctor --fix".to_owned()),
         });
     } else if vault_file_path.is_file()
         && matches!(unix_is_owner_only(&vault_file_path), Some(false))
@@ -926,15 +1032,28 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                 "encrypted vault {} has overly broad permissions",
                 term::tilde(&vault_file_path)
             ),
-            remediation: Some(format!("chmod 600 {}", vault_file_path.display())),
+            remediation: Some("hyp doctor --fix".to_owned()),
+        });
+    } else if let Some(control_token_path) = broad_control_token {
+        checks.push(DoctorCheck {
+            id: "vault".to_owned(),
+            status: CheckStatus::Fail,
+            message: format!(
+                "control token {} has overly broad permissions",
+                term::tilde(&control_token_path)
+            ),
+            remediation: Some("hyp doctor --fix".to_owned()),
         });
     } else {
-        match open_vault_readonly(data_dir).and_then(|v| v.list().map_err(anyhow::Error::from)) {
-            Ok(keys) => {
-                let ghost_count = keys
-                    .iter()
+        match probe_vault_with_timeout(data_dir) {
+            Ok((keys, has_signing)) => {
+                has_webhook_signing_secret = has_signing;
+                let ghost_keys: HashSet<String> = keys
+                    .into_iter()
                     .filter(|k| k.starts_with(GHOST_PLACEHOLDER_PREFIX))
-                    .count();
+                    .collect();
+                let ghost_count = ghost_keys.len();
+                vault_keys_set = Some(ghost_keys);
                 checks.push(DoctorCheck {
                     id: "vault".to_owned(),
                     status: CheckStatus::Ok,
@@ -953,8 +1072,9 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         }
     }
 
-    // 4. Policy configuration
+    // 4. Policy configuration + notification signing secret consistency
     let config_path = data_dir.join(CONFIG_FILENAME);
+    let mut has_notification_sink = false;
     if !config_path.is_file() {
         checks.push(DoctorCheck {
             id: "policy".to_owned(),
@@ -968,22 +1088,33 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     } else {
         let policy = inspect_policy(&config_path, true);
         if policy.valid {
-            checks.push(DoctorCheck {
-                id: "policy".to_owned(),
-                status: CheckStatus::Ok,
-                message: format!(
-                    "policy valid ({} rule{}, {} custom lease scope{})",
-                    policy.rule_count,
-                    if policy.rule_count == 1 { "" } else { "s" },
-                    policy.custom_lease_scopes.len(),
-                    if policy.custom_lease_scopes.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    }
-                ),
-                remediation: None,
-            });
+            has_notification_sink =
+                policy.webhook_sink_host.is_some() || policy.slack_sink_configured;
+            if policy.webhook_sink_host.is_some() && !has_webhook_signing_secret {
+                checks.push(DoctorCheck {
+                    id: "policy".to_owned(),
+                    status: CheckStatus::Fail,
+                    message: "policy configures [notifications].webhook_url without a vault signing secret".to_owned(),
+                    remediation: Some("hyp notify set-secret".to_owned()),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    id: "policy".to_owned(),
+                    status: CheckStatus::Ok,
+                    message: format!(
+                        "policy valid ({} rule{}, {} custom lease scope{})",
+                        policy.rule_count,
+                        if policy.rule_count == 1 { "" } else { "s" },
+                        policy.custom_lease_scopes.len(),
+                        if policy.custom_lease_scopes.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ),
+                    remediation: None,
+                });
+            }
         } else {
             checks.push(DoctorCheck {
                 id: "policy".to_owned(),
@@ -998,27 +1129,57 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         }
     }
 
-    // 5. `hyp` shorthand alias on PATH
-    if let Some(path) = find_on_path("hyp") {
-        checks.push(DoctorCheck {
-            id: "cli_alias".to_owned(),
-            status: CheckStatus::Ok,
-            message: format!("`hyp` alias found at {}", term::tilde(&path)),
-            remediation: None,
-        });
-    } else {
-        checks.push(DoctorCheck {
-            id: "cli_alias".to_owned(),
-            status: CheckStatus::Warn,
-            message: "`hyp` shorthand is not on PATH".to_owned(),
-            remediation: Some(
-                "ln -sf \"$(command -v hyperion)\" ~/.local/bin/hyp && export PATH=\"$HOME/.local/bin:$PATH\""
-                    .to_owned(),
-            ),
-        });
+    // 5. `hyp` shorthand alias on PATH + binary drift against `hyperion`
+    match (find_on_path("hyp"), find_on_path("hyperion")) {
+        (Some(hyp_path), Some(hyperion_path)) => {
+            let hyp_canon = fs::canonicalize(&hyp_path).unwrap_or_else(|_| hyp_path.clone());
+            let hyperion_canon =
+                fs::canonicalize(&hyperion_path).unwrap_or_else(|_| hyperion_path.clone());
+            if hyp_canon != hyperion_canon {
+                checks.push(DoctorCheck {
+                    id: "cli_alias".to_owned(),
+                    status: CheckStatus::Warn,
+                    message: format!(
+                        "`hyp` ({}) and `hyperion` ({}) resolve to different binaries",
+                        term::tilde(&hyp_canon),
+                        term::tilde(&hyperion_canon)
+                    ),
+                    remediation: Some("hyp doctor --fix".to_owned()),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    id: "cli_alias".to_owned(),
+                    status: CheckStatus::Ok,
+                    message: format!(
+                        "`hyp` alias matches `hyperion` ({})",
+                        term::tilde(&hyp_path)
+                    ),
+                    remediation: None,
+                });
+            }
+        }
+        (Some(hyp_path), None) => {
+            checks.push(DoctorCheck {
+                id: "cli_alias".to_owned(),
+                status: CheckStatus::Ok,
+                message: format!("`hyp` alias found at {}", term::tilde(&hyp_path)),
+                remediation: None,
+            });
+        }
+        (None, _) => {
+            checks.push(DoctorCheck {
+                id: "cli_alias".to_owned(),
+                status: CheckStatus::Warn,
+                message: "`hyp` shorthand is not on PATH".to_owned(),
+                remediation: Some("hyp doctor --fix".to_owned()),
+            });
+        }
     }
 
-    // 6. Optional ./.env exposure check in cwd
+    // 6. Conflicting caller proxy/TLS env vars & git config http.proxy
+    checks.push(check_proxy_and_tls_env());
+
+    // 7. Optional ./.env exposure AND Ghost-vs-vault drift check in cwd
     if let Some(dir) = cwd {
         let dotenv_path = dir.join(DEFAULT_DOTENV_FILENAME);
         if dotenv_path.is_file() {
@@ -1034,6 +1195,25 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                                     && matches!(classify(key, v), Classification::Secret(_))
                             })
                             .count();
+                        let missing_ghosts: Vec<String> =
+                            if let Some(ref vault_keys) = vault_keys_set {
+                                entries
+                                    .iter()
+                                    .filter_map(|(_, val)| {
+                                        let v = val.expose().trim();
+                                        if v.starts_with(GHOST_PLACEHOLDER_PREFIX)
+                                            && !vault_keys.contains(v)
+                                        {
+                                            Some(v.to_owned())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+
                         if exposed > 0 {
                             checks.push(DoctorCheck {
                                 id: "dotenv".to_owned(),
@@ -1044,11 +1224,30 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                                 ),
                                 remediation: Some("hyp env ghost".to_owned()),
                             });
+                        } else if !missing_ghosts.is_empty() {
+                            let first = term::ghost_name(&missing_ghosts[0]);
+                            checks.push(DoctorCheck {
+                                id: "dotenv".to_owned(),
+                                status: CheckStatus::Warn,
+                                message: format!(
+                                    "./.env references {} HYP_GHOST_* key{} missing from the vault ({})",
+                                    missing_ghosts.len(),
+                                    if missing_ghosts.len() == 1 { "" } else { "s" },
+                                    missing_ghosts
+                                        .iter()
+                                        .take(3)
+                                        .map(|k| term::ghost_name(k))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                                remediation: Some(format!("hyp secret set {first}")),
+                            });
                         } else {
                             checks.push(DoctorCheck {
                                 id: "dotenv".to_owned(),
                                 status: CheckStatus::Ok,
-                                message: "./.env has no exposed plaintext secrets".to_owned(),
+                                message: "./.env has no exposed secrets or missing vault keys"
+                                    .to_owned(),
                                 remediation: None,
                             });
                         }
@@ -1074,24 +1273,16 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         }
     }
 
-    // 7. Optional integration: Docker
-    if let Some(path) = find_on_path("docker") {
-        checks.push(DoctorCheck {
-            id: "docker".to_owned(),
-            status: CheckStatus::Ok,
-            message: format!("docker CLI available ({})", path.display()),
-            remediation: None,
-        });
-    } else {
-        checks.push(DoctorCheck {
-            id: "docker".to_owned(),
-            status: CheckStatus::Warn,
-            message: "docker CLI not found (optional; needed only for `hyp docker run`)".to_owned(),
-            remediation: None,
-        });
-    }
+    // 8. Default ports 8787 (proxy) & 8788 (control plane)
+    checks.push(check_default_ports());
 
-    // 8. Optional integration: cloudflared
+    // 9. Resolved human approval surface
+    checks.push(check_approval_surface(has_notification_sink));
+
+    // 10. Optional integration: Docker CLI + daemon socket reachability
+    checks.push(check_docker_integration());
+
+    // 11. Optional integration: cloudflared
     if let Some(path) = find_on_path("cloudflared") {
         checks.push(DoctorCheck {
             id: "cloudflared".to_owned(),
@@ -1110,6 +1301,10 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         });
     }
 
+    summarize_doctor_report(checks, Vec::new())
+}
+
+fn summarize_doctor_report(checks: Vec<DoctorCheck>, fixes_applied: Vec<String>) -> DoctorReport {
     let ok = checks
         .iter()
         .filter(|c| c.status == CheckStatus::Ok)
@@ -1126,14 +1321,205 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     DoctorReport {
         schema_version: CLI_JSON_SCHEMA_VERSION,
         healthy: fail == 0,
+        fixes_applied,
         summary: DoctorSummary { ok, warn, fail },
         checks,
     }
 }
 
-pub fn cmd_doctor(data_dir: &Path, args: DoctorArgs) -> Result<ExitCode> {
+fn check_proxy_and_tls_env() -> DoctorCheck {
+    let mut issues = Vec::new();
+    for var in ["ALL_PROXY", "all_proxy"] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            issues.push(format!(
+                "{var} is set (stripped on hyp run, may interfere with manual proxy usage)"
+            ));
+        }
+    }
+    for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            issues.push(format!("pre-existing {var} in shell"));
+        }
+    }
+    if std::env::var("NODE_TLS_REJECT_UNAUTHORIZED")
+        .ok()
+        .as_deref()
+        == Some("0")
+    {
+        issues.push("NODE_TLS_REJECT_UNAUTHORIZED=0 disables TLS verification".to_owned());
+    }
+    if std::env::var("GIT_SSL_NO_VERIFY").ok().as_deref() == Some("1")
+        || std::env::var("GIT_SSL_NO_VERIFY")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        issues.push("GIT_SSL_NO_VERIFY disables git TLS verification".to_owned());
+    }
+    if let Some(git_bin) = find_on_path("git")
+        && let Ok(out) = std::process::Command::new(git_bin)
+            .args(["config", "--get", "http.proxy"])
+            .output()
+        && out.status.success()
+        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    {
+        issues
+            .push("git config http.proxy is set (can bypass or conflict with Hyperion)".to_owned());
+    }
+
+    if issues.is_empty() {
+        DoctorCheck {
+            id: "proxy_env".to_owned(),
+            status: CheckStatus::Ok,
+            message: "no conflicting proxy/TLS env vars or git http.proxy detected".to_owned(),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "proxy_env".to_owned(),
+            status: CheckStatus::Warn,
+            message: issues.join("; "),
+            remediation: Some(
+                "unset conflicting proxy/TLS variables or check `git config --list`".to_owned(),
+            ),
+        }
+    }
+}
+
+fn check_default_ports() -> DoctorCheck {
+    let mut busy = Vec::new();
+    for (label, addr) in [
+        ("proxy", DEFAULT_PROXY_ADDR),
+        ("control", DEFAULT_CONTROL_ADDR),
+    ] {
+        if StdTcpListener::bind(addr).is_err() {
+            busy.push(format!("{label} ({addr})"));
+        }
+    }
+    if busy.is_empty() {
+        DoctorCheck {
+            id: "ports".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "default ports available ({DEFAULT_PROXY_ADDR}, {DEFAULT_CONTROL_ADDR})"
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "ports".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "already in use: {} (a Hyperion daemon may already be running)",
+                busy.join(", ")
+            ),
+            remediation: Some(
+                "pass --proxy-addr / --control-addr if running a second instance".to_owned(),
+            ),
+        }
+    }
+}
+
+fn check_approval_surface(has_notification_sink: bool) -> DoctorCheck {
+    let ctx = SurfaceContext::detect(false, false);
+    let resolved = resolve_surface(ApprovalSurface::Auto, &ctx);
+    let surface_name = resolved.as_str();
+    if resolved == ResolvedSurface::None && !has_notification_sink {
+        DoctorCheck {
+            id: "surface".to_owned(),
+            status: CheckStatus::Warn,
+            message: "headless environment with no popup surface or Slack/webhook configured".to_owned(),
+            remediation: Some(
+                "run inside an interactive terminal, use `--tunnel`, or configure [notifications] in hyperion.toml"
+                    .to_owned(),
+            ),
+        }
+    } else {
+        let extra = if has_notification_sink {
+            " + notifications"
+        } else {
+            ""
+        };
+        DoctorCheck {
+            id: "surface".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!("approval surface ready ({surface_name}{extra})"),
+            remediation: None,
+        }
+    }
+}
+
+fn check_docker_integration() -> DoctorCheck {
+    let Some(path) = find_on_path("docker") else {
+        return DoctorCheck {
+            id: "docker".to_owned(),
+            status: CheckStatus::Warn,
+            message: "docker CLI not found (optional; needed only for `hyp docker run`)".to_owned(),
+            remediation: None,
+        };
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = std::env::var("DOCKER_HOST")
+            .ok()
+            .and_then(|h| h.strip_prefix("unix://").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
+        if UnixStream::connect(&sock_path).is_ok() {
+            DoctorCheck {
+                id: "docker".to_owned(),
+                status: CheckStatus::Ok,
+                message: format!(
+                    "docker CLI & daemon socket reachable ({})",
+                    sock_path.display()
+                ),
+                remediation: None,
+            }
+        } else {
+            DoctorCheck {
+                id: "docker".to_owned(),
+                status: CheckStatus::Warn,
+                message: format!(
+                    "docker CLI found ({}), but daemon socket {} is not reachable",
+                    path.display(),
+                    sock_path.display()
+                ),
+                remediation: Some(
+                    "start Docker daemon or add your user to the `docker` group".to_owned(),
+                ),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        DoctorCheck {
+            id: "docker".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!("docker CLI available ({})", path.display()),
+            remediation: None,
+        }
+    }
+}
+
+pub async fn cmd_doctor(data_dir: &Path, args: DoctorArgs) -> Result<ExitCode> {
+    let fixes_applied = if args.fix {
+        crate::doctor_deep::apply_safe_fixes(data_dir)
+    } else {
+        Vec::new()
+    };
+
     let cwd = std::env::current_dir().ok();
-    let report = run_doctor(data_dir, cwd.as_deref());
+    let mut report = run_doctor(data_dir, cwd.as_deref());
+    report.fixes_applied = fixes_applied;
+
+    if args.deep {
+        let deep_checks = crate::doctor_deep::run_deep_loopback_probes(data_dir).await;
+        let mut all_checks = report.checks;
+        all_checks.extend(deep_checks);
+        report = summarize_doctor_report(all_checks, report.fixes_applied);
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1151,6 +1537,13 @@ pub fn cmd_doctor(data_dir: &Path, args: DoctorArgs) -> Result<ExitCode> {
     };
     anstream::println!("{}", term::header(&format!("doctor  {badge}")));
     anstream::println!("{}", term::rule());
+
+    if !report.fixes_applied.is_empty() {
+        for action in &report.fixes_applied {
+            anstream::println!("  {} {}", paint(GHOST, "fixed:"), action);
+        }
+        anstream::println!("{}", term::rule());
+    }
 
     for check in &report.checks {
         let icon = match check.status {

@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    AuditEvent, AuditLedger, CA_BUNDLE_ENV_VARS, CapabilityTokenService, EscalationStatus,
-    GHOST_PLACEHOLDER_PREFIX, NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue,
-    SecretVault, VaultError, is_valid_placeholder,
+    AuditEvent, AuditLedger, CapabilityTokenService, EscalationStatus, GHOST_PLACEHOLDER_PREFIX,
+    NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault, VaultError,
+    is_valid_placeholder,
 };
 use hyperion_proxy::{
     ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
-    HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, local_router, relay_router,
-    start_proxy,
+    HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, generate_operator_token,
+    local_router, relay_router, start_proxy,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -39,9 +39,10 @@ use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::{PromptOutcome, run_prompt_standalone};
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, ensure_data_dir,
-    load_env_file_vault_with_auto, load_policy_engine_with_options, normalize_secret_name,
-    open_vault, parse_secret_binding, resolve_data_dir,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
+    acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
+    load_policy_engine_with_options, normalize_secret_name, open_vault, parse_secret_binding,
+    resolve_data_dir, write_control_token,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -57,9 +58,32 @@ const TUNNEL_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Environment variables injected into child processes to bypass the proxy for loopback targets.
 pub const NO_PROXY_ENV_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
-/// Additional runtime CA bundle environment variables injected alongside
-/// [`hyperion_core::CA_BUNDLE_ENV_VARS`] (e.g. Deno/Bun coverage).
-pub const EXTRA_CA_BUNDLE_ENV_VARS: [&str; 1] = ["DENO_CERT"];
+/// CA bundle environment variables that REPLACE a runtime's trust store — pointed at the
+/// combined `ca-bundle.pem` (OS native roots + Mozilla webpki roots + Hyperion CA) so
+/// `NO_PROXY` and non-proxied HTTPS connections keep working.
+pub const REPLACEMENT_CA_BUNDLE_ENV_VARS: [&str; 6] = [
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+    "PIP_CERT",
+    "GIT_SSL_CAINFO",
+];
+
+/// CA certificate environment variables that APPEND to a runtime's built-in trust store —
+/// pointed at Hyperion's standalone `ca.pem`.
+pub const ADDITIVE_CA_CERT_ENV_VARS: [&str; 2] = ["NODE_EXTRA_CA_CERTS", "DENO_CERT"];
+
+/// Node.js 22+ `fetch()` (`undici`) requires `NODE_USE_ENV_PROXY=1` to honor `HTTPS_PROXY`.
+pub const NODE_USE_ENV_PROXY_ENV: &str = "NODE_USE_ENV_PROXY";
+
+/// Environment variables removed from spawned child processes to prevent proxy bypasses
+/// (`ALL_PROXY` / `all_proxy`) or control-plane token leakage.
+pub const STRIPPED_CHILD_ENV_VARS: [&str; 3] = ["ALL_PROXY", "all_proxy", "HYPERION_CONTROL_TOKEN"];
+
+/// Additional runtime CA bundle environment variables (retained for compatibility).
+pub const EXTRA_CA_BUNDLE_ENV_VARS: [&str; 4] =
+    ["DENO_CERT", "AWS_CA_BUNDLE", "PIP_CERT", "GIT_SSL_CAINFO"];
 
 /// Merges Hyperion's required loopback bypass entries (`localhost`, `127.0.0.1`, `::1`)
 /// with any existing comma-separated `NO_PROXY` entries from the caller's environment.
@@ -139,7 +163,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Command::Docker(args) => crate::docker_cmd::cmd_docker(&data_dir, args).await,
         Command::Mcp(args) => {
-            cmd_mcp(args).await?;
+            cmd_mcp(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Adapter(args) => {
@@ -151,7 +175,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             crate::ux_cmd::cmd_status(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor(args) => crate::ux_cmd::cmd_doctor(&data_dir, args),
+        Command::Doctor(args) => crate::ux_cmd::cmd_doctor(&data_dir, args).await,
         Command::Version(args) => {
             crate::ux_cmd::cmd_version(args)?;
             Ok(ExitCode::SUCCESS)
@@ -545,6 +569,7 @@ pub(crate) struct RunningDaemon {
     relay_addr: Option<SocketAddr>,
     tunnel: Option<TunnelHandle>,
     pub(crate) ca_cert_path: PathBuf,
+    pub(crate) ca_bundle_path: PathBuf,
     coordinator: Arc<EscalationCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
     /// Sticky shutdown signal for cancelling in-flight control/relay requests without racing.
@@ -557,6 +582,14 @@ pub(crate) struct RunningDaemon {
     feed: term::Feed,
     policy: PolicyInfo,
     surface: ResolvedSurface,
+    operator_token: Zeroizing<String>,
+    /// Removed on shutdown so stale credentials do not accumulate.
+    control_token_path: PathBuf,
+    /// Exclusive liveness lock (`control-<port>.lock`), held for the daemon's lifetime.
+    daemon_lock: std::fs::File,
+    /// Shared data-dir liveness lock (`daemon.lock`), held from before CA load until exit.
+    daemon_ca_lock: std::fs::File,
+    daemon_lock_path: PathBuf,
 }
 
 /// What the banner says about the active policy.
@@ -574,7 +607,21 @@ impl RunningDaemon {
     }
 
     /// Stops the daemon and returns the session stats once the feed has drained.
+    /// Dashboard link carrying the operator token in the URL fragment (never sent to the
+    /// server; the UI exchanges it for a session cookie and strips it from history).
+    pub(crate) fn dashboard_url(&self) -> String {
+        format!(
+            "http://{}/#token={}",
+            self.control_addr,
+            self.operator_token.as_str()
+        )
+    }
+
     pub(crate) async fn shutdown(self) -> Result<SessionStats> {
+        let _ = std::fs::remove_file(&self.control_token_path);
+        let _ = std::fs::remove_file(&self.daemon_lock_path);
+        drop(self.daemon_lock);
+        drop(self.daemon_ca_lock);
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
         }
@@ -626,7 +673,7 @@ impl RunningDaemon {
         lease: Option<&SessionLease>,
     ) {
         let proxy = format!("http://{}", self.proxy_addr);
-        let dashboard = paint(LINK, format!("http://{}", self.control_addr));
+        let dashboard = paint(LINK, self.dashboard_url());
         self.print_banner_with(
             title,
             &[("proxy", proxy), ("dashboard", dashboard)],
@@ -809,9 +856,15 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         .map(|cfg| EscalationNotifier::from_config(cfg, None, notify_signing_secret))
         .transpose()
         .context("failed to initialize escalation notifier")?;
+    // Register as a live daemon for this data dir BEFORE loading the CA, so `doctor --fix`
+    // can never rotate it between our load and our liveness registration.
+    let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
+    // `load_or_generate` reads the CA under `ca.lock`, so a concurrent rotation can never hand
+    // us a cert and key from different generations.
     let ca = LocalCa::load_or_generate(params.data_dir)
         .with_context(|| format!("failed to load local CA in {}", params.data_dir.display()))?;
     let ca_cert_path = ca.cert_pem_path().to_path_buf();
+    let ca_bundle_path = ca.bundle_pem_path().to_path_buf();
 
     let ledger = Arc::new(
         AuditLedger::open(params.data_dir.join(AUDIT_DB_FILENAME))
@@ -882,7 +935,19 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
-    let control_state = ControlState::new(Arc::clone(&coordinator));
+    let operator_token = generate_operator_token();
+    // Take the liveness lock before publishing the token so a token file never outlives proof
+    // that its daemon is running.
+    let daemon_lock = acquire_daemon_lock(params.data_dir, bound_control_addr.port())?;
+    let daemon_lock_path = control_lock_path(params.data_dir, bound_control_addr.port());
+    let control_token_path = write_control_token(
+        params.data_dir,
+        bound_control_addr.port(),
+        operator_token.as_str(),
+    )?;
+    let control_state = ControlState::new(Arc::clone(&coordinator))
+        .with_operator_token(operator_token.clone())
+        .with_allowed_port(bound_control_addr.port());
     let ui_router = ui_static_router();
     let local_app = with_shutdown_cancellation(
         local_router(control_state.clone(), Some(ui_router.clone())),
@@ -935,6 +1000,10 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         match TunnelHandle::start(relay_addr, DEFAULT_TUNNEL_STARTUP_TIMEOUT).await {
             Ok(handle) => Some(handle),
             Err(err) => {
+                // Unlink while our listener still owns the port, so a replacement daemon that
+                // binds it after shutdown can never have its fresh token removed by us.
+                let _ = std::fs::remove_file(&control_token_path);
+                let _ = std::fs::remove_file(&daemon_lock_path);
                 drop(proxy_listener);
                 let _ = shutdown_watch_tx.send(true);
                 let _ = shutdown_tx.send(());
@@ -1001,6 +1070,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         relay_addr: bound_relay_addr,
         tunnel,
         ca_cert_path,
+        ca_bundle_path,
         coordinator,
         shutdown_tx,
         shutdown_watch_tx,
@@ -1010,6 +1080,11 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         feed,
         policy: policy_info,
         surface: params.surface,
+        operator_token,
+        control_token_path,
+        daemon_lock,
+        daemon_lock_path,
+        daemon_ca_lock,
     })
 }
 
@@ -1070,13 +1145,16 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     }
     let proxy_url = format!("http://{}", daemon.proxy_addr);
     let ca = daemon.ca_cert_path.display().to_string();
+    let bundle = daemon.ca_bundle_path.display().to_string();
     let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
     anstream::eprintln!("  {}", paint(DIM, "point an agent at it:"));
     anstream::eprintln!(
         "    {}",
         paint(
             BOLD,
-            format!("export HTTPS_PROXY={proxy_url} HTTP_PROXY={proxy_url}")
+            format!(
+                "export HTTPS_PROXY={proxy_url} HTTP_PROXY={proxy_url} https_proxy={proxy_url} http_proxy={proxy_url} NODE_USE_ENV_PROXY=1"
+            )
         )
     );
     anstream::eprintln!(
@@ -1091,7 +1169,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         paint(
             BOLD,
             format!(
-                "export SSL_CERT_FILE={ca} NODE_EXTRA_CA_CERTS={ca} REQUESTS_CA_BUNDLE={ca} CURL_CA_BUNDLE={ca} DENO_CERT={ca}"
+                "export SSL_CERT_FILE={bundle} REQUESTS_CA_BUNDLE={bundle} CURL_CA_BUNDLE={bundle} AWS_CA_BUNDLE={bundle} PIP_CERT={bundle} GIT_SSL_CAINFO={bundle} NODE_EXTRA_CA_CERTS={ca} DENO_CERT={ca}"
             )
         )
     );
@@ -1227,6 +1305,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             proxy_url: &proxy_url,
             no_proxy: &no_proxy,
             ca_cert_path: &daemon.ca_cert_path,
+            ca_bundle_path: &daemon.ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             coordinator: Arc::clone(&daemon.coordinator),
@@ -1272,16 +1351,20 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 command.env(env_var, placeholder);
             }
         }
+        for var in STRIPPED_CHILD_ENV_VARS {
+            command.env_remove(var);
+        }
         for var in PROXY_ENV_VARS {
             command.env(var, &proxy_url);
         }
+        command.env(NODE_USE_ENV_PROXY_ENV, "1");
         for var in NO_PROXY_ENV_VARS {
             command.env(var, &no_proxy);
         }
-        for var in CA_BUNDLE_ENV_VARS {
-            command.env(var, &daemon.ca_cert_path);
+        for var in REPLACEMENT_CA_BUNDLE_ENV_VARS {
+            command.env(var, &daemon.ca_bundle_path);
         }
-        for var in EXTRA_CA_BUNDLE_ENV_VARS {
+        for var in ADDITIVE_CA_CERT_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
         }
 
@@ -1531,8 +1614,8 @@ pub(crate) async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn cmd_mcp(args: McpArgs) -> Result<()> {
-    run_stdio_mcp_server(args.control_url).await
+async fn cmd_mcp(data_dir: &Path, args: McpArgs) -> Result<()> {
+    run_stdio_mcp_server(args.control_url, data_dir.to_path_buf()).await
 }
 
 fn cmd_adapter(args: AdapterArgs) -> Result<()> {

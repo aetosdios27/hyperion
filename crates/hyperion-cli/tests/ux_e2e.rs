@@ -439,3 +439,261 @@ fn completion_generates_scripts_for_major_shells() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_fix_repairs_permissions_and_missing_bundle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let key_path = home.join("ca-key.pem");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("chmod home");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod key");
+    fs::remove_file(home.join("ca-bundle.pem")).expect("remove bundle");
+
+    let broken = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor");
+    assert!(!broken.status.success(), "broad perms must fail doctor");
+
+    let fixed = cli_cmd(&home)
+        .args(["doctor", "--fix", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --fix");
+    let json: Value = serde_json::from_slice(&fixed.stdout).expect("valid doctor json");
+    assert!(
+        fixed.status.success(),
+        "doctor --fix should leave a healthy install: {json}"
+    );
+    let fixes = json["fixes_applied"].as_array().expect("fixes_applied");
+    assert!(fixes.len() >= 3, "expected perms + bundle fixes: {fixes:?}");
+
+    let mode = |p: &std::path::Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode(&home), 0o700);
+    assert_eq!(mode(&key_path), 0o600);
+    assert!(home.join("ca-bundle.pem").is_file());
+
+    // Idempotent: a second --fix has nothing to do.
+    let again = cli_cmd(&home)
+        .args(["doctor", "--fix", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --fix again");
+    let again_json: Value = serde_json::from_slice(&again.stdout).expect("valid doctor json");
+    assert!(again_json.get("fixes_applied").is_none(), "{again_json}");
+}
+
+/// Writes a root CA with rcgen's legacy default `4096-01-01` expiry, as pre-0.2 Hyperion did.
+#[cfg(unix)]
+fn write_legacy_ca(home: &std::path::Path) {
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().expect("keygen");
+    let cert = params.self_signed(&key).expect("self-sign");
+    fs::write(home.join("ca.pem"), cert.pem()).expect("write ca.pem");
+    fs::write(home.join("ca-key.pem"), key.serialize_pem()).expect("write ca-key.pem");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fix_rotation_warns_on_stderr_only_for_this_data_dirs_live_daemon() {
+    use hyperion_cli::storage::{acquire_daemon_liveness_lock, acquire_daemon_lock};
+
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let other_home = tmp.path().join("other");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+    fs::create_dir_all(&other_home).expect("other data dir");
+
+    let fix = || {
+        cli_cmd(&home)
+            .args(["doctor", "--fix", "--json"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("run doctor --fix")
+    };
+    let assert_rotated_without_warning = |case: &str| {
+        write_legacy_ca(&home);
+        let out = fix();
+        let json: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+        assert!(
+            json.to_string().contains("rotated legacy"),
+            "{case}: {json}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("restart"),
+            "{case}: unexpected warning: {stderr}"
+        );
+    };
+    let token_file = |port: u16| home.join(format!("control-{port}.token"));
+
+    // Impostors listen on BOTH loopback families at the port named by this data dir's token.
+    // The liveness check is purely local, so neither may ever receive a connection (and with
+    // it the operator token).
+    let v4 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind v4");
+    let port = v4.local_addr().expect("addr").port();
+    let v6 = std::net::TcpListener::bind(("::1", port)).ok();
+    v4.set_nonblocking(true).expect("nonblocking");
+    if let Some(l) = &v6 {
+        l.set_nonblocking(true).expect("nonblocking");
+    }
+    fs::write(token_file(port), "live-looking-token").expect("token");
+
+    // 1. Token present but no daemon holds this data dir's lock (crashed, or the port now
+    //    belongs to an unrelated service).
+    assert_rotated_without_warning("token without live lock, impostors on v4+v6");
+
+    // 2. A daemon from ANOTHER data dir holds its own lock for the same port.
+    let other_lock = acquire_daemon_lock(&other_home, port).expect("other lock");
+    let other_ca_lock =
+        acquire_daemon_liveness_lock(&other_home, std::time::Duration::from_secs(1))
+            .expect("other ca lock");
+    assert_rotated_without_warning("daemon from another data dir");
+    drop((other_lock, other_ca_lock));
+
+    let no_connection = |l: &std::net::TcpListener| matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    assert!(
+        no_connection(&v4),
+        "doctor must never connect to the IPv4 listener"
+    );
+    if let Some(l) = &v6 {
+        assert!(
+            no_connection(l),
+            "doctor must never connect to the IPv6 listener"
+        );
+    }
+
+    // 3. This data dir's live daemon (holds the lock) on a custom port: exactly one warning
+    //    line, on stderr only.
+    // 3a. A daemon that is still starting (holds the data-dir CA lock, no port lock yet) is
+    //     detected too, closing the load-CA-then-register race.
+    let starting =
+        acquire_daemon_liveness_lock(&home, std::time::Duration::from_secs(1)).expect("ca lock");
+    write_legacy_ca(&home);
+    let out = fix();
+    let _: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("restart `hyp up`") && stderr.contains("starting"),
+        "starting daemon must be warned about: {stderr}"
+    );
+
+    let live_lock = acquire_daemon_lock(&home, port).expect("live lock");
+    // A second daemon for the same data dir + port cannot take the lock.
+    assert!(acquire_daemon_lock(&home, port).is_err());
+    write_legacy_ca(&home);
+    let out = fix();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+    assert!(json.to_string().contains("rotated legacy"), "{json}");
+    assert!(
+        !stdout.contains("restart"),
+        "restart notice belongs on stderr only: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("restart `hyp up`"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "exactly one restart warning: {stderr}");
+    assert!(warnings[0].contains(&port.to_string()), "{stderr}");
+
+    // 4. While the CA lock is held (e.g. a daemon reading the CA), rotation is skipped and
+    //    reported instead of racing.
+    let ca_lock =
+        hyperion_proxy::CaLock::acquire(&home, std::time::Duration::from_secs(1)).expect("ca lock");
+    write_legacy_ca(&home);
+    let out = fix();
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+    assert!(!json.to_string().contains("rotated legacy"), "{json}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not lock the CA"),
+        "lock contention must be reported"
+    );
+    // 5. Plain doctor under the same contention reports an inspection failure — it must never
+    //    call a healthy CA invalid or recommend deleting it.
+    let out = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+    let text = json.to_string();
+    assert!(
+        text.contains("could not inspect the local MITM CA"),
+        "{json}"
+    );
+    assert!(
+        !text.contains("rm -f"),
+        "no destructive advice under contention: {json}"
+    );
+    drop(ca_lock);
+    drop((live_lock, starting));
+}
+
+#[test]
+fn doctor_deep_runs_local_wire_probe_through_ephemeral_mitm() {
+    let curl_available = Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+
+    let out = cli_cmd(&home)
+        .args(["doctor", "--deep", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run doctor --deep");
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid doctor json");
+    let checks = json["checks"].as_array().expect("checks");
+    let status_of = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c["id"] == id)
+            .map(|c| c["status"].as_str().unwrap_or_default().to_owned())
+    };
+
+    if curl_available {
+        assert_eq!(status_of("wire_curl").as_deref(), Some("ok"), "{json}");
+        assert_eq!(status_of("wire_sse_flush").as_deref(), Some("ok"), "{json}");
+    }
+    // The probe secret must never reach output: it is swapped on the wire and scrubbed back.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("hyp_doctor_secret_probe_999"));
+}
+
+#[test]
+fn doctor_reports_wrong_type_ca_paths_without_suggesting_init() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init = cli_cmd(&home).arg("init").output().expect("run init");
+    assert!(init.status.success());
+    let cert = home.join(hyperion_proxy::CA_CERT_FILENAME);
+    std::fs::remove_file(&cert).expect("remove cert");
+    std::fs::create_dir(&cert).expect("dir at cert path");
+
+    let out = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout stays pure JSON");
+    let text = json.to_string();
+    assert!(text.contains("is not a regular file"), "{json}");
+    assert!(!text.contains("rm -f"), "{json}");
+    assert!(
+        !text.contains("\"remediation\":\"hyp init\""),
+        "init would fail on a directory: {json}"
+    );
+}
