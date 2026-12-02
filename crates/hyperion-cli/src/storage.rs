@@ -202,6 +202,30 @@ pub fn open_vault(dir: &Path) -> Result<Box<dyn SecretVault>> {
     )))
 }
 
+/// Opens the configured secret vault in read-only mode without creating `dir` or `vault.key`.
+///
+/// Used for `--dry-run` previews and read-only status inspection so a fresh `--dir` stays
+/// completely untouched on disk.
+pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
+    let key_path = dir.join(VAULT_KEY_FILENAME);
+    let fallback: Box<dyn SecretVault> = if key_path.exists() {
+        let key = load_or_create_vault_key(&key_path)?;
+        Box::new(EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key))
+    } else {
+        Box::new(InMemoryVault::new())
+    };
+
+    if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
+        return Ok(fallback);
+    }
+
+    let keyring_vault = KeyringVault::new(KEYRING_SERVICE_NAME);
+    Ok(Box::new(FallbackVault::new(
+        Box::new(keyring_vault),
+        fallback,
+    )))
+}
+
 /// Loads a 32-byte encryption key from `key_path` or creates a fresh random key with `0o600` perms.
 pub fn load_or_create_vault_key(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if key_path.exists() {
@@ -383,6 +407,25 @@ pub fn load_env_file_vault_with_auto(
     })
 }
 
+/// Returns `true` for environment variables managed by Hyperion itself to enforce proxy
+/// routing and CA trust. Auto-loaded `.env` config and explicit `--secret` bindings must never
+/// overwrite these, or a local `.env` (e.g. `NO_PROXY=*`) could bypass proxy enforcement.
+pub fn is_hyperion_managed_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "ALL_PROXY"
+            | "SSL_CERT_FILE"
+            | "NODE_EXTRA_CA_CERTS"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+            | "DENO_CERT"
+    ) || upper.starts_with("HYPERION_")
+}
+
 fn stage_env_files(
     env_files: &[PathBuf],
 ) -> Result<(InMemoryVault, GhostEnvBindings, ConfigEnvVars)> {
@@ -408,11 +451,17 @@ fn stage_env_files(
             .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
 
         for (env_key, secret) in parsed {
+            if is_hyperion_managed_env_var(&env_key) {
+                // Never allow `.env` to override Hyperion's proxy, NO_PROXY, or CA trust vars.
+                continue;
+            }
             let entry = if is_valid_placeholder(secret.expose()) {
                 StagedEntry::Ghost(secret.expose().to_owned())
-            } else if !classify(&env_key, secret.expose()).is_secret() {
-                // Same smart filter as `hyp env ghost`: config such as PORT=3000 would break
-                // the child if it arrived as a placeholder.
+            } else if classify(&env_key, secret.expose()).is_positive_config() {
+                // Only pass values through as plaintext config when we have positive evidence
+                // (known non-secret setting or safe public prefix without credential signals).
+                // Unrecognized keys stay ghosted (fail-closed) so credentials like `SESSION=<hex>`
+                // are never handed to the child in plaintext.
                 StagedEntry::Config(secret)
             } else {
                 let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {

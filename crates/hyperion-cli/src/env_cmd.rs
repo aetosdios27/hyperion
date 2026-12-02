@@ -34,6 +34,15 @@ impl Classification {
     pub fn is_secret(self) -> bool {
         matches!(self, Self::Secret(_))
     }
+
+    /// True only when the assignment has positive evidence of being non-secret configuration
+    /// (`KnownSetting` or `PublicPrefix`), NOT merely `NoSecretSignal`.
+    pub fn is_positive_config(self) -> bool {
+        matches!(
+            self,
+            Self::Config(ConfigSignal::KnownSetting | ConfigSignal::PublicPrefix)
+        )
+    }
 }
 
 /// Why an assignment was classified as a secret.
@@ -142,6 +151,7 @@ const RULES: &[(Matcher, Classification)] = &[
             "hf_",
             "sbp_",
             "whsec_",
+            "hyp_lease_",
             "-----BEGIN ",
         ]),
         Classification::Secret(SecretSignal::ValueFormat),
@@ -161,26 +171,10 @@ const RULES: &[(Matcher, Classification)] = &[
         Classification::Secret(SecretSignal::HighEntropy),
     ),
     (
-        Matcher::KeyExact(&[
-            "PORT",
-            "HOST",
-            "NODE_ENV",
-            "APP_ENV",
-            "RUST_LOG",
-            "LOG_LEVEL",
-            "DEBUG",
-            "TZ",
-            "LANG",
-        ]),
-        Classification::Config(ConfigSignal::KnownSetting),
-    ),
-    (
-        Matcher::KeyPrefix(&["NEXT_PUBLIC_", "VITE_", "PUBLIC_"]),
-        Classification::Config(ConfigSignal::PublicPrefix),
-    ),
-    (
+        // Credential-name rules run BEFORE public prefixes (`NEXT_PUBLIC_*`, `VITE_*`, `PUBLIC_*`)
+        // so `VITE_API_KEY` or `NEXT_PUBLIC_APP_TOKEN` is never misclassified as non-secret config.
         // `API_KEY` and `PRIVATE_KEY` are caught by `_KEY` below.
-        Matcher::KeyExact(&["SECRET", "TOKEN", "PASSWORD", "AUTH"]),
+        Matcher::KeyExact(&["SECRET", "TOKEN", "PASSWORD", "AUTH", "DSN"]),
         Classification::Secret(SecretSignal::KeyName),
     ),
     (
@@ -199,6 +193,24 @@ const RULES: &[(Matcher, Classification)] = &[
         ]),
         Classification::Secret(SecretSignal::KeyName),
     ),
+    (
+        Matcher::KeyExact(&[
+            "PORT",
+            "HOST",
+            "NODE_ENV",
+            "APP_ENV",
+            "RUST_LOG",
+            "LOG_LEVEL",
+            "DEBUG",
+            "TZ",
+            "LANG",
+        ]),
+        Classification::Config(ConfigSignal::KnownSetting),
+    ),
+    (
+        Matcher::KeyPrefix(&["NEXT_PUBLIC_", "VITE_", "PUBLIC_"]),
+        Classification::Config(ConfigSignal::PublicPrefix),
+    ),
 ];
 
 /// Classifies one plaintext `key=value` assignment with the smart default [`RULES`].
@@ -213,9 +225,9 @@ pub fn classify(key: &str, value: &str) -> Classification {
         )
 }
 
-/// True if `value` is a URL whose authority embeds a non-empty password
-/// (`scheme://user:pass@host` or `scheme://:pass@host`). The host may be empty, as in
-/// Postgres unix-socket URLs (`postgresql://user:pass@/db?host=/run/postgresql`).
+/// True if `value` is a URL whose authority embeds credentials: either a non-empty password
+/// (`scheme://user:pass@host`, `scheme://:pass@host`) or a bare userinfo token without a colon
+/// (`scheme://token@host`, as used by Sentry DSNs and some git/registry URLs).
 fn url_has_password(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {
         return false;
@@ -224,9 +236,13 @@ fn url_has_password(value: &str) -> bool {
     let Some((userinfo, _host)) = authority.rsplit_once('@') else {
         return false;
     };
-    userinfo
-        .split_once(':')
-        .is_some_and(|(_, password)| !password.is_empty())
+    if userinfo.is_empty() {
+        return false;
+    }
+    match userinfo.split_once(':') {
+        Some((_, password)) => !password.is_empty(),
+        None => true,
+    }
 }
 
 /// Shortest value [`looks_random`] accepts.
@@ -700,6 +716,27 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     )?;
 
     let filter = GhostFilter::from_args(args.all, &args.only, &args.skip)?;
+
+    if args.dry_run {
+        let raw = read_env_file(
+            &args.path,
+            "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
+        )?;
+        let plan = plan_ghost_dotenv(&raw, &filter).with_context(|| {
+            format!(
+                "cannot ghost {} (no files or secrets were modified)",
+                args.path.display()
+            )
+        })?;
+        let counts = GhostCounts::tally(&plan.actions);
+        print_ghost_report(&args.path, &plan.actions, counts, true);
+        return Ok(());
+    }
+
+    // Hold the exclusive cross-process vault + keyring lock across the ENTIRE read -> plan ->
+    // vault compare-and-store -> atomic file replacement transaction so concurrent `ghost`,
+    // `unghost`, `secret set`, and `secret rm` cannot race or publish stale snapshots.
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let raw = read_env_file(
         &args.path,
         "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
@@ -712,18 +749,9 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     })?;
     let counts = GhostCounts::tally(&plan.actions);
 
-    if args.dry_run {
-        print_ghost_report(&args.path, &plan.actions, counts, true);
-        return Ok(());
-    }
-
     if !plan.secrets_to_store.is_empty() {
         // Silently initialize ~/.hyperion only when there are real secrets to store.
         ensure_initialized(data_dir, false)?;
-
-        // Hold an exclusive cross-process flock across the compare-and-store critical section
-        // so concurrent `hyp env ghost` and `hyp secret set` processes cannot race.
-        let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
         let vault = open_vault(data_dir)?;
 
         // Fail closed before mutating the vault or file if any placeholder already holds a
@@ -759,7 +787,7 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     }
 
     if plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes())?;
+        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), false)?;
     }
 
     print_ghost_report(&args.path, &plan.actions, counts, false);
@@ -774,12 +802,33 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     )?;
 
     let selection = UnghostSelection::from_args(&args.keys, args.config, args.allow_secret)?;
+
+    if args.dry_run {
+        let raw = read_env_file(
+            &args.path,
+            "pass the file with --file (e.g. `hyp env unghost --config --file .env.local`)",
+        )?;
+        // Read-only vault open ensures `--dry-run` never creates data_dir or vault.key.
+        let vault = crate::storage::open_vault_readonly(data_dir)?;
+        let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
+            format!(
+                "cannot unghost {} (no files were modified)",
+                args.path.display()
+            )
+        })?;
+        print_unghost_report(&args.path, &plan.actions, true);
+        return Ok(());
+    }
+
+    // Hold the exclusive vault + keyring lock across read -> plan -> atomic rewrite so
+    // concurrent `secret set`, `secret rm`, `ghost`, and `unghost` cannot interleave.
+    let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let raw = read_env_file(
         &args.path,
         "pass the file with --file (e.g. `hyp env unghost --config --file .env.local`)",
     )?;
     // Unghost only reads the vault; the vault keeps every value it restores.
-    let vault = open_vault(data_dir)?;
+    let vault = crate::storage::open_vault_readonly(data_dir)?;
     let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
         format!(
             "cannot unghost {} (no files were modified)",
@@ -787,11 +836,16 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         )
     })?;
 
-    if !args.dry_run && plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes())?;
+    let restores_secret = plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, UnghostLineAction::RestoredSecret { .. }));
+
+    if plan.changed {
+        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), restores_secret)?;
     }
 
-    print_unghost_report(&args.path, &plan.actions, args.dry_run);
+    print_unghost_report(&args.path, &plan.actions, false);
     Ok(())
 }
 
@@ -800,7 +854,7 @@ fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
         &args.path,
         "pass a path (e.g. `hyp env status .env.local`) or run from a directory with a .env file",
     )?;
-    let vault = open_vault(data_dir)?;
+    let vault = crate::storage::open_vault_readonly(data_dir)?;
     let entries = inspect_dotenv_status(&raw, vault.as_ref())
         .with_context(|| format!("failed to inspect {}", args.path.display()))?;
 
@@ -809,11 +863,45 @@ fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
 }
 
 fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
-    if !path.exists() {
-        return Err(Hint::new(format!("env file not found: {}", path.display()), hint).into());
-    }
-    let content =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    Hint::new(format!("env file not found: {}", path.display()), hint).into(),
+                );
+            }
+            Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+                return Err(Hint::new(
+                    format!("refusing to follow symlink: {}", path.display()),
+                    "resolve the symlink target and pass the real file path",
+                )
+                .into());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to open {}", path.display()));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Hint::new(format!("env file not found: {}", path.display()), hint).into());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to open {}", path.display()));
+        }
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)
+        .with_context(|| format!("failed to read {}", path.display()))?;
     Ok(Zeroizing::new(content))
 }
 
@@ -949,7 +1037,25 @@ pub fn plan_unghost_dotenv(
             }
         };
 
-        match (classify(key, real.expose()), selection) {
+        // Classify using BOTH the destination key and the vault placeholder's implied key
+        // (e.g. `PORT=HYP_GHOST_DB_PASSWORD` must still be treated as a secret!). Require
+        // positive config evidence before restoring without `--allow-secret`.
+        let placeholder_key = placeholder
+            .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
+            .unwrap_or(&placeholder);
+        let key_class = classify(key, real.expose());
+        let placeholder_class = classify(placeholder_key, real.expose());
+        let effective_class = match (key_class, placeholder_class) {
+            (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => {
+                Classification::Secret(signal)
+            }
+            (Classification::Config(signal), _) if key_class.is_positive_config() => {
+                Classification::Config(signal)
+            }
+            _ => Classification::Secret(SecretSignal::KeyName),
+        };
+
+        match (effective_class, selection) {
             (Classification::Config(signal), _) => {
                 actions.push(UnghostLineAction::Restored {
                     key: key.to_owned(),
@@ -1065,17 +1171,28 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
         let status = if is_valid_placeholder(value.expose()) {
             let placeholder = value.expose().to_owned();
             match vault.get(&placeholder) {
-                Ok(real) => match classify(key, real.expose()) {
-                    Classification::Secret(_) => EnvKeyStatus::GhostedReady {
-                        key: key.to_owned(),
-                        placeholder,
-                    },
-                    Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
-                        key: key.to_owned(),
-                        placeholder,
-                        signal,
-                    },
-                },
+                Ok(real) => {
+                    let placeholder_key = placeholder
+                        .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
+                        .unwrap_or(&placeholder);
+                    let key_class = classify(key, real.expose());
+                    let placeholder_class = classify(placeholder_key, real.expose());
+                    match (key_class, placeholder_class) {
+                        (Classification::Config(signal), c2)
+                            if key_class.is_positive_config() && !c2.is_secret() =>
+                        {
+                            EnvKeyStatus::GhostedConfig {
+                                key: key.to_owned(),
+                                placeholder,
+                                signal,
+                            }
+                        }
+                        _ => EnvKeyStatus::GhostedReady {
+                            key: key.to_owned(),
+                            placeholder,
+                        },
+                    }
+                }
                 Err(VaultError::NotFound { .. }) => EnvKeyStatus::GhostedMissing {
                     key: key.to_owned(),
                     placeholder,
@@ -1251,13 +1368,13 @@ fn escape_double_quoted(raw: &str, with_quotes: bool) -> Zeroizing<String> {
     out
 }
 
-fn atomic_write_preserving_perms(path: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write_preserving_perms(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let existing_perms = fs::symlink_metadata(path).ok().map(|m| m.permissions());
 
     let mut tmp = NamedTempFile::new_in(parent).with_context(|| {
         format!(
@@ -1266,7 +1383,20 @@ fn atomic_write_preserving_perms(path: &Path, bytes: &[u8]) -> Result<()> {
         )
     })?;
 
-    if let Some(perms) = existing_perms {
+    if owner_only {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set owner-only permissions on secret-bearing {}",
+                        path.display()
+                    )
+                })?;
+        }
+    } else if let Some(perms) = existing_perms {
         tmp.as_file()
             .set_permissions(perms)
             .with_context(|| format!("failed to preserve permissions on {}", path.display()))?;
@@ -1277,6 +1407,17 @@ fn atomic_write_preserving_perms(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.as_file()
         .sync_all()
         .with_context(|| format!("failed to sync temporary file for {}", path.display()))?;
+
+    // Revalidate that the destination was not swapped for a symlink before publishing.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Hint::new(
+            format!("refusing to replace symlink: {}", path.display()),
+            "resolve the symlink target and pass the real file path",
+        )
+        .into());
+    }
 
     tmp.persist(path)
         .map_err(|err| err.error)
@@ -2103,11 +2244,19 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
                 "{key}={value}"
             );
         }
-        // A public prefix wins over a secret-looking key name: these ship to the browser.
-        for key in ["NEXT_PUBLIC_API_KEY", "VITE_PUBLIC_TOKEN", "PUBLIC_KEY"] {
+        // Public prefixes WITHOUT credential suffixes stay config.
+        for key in ["NEXT_PUBLIC_APP_URL", "VITE_APP_TITLE", "PUBLIC_ORIGIN"] {
             assert_eq!(
                 classify(key, "public-client-value"),
                 Classification::Config(ConfigSignal::PublicPrefix),
+                "{key}"
+            );
+        }
+        // Credential-name rules take precedence over public prefixes so leaked keys stay ghosted.
+        for key in ["NEXT_PUBLIC_API_KEY", "VITE_PUBLIC_TOKEN", "PUBLIC_KEY"] {
+            assert_eq!(
+                classify(key, "public-client-value"),
+                Classification::Secret(SecretSignal::KeyName),
                 "{key}"
             );
         }
@@ -2141,6 +2290,7 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
             // Credentials are a value signal, so any key and even public keys are caught.
             ("AMQP_URL", "amqp://guest:hunter2@rabbit:5672"),
             ("NEXT_PUBLIC_DB", "https://user:pw@db.example.com"),
+            ("SENTRY_URL", "https://deadbeef1234@o123.ingest.sentry.io/1"),
         ] {
             assert_eq!(
                 classify(key, value),
@@ -2152,7 +2302,6 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
         for value in [
             "postgres://localhost/db",
             "redis://localhost:6379/0",
-            "postgres://user@localhost/db",
             "postgres://user:@localhost/db",
             "postgres://localhost/user:pass@in-path",
             "https://host:8080/users/@me",
@@ -2898,13 +3047,45 @@ MULTI=\"a\\r\\nb\"
     #[test]
     fn unghost_fails_instead_of_writing_a_value_that_reads_back_differently() {
         // An empty value cannot be written so that it reads back as present.
-        let vault = vault_with(&[("HYP_GHOST_BLANK", "")]);
-        let err = plan_unghost_dotenv("BLANK=HYP_GHOST_BLANK\n", &UnghostSelection::Config, &vault)
+        let vault = vault_with(&[("HYP_GHOST_PORT", "")]);
+        let err = plan_unghost_dotenv("PORT=HYP_GHOST_PORT\n", &UnghostSelection::Config, &vault)
             .err()
             .expect("lossy write must fail");
         assert!(
             format!("{err:#}").contains("so that it reads back unchanged"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn unghost_placeholder_alias_does_not_bypass_allow_secret() {
+        let vault = vault_with(&[("HYP_GHOST_DB_PASSWORD", "hunter2")]);
+        let plan = plan_unghost_dotenv(
+            "PORT=HYP_GHOST_DB_PASSWORD\n",
+            &UnghostSelection::Config,
+            &vault,
+        )
+        .expect("config plan");
+        assert!(
+            !plan.changed,
+            "aliased secret must remain ghosted under --config"
+        );
+
+        let named_err = plan_unghost_dotenv(
+            "PORT=HYP_GHOST_DB_PASSWORD\n",
+            &UnghostSelection::Keys {
+                keys: keys(&["PORT"]).into_iter().collect(),
+                allow_secret: false,
+            },
+            &vault,
+        )
+        .err()
+        .expect("aliased secret must require --allow-secret");
+        assert!(
+            format!("{named_err:#}")
+                .to_ascii_lowercase()
+                .contains("secret"),
+            "expected secret refusal error, got: {named_err:#}"
         );
     }
 

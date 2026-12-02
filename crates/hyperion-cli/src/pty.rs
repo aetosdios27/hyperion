@@ -143,6 +143,16 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     if let Ok(cwd) = std::env::current_dir() {
         cmd.cwd(cwd);
     }
+    for (env_var, value) in config.config_env {
+        if !crate::storage::is_hyperion_managed_env_var(env_var) {
+            cmd.env(env_var, value.expose());
+        }
+    }
+    for (env_var, placeholder) in config.secret_env_bindings {
+        if !crate::storage::is_hyperion_managed_env_var(env_var) {
+            cmd.env(env_var, placeholder);
+        }
+    }
     for var in PROXY_ENV_VARS {
         cmd.env(var, config.proxy_url);
     }
@@ -154,12 +164,6 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     }
     for var in EXTRA_CA_BUNDLE_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
-    }
-    for (env_var, value) in config.config_env {
-        cmd.env(env_var, value.expose());
-    }
-    for (env_var, placeholder) in config.secret_env_bindings {
-        cmd.env(env_var, placeholder);
     }
 
     let mut child = pair

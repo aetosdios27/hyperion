@@ -866,12 +866,12 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
             .unwrap_or_else(|| panic!("missing {key} row:\n{status_stdout}"))
             .to_owned()
     };
-    for key in ["PORT", "NODE_ENV", "DATABASE_URL"] {
+    for key in ["PORT", "NODE_ENV"] {
         let row = row(key);
         assert!(row.contains("ghosted (non-secret)"), "{row}");
         assert!(row.contains("hint: hyp env unghost --config"), "{row}");
     }
-    for key in ["OPENAI_API_KEY", "STRIPE_KEY"] {
+    for key in ["DATABASE_URL", "OPENAI_API_KEY", "STRIPE_KEY"] {
         let row = row(key);
         assert!(row.contains("ghosted (ready)"), "{row}");
         assert!(!row.contains("unghost"), "{row}");
@@ -892,7 +892,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
     assert!(dry_stdout.contains("(dry-run)"), "{dry_stdout}");
     assert!(
         dry_stdout.contains(
-            "dry-run: 3 would be restored · 2 kept ghosted · 0 already plaintext · no files modified"
+            "dry-run: 2 would be restored · 3 kept ghosted · 0 already plaintext · no files modified"
         ),
         "{dry_stdout}"
     );
@@ -924,7 +924,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
     assert_no_leak(&applied, &secrets, "unghost --config");
     let applied_stdout = String::from_utf8_lossy(&applied.stdout);
     assert!(
-        applied_stdout.contains("restored 3 · kept ghosted 2 · already plaintext 0 · updated"),
+        applied_stdout.contains("restored 2 · kept ghosted 3 · already plaintext 0 · updated"),
         "{applied_stdout}"
     );
     assert!(
@@ -935,7 +935,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 # app
 PORT=3000
 NODE_ENV=\"development\" # env
-DATABASE_URL=postgres://localhost/app
+DATABASE_URL=HYP_GHOST_DATABASE_URL
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 ";
@@ -965,7 +965,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
     assert!(again.status.success());
     let again_stdout = String::from_utf8_lossy(&again.stdout);
     assert!(
-        again_stdout.contains("restored 0 · kept ghosted 2"),
+        again_stdout.contains("restored 0 · kept ghosted 3"),
         "{again_stdout}"
     );
     assert!(again_stdout.contains(".env unchanged"), "{again_stdout}");

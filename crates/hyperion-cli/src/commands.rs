@@ -1055,6 +1055,18 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             cmd
         };
 
+        // Non-secret config from .env and Ghost placeholders are applied FIRST, then Hyperion's
+        // managed proxy/NO_PROXY/CA variables are applied LAST so they can never be shadowed.
+        for (env_var, value) in &config_env {
+            if !crate::storage::is_hyperion_managed_env_var(env_var) {
+                command.env(env_var, value.expose());
+            }
+        }
+        for (env_var, placeholder) in &secret_env_bindings {
+            if !crate::storage::is_hyperion_managed_env_var(env_var) {
+                command.env(env_var, placeholder);
+            }
+        }
         for var in PROXY_ENV_VARS {
             command.env(var, &proxy_url);
         }
@@ -1066,14 +1078,6 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
         for var in EXTRA_CA_BUNDLE_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
-        }
-        // Non-secret config from .env passes through as plaintext; secrets arrive ONLY as
-        // their Ghost placeholder — NEVER the real secret value.
-        for (env_var, value) in &config_env {
-            command.env(env_var, value.expose());
-        }
-        for (env_var, placeholder) in &secret_env_bindings {
-            command.env(env_var, placeholder);
         }
 
         let mut child = match command.spawn() {
