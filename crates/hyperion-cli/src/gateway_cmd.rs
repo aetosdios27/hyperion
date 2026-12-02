@@ -122,15 +122,38 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
             "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
         )
     );
-    anstream::eprintln!(
-        "  {}",
-        paint(
-            DIM,
-            format!(
-                "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+    if daemon.proxy_addr.ip().is_loopback() {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Listening on loopback ({}) — for bridged containers, re-run with `--listen 172.17.0.1:{proxy_port}` (or pass `--network=host` to Docker):",
+                    daemon.proxy_addr
+                )
             )
-        )
-    );
+        );
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "   docker run --network=host \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@{} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@{} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>",
+                    daemon.proxy_addr, daemon.proxy_addr
+                )
+            )
+        );
+    } else {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                )
+            )
+        );
+    }
     anstream::eprintln!();
     anstream::eprintln!(
         "  {}",
@@ -168,6 +191,21 @@ fn validate_public_url(raw: &str) -> Result<()> {
     let Some(authority) = parsed.authority() else {
         anyhow::bail!("invalid --public-url: missing host");
     };
+    if authority.host().is_empty() {
+        anyhow::bail!("invalid --public-url: empty host");
+    }
+    if authority.as_str().ends_with(':') {
+        anyhow::bail!("invalid --public-url: empty port");
+    }
+    if let Some(port) = authority.port() {
+        let port_u16 = port
+            .as_str()
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("invalid --public-url: invalid port"))?;
+        if port_u16 == 0 {
+            anyhow::bail!("invalid --public-url: port must be 1..=65535");
+        }
+    }
     if authority.as_str().contains('@') || parsed.query().is_some() || raw.contains('#') {
         anyhow::bail!(
             "invalid --public-url: must not contain userinfo, query parameters, or fragments"

@@ -1401,12 +1401,26 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     if let Some(tls_config) = upstream_tls_config {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls_config).clone())
-            .https_or_http()
-            .enable_http1()
-            .build();
-        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        if handler.shared.is_gateway() {
+            let mut http_connector =
+                hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
+                    crate::gateway::GatewayDnsResolver::new(),
+                );
+            http_connector.enforce_http(false);
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_config).clone())
+                .https_or_http()
+                .enable_http1()
+                .wrap_connector(http_connector);
+            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        } else {
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_config).clone())
+                .https_or_http()
+                .enable_http1()
+                .build();
+            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        }
     } else if handler.shared.is_gateway() {
         // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
         // host-local addresses (loopback, unspecified, link-local) fails closed.

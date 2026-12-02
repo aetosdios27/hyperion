@@ -439,4 +439,19 @@ mod tests {
         );
         assert_eq!(forbidden_target_response().status(), StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn gateway_dns_resolver_rejects_loopback_resolution() {
+        use std::str::FromStr;
+        use tower::Service;
+
+        let mut resolver = GatewayDnsResolver::new();
+        let name = hudsucker::hyper_util::client::legacy::connect::dns::Name::from_str("localhost")
+            .expect("valid dns name");
+        let err = resolver
+            .call(name)
+            .await
+            .expect_err("localhost resolution must fail closed in gateway mode");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 }
