@@ -18,7 +18,7 @@ irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.
 ## Run
 
 ```bash
-hyp claude
+hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```
 

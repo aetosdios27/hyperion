@@ -95,12 +95,12 @@ pub fn print_root_help(argv0: Option<&str>) {
 
     anstream::println!("{}", paint(BOLD, "QUICK START"));
     anstream::println!(
-        "  {}            {}",
-        paint(GHOST, format!("{bin} claude")),
-        "Run Claude Code behind Hyperion with Ghost Credentials"
+        "  {}        {}",
+        paint(GHOST, format!("{bin} <agent>")),
+        "Run any agent behind Hyperion (codex, opencode, claude, python agent.py)"
     );
     anstream::println!(
-        "  {}            {}",
+        "  {}        {}",
         paint(GHOST, format!("{bin} doctor")),
         "Verify local CA, vault, policy, and integrations"
     );

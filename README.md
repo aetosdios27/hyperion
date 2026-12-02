@@ -46,7 +46,7 @@ Initialize your local MITM root CA, starter `hyperion.toml`, and SQLite audit le
 
 ```bash
 hyperion init
-hyperion run --preset default --env-file .env -- claude
+hyperion run --preset default --env-file .env -- <your-agent>   # e.g. codex, opencode, claude, python agent.py
 ```
 
 Hyperion starts an ephemeral MITM proxy and control plane, wires proxy and CA trust env vars across OpenSSL, Node.js, Python, and curl, replaces `.env` secrets with `HYP_GHOST_*` placeholders in memory, and freezes dangerous writes (Stripe charges, GitHub releases/merges/deletes, cloud deploys, Slack/email sends) for your approval.
@@ -164,7 +164,7 @@ A lease gives an agent narrow, time-limited authority. Requests outside the leas
 
 ```bash
 # Scope a whole agent session; the lease is revoked when the command exits.
-hyperion run --lease-scope github:read -- claude
+hyperion run --lease-scope github:read -- <your-agent>
 
 # Or mint one by hand (the token is printed once) and revoke it later.
 hyperion lease mint --subject ci-bot --scope stripe:read --ttl 1h
@@ -186,7 +186,7 @@ paths = ["/graphql"]
 ```
 
 ```bash
-hyperion run --lease-scope policy:linear_read -- claude
+hyperion run --lease-scope policy:linear_read -- <your-agent>
 ```
 
 Custom scopes fail closed: an unknown scheme, a non-matching port, a mismatched method, or an ambiguous path (`..`, `;`, or encoded forms like `%2F` and `%3B`) is denied.

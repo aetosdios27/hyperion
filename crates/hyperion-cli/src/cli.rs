@@ -78,7 +78,7 @@ pub enum Command {
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
     Completion(CompletionArgs),
 
-    /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyperion claude` or `hyp claude`).
+    /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
 }
