@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -16,12 +17,234 @@ pub const LEASE_ID_PREFIX: &str = "lease_";
 pub const LEASE_TOKEN_PREFIX: &str = "hyp_lease_";
 pub const MAX_SUBJECT_LEN: usize = 128;
 pub const MAX_SCOPES_PER_LEASE: usize = 64;
+pub const MAX_POLICY_SCOPE_NAME_LEN: usize = 64;
 
 const LEASE_ID_RANDOM_BYTES: usize = 16;
 const LEASE_TOKEN_RANDOM_BYTES: usize = 32;
 const MAX_CUSTOM_HOST_LEN: usize = 253;
 const MAX_CUSTOM_PATH_LEN: usize = 512;
 const SHA256_HEX_LEN: usize = 64;
+
+const BUILTIN_SCOPE_NAMES: &[&str] = &[
+    "github:read",
+    "github:pr",
+    "stripe:read",
+    "stripe:write",
+    "vercel:preview",
+    "vercel:prod",
+    "cloudflare:read",
+    "resend:send",
+];
+
+/// Declarative `[leases]` section in `hyperion.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeasesConfig {
+    #[serde(default)]
+    pub scopes: BTreeMap<String, CustomLeaseScope>,
+}
+
+/// Declarative custom lease scope defined under `[leases.scopes.<name>]` in `hyperion.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomLeaseScope {
+    pub hosts: Vec<String>,
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    #[serde(default = "default_custom_scope_schemes")]
+    pub schemes: Vec<String>,
+    #[serde(default = "default_custom_scope_ports")]
+    pub ports: Vec<u16>,
+}
+
+fn default_custom_scope_schemes() -> Vec<String> {
+    vec!["https".to_owned()]
+}
+
+fn default_custom_scope_ports() -> Vec<u16> {
+    vec![443]
+}
+
+impl CustomLeaseScope {
+    /// Validates and normalizes a declarative custom lease scope from `hyperion.toml`.
+    ///
+    /// Fails closed on empty or malformed `hosts`, `methods`, `paths`, `schemes`, or `ports`.
+    pub fn validate_and_normalize(&self) -> Result<Self, String> {
+        if self.hosts.is_empty() {
+            return Err("custom lease scope must specify at least one host".to_owned());
+        }
+        let mut hosts = Vec::with_capacity(self.hosts.len());
+        for raw_host in &self.hosts {
+            let normalized = validate_custom_host_pattern(raw_host)?;
+            if !hosts.contains(&normalized) {
+                hosts.push(normalized);
+            }
+        }
+
+        if self.methods.is_empty() {
+            return Err("custom lease scope must specify at least one HTTP method".to_owned());
+        }
+        let mut methods = Vec::with_capacity(self.methods.len());
+        for raw_method in &self.methods {
+            let normalized = raw_method.trim().to_ascii_uppercase();
+            if !is_valid_http_method(&normalized) {
+                return Err(format!("invalid HTTP method '{raw_method}'"));
+            }
+            if !methods.contains(&normalized) {
+                methods.push(normalized);
+            }
+        }
+
+        if self.paths.is_empty() {
+            return Err("custom lease scope must specify at least one path prefix".to_owned());
+        }
+        let mut paths = Vec::with_capacity(self.paths.len());
+        for raw_path in &self.paths {
+            let validated = validate_custom_path_prefix(raw_path)?;
+            if !paths.contains(&validated) {
+                paths.push(validated);
+            }
+        }
+
+        if self.schemes.is_empty() {
+            return Err("custom lease scope must specify at least one scheme".to_owned());
+        }
+        let mut schemes = Vec::with_capacity(self.schemes.len());
+        for raw_scheme in &self.schemes {
+            let normalized = raw_scheme.trim().to_ascii_lowercase();
+            if !is_valid_lease_scheme(&normalized) {
+                return Err(format!(
+                    "invalid scheme '{raw_scheme}'; expected 'http' or 'https'"
+                ));
+            }
+            if !schemes.contains(&normalized) {
+                schemes.push(normalized);
+            }
+        }
+
+        if self.ports.is_empty() {
+            return Err("custom lease scope must specify at least one port".to_owned());
+        }
+        let mut ports = Vec::with_capacity(self.ports.len());
+        for &port in &self.ports {
+            if port == 0 {
+                return Err("port cannot be 0".to_owned());
+            }
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+
+        Ok(Self {
+            hosts,
+            methods,
+            paths,
+            schemes,
+            ports,
+        })
+    }
+
+    /// Returns `true` if `req` matches this declarative custom lease scope.
+    ///
+    /// Strictly fails closed on malformed request metadata or invalid scope fields.
+    pub fn matches(&self, req: &RequestMeta) -> bool {
+        let Some(host) = validate_request_host(&req.host) else {
+            return false;
+        };
+        let method = req.method.trim().to_ascii_uppercase();
+        if !is_valid_http_method(&method) {
+            return false;
+        }
+        let Some(clean_path) = validate_request_path(&req.path) else {
+            return false;
+        };
+
+        if self.hosts.is_empty()
+            || self.methods.is_empty()
+            || self.paths.is_empty()
+            || self.schemes.is_empty()
+            || self.ports.is_empty()
+        {
+            return false;
+        }
+
+        let scheme_ok = match req.scheme.as_deref() {
+            Some(s) => self
+                .schemes
+                .iter()
+                .any(|allowed| is_valid_lease_scheme(allowed) && allowed.eq_ignore_ascii_case(s)),
+            None => self
+                .schemes
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case("https")),
+        };
+        if !scheme_ok {
+            return false;
+        }
+
+        let effective_port = req.port.or_else(|| extract_port_from_host(&req.host));
+        let port_ok = match effective_port {
+            Some(p) => p != 0 && self.ports.contains(&p),
+            None => self.ports.contains(&443),
+        };
+        if !port_ok {
+            return false;
+        }
+
+        let host_ok = self.hosts.iter().any(|pattern| {
+            validate_custom_host_pattern(pattern).is_ok() && host_matches_pattern(&host, pattern)
+        });
+        if !host_ok {
+            return false;
+        }
+
+        let method_ok = self
+            .methods
+            .iter()
+            .any(|m| is_valid_http_method(m) && m.eq_ignore_ascii_case(&method));
+        if !method_ok {
+            return false;
+        }
+
+        self.paths.iter().any(|prefix| {
+            validate_custom_path_prefix(prefix).is_ok() && path_matches_prefix(clean_path, prefix)
+        })
+    }
+}
+
+/// Validates a declarative `[leases.scopes.<name>]` scope name.
+///
+/// Must match `[a-z0-9][a-z0-9_-]{0,63}` and must not collide with built-in scope names.
+pub fn validate_policy_scope_name(name: &str) -> Result<(), String> {
+    if BUILTIN_SCOPE_NAMES
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(name.trim()))
+    {
+        return Err(format!(
+            "scope name '{name}' collides with a built-in capability scope"
+        ));
+    }
+    if name.is_empty() || name.len() > MAX_POLICY_SCOPE_NAME_LEN {
+        return Err(format!(
+            "scope name must be 1..={MAX_POLICY_SCOPE_NAME_LEN} characters matching [a-z0-9][a-z0-9_-]{{0,63}}"
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err(format!(
+            "scope name '{name}' must start with [a-z0-9] and match [a-z0-9][a-z0-9_-]{{0,63}}"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "scope name '{name}' must match [a-z0-9][a-z0-9_-]{{0,63}}"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LeaseError {
@@ -67,11 +290,14 @@ pub enum CapabilityScope {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_prefix: Option<String>,
     },
+    Policy {
+        name: String,
+    },
 }
 
 impl CapabilityScope {
     /// Parses a capability scope string such as `github:read`, `stripe:write`,
-    /// or `custom:api.example.com:GET,POST:/v1`.
+    /// `custom:api.example.com:GET,POST:/v1`, or `policy:linear_read`.
     pub fn parse(s: &str) -> Result<Self, LeaseError> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -92,6 +318,16 @@ impl CapabilityScope {
             "cloudflare:read" => return Ok(Self::CloudflareRead),
             "resend:send" => return Ok(Self::ResendSend),
             _ => {}
+        }
+
+        if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "policy:") {
+            validate_policy_scope_name(rest).map_err(|reason| LeaseError::InvalidScope {
+                input: s.to_owned(),
+                reason,
+            })?;
+            return Ok(Self::Policy {
+                name: rest.to_owned(),
+            });
         }
 
         if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "custom:") {
@@ -141,52 +377,83 @@ impl CapabilityScope {
         })
     }
 
-    /// Validates that a `CapabilityScope` (including manually constructed `Custom` variants)
-    /// satisfies all domain invariants.
+    /// Validates that a `CapabilityScope` (including manually constructed `Custom` and `Policy`
+    /// variants) satisfies all domain invariants.
     pub fn validate(&self) -> Result<(), LeaseError> {
-        let Self::Custom {
-            host,
-            methods,
-            path_prefix,
-        } = self
-        else {
-            return Ok(());
-        };
-
-        validate_custom_host_pattern(host).map_err(|reason| LeaseError::InvalidScope {
-            input: self.to_string(),
-            reason,
-        })?;
-
-        if methods.is_empty() {
-            return Err(LeaseError::InvalidScope {
-                input: self.to_string(),
-                reason: "custom scope must specify at least one HTTP method".to_owned(),
-            });
-        }
-        for method in methods {
-            if !is_valid_http_method(method) {
-                return Err(LeaseError::InvalidScope {
+        match self {
+            Self::Custom {
+                host,
+                methods,
+                path_prefix,
+            } => {
+                validate_custom_host_pattern(host).map_err(|reason| LeaseError::InvalidScope {
                     input: self.to_string(),
-                    reason: format!("invalid HTTP method '{method}'"),
-                });
+                    reason,
+                })?;
+
+                if methods.is_empty() {
+                    return Err(LeaseError::InvalidScope {
+                        input: self.to_string(),
+                        reason: "custom scope must specify at least one HTTP method".to_owned(),
+                    });
+                }
+                for method in methods {
+                    if !is_valid_http_method(method) {
+                        return Err(LeaseError::InvalidScope {
+                            input: self.to_string(),
+                            reason: format!("invalid HTTP method '{method}'"),
+                        });
+                    }
+                }
+
+                if let Some(prefix) = path_prefix {
+                    validate_custom_path_prefix(prefix).map_err(|reason| {
+                        LeaseError::InvalidScope {
+                            input: self.to_string(),
+                            reason,
+                        }
+                    })?;
+                }
+
+                Ok(())
             }
+            Self::Policy { name } => {
+                validate_policy_scope_name(name).map_err(|reason| LeaseError::InvalidScope {
+                    input: self.to_string(),
+                    reason,
+                })
+            }
+            Self::GithubRead
+            | Self::GithubPr
+            | Self::StripeRead
+            | Self::StripeWrite
+            | Self::VercelPreview
+            | Self::VercelProd
+            | Self::CloudflareRead
+            | Self::ResendSend => Ok(()),
         }
-
-        if let Some(prefix) = path_prefix {
-            validate_custom_path_prefix(prefix).map_err(|reason| LeaseError::InvalidScope {
-                input: self.to_string(),
-                reason,
-            })?;
-        }
-
-        Ok(())
     }
 
-    /// Returns `true` if `req` is permitted by this capability scope.
+    /// Returns `true` if `req` is permitted by this capability scope without any
+    /// policy-defined custom scopes.
     ///
-    /// Strictly fails closed on malformed hostnames, methods, or paths.
+    /// Strictly fails closed on malformed hostnames, methods, paths, non-HTTPS/non-443
+    /// requests on built-in provider scopes, and any `Policy` scope (which requires
+    /// [`CapabilityScope::matches_with_scopes`]).
     pub fn matches(&self, req: &RequestMeta) -> bool {
+        self.matches_with_scopes(req, &BTreeMap::new())
+    }
+
+    /// Returns `true` if `req` is permitted by this capability scope, resolving any
+    /// `CapabilityScope::Policy` variant against `custom_scopes` from `hyperion.toml`.
+    ///
+    /// Strictly fails closed on malformed hostnames, methods, paths, non-HTTPS/non-443
+    /// requests on built-in provider scopes, and undefined `Policy` scopes.
+    pub fn matches_with_scopes(
+        &self,
+        req: &RequestMeta,
+        custom_scopes: &BTreeMap<String, CustomLeaseScope>,
+    ) -> bool {
         let Some(host) = validate_request_host(&req.host) else {
             return false;
         };
@@ -200,22 +467,25 @@ impl CapabilityScope {
 
         match self {
             Self::GithubRead => {
-                host_matches_pattern(&host, "api.github.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.github.com")
                     && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
             }
             Self::GithubPr => {
-                if !host_matches_pattern(&host, "api.github.com") {
+                if !is_https_443(req) || !host_matches_pattern(&host, "api.github.com") {
                     return false;
                 }
                 matches_github_pr(&method, clean_path)
             }
             Self::StripeRead => {
-                host_matches_pattern(&host, "api.stripe.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.stripe.com")
                     && matches!(method.as_str(), "GET" | "HEAD")
                     && path_matches_prefix(clean_path, "/v1")
             }
             Self::StripeWrite => {
-                host_matches_pattern(&host, "api.stripe.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.stripe.com")
                     && matches!(
                         method.as_str(),
                         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -226,24 +496,28 @@ impl CapabilityScope {
                 // Vercel's `POST /v<N>/deployments` has no request-only discriminator that
                 // guarantees a non-production target (omitted `target` can still classify as
                 // production), so `vercel:preview` fails closed to deployment reads only.
-                host_matches_pattern(&host, "api.vercel.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.vercel.com")
                     && matches!(method.as_str(), "GET" | "HEAD")
                     && is_vercel_deployments_path(clean_path)
             }
             Self::VercelProd => {
-                host_matches_pattern(&host, "api.vercel.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.vercel.com")
                     && matches!(
                         method.as_str(),
                         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
                     )
             }
             Self::CloudflareRead => {
-                host_matches_pattern(&host, "api.cloudflare.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.cloudflare.com")
                     && matches!(method.as_str(), "GET" | "HEAD")
                     && path_matches_prefix(clean_path, "/client/v4")
             }
             Self::ResendSend => {
-                host_matches_pattern(&host, "api.resend.com")
+                is_https_443(req)
+                    && host_matches_pattern(&host, "api.resend.com")
                     && method == "POST"
                     && matches!(clean_path, "/emails" | "/emails/batch")
             }
@@ -272,6 +546,12 @@ impl CapabilityScope {
                     None => true,
                 }
             }
+            Self::Policy { name } => {
+                if validate_policy_scope_name(name).is_err() {
+                    return false;
+                }
+                custom_scopes.get(name).is_some_and(|def| def.matches(req))
+            }
         }
     }
 }
@@ -298,6 +578,7 @@ impl fmt::Display for CapabilityScope {
                 }
                 Ok(())
             }
+            Self::Policy { name } => write!(f, "policy:{name}"),
         }
     }
 }
@@ -359,11 +640,27 @@ impl Lease {
         }
     }
 
-    /// Evaluates whether this lease authorizes `req` at `now_ms`.
+    /// Evaluates whether this lease authorizes `req` at `now_ms` without any
+    /// policy-defined custom scopes.
     ///
     /// Strictly fails closed: if the lease is revoked or expired (`now_ms >= expires_at_ms`),
     /// always returns `LeaseDecision::Deny` regardless of scopes.
     pub fn evaluate(&self, req: &RequestMeta, now_ms: u64) -> LeaseDecision {
+        self.evaluate_with_scopes(req, now_ms, &BTreeMap::new())
+    }
+
+    /// Evaluates whether this lease authorizes `req` at `now_ms`, resolving any
+    /// `CapabilityScope::Policy` scopes against `custom_scopes` from `hyperion.toml`.
+    ///
+    /// Strictly fails closed: if the lease is revoked or expired (`now_ms >= expires_at_ms`),
+    /// always returns `LeaseDecision::Deny` regardless of scopes. Undefined `policy:<name>`
+    /// scopes also fail closed with `LeaseDenyReason::ScopeMismatch`.
+    pub fn evaluate_with_scopes(
+        &self,
+        req: &RequestMeta,
+        now_ms: u64,
+        custom_scopes: &BTreeMap<String, CustomLeaseScope>,
+    ) -> LeaseDecision {
         match self.status_at(now_ms) {
             LeaseStatus::Revoked => {
                 return LeaseDecision::Deny {
@@ -379,7 +676,7 @@ impl Lease {
         }
 
         for scope in &self.scopes {
-            if scope.matches(req) {
+            if scope.matches_with_scopes(req, custom_scopes) {
                 return LeaseDecision::Allow {
                     matched_scope: scope.to_string(),
                 };
@@ -568,6 +865,41 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 
 fn is_valid_http_method(method: &str) -> bool {
     !method.is_empty() && method.len() <= 16 && method.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_valid_lease_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+fn is_https_443(req: &RequestMeta) -> bool {
+    if let Some(scheme) = req.scheme.as_deref()
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    let effective_port = req.port.or_else(|| extract_port_from_host(&req.host));
+    if let Some(port) = effective_port
+        && port != 443
+    {
+        return false;
+    }
+    true
+}
+
+/// Extracts an explicit `:port` suffix from a host/authority string (IPv4, DNS, or `[IPv6]:port`).
+pub(crate) fn extract_port_from_host(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        let rest = trimmed.get(end + 1..)?;
+        let port_str = rest.strip_prefix(':')?;
+        return port_str.parse::<u16>().ok();
+    }
+    let (_, port_str) = trimmed.split_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
 }
 
 fn validate_custom_host_pattern(raw: &str) -> Result<String, String> {
@@ -789,6 +1121,8 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: None,
+            scheme: None,
+            port: None,
         }
     }
 
@@ -799,6 +1133,8 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: Some(body.to_owned()),
+            scheme: None,
+            port: None,
         }
     }
 
@@ -1172,6 +1508,240 @@ mod tests {
         assert_eq!(
             mint_lease("vps-1", vec![CapabilityScope::GithubRead], 10, u64::MAX),
             Err(LeaseError::TimestampOverflow)
+        );
+    }
+
+    #[test]
+    fn builtin_scopes_reject_http_scheme_and_non_443_ports() {
+        let cases: [(CapabilityScope, &str, &str, &str); 8] = [
+            (
+                CapabilityScope::GithubRead,
+                "GET",
+                "api.github.com",
+                "/repos/a/b",
+            ),
+            (
+                CapabilityScope::GithubPr,
+                "POST",
+                "api.github.com",
+                "/repos/a/b/pulls",
+            ),
+            (
+                CapabilityScope::StripeRead,
+                "GET",
+                "api.stripe.com",
+                "/v1/charges",
+            ),
+            (
+                CapabilityScope::StripeWrite,
+                "POST",
+                "api.stripe.com",
+                "/v1/charges",
+            ),
+            (
+                CapabilityScope::VercelPreview,
+                "GET",
+                "api.vercel.com",
+                "/v13/deployments/dpl_1",
+            ),
+            (
+                CapabilityScope::VercelProd,
+                "POST",
+                "api.vercel.com",
+                "/v13/deployments",
+            ),
+            (
+                CapabilityScope::CloudflareRead,
+                "GET",
+                "api.cloudflare.com",
+                "/client/v4/zones",
+            ),
+            (
+                CapabilityScope::ResendSend,
+                "POST",
+                "api.resend.com",
+                "/emails",
+            ),
+        ];
+
+        for (scope, method, host, path) in cases {
+            let mut https_443 = req(method, host, path);
+            https_443.scheme = Some("https".to_owned());
+            https_443.port = Some(443);
+            assert!(
+                scope.matches(&https_443),
+                "{scope} must allow https on port 443"
+            );
+
+            let mut http_80 = req(method, host, path);
+            http_80.scheme = Some("http".to_owned());
+            http_80.port = Some(80);
+            assert!(!scope.matches(&http_80), "{scope} must reject http:80");
+
+            let mut http_443 = req(method, host, path);
+            http_443.scheme = Some("http".to_owned());
+            http_443.port = Some(443);
+            assert!(
+                !scope.matches(&http_443),
+                "{scope} must reject cleartext http even on port 443"
+            );
+
+            let mut https_8443 = req(method, host, path);
+            https_8443.scheme = Some("https".to_owned());
+            https_8443.port = Some(8443);
+            assert!(
+                !scope.matches(&https_8443),
+                "{scope} must reject https on non-443 port 8443"
+            );
+
+            let mut https_80 = req(method, host, path);
+            https_80.scheme = Some("https".to_owned());
+            https_80.port = Some(80);
+            assert!(
+                !scope.matches(&https_80),
+                "{scope} must reject https on port 80"
+            );
+
+            let host_with_8443 = req(method, &format!("{host}:8443"), path);
+            assert!(
+                !scope.matches(&host_with_8443),
+                "{scope} must reject non-443 port encoded in host"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_scope_parse_display_serde_and_validation() {
+        let parsed = CapabilityScope::parse("policy:linear_read").expect("parse policy scope");
+        assert_eq!(
+            parsed,
+            CapabilityScope::Policy {
+                name: "linear_read".to_owned()
+            }
+        );
+        assert_eq!(parsed.to_string(), "policy:linear_read");
+        assert!(parsed.validate().is_ok());
+
+        let json = serde_json::to_string(&parsed).expect("serialize policy scope");
+        let roundtrip: CapabilityScope =
+            serde_json::from_str(&json).expect("deserialize policy scope");
+        assert_eq!(roundtrip, parsed);
+
+        let hyphen = CapabilityScope::parse("POLICY:my-scope-1").expect("case-insensitive prefix");
+        assert_eq!(
+            hyphen,
+            CapabilityScope::Policy {
+                name: "my-scope-1".to_owned()
+            }
+        );
+
+        let too_long = format!("policy:{}", "a".repeat(MAX_POLICY_SCOPE_NAME_LEN + 1));
+        for invalid in [
+            "policy:",
+            "policy:   ",
+            "policy:Linear_Read",
+            "policy:-leading-dash",
+            "policy:_leading_underscore",
+            "policy:foo:bar",
+            "policy:github:read",
+            "policy:foo/bar",
+            too_long.as_str(),
+        ] {
+            assert!(
+                CapabilityScope::parse(invalid).is_err(),
+                "expected '{invalid}' to fail parsing"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_scope_matches_with_scopes_and_fails_closed_when_undefined() {
+        let mut custom_scopes = BTreeMap::new();
+        custom_scopes.insert(
+            "linear_read".to_owned(),
+            CustomLeaseScope {
+                hosts: vec!["api.linear.app".to_owned()],
+                methods: vec!["GET".to_owned(), "HEAD".to_owned()],
+                paths: vec!["/graphql".to_owned()],
+                schemes: vec!["https".to_owned()],
+                ports: vec![443],
+            },
+        );
+        custom_scopes.insert(
+            "local_dev".to_owned(),
+            CustomLeaseScope {
+                hosts: vec!["127.0.0.1".to_owned()],
+                methods: vec!["GET".to_owned(), "POST".to_owned()],
+                paths: vec!["/api".to_owned()],
+                schemes: vec!["http".to_owned()],
+                ports: vec![8080],
+            },
+        );
+
+        let linear_scope = CapabilityScope::parse("policy:linear_read").expect("parse");
+        let undefined_scope = CapabilityScope::parse("policy:not_defined").expect("parse");
+        let local_scope = CapabilityScope::parse("policy:local_dev").expect("parse");
+
+        let mut ok_req = req("GET", "api.linear.app", "/graphql");
+        ok_req.scheme = Some("https".to_owned());
+        ok_req.port = Some(443);
+        assert!(linear_scope.matches_with_scopes(&ok_req, &custom_scopes));
+        // Without custom_scopes map, policy scope MUST fail closed.
+        assert!(!linear_scope.matches(&ok_req));
+        // Undefined policy scope MUST fail closed.
+        assert!(!undefined_scope.matches_with_scopes(&ok_req, &custom_scopes));
+
+        // Wrong method
+        let mut wrong_method = ok_req.clone();
+        wrong_method.method = "POST".to_owned();
+        assert!(!linear_scope.matches_with_scopes(&wrong_method, &custom_scopes));
+
+        // Wrong host
+        let mut wrong_host = ok_req.clone();
+        wrong_host.host = "evil.linear.app".to_owned();
+        assert!(!linear_scope.matches_with_scopes(&wrong_host, &custom_scopes));
+
+        // Wrong path (including prefix-confusion `/graphql_admin`)
+        let mut wrong_path = ok_req.clone();
+        wrong_path.path = "/graphql_admin".to_owned();
+        assert!(!linear_scope.matches_with_scopes(&wrong_path, &custom_scopes));
+
+        // Wrong scheme
+        let mut wrong_scheme = ok_req.clone();
+        wrong_scheme.scheme = Some("http".to_owned());
+        assert!(!linear_scope.matches_with_scopes(&wrong_scheme, &custom_scopes));
+
+        // Wrong port
+        let mut wrong_port = ok_req.clone();
+        wrong_port.port = Some(8443);
+        assert!(!linear_scope.matches_with_scopes(&wrong_port, &custom_scopes));
+
+        // Non-default custom scheme/port scope
+        let mut local_req = req("POST", "127.0.0.1:8080", "/api/v1/run");
+        local_req.scheme = Some("http".to_owned());
+        local_req.port = Some(8080);
+        assert!(local_scope.matches_with_scopes(&local_req, &custom_scopes));
+
+        let mut local_wrong_port = local_req.clone();
+        local_wrong_port.port = Some(9090);
+        assert!(!local_scope.matches_with_scopes(&local_wrong_port, &custom_scopes));
+
+        // Lease::evaluate_with_scopes returns Allow on match and ScopeMismatch when undefined
+        let now = 1_700_000_000_000;
+        let minted = mint_lease("agent-1", vec![linear_scope], 60_000, now).expect("mint");
+        assert_eq!(
+            minted
+                .lease
+                .evaluate_with_scopes(&ok_req, now + 1, &custom_scopes),
+            LeaseDecision::Allow {
+                matched_scope: "policy:linear_read".to_owned()
+            }
+        );
+        assert_eq!(
+            minted.lease.evaluate(&ok_req, now + 1),
+            LeaseDecision::Deny {
+                reason: LeaseDenyReason::ScopeMismatch
+            }
         );
     }
 }

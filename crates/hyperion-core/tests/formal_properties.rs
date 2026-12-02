@@ -207,6 +207,8 @@ proptest! {
                 path: path.clone(),
                 headers: BTreeMap::new(),
                 body_text: None,
+                scheme: Some("https".to_owned()),
+                port: Some(443),
             };
             prop_assert!(
                 scope.matches(&get_req),
@@ -219,6 +221,8 @@ proptest! {
                 path,
                 headers: BTreeMap::new(),
                 body_text: None,
+                scheme: Some("https".to_owned()),
+                port: Some(443),
             };
             prop_assert!(!scope.matches(&write_req));
         }

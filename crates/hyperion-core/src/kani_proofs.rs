@@ -91,6 +91,8 @@ fn proof_lease_revoked_and_expired_always_fail_closed() {
         path: String::from("/repos/org/repo"),
         headers: BTreeMap::new(),
         body_text: None,
+        scheme: None,
+        port: None,
     };
 
     if is_revoked {
@@ -145,6 +147,8 @@ fn proof_lease_empty_scopes_always_fail_closed() {
         path: String::from("/repos/org/repo"),
         headers: BTreeMap::new(),
         body_text: None,
+        scheme: None,
+        port: None,
     };
 
     let decision = lease.evaluate(&req, now_ms);

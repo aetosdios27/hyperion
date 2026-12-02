@@ -67,12 +67,14 @@ impl ProxyShared {
         coordinator: Arc<EscalationCoordinator>,
         ledger: Arc<AuditLedger>,
     ) -> Self {
+        let lease_gate =
+            LeaseGate::new(Arc::clone(&ledger)).with_custom_scopes(policy.lease_scopes().clone());
         Self {
             policy,
             vault,
             ghost: GhostEngine::new(),
             coordinator,
-            lease_gate: LeaseGate::new(Arc::clone(&ledger)),
+            lease_gate,
             gateway: false,
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
@@ -625,12 +627,15 @@ impl HyperionProxyHandler {
         let header_map = headers_to_btreemap(&headers_vec);
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
+        let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
             path: path.clone(),
             headers: header_map.clone(),
             body_text,
+            scheme,
+            port,
         };
 
         let mut placeholders = collect_placeholders(&headers_vec, &body_bytes);
@@ -1718,6 +1723,32 @@ fn extract_request_host(uri: &http::Uri, headers: &HeaderMap) -> String {
         .map(str::trim)
         .unwrap_or_default()
         .to_owned()
+}
+
+fn extract_request_scheme_and_port(uri: &http::Uri, host: &str) -> (Option<String>, Option<u16>) {
+    let scheme = uri.scheme_str().map(|s| s.to_ascii_lowercase());
+    let explicit_port = uri.port_u16().or_else(|| extract_port_from_host(host));
+    let port = explicit_port.or(match scheme.as_deref() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    });
+    (scheme, port)
+}
+
+fn extract_port_from_host(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        let rest = trimmed.get(end + 1..)?;
+        let port_str = rest.strip_prefix(':')?;
+        return port_str.parse::<u16>().ok();
+    }
+    let (_, port_str) = trimmed.split_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
 }
 
 fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {

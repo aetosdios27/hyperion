@@ -31,7 +31,7 @@ pub const MAX_LEASE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const SCOPE_HELP: &str = "built-in scopes: github:read, github:pr, stripe:read, stripe:write, \
      vercel:preview, vercel:prod, cloudflare:read, resend:send; \
-     or custom:<host>:<METHODS>[:<path_prefix>]";
+     custom:<host>:<METHODS>[:<path_prefix>]; or policy:<name>";
 
 const LIST_LIMIT: usize = 10_000;
 

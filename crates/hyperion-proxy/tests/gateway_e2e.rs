@@ -624,7 +624,8 @@ async fn scope_mismatch_inside_an_authorized_tunnel_gets_403_and_upstream_sees_n
 #[tokio::test]
 async fn revoking_mid_tunnel_blocks_the_next_inner_request() {
     let gw = Gateway::start().await;
-    let (lease_id, token) = gw.mint(vec![CapabilityScope::GithubRead]);
+    let scope = CapabilityScope::parse("custom:api.github.com:GET,HEAD,OPTIONS").expect("scope");
+    let (lease_id, token) = gw.mint(vec![scope]);
     let mut tunnel = open_tunnel(&gw, &token).await;
 
     let (status, _) = send_inner(&mut tunnel, Method::GET, "/repos/org/repo", &[]).await;
@@ -734,7 +735,8 @@ async fn data_plane_serves_proxy_traffic_only_and_never_reaches_the_host() {
 #[tokio::test]
 async fn valid_lease_tunnel_substitutes_ghosts_and_strips_every_credential() {
     let gw = Gateway::start().await;
-    let (lease_id, token) = gw.mint(vec![CapabilityScope::GithubRead]);
+    let scope = CapabilityScope::parse("custom:api.github.com:GET,HEAD,OPTIONS").expect("scope");
+    let (lease_id, token) = gw.mint(vec![scope]);
     let mut tunnel = open_tunnel(&gw, &token).await;
 
     // Credentials sent inside the tunnel are ignored for authorization and stripped.
@@ -792,7 +794,8 @@ async fn valid_lease_tunnel_substitutes_ghosts_and_strips_every_credential() {
 #[tokio::test]
 async fn absolute_form_plain_http_is_authenticated_and_never_forwards_proxy_authorization() {
     let gw = Gateway::start().await;
-    let (lease_id, token) = gw.mint(vec![CapabilityScope::GithubRead]);
+    let scope = CapabilityScope::parse("custom:api.github.com:GET,HEAD,OPTIONS").expect("scope");
+    let (lease_id, token) = gw.mint(vec![scope]);
     let target = format!("{UPSTREAM_HOST}:{}", gw.http_port);
 
     let mut tcp = TcpStream::connect(gw.addr).await.expect("connect");

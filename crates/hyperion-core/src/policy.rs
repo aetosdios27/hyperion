@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ghost::{GHOST_PLACEHOLDER_PREFIX, is_valid_placeholder};
+use crate::lease::{CustomLeaseScope, LeasesConfig, validate_policy_scope_name};
 use crate::presets::PolicyPreset;
 use crate::protocol::{
     DEFAULT_ESCALATION_TIMEOUT_SECS, MAX_ESCALATION_TIMEOUT_SECS, MAX_REQUEST_BODY_BYTES,
@@ -95,6 +96,9 @@ pub enum PolicyError {
 
     #[error("secret scope '{placeholder}' has an empty host pattern")]
     EmptySecretHostPattern { placeholder: String },
+
+    #[error("invalid custom lease scope '{name}': {reason}")]
+    InvalidLeaseScope { name: String, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -127,6 +131,8 @@ pub struct HyperionConfig {
     pub rules: Vec<PolicyRule>,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretScopeConfig>,
+    #[serde(default)]
+    pub leases: LeasesConfig,
 }
 
 impl HyperionConfig {
@@ -230,6 +236,8 @@ pub struct RequestMeta {
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body_text: Option<String>,
+    pub scheme: Option<String>,
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +266,7 @@ pub struct PolicyEngine {
     defaults: DefaultsConfig,
     rules: Vec<CompiledRule>,
     secrets: BTreeMap<String, SecretScopeConfig>,
+    lease_scopes: BTreeMap<String, CustomLeaseScope>,
 }
 
 impl PolicyEngine {
@@ -280,6 +289,7 @@ impl PolicyEngine {
             defaults: DefaultsConfig::default(),
             rules: Vec::new(),
             secrets: BTreeMap::new(),
+            leases: LeasesConfig::default(),
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -486,10 +496,28 @@ impl PolicyEngine {
             );
         }
 
+        let mut compiled_lease_scopes = BTreeMap::new();
+        for (raw_name, raw_scope) in config.leases.scopes {
+            validate_policy_scope_name(&raw_name).map_err(|reason| {
+                PolicyError::InvalidLeaseScope {
+                    name: raw_name.clone(),
+                    reason,
+                }
+            })?;
+            let validated_scope = raw_scope.validate_and_normalize().map_err(|reason| {
+                PolicyError::InvalidLeaseScope {
+                    name: raw_name.clone(),
+                    reason,
+                }
+            })?;
+            compiled_lease_scopes.insert(raw_name, validated_scope);
+        }
+
         Ok(Self {
             defaults: config.defaults,
             rules: compiled_rules,
             secrets: compiled_secrets,
+            lease_scopes: compiled_lease_scopes,
         })
     }
 
@@ -500,6 +528,11 @@ impl PolicyEngine {
     /// Configured per-secret host scoping overrides keyed by canonical `HYP_GHOST_*` placeholder.
     pub fn secret_scopes(&self) -> &BTreeMap<String, SecretScopeConfig> {
         &self.secrets
+    }
+
+    /// Configured declarative custom lease scopes from `[leases.scopes.<name>]`.
+    pub fn lease_scopes(&self) -> &BTreeMap<String, CustomLeaseScope> {
+        &self.lease_scopes
     }
 
     /// Number of configured rules.
@@ -615,6 +648,8 @@ mod tests {
             path: path.to_owned(),
             headers: BTreeMap::new(),
             body_text: None,
+            scheme: None,
+            port: None,
         }
     }
 
@@ -819,5 +854,174 @@ mod tests {
         )
         .expect("valid");
         assert!(!disabled_engine.defaults().tofu_pin_unscoped_secrets);
+    }
+
+    #[test]
+    fn parses_and_validates_custom_lease_scopes_in_toml() {
+        let toml = r#"
+            version = 1
+
+            [leases.scopes.linear_read]
+            hosts = ["API.Linear.App", "api.linear.app."]
+            methods = ["get", "HEAD", "GET"]
+            paths = ["/graphql"]
+
+            [leases.scopes.internal-dev_1]
+            hosts = ["*.internal.example"]
+            methods = ["GET", "POST"]
+            paths = ["/v1", "/v2"]
+            schemes = ["HTTP", "https"]
+            ports = [8080, 443]
+        "#;
+
+        let engine = PolicyEngine::from_toml(toml).expect("valid custom lease scopes");
+        let scopes = engine.lease_scopes();
+        assert_eq!(scopes.len(), 2);
+
+        let linear = scopes.get("linear_read").expect("linear_read scope");
+        assert_eq!(linear.hosts, vec!["api.linear.app"]);
+        assert_eq!(linear.methods, vec!["GET", "HEAD"]);
+        assert_eq!(linear.paths, vec!["/graphql"]);
+        assert_eq!(linear.schemes, vec!["https"]);
+        assert_eq!(linear.ports, vec![443]);
+
+        let internal = scopes.get("internal-dev_1").expect("internal-dev_1 scope");
+        assert_eq!(internal.hosts, vec!["*.internal.example"]);
+        assert_eq!(internal.methods, vec!["GET", "POST"]);
+        assert_eq!(internal.paths, vec!["/v1", "/v2"]);
+        assert_eq!(internal.schemes, vec!["http", "https"]);
+        assert_eq!(internal.ports, vec![8080, 443]);
+    }
+
+    #[test]
+    fn rejects_invalid_custom_lease_scopes_in_toml() {
+        let invalid_cases = [
+            // Collision with built-in scope name
+            r#"
+                version = 1
+                [leases.scopes."github:read"]
+                hosts = ["api.github.com"]
+                methods = ["GET"]
+                paths = ["/"]
+            "#,
+            // Uppercase scope name
+            r#"
+                version = 1
+                [leases.scopes.LinearRead]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+            "#,
+            // Leading dash in scope name
+            r#"
+                version = 1
+                [leases.scopes.-bad]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+            "#,
+            // Empty hosts
+            r#"
+                version = 1
+                [leases.scopes.empty_hosts]
+                hosts = []
+                methods = ["GET"]
+                paths = ["/graphql"]
+            "#,
+            // Invalid wildcard host
+            r#"
+                version = 1
+                [leases.scopes.bad_host]
+                hosts = ["*"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+            "#,
+            // Empty methods
+            r#"
+                version = 1
+                [leases.scopes.empty_methods]
+                hosts = ["api.linear.app"]
+                methods = []
+                paths = ["/graphql"]
+            "#,
+            // Invalid HTTP method
+            r#"
+                version = 1
+                [leases.scopes.bad_method]
+                hosts = ["api.linear.app"]
+                methods = ["GET123"]
+                paths = ["/graphql"]
+            "#,
+            // Empty paths
+            r#"
+                version = 1
+                [leases.scopes.empty_paths]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = []
+            "#,
+            // Relative path (does not start with '/')
+            r#"
+                version = 1
+                [leases.scopes.bad_path]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["graphql"]
+            "#,
+            // Path traversal
+            r#"
+                version = 1
+                [leases.scopes.traversal_path]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/v1/../admin"]
+            "#,
+            // Invalid scheme
+            r#"
+                version = 1
+                [leases.scopes.bad_scheme]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+                schemes = ["ftp"]
+            "#,
+            // Empty schemes
+            r#"
+                version = 1
+                [leases.scopes.empty_schemes]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+                schemes = []
+            "#,
+            // Port 0
+            r#"
+                version = 1
+                [leases.scopes.zero_port]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+                ports = [0]
+            "#,
+            // Empty ports
+            r#"
+                version = 1
+                [leases.scopes.empty_ports]
+                hosts = ["api.linear.app"]
+                methods = ["GET"]
+                paths = ["/graphql"]
+                ports = []
+            "#,
+        ];
+
+        for (idx, toml) in invalid_cases.iter().enumerate() {
+            assert!(
+                matches!(
+                    PolicyEngine::from_toml(toml),
+                    Err(PolicyError::InvalidLeaseScope { .. })
+                ),
+                "case {idx} must fail with InvalidLeaseScope:\n{toml}"
+            );
+        }
     }
 }
