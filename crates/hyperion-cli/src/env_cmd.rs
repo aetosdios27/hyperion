@@ -706,6 +706,72 @@ fn reject_symlink(path: &Path, command: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
+/// Shared classification for a ghosted `.env` entry (`KEY=HYP_GHOST_...`) used by both
+/// `plan_unghost_dotenv` and `inspect_dotenv_status`.
+///
+/// Requires positive config evidence (`KnownSetting` or `PublicPrefix`) for BOTH the destination
+/// key AND the vault placeholder's implied key so aliases like `PORT=HYP_GHOST_DB_PASSWORD` or
+/// `PORT=HYP_GHOST_SESSION` can never bypass `--allow-secret`.
+fn classify_ghosted_entry(key: &str, placeholder: &str, real_value: &str) -> Classification {
+    let placeholder_key = placeholder
+        .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
+        .unwrap_or(placeholder);
+    let key_class = classify(key, real_value);
+    let placeholder_class = classify(placeholder_key, real_value);
+    match (key_class, placeholder_class) {
+        (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => {
+            Classification::Secret(signal)
+        }
+        (Classification::Config(signal), _)
+            if key_class.is_positive_config() && placeholder_class.is_positive_config() =>
+        {
+            Classification::Config(signal)
+        }
+        _ => Classification::Secret(SecretSignal::KeyName),
+    }
+}
+
+/// Acquires an exclusive per-dotenv-file lock in a per-user runtime/temp directory (never
+/// creating dotfiles in the user's repo) so concurrent `ghost`/`unghost` commands targeting the
+/// same `.env` file with different `--dir` vaults cannot overwrite each other with stale snapshots.
+#[cfg(unix)]
+fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
+    use std::path::PathBuf;
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let hex = format!("{hash:016x}");
+    let uid = rustix::process::getuid().as_raw();
+    let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
+    let lock_path = if runtime_dir.is_dir() {
+        runtime_dir.join(format!("hyperion-env-{hex}.lock"))
+    } else {
+        PathBuf::from(format!("/tmp/hyperion-env-{uid}-{hex}.lock"))
+    };
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open env file lock {}", lock_path.display()))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).with_context(|| {
+        format!(
+            "failed to acquire exclusive lock on {}",
+            lock_path.display()
+        )
+    })?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     // Reject symlinks before touching the vault or rewriting, so we never replace a symlink
     // with a regular file while leaving its target plaintext on disk.
@@ -733,10 +799,12 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Hold the exclusive cross-process vault + keyring lock across the ENTIRE read -> plan ->
-    // vault compare-and-store -> atomic file replacement transaction so concurrent `ghost`,
-    // `unghost`, `secret set`, and `secret rm` cannot race or publish stale snapshots.
+    // Hold the exclusive cross-process vault + keyring lock AND per-dotenv-file lock across
+    // the ENTIRE read -> plan -> vault compare-and-store -> atomic file replacement transaction
+    // so concurrent `ghost`, `unghost`, `secret set`, and `secret rm` (even with different `--dir`)
+    // cannot race or publish stale snapshots.
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
+    let _env_lock = acquire_dotenv_path_lock(&args.path)?;
     let raw = read_env_file(
         &args.path,
         "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
@@ -820,9 +888,11 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Hold the exclusive vault + keyring lock across read -> plan -> atomic rewrite so
-    // concurrent `secret set`, `secret rm`, `ghost`, and `unghost` cannot interleave.
+    // Hold the exclusive vault + keyring lock AND per-dotenv-file lock across read -> plan ->
+    // atomic rewrite so concurrent `secret set`, `secret rm`, `ghost`, and `unghost` cannot
+    // interleave even across different `--dir` values.
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
+    let _env_lock = acquire_dotenv_path_lock(&args.path)?;
     let raw = read_env_file(
         &args.path,
         "pass the file with --file (e.g. `hyp env unghost --config --file .env.local`)",
@@ -1037,23 +1107,7 @@ pub fn plan_unghost_dotenv(
             }
         };
 
-        // Classify using BOTH the destination key and the vault placeholder's implied key
-        // (e.g. `PORT=HYP_GHOST_DB_PASSWORD` must still be treated as a secret!). Require
-        // positive config evidence before restoring without `--allow-secret`.
-        let placeholder_key = placeholder
-            .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
-            .unwrap_or(&placeholder);
-        let key_class = classify(key, real.expose());
-        let placeholder_class = classify(placeholder_key, real.expose());
-        let effective_class = match (key_class, placeholder_class) {
-            (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => {
-                Classification::Secret(signal)
-            }
-            (Classification::Config(signal), _) if key_class.is_positive_config() => {
-                Classification::Config(signal)
-            }
-            _ => Classification::Secret(SecretSignal::KeyName),
-        };
+        let effective_class = classify_ghosted_entry(key, &placeholder, real.expose());
 
         match (effective_class, selection) {
             (Classification::Config(signal), _) => {
@@ -1171,28 +1225,17 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
         let status = if is_valid_placeholder(value.expose()) {
             let placeholder = value.expose().to_owned();
             match vault.get(&placeholder) {
-                Ok(real) => {
-                    let placeholder_key = placeholder
-                        .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
-                        .unwrap_or(&placeholder);
-                    let key_class = classify(key, real.expose());
-                    let placeholder_class = classify(placeholder_key, real.expose());
-                    match (key_class, placeholder_class) {
-                        (Classification::Config(signal), c2)
-                            if key_class.is_positive_config() && !c2.is_secret() =>
-                        {
-                            EnvKeyStatus::GhostedConfig {
-                                key: key.to_owned(),
-                                placeholder,
-                                signal,
-                            }
-                        }
-                        _ => EnvKeyStatus::GhostedReady {
-                            key: key.to_owned(),
-                            placeholder,
-                        },
-                    }
-                }
+                Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose()) {
+                    Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
+                        key: key.to_owned(),
+                        placeholder,
+                        signal,
+                    },
+                    Classification::Secret(_) => EnvKeyStatus::GhostedReady {
+                        key: key.to_owned(),
+                        placeholder,
+                    },
+                },
                 Err(VaultError::NotFound { .. }) => EnvKeyStatus::GhostedMissing {
                     key: key.to_owned(),
                     placeholder,
@@ -1408,10 +1451,15 @@ fn atomic_write_preserving_perms(path: &Path, bytes: &[u8], owner_only: bool) ->
         .sync_all()
         .with_context(|| format!("failed to sync temporary file for {}", path.display()))?;
 
-    // Revalidate that the destination was not swapped for a symlink before publishing.
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    // Revalidate that the destination still exists and was not swapped for a symlink before
+    // publishing, failing closed if metadata lookup fails.
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "failed to verify destination {} before replace",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
         return Err(Hint::new(
             format!("refusing to replace symlink: {}", path.display()),
             "resolve the symlink target and pass the real file path",

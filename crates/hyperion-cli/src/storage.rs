@@ -202,17 +202,16 @@ pub fn open_vault(dir: &Path) -> Result<Box<dyn SecretVault>> {
     )))
 }
 
-/// Opens the configured secret vault in read-only mode without creating `dir` or `vault.key`.
+/// Opens the configured secret vault in read-only mode without creating `dir`, creating
+/// `vault.key`, or modifying permissions on existing files.
 ///
 /// Used for `--dry-run` previews and read-only status inspection so a fresh `--dir` stays
 /// completely untouched on disk.
 pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
     let key_path = dir.join(VAULT_KEY_FILENAME);
-    let fallback: Box<dyn SecretVault> = if key_path.exists() {
-        let key = load_or_create_vault_key(&key_path)?;
-        Box::new(EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key))
-    } else {
-        Box::new(InMemoryVault::new())
+    let fallback: Box<dyn SecretVault> = match load_vault_key_readonly(&key_path)? {
+        Some(key) => Box::new(EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key)),
+        None => Box::new(InMemoryVault::new()),
     };
 
     if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
@@ -224,6 +223,29 @@ pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
         Box::new(keyring_vault),
         fallback,
     )))
+}
+
+/// Loads an existing 32-byte encryption key without creating any file or mutating permissions.
+/// Returns `Ok(None)` if `key_path` does not exist.
+fn load_vault_key_readonly(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let raw = match fs::read(key_path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read vault key {}", key_path.display()));
+        }
+    };
+    if raw.len() != 32 {
+        bail!(
+            "corrupted vault key at {}: expected 32 bytes, found {}",
+            key_path.display(),
+            raw.len()
+        );
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(raw.as_slice());
+    Ok(Some(key))
 }
 
 /// Loads a 32-byte encryption key from `key_path` or creates a fresh random key with `0o600` perms.
