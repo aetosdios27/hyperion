@@ -15,7 +15,7 @@ hyp claude
 ```
 
 - Auto-initializes `~/.hyperion` (local CA, policy, SQLite WAL audit log) on first run.
-- Auto-loads `./.env` ephemerally as `HYP_GHOST_*` placeholders without writing secrets to disk.
+- Auto-loads `./.env` ephemerally: secrets become `HYP_GHOST_*` placeholders without being written to disk, and non-secret config such as `PORT` passes through as plaintext.
 - Auto-applies the built-in `default` dangerous-write policy preset (Stripe, GitHub, Cloud, Messaging).
 
 ## What It Does
