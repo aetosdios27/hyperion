@@ -240,12 +240,15 @@ fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
 fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
     let ledger = open_ledger(data_dir)?;
     let now = term::now_ms();
-    let leases: Vec<Lease> = ledger
-        .list_leases(LIST_LIMIT)
-        .context("failed to query leases")?
-        .into_iter()
-        .filter(|lease| args.all || lease.status_at(now) == LeaseStatus::Active)
-        .collect();
+    let leases: Vec<Lease> = if args.all {
+        ledger
+            .list_leases(LIST_LIMIT)
+            .context("failed to query leases")?
+    } else {
+        ledger
+            .list_active_leases(now, LIST_LIMIT)
+            .context("failed to query active leases")?
+    };
 
     if args.json {
         let views: Vec<LeaseView<'_>> = leases.iter().map(|l| LeaseView::new(l, now)).collect();
@@ -330,30 +333,53 @@ fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
     Ok(())
 }
 
+fn is_valid_lease_id(id: &str) -> bool {
+    let Some(suffix) = id.strip_prefix(hyperion_core::LEASE_ID_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 64
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> {
-    let ledger = open_ledger(data_dir)?;
     let id = args.lease_id.trim();
+    if !is_valid_lease_id(id) {
+        // Never echo the raw argument: operators can accidentally paste a `hyp_lease_*` bearer
+        // token here, and echoing it would leak the credential to stderr or logs.
+        return Err(Hint::new(
+            "invalid lease id (expected format: lease_<id>, not a bearer token)",
+            "find the lease id with: hyperion lease list --all",
+        )
+        .into());
+    }
+
+    let ledger = open_ledger(data_dir)?;
     let now = term::now_ms();
 
     if ledger
         .revoke_lease(id, now)
-        .with_context(|| format!("failed to revoke lease {id}"))?
+        .context("failed to revoke lease")?
     {
+        let confirmed_id = ledger
+            .get_lease(id)
+            .context("lease revoked, but failed to read back confirmed lease id")?
+            .map(|l| l.id)
+            .unwrap_or_else(|| "lease".to_owned());
         anstream::println!(
             "{}",
             term::success(format!(
                 "revoked {} {}",
-                paint(BOLD, id),
+                paint(BOLD, &confirmed_id),
                 paint(DIM, "· denied from the next request on")
             ))
         );
         return Ok(ExitCode::SUCCESS);
     }
 
-    match ledger
-        .get_lease(id)
-        .with_context(|| format!("failed to look up lease {id}"))?
-    {
+    match ledger.get_lease(id).context("failed to look up lease")? {
         Some(lease) => {
             let when = lease
                 .revoked_at_ms
@@ -362,13 +388,13 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
             anstream::println!(
                 "  {} {} {}",
                 paint(DIM, "·"),
-                paint(BOLD, id),
+                paint(BOLD, &lease.id),
                 paint(DIM, format!("was already revoked ({when})"))
             );
             Ok(ExitCode::SUCCESS)
         }
         None => Err(Hint::new(
-            format!("no lease with id {id}"),
+            "no matching lease found",
             "list every lease with: hyperion lease list --all",
         )
         .into()),
@@ -580,6 +606,27 @@ mod tests {
                 CapabilityScope::StripeRead,
             ]),
             vec![CapabilityScope::StripeRead, CapabilityScope::GithubRead]
+        );
+    }
+
+    #[test]
+    fn revoke_rejects_bearer_token_without_echoing_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_bearer = format!("hyp_lease_{}", "a".repeat(64));
+        assert!(!is_valid_lease_id(&fake_bearer));
+        assert!(is_valid_lease_id("lease_0123456789abcdef"));
+
+        let err = cmd_lease_revoke(
+            dir.path(),
+            LeaseRevokeArgs {
+                lease_id: fake_bearer.clone(),
+            },
+        )
+        .expect_err("bearer token must be rejected as lease id");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains(&fake_bearer),
+            "error message leaked bearer token: {msg}"
         );
     }
 }
