@@ -870,9 +870,10 @@ pub fn load_policy_engine_with_options(
             .with_context(|| format!("failed to parse policy config {}", path.display()))?;
         (cfg, Some(path.to_path_buf()))
     } else if PathBuf::from(CONFIG_FILENAME).is_file() {
+        // Repo-local policy: an agent with workspace write access could weaken it, so it loads
+        // only when its exact bytes are pinned by the user (`hyp policy trust`). Fail closed.
         let cwd_config = PathBuf::from(CONFIG_FILENAME);
-        let raw = fs::read_to_string(&cwd_config)
-            .with_context(|| format!("failed to read policy config {}", cwd_config.display()))?;
+        let raw = crate::policy_cmd::read_trusted_repo_policy(&cwd_config, data_dir)?;
         let cfg = parse_config_toml(&raw)
             .with_context(|| format!("failed to parse policy config {}", cwd_config.display()))?;
         (cfg, Some(cwd_config))

@@ -9,6 +9,7 @@ pub mod lease;
 pub mod ledger;
 pub mod pg_sql;
 pub mod policy;
+pub mod policy_trust;
 pub mod presets;
 pub mod protocol;
 pub mod sni;
@@ -53,6 +54,11 @@ pub use policy::{
     MAX_NOTIFICATION_TIMEOUT_SECS, NotificationsConfig, PolicyEngine, PolicyError, PolicyMatch,
     PolicyRule, RequestMeta, SecretScopeConfig, normalize_host, normalize_secret_scope_key,
     parse_config_toml, validate_notifications_config,
+};
+pub use policy_trust::{
+    LockState, MAX_POLICY_TRUST_FILE_BYTES, POLICY_LOCK_FILENAME, PolicyTrust,
+    TRUSTED_POLICIES_FILENAME, TrustedPolicies, digest_hex, is_policy_trusted, parse_policy_lock,
+    policy_digest, render_policy_lock, verify_policy_trust,
 };
 pub use presets::PolicyPreset;
 pub use protocol::{

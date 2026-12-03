@@ -81,6 +81,9 @@ pub enum Command {
     /// Output a lightweight shell hook (zsh, bash, fish) that auto-routes ghosted directories.
     Hook(HookArgs),
 
+    /// Trust, lock, or inspect a repo-local `hyperion.toml` (anti-tamper pinning).
+    Policy(PolicyArgs),
+
     /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -634,6 +637,31 @@ pub enum LeaseCommand {
 
     /// Encrypt selected vault secrets with a UTC TTL directly to a recipient's SSH public key.
     Share(crate::hydrate_cmd::LeaseShareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Show the policy digest and whether it is trusted, untrusted, or tampered.
+    Status {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
+    /// Pin the policy's current SHA-256 in ~/.hyperion/trusted-policies.json (interactive).
+    Trust {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
+    /// Trust the policy and also write a repo-committable `hyperion.lock` next to it.
+    Lock {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]

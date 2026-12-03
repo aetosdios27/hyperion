@@ -285,3 +285,31 @@ fn pg_sql_classifier_and_lease_expiry_zero_false_negatives() {
         assert!(!expired);
     }
 }
+
+/// v0.4 anti-tamper: for ALL 32-byte digests, a repo policy is trusted only when the user pin
+/// equals its digest, and any lock agrees. A modified file (digest != pin) is never accepted.
+#[kani::proof]
+#[kani::unwind(34)]
+fn proof_policy_trust_never_accepts_a_mismatched_digest() {
+    use crate::policy_trust::{LockState, is_policy_trusted};
+    let actual: [u8; 32] = kani::any();
+    let pin: [u8; 32] = kani::any();
+    let locked: [u8; 32] = kani::any();
+    let has_pin: bool = kani::any();
+    let lock = match kani::any::<u8>() % 3 {
+        0 => LockState::Absent,
+        1 => LockState::Pinned(locked),
+        _ => LockState::Malformed,
+    };
+    let trusted = is_policy_trusted(&actual, has_pin.then_some(&pin), lock);
+    if trusted {
+        assert!(has_pin && pin == actual);
+        assert!(!matches!(lock, LockState::Malformed));
+        if let LockState::Pinned(l) = lock {
+            assert!(l == actual);
+        }
+    }
+    if has_pin && pin != actual {
+        assert!(!trusted);
+    }
+}

@@ -157,6 +157,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Lease(args) => cmd_lease(&data_dir, args).await,
+        Command::Policy(args) => {
+            crate::policy_cmd::cmd_policy(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Gateway(args) => {
             crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)

@@ -11,6 +11,7 @@ pub mod hook_cmd;
 pub mod hydrate_cmd;
 pub mod lease_cmd;
 pub mod mcp;
+pub mod policy_cmd;
 pub mod popup;
 pub mod prompt;
 pub mod pty;
