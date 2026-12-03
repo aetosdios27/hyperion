@@ -36,10 +36,11 @@ irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.
 ```
 
 <details>
-<summary>Build from source (Rust 1.88+)</summary>
+<summary>Install from source (Rust 1.88+)</summary>
 
 ```bash
-cargo build --release --bin hyperion
+# Installs both `hyperion` and `hyp` into ~/.cargo/bin
+cargo install --path crates/hyperion-cli
 ```
 
 </details>
