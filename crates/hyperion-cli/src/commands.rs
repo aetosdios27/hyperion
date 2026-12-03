@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::{
     AuditEvent, AuditLedger, CapabilityTokenService, EscalationStatus, GHOST_PLACEHOLDER_PREFIX,
     NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault, VaultError,
-    build_ghost_postgres_dsn, is_valid_placeholder, parse_postgres_dsn,
+    build_ghost_postgres_session_dsn, ghost_pg_user_for, is_valid_placeholder, parse_postgres_dsn,
 };
 use hyperion_proxy::{
     ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
@@ -582,7 +582,8 @@ pub(crate) struct RunningDaemon {
     server_task: JoinHandle<Result<()>>,
     /// MITM proxy (or gateway data plane), spawned after the notifier.
     proxy_task: JoinHandle<Result<()>>,
-    pg_proxy: Option<PgProxyHandle>,
+    /// One Ghost Postgres listener per granted DSN: (placeholder, ghost user, handle).
+    pg_proxies: Vec<(String, String, PgProxyHandle)>,
     session_pg_token: Option<Zeroizing<String>>,
     notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
@@ -610,9 +611,14 @@ struct PolicyInfo {
 impl RunningDaemon {
     /// The child-facing DSN for a granted Ghost Postgres placeholder: this run's listener and
     /// per-run password. `None` when no listener runs (no grants, gateway, or leased run).
-    fn ghost_pg_child_dsn(&self, database: &str) -> Option<String> {
-        let (handle, token) = (self.pg_proxy.as_ref()?, self.session_pg_token.as_ref()?);
-        Some(build_ghost_postgres_dsn(
+    fn ghost_pg_child_dsn(&self, placeholder: &str, database: &str) -> Option<String> {
+        let token = self.session_pg_token.as_ref()?;
+        let (_, user, handle) = self
+            .pg_proxies
+            .iter()
+            .find(|(ph, _, _)| ph == placeholder)?;
+        Some(build_ghost_postgres_session_dsn(
+            user,
             token.as_str(),
             handle.local_addr.port(),
             database,
@@ -638,11 +644,13 @@ impl RunningDaemon {
         let _ = std::fs::remove_file(&self.control_token_path);
         let _ = std::fs::remove_file(&self.daemon_lock_path);
         drop(self.daemon_lock);
-        drop(self.daemon_ca_lock);
+        // Held until the proxy and server tasks have stopped: while any of them can still
+        // forward traffic with this policy snapshot, bundle hydration must stay excluded.
+        let liveness_lock = self.daemon_ca_lock;
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
         }
-        if let Some(pg_proxy) = self.pg_proxy {
+        for (_, _, pg_proxy) in self.pg_proxies {
             pg_proxy.shutdown().await;
         }
         self.coordinator.cancel_all_pending();
@@ -659,6 +667,7 @@ impl RunningDaemon {
         // Dropping the last coordinator handle closes the event channel, letting the feed
         // render any final audit rows (e.g. cancelled escalations) before it exits.
         drop(self.coordinator);
+        drop(liveness_lock);
         let stats = self.feed.finish(Duration::from_millis(500)).await;
         proxy_result.and(server_result).map(|()| stats)
     }
@@ -843,6 +852,11 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     }
 
     ensure_data_dir(params.data_dir)?;
+    // Register as a live daemon for this data dir BEFORE loading the policy or the CA:
+    // `doctor --fix` can never rotate the CA between our load and our registration, and
+    // `env hydrate --from-bundle` (which takes this lock exclusively) can never add a leased
+    // secret whose host scope our policy snapshot would miss.
+    let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
 
     let loaded_policy = load_policy_engine_with_options(
         params.config_path,
@@ -879,9 +893,6 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         .map(|cfg| EscalationNotifier::from_config(cfg, None, notify_signing_secret))
         .transpose()
         .context("failed to initialize escalation notifier")?;
-    // Register as a live daemon for this data dir BEFORE loading the CA, so `doctor --fix`
-    // can never rotate it between our load and our liveness registration.
-    let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
     // `load_or_generate` reads the CA under `ca.lock`, so a concurrent rotation can never hand
     // us a cert and key from different generations.
     let ca = LocalCa::load_or_generate(params.data_dir)
@@ -1071,30 +1082,49 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // Per-run Ghost Postgres listener: ephemeral loopback port, a random per-run password, and
     // only the DSNs this run was granted. Public placeholder names never authenticate. Leased
     // runs get no listener until SQL sessions enforce lease scope/expiry/revocation.
-    let (pg_proxy, session_pg_token) = if params.pg_grants.is_empty() || params.gateway {
-        (None, None)
+    let (pg_proxies, session_pg_token) = if params.pg_grants.is_empty() || params.gateway {
+        (Vec::new(), None)
     } else if params.session_lease_id.is_some() {
         anstream::eprintln!(
             "  {} Ghost Postgres is disabled for --lease-scope runs; database URLs will not connect",
             paint(WARN, "!")
         );
-        (None, None)
+        (Vec::new(), None)
     } else {
+        // One listener (own port, own `hyp_ghost_<id>` user) per granted DSN, so routing never
+        // depends on the database name a client asks for.
         let token = generate_operator_token();
-        let pg_cfg = PgProxyConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            vault: Arc::clone(&shared.vault),
-            coordinator: Arc::clone(&coordinator),
-            ledger: Arc::clone(&shared.ledger),
-            escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
-            upstream_tls_root_store: None,
-            session_token: token.clone(),
-            allowed_placeholders: params.pg_grants.clone(),
-        };
-        let handle = start_pg_proxy(pg_cfg)
-            .await
-            .context("failed to start the Ghost Postgres loopback listener")?;
-        (Some(handle), Some(token))
+        let mut listeners = Vec::with_capacity(params.pg_grants.len());
+        for placeholder in &params.pg_grants {
+            let ghost_user = ghost_pg_user_for(placeholder);
+            let pg_cfg = PgProxyConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                vault: Arc::clone(&shared.vault),
+                coordinator: Arc::clone(&coordinator),
+                ledger: Arc::clone(&shared.ledger),
+                escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
+                upstream_tls_root_store: None,
+                session_token: token.clone(),
+                placeholder: placeholder.clone(),
+                ghost_user: ghost_user.clone(),
+                upstream_host_scope: shared
+                    .policy
+                    .secret_scopes()
+                    .get(placeholder)
+                    .map(|scope| scope.hosts.clone()),
+            };
+            match start_pg_proxy(pg_cfg).await {
+                Ok(handle) => listeners.push((placeholder.clone(), ghost_user, handle)),
+                Err(err) => {
+                    for (_, _, handle) in listeners {
+                        handle.shutdown().await;
+                    }
+                    return Err(anyhow::Error::new(err)
+                        .context("failed to start a Ghost Postgres loopback listener"));
+                }
+            }
+        }
+        (listeners, Some(token))
     };
 
     // Serve the MITM proxy (also the gateway data plane) only once the approval base URL is
@@ -1128,7 +1158,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         shutdown_watch_tx,
         server_task,
         proxy_task,
-        pg_proxy,
+        pg_proxies,
         session_pg_token,
         notifier_task,
         feed,
@@ -1318,7 +1348,11 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .filter_map(|(env_var, placeholder)| {
             let value = vault.get(placeholder).ok()?;
             let dsn = parse_postgres_dsn(value.expose())?;
-            Some((env_var.clone(), placeholder.clone(), dsn.database.clone()))
+            Some((
+                env_var.clone(),
+                placeholder.clone(),
+                dsn.effective_database().to_owned(),
+            ))
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
@@ -1369,7 +1403,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             let child_dsn = pg_bindings
                 .iter()
                 .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                .and_then(|(_, _, database)| daemon.ghost_pg_child_dsn(database));
+                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database));
             (env_var, child_dsn.unwrap_or(placeholder))
         })
         .collect();

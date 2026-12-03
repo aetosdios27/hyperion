@@ -17,10 +17,12 @@ pub mod untrusted;
 pub mod vault;
 
 pub use bundle::{
-    BundleError, LEASE_BUNDLE_VERSION, LeaseBundlePayload, LeasedSecretEntry,
-    MAX_LEASE_BUNDLE_BYTES, SecretExpiryStore, decrypt_lease_bundle,
+    BundleError, LEASE_BUNDLE_VERSION, LEASE_SCOPES_FILENAME, LeaseBundlePayload, LeaseScopeStore,
+    LeasedSecretEntry, MAX_LEASE_BUNDLE_BYTES, MAX_SIGNED_LEASE_BUNDLE_BYTES, SecretExpiryStore,
+    SshEd25519Signer, VerifiedLeaseBundle, decrypt_lease_bundle,
     decrypt_lease_bundle_from_key_path, encrypt_lease_bundle, is_secret_expired,
-    parse_ssh_recipient,
+    open_signed_lease_bundle, parse_ssh_recipient, read_ssh_identity_file,
+    seal_signed_lease_bundle, ssh_ed25519_fingerprint,
 };
 pub use envfile::{CompositeVault, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv};
 pub use ghost::{
@@ -40,10 +42,11 @@ pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
 pub use pg_sql::{
     DEFAULT_PG_PROXY_PORT, GHOST_PG_USER, MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES,
     PG_CANCEL_REQUEST_CODE, PG_PROTOCOL_V3, PG_SSL_REQUEST_CODE, PgDsn, PgFrontendFrame,
-    PgStartupPacket, PgWireError, SqlMutationKind, build_error_response, build_ghost_postgres_dsn,
+    PgStartupPacket, PgWireError, SqlIndeterminate, SqlMutationKind, SqlRisk, assess_sql,
+    build_error_response, build_ghost_postgres_dsn, build_ghost_postgres_session_dsn,
     build_ready_for_query, build_startup_message, classify_destructive_sql,
-    extract_ghost_pg_placeholder, is_ghost_postgres_dsn, parse_frontend_frame, parse_postgres_dsn,
-    parse_startup_packet, strip_sql_comments,
+    extract_ghost_pg_placeholder, ghost_pg_user_for, is_ghost_postgres_dsn, parse_frontend_frame,
+    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, strip_sql_comments,
 };
 pub use policy::{
     DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,

@@ -25,9 +25,10 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use hyperion_core::bundle::{
-    LEASE_BUNDLE_VERSION, LeaseBundlePayload, LeasedSecretEntry, MAX_LEASE_BUNDLE_BYTES,
-    SecretExpiryStore, decrypt_lease_bundle_from_key_path, encrypt_lease_bundle, is_secret_expired,
-    parse_ssh_recipient,
+    LEASE_BUNDLE_VERSION, LEASE_SCOPES_FILENAME, LeaseBundlePayload, LeaseScopeStore,
+    LeasedSecretEntry, MAX_SIGNED_LEASE_BUNDLE_BYTES, SecretExpiryStore, SshEd25519Signer,
+    is_secret_expired, open_signed_lease_bundle, parse_ssh_recipient, read_ssh_identity_file,
+    seal_signed_lease_bundle,
 };
 use hyperion_core::{
     GHOST_PLACEHOLDER_PREFIX, SecretValue, SecretVault, default_allowed_hosts_for_placeholder,
@@ -39,7 +40,10 @@ use tokio::process::Command as TokioCommand;
 use zeroize::Zeroizing;
 
 use crate::lease_cmd::parse_lease_ttl;
-use crate::storage::{acquire_vault_lock, ensure_data_dir, normalize_secret_name, open_vault};
+use crate::storage::{
+    acquire_daemon_exclusion_lock, acquire_vault_lock, ensure_data_dir, load_policy_engine,
+    normalize_secret_name, open_vault,
+};
 use crate::term::{BOLD, DIM, GHOST, OK, WARN, paint};
 
 /// Filename of the per-placeholder lease expiry metadata store inside `<hyperion_dir>`.
@@ -71,6 +75,10 @@ pub struct LeaseShareArgs {
     /// Output path for the encrypted `.hyp-lease` bundle.
     #[arg(long, default_value = "hyperion-lease.hyp-lease")]
     pub out: PathBuf,
+
+    /// Your ssh-ed25519 private key, used to sign the bundle (defaults to `~/.ssh/id_ed25519`).
+    #[arg(long)]
+    pub identity: Option<PathBuf>,
 }
 
 /// Arguments for `hyperion env hydrate`.
@@ -87,6 +95,10 @@ pub struct EnvHydrateArgs {
     /// Path to the SSH private key used with `--from-bundle` (defaults to `~/.ssh/id_ed25519`, then `~/.ssh/id_rsa`).
     #[arg(long)]
     pub identity: Option<PathBuf>,
+
+    /// Require the bundle to be signed by this key (`SHA256:...`, as `ssh-keygen -l` prints it).
+    #[arg(long, value_name = "FINGERPRINT", requires = "from_bundle")]
+    pub signer: Option<String>,
 
     /// Hydrate directly from Doppler CLI (`doppler secrets download --no-file --format json`).
     #[arg(long, conflicts_with_all = ["from_bundle", "from_1password"])]
@@ -138,6 +150,15 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         .checked_add(ttl_ms)
         .ok_or_else(|| anyhow!("lease expiry timestamp overflowed"))?;
 
+    let signer =
+        SshEd25519Signer::from_key_path(&resolve_signing_key_path(args.identity.as_deref())?)
+            .context("failed to load your ssh-ed25519 key to sign the bundle")?;
+
+    // Policy (with restored lease scopes), expiry and value are read under one vault lock, so a
+    // concurrent hydrate cannot pair a replacement credential with an older TTL or scope.
+    let vault_lock = acquire_vault_lock(dir)?;
+    let (policy, _) = load_policy_engine(None, dir)
+        .context("failed to load policy to read secret host scopes")?;
     let expiry_store = SecretExpiryStore::new(dir.join(SECRET_EXPIRIES_FILENAME));
     let placeholder_refs: Vec<&str> = normalized_keys
         .iter()
@@ -155,9 +176,15 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         let secret = vault.get(placeholder).with_context(|| {
             format!("secret '{placeholder}' was not found in the local Hyperion vault")
         })?;
-        let allowed_hosts = default_allowed_hosts_for_placeholder(placeholder)
-            .map(|hosts| hosts.iter().map(|h| (*h).to_owned()).collect())
-            .unwrap_or_default();
+        let allowed_hosts = match policy.secret_scopes().get(placeholder) {
+            Some(scope) if scope.hosts.is_empty() => bail!(
+                "{placeholder} is scoped to no hosts in your policy; it cannot be used anywhere, so it is not shared"
+            ),
+            Some(scope) => scope.hosts.clone(),
+            None => default_allowed_hosts_for_placeholder(placeholder)
+                .map(|hosts| hosts.iter().map(|h| (*h).to_owned()).collect())
+                .unwrap_or_default(),
+        };
         secrets.insert(
             placeholder.clone(),
             LeasedSecretEntry {
@@ -167,6 +194,7 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
             },
         );
     }
+    drop(vault_lock);
 
     let recipient_pubkeys = resolve_recipient_pubkeys(&args.to).await?;
 
@@ -181,11 +209,12 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         created_at_ms: now_ms,
         expires_at_ms: effective_expires_at_ms,
         issuer,
+        signer_fingerprint: None,
         secrets,
     };
 
-    let ciphertext = encrypt_lease_bundle(&payload, &recipient_pubkeys)
-        .context("failed to encrypt lease bundle")?;
+    let ciphertext = seal_signed_lease_bundle(&payload, &recipient_pubkeys, &signer)
+        .context("failed to encrypt and sign lease bundle")?;
 
     write_restricted_file(&args.out, &ciphertext)?;
 
@@ -207,8 +236,31 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         paint(DIM, "expires:  "),
         paint(BOLD, format_utc_iso8601(effective_expires_at_ms))
     );
+    println!(
+        "  {} {} (recipient can pin it with --signer)",
+        paint(DIM, "signed by:"),
+        paint(BOLD, signer.fingerprint())
+    );
 
     Ok(())
+}
+
+/// The ssh-ed25519 key that signs bundles: `--identity`, else `~/.ssh/id_ed25519`.
+fn resolve_signing_key_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME is not set; pass --identity <ssh-ed25519 private key>"))?;
+    let path = home.join(".ssh").join("id_ed25519");
+    if !path.is_file() {
+        bail!(
+            "no ssh-ed25519 key at {} to sign the bundle; pass --identity <path>",
+            path.display()
+        );
+    }
+    Ok(path)
 }
 
 /// Caps `requested_expires_at_ms` so re-sharing leased secrets can never extend any source secret's
@@ -260,19 +312,32 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     }
 
     ensure_data_dir(dir)?;
+    // A bundle decides what needs hydrating and writes it under the same locks, and may add
+    // leased secrets with host scopes, so no daemon (holding an older policy snapshot) may run.
+    // Provider fetches (Doppler, 1Password) run without the vault lock; they take it afterwards
+    // and re-check each placeholder before writing.
+    let (_no_daemons, _bundle_vault_lock) = match args.from_bundle {
+        Some(_) => (
+            Some(acquire_daemon_exclusion_lock(dir)?),
+            Some(acquire_vault_lock(dir)?),
+        ),
+        None => (None, None),
+    };
     let vault = open_vault(dir)?;
     let expiry_store = SecretExpiryStore::new(dir.join(SECRET_EXPIRIES_FILENAME));
     let now_ms = current_unix_ms()?;
-
-    let mut already_present = Vec::new();
-    let mut needed = BTreeMap::new();
-    for (placeholder, env_keys) in &placeholder_map {
-        let in_vault = vault.get(placeholder).is_ok();
+    let still_needed = |placeholder: &str| -> Result<bool> {
         let expired = expiry_store
             .is_placeholder_expired(placeholder, now_ms)
             .context("failed to read secret expiry metadata")?
             .is_some();
-        if in_vault && !expired {
+        Ok(expired || vault.get(placeholder).is_err())
+    };
+
+    let mut already_present = Vec::new();
+    let mut needed = BTreeMap::new();
+    for (placeholder, env_keys) in &placeholder_map {
+        if !still_needed(placeholder)? {
             already_present.push(placeholder.clone());
         } else {
             needed.insert(placeholder.clone(), env_keys.clone());
@@ -287,21 +352,38 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     let mut hydrated = Vec::new();
     let mut still_missing = Vec::new();
 
+    let scope_store = LeaseScopeStore::new(dir.join(LEASE_SCOPES_FILENAME));
     if let Some(bundle_path) = &args.from_bundle {
-        let ciphertext = read_bytes_bounded(bundle_path, MAX_LEASE_BUNDLE_BYTES)?;
+        let envelope = read_bytes_bounded(bundle_path, MAX_SIGNED_LEASE_BUNDLE_BYTES)?;
         let identity_path = resolve_identity_path(args.identity.as_deref())?;
-        let payload = decrypt_lease_bundle_from_key_path(&ciphertext, &identity_path, now_ms)
-            .with_context(|| {
-                format!(
-                    "failed to decrypt lease bundle '{}' using SSH key '{}'",
-                    bundle_path.display(),
-                    identity_path.display()
-                )
-            })?;
+        let identity = read_ssh_identity_file(&identity_path)?;
+        let verified =
+            open_signed_lease_bundle(&envelope, &identity, now_ms, args.signer.as_deref())
+                .with_context(|| {
+                    format!(
+                        "refusing lease bundle '{}' (opened with SSH key '{}')",
+                        bundle_path.display(),
+                        identity_path.display()
+                    )
+                })?;
+        println!(
+            "{} bundle signed by {}{}",
+            paint(OK, "ok"),
+            paint(BOLD, &verified.signer_fingerprint),
+            if args.signer.is_some() {
+                ""
+            } else {
+                " (not pinned; check it with the sender, or pass --signer)"
+            }
+        );
+        let payload = verified.payload;
 
-        let _vault_lock = acquire_vault_lock(dir)?;
         for placeholder in needed.keys() {
             if let Some(entry) = payload.secrets.get(placeholder) {
+                // Scope first (fail closed): a crash after this leaves a scoped, absent secret.
+                scope_store
+                    .set_hosts(placeholder, &entry.allowed_hosts)
+                    .with_context(|| format!("failed to record host scope for '{placeholder}'"))?;
                 vault
                     .set_with_expiry(
                         placeholder,
@@ -321,6 +403,10 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
             fetch_doppler_secrets(args.project.as_deref(), args.config.as_deref()).await?;
         let _vault_lock = acquire_vault_lock(dir)?;
         for (placeholder, env_keys) in &needed {
+            if !still_needed(placeholder)? {
+                already_present.push(placeholder.clone());
+                continue;
+            }
             if let Some(secret) = resolve_from_key_map(&doppler_secrets, placeholder, env_keys) {
                 vault
                     .set(placeholder, secret)
@@ -328,6 +414,9 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
                 expiry_store
                     .clear_expiry(placeholder)
                     .with_context(|| format!("failed to clear expiry for '{placeholder}'"))?;
+                scope_store
+                    .set_hosts(placeholder, &[])
+                    .with_context(|| format!("failed to clear host scope for '{placeholder}'"))?;
                 hydrated.push(placeholder.clone());
             } else {
                 still_missing.push(placeholder.clone());
@@ -347,12 +436,19 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
         if !fetched.is_empty() {
             let _vault_lock = acquire_vault_lock(dir)?;
             for (placeholder, secret) in fetched {
+                if !still_needed(&placeholder)? {
+                    already_present.push(placeholder);
+                    continue;
+                }
                 vault
                     .set(&placeholder, secret)
                     .with_context(|| format!("failed to store '{placeholder}' in vault"))?;
                 expiry_store
                     .clear_expiry(&placeholder)
                     .with_context(|| format!("failed to clear expiry for '{placeholder}'"))?;
+                scope_store
+                    .set_hosts(&placeholder, &[])
+                    .with_context(|| format!("failed to clear host scope for '{placeholder}'"))?;
                 hydrated.push(placeholder);
             }
         }
@@ -1082,6 +1178,7 @@ TRAILING_PREFIX=HYP_GHOST_
 
     #[tokio::test]
     async fn lease_share_and_env_hydrate_bundle_roundtrip() {
+        use hyperion_core::bundle::{decrypt_lease_bundle_from_key_path, encrypt_lease_bundle};
         let tmp = tempfile::tempdir().expect("tempdir");
         let sender_dir = tmp.path().join("sender");
         let receiver_dir = tmp.path().join("receiver");
@@ -1132,6 +1229,7 @@ TRAILING_PREFIX=HYP_GHOST_
             created_at_ms: now_ms,
             expires_at_ms,
             issuer: Some("alice".to_owned()),
+            signer_fingerprint: None,
             secrets,
         };
         let pubkeys = resolve_recipient_pubkeys(&pub_path.to_string_lossy())

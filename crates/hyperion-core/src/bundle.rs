@@ -62,6 +62,15 @@ pub enum BundleError {
 
     #[error("lease bundle I/O error: {0}")]
     Io(String),
+
+    #[error("lease bundle signature rejected: {0}")]
+    BadSignature(String),
+
+    #[error("invalid lease host scope for {placeholder}: {reason}")]
+    InvalidHostScope {
+        placeholder: String,
+        reason: &'static str,
+    },
 }
 
 /// A single secret carried inside a [`LeaseBundlePayload`].
@@ -98,6 +107,10 @@ pub struct LeaseBundlePayload {
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub issuer: Option<String>,
+    /// `SHA256:` fingerprint of the ssh-ed25519 key that signs the outer envelope. Binding it
+    /// inside the ciphertext stops a third party from stripping the signature and re-signing.
+    #[serde(default)]
+    pub signer_fingerprint: Option<String>,
     pub secrets: BTreeMap<String, LeasedSecretEntry>,
 }
 
@@ -264,13 +277,8 @@ pub fn decrypt_lease_bundle(
     Ok(payload)
 }
 
-/// Reads an SSH private key from `key_path` (bounded to 256 KiB, zeroized on drop) and
-/// decrypts `ciphertext` with [`decrypt_lease_bundle`].
-pub fn decrypt_lease_bundle_from_key_path(
-    ciphertext: &[u8],
-    key_path: &Path,
-    now_ms: i64,
-) -> Result<LeaseBundlePayload, BundleError> {
+/// Reads an OpenSSH private key file (bounded to 256 KiB, zeroized on drop).
+pub fn read_ssh_identity_file(key_path: &Path) -> Result<Zeroizing<String>, BundleError> {
     let file = fs::File::open(key_path).map_err(|err| {
         BundleError::Io(format!(
             "failed to open SSH key '{}': {err}",
@@ -295,14 +303,344 @@ pub fn decrypt_lease_bundle_from_key_path(
     }
 
     let pem_bytes = std::mem::take(&mut *raw);
-    let pem = Zeroizing::new(String::from_utf8(pem_bytes).map_err(|_| {
-        BundleError::InvalidIdentity(format!(
-            "SSH key '{}' is not valid UTF-8",
-            key_path.display()
-        ))
-    })?);
+    Ok(Zeroizing::new(String::from_utf8(pem_bytes).map_err(
+        |_| {
+            BundleError::InvalidIdentity(format!(
+                "SSH key '{}' is not valid UTF-8",
+                key_path.display()
+            ))
+        },
+    )?))
+}
 
+/// Reads an SSH private key from `key_path` (bounded to 256 KiB, zeroized on drop) and
+/// decrypts `ciphertext` with [`decrypt_lease_bundle`].
+pub fn decrypt_lease_bundle_from_key_path(
+    ciphertext: &[u8],
+    key_path: &Path,
+    now_ms: i64,
+) -> Result<LeaseBundlePayload, BundleError> {
+    let pem = read_ssh_identity_file(key_path)?;
     decrypt_lease_bundle(ciphertext, &pem, now_ms)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signed `.hyp-lease` envelopes
+// ---------------------------------------------------------------------------------------------
+
+/// First line of a signed `.hyp-lease` envelope.
+pub const SIGNED_LEASE_MAGIC: &str = "HYPERION-LEASE-SIGNED-V1";
+/// Upper bound for the text header in front of the ciphertext.
+pub const MAX_SIGNED_LEASE_HEADER_BYTES: usize = 4096;
+/// Upper bound for a whole signed envelope on disk.
+pub const MAX_SIGNED_LEASE_BUNDLE_BYTES: usize =
+    MAX_LEASE_BUNDLE_BYTES + MAX_SIGNED_LEASE_HEADER_BYTES;
+/// Most hosts one leased secret may be scoped to.
+pub const MAX_LEASE_HOSTS_PER_SECRET: usize = 64;
+
+const SIGNATURE_DOMAIN: &[u8] = b"hyperion-lease-bundle-signature-v1\0";
+const SSH_ED25519: &str = "ssh-ed25519";
+const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
+
+/// An ssh-ed25519 signing key loaded from an unencrypted OpenSSH private key.
+pub struct SshEd25519Signer {
+    key_pair: aws_lc_rs::signature::Ed25519KeyPair,
+    public: [u8; 32],
+}
+
+impl fmt::Debug for SshEd25519Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshEd25519Signer")
+            .field("fingerprint", &self.fingerprint())
+            .finish_non_exhaustive()
+    }
+}
+
+struct SshReader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> SshReader<'a> {
+    fn u32(&mut self) -> Option<u32> {
+        let (head, rest) = self.bytes.split_first_chunk::<4>()?;
+        self.bytes = rest;
+        Some(u32::from_be_bytes(*head))
+    }
+
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.u32()?).ok()?;
+        if len > self.bytes.len() {
+            return None;
+        }
+        let (head, rest) = self.bytes.split_at(len);
+        self.bytes = rest;
+        Some(head)
+    }
+}
+
+fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn ssh_ed25519_blob(public: &[u8; 32]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(51);
+    ssh_string(&mut blob, SSH_ED25519.as_bytes());
+    ssh_string(&mut blob, public);
+    blob
+}
+
+/// OpenSSH-style `SHA256:<base64 no padding>` fingerprint of an ssh-ed25519 public key.
+#[must_use]
+pub fn ssh_ed25519_fingerprint(public: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(ssh_ed25519_blob(public));
+    format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+    )
+}
+
+fn parse_ssh_ed25519_public_line(line: &str) -> Result<[u8; 32], BundleError> {
+    use base64::Engine as _;
+    let mut parts = line.split_ascii_whitespace();
+    if parts.next() != Some(SSH_ED25519) {
+        return Err(BundleError::BadSignature(
+            "signer key is not ssh-ed25519".to_owned(),
+        ));
+    }
+    let blob = parts
+        .next()
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .ok_or_else(|| BundleError::BadSignature("signer key is not valid base64".to_owned()))?;
+    let mut reader = SshReader { bytes: &blob };
+    let key_type = reader.string();
+    let public = reader.string();
+    match (key_type, public) {
+        (Some(t), Some(pk)) if t == SSH_ED25519.as_bytes() && reader.bytes.is_empty() => pk
+            .try_into()
+            .map_err(|_| BundleError::BadSignature("signer key has the wrong length".to_owned())),
+        _ => Err(BundleError::BadSignature(
+            "signer key blob is malformed".to_owned(),
+        )),
+    }
+}
+
+impl SshEd25519Signer {
+    /// Loads an unencrypted `-----BEGIN OPENSSH PRIVATE KEY-----` ssh-ed25519 key.
+    pub fn from_openssh_private_key(pem: &str) -> Result<Self, BundleError> {
+        use base64::Engine as _;
+        let invalid = |reason: &str| BundleError::InvalidIdentity(reason.to_owned());
+        let body: String = pem
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "-----BEGIN OPENSSH PRIVATE KEY-----")
+            .skip(1)
+            .take_while(|line| *line != "-----END OPENSSH PRIVATE KEY-----")
+            .collect();
+        let body = Zeroizing::new(body);
+        let raw = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(body.as_bytes())
+                .map_err(|_| invalid("signing key is not an OpenSSH private key"))?,
+        );
+        let rest = raw
+            .strip_prefix(OPENSSH_KEY_MAGIC)
+            .ok_or_else(|| invalid("signing key is not an OpenSSH private key"))?;
+        let mut reader = SshReader { bytes: rest };
+        let cipher = reader.string().ok_or_else(|| invalid("truncated key"))?;
+        let kdf = reader.string().ok_or_else(|| invalid("truncated key"))?;
+        let _kdf_options = reader.string().ok_or_else(|| invalid("truncated key"))?;
+        if cipher != b"none" || kdf != b"none" {
+            return Err(invalid(
+                "passphrase-encrypted SSH private keys are not supported",
+            ));
+        }
+        if reader.u32() != Some(1) {
+            return Err(invalid("signing key file must hold exactly one key"));
+        }
+        let _public_blob = reader.string().ok_or_else(|| invalid("truncated key"))?;
+        let private = reader.string().ok_or_else(|| invalid("truncated key"))?;
+        let mut private = SshReader { bytes: private };
+        let (check1, check2) = (private.u32(), private.u32());
+        if check1.is_none() || check1 != check2 {
+            return Err(invalid("signing key check bytes disagree"));
+        }
+        if private.string() != Some(SSH_ED25519.as_bytes()) {
+            return Err(invalid(
+                "only ssh-ed25519 keys can sign lease bundles (use --identity)",
+            ));
+        }
+        let public: [u8; 32] = private
+            .string()
+            .and_then(|pk| pk.try_into().ok())
+            .ok_or_else(|| invalid("malformed ssh-ed25519 public key"))?;
+        let secret = private
+            .string()
+            .filter(|sk| sk.len() == 64 && sk[32..] == public)
+            .ok_or_else(|| invalid("malformed ssh-ed25519 private key"))?;
+        let key_pair =
+            aws_lc_rs::signature::Ed25519KeyPair::from_seed_and_public_key(&secret[..32], &public)
+                .map_err(|_| invalid("ssh-ed25519 private key does not match its public key"))?;
+        Ok(Self { key_pair, public })
+    }
+
+    /// Loads the signer from a private key file on disk.
+    pub fn from_key_path(key_path: &Path) -> Result<Self, BundleError> {
+        Self::from_openssh_private_key(&read_ssh_identity_file(key_path)?)
+    }
+
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        ssh_ed25519_fingerprint(&self.public)
+    }
+
+    #[must_use]
+    pub fn public_key_line(&self) -> String {
+        use base64::Engine as _;
+        format!(
+            "{SSH_ED25519} {}",
+            base64::engine::general_purpose::STANDARD.encode(ssh_ed25519_blob(&self.public))
+        )
+    }
+}
+
+fn signed_message(public: &[u8; 32], ciphertext: &[u8]) -> Vec<u8> {
+    let blob = ssh_ed25519_blob(public);
+    let mut msg = Vec::with_capacity(SIGNATURE_DOMAIN.len() + blob.len() + 4 + ciphertext.len());
+    msg.extend_from_slice(SIGNATURE_DOMAIN);
+    ssh_string(&mut msg, &blob);
+    msg.extend_from_slice(ciphertext);
+    msg
+}
+
+/// Rejects host scopes that are empty, oversized or not plain host patterns.
+pub fn validate_lease_host_scopes(payload: &LeaseBundlePayload) -> Result<(), BundleError> {
+    for (placeholder, entry) in &payload.secrets {
+        let bad = |reason| BundleError::InvalidHostScope {
+            placeholder: placeholder.clone(),
+            reason,
+        };
+        if entry.allowed_hosts.len() > MAX_LEASE_HOSTS_PER_SECRET {
+            return Err(bad("too many hosts"));
+        }
+        for host in &entry.allowed_hosts {
+            if host.is_empty() || host.len() > 253 {
+                return Err(bad("host pattern is empty or longer than 253 bytes"));
+            }
+            if !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'*' | b'_'))
+            {
+                return Err(bad("host pattern has characters outside [a-z0-9.-_*]"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encrypts `payload` to `recipient_pubkeys` and signs the ciphertext with `signer`, producing a
+/// signed `.hyp-lease` envelope. The signer fingerprint is also bound inside the ciphertext.
+pub fn seal_signed_lease_bundle(
+    payload: &LeaseBundlePayload,
+    recipient_pubkeys: &[String],
+    signer: &SshEd25519Signer,
+) -> Result<Vec<u8>, BundleError> {
+    use base64::Engine as _;
+    validate_lease_host_scopes(payload)?;
+    let mut bound = payload.clone();
+    bound.signer_fingerprint = Some(signer.fingerprint());
+    let ciphertext = encrypt_lease_bundle(&bound, recipient_pubkeys)?;
+    let signature = signer
+        .key_pair
+        .sign(&signed_message(&signer.public, &ciphertext));
+    let header = format!(
+        "{SIGNED_LEASE_MAGIC}\nsigner {}\nsignature {}\n\n",
+        signer.public_key_line(),
+        base64::engine::general_purpose::STANDARD.encode(signature.as_ref())
+    );
+    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// A verified, decrypted lease bundle and the fingerprint of the key that signed it.
+#[derive(Debug)]
+pub struct VerifiedLeaseBundle {
+    pub payload: LeaseBundlePayload,
+    pub signer_fingerprint: String,
+}
+
+/// Verifies a signed `.hyp-lease` envelope, then decrypts it. Nothing is decrypted unless the
+/// signature verifies (and, when `expected_signer` is given, the signer fingerprint matches).
+/// Unsigned bundles, tampered headers or ciphertext, re-signed bundles and invalid host scopes
+/// are all rejected.
+pub fn open_signed_lease_bundle(
+    envelope: &[u8],
+    identity_pem: &str,
+    now_ms: i64,
+    expected_signer: Option<&str>,
+) -> Result<VerifiedLeaseBundle, BundleError> {
+    use base64::Engine as _;
+    if envelope.len() > MAX_SIGNED_LEASE_BUNDLE_BYTES {
+        return Err(BundleError::TooLarge(envelope.len()));
+    }
+    let unsigned = || BundleError::BadSignature("bundle is not signed".to_owned());
+    let window = &envelope[..envelope.len().min(MAX_SIGNED_LEASE_HEADER_BYTES)];
+    let header_end = window
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or_else(unsigned)?;
+    let header = std::str::from_utf8(&envelope[..header_end]).map_err(|_| unsigned())?;
+    let ciphertext = &envelope[header_end + 2..];
+    let mut lines = header.split('\n');
+    if lines.next() != Some(SIGNED_LEASE_MAGIC) {
+        return Err(unsigned());
+    }
+    let signer_line = lines
+        .next()
+        .and_then(|l| l.strip_prefix("signer "))
+        .ok_or_else(unsigned)?;
+    let signature = lines
+        .next()
+        .and_then(|l| l.strip_prefix("signature "))
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .ok_or_else(unsigned)?;
+    if lines.next().is_some() {
+        return Err(BundleError::BadSignature(
+            "unexpected header lines".to_owned(),
+        ));
+    }
+    let public = parse_ssh_ed25519_public_line(signer_line)?;
+    let fingerprint = ssh_ed25519_fingerprint(&public);
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, &public)
+        .verify(&signed_message(&public, ciphertext), &signature)
+        .map_err(|_| {
+            BundleError::BadSignature("signature does not verify (bundle tampered)".to_owned())
+        })?;
+    if let Some(expected) = expected_signer
+        && expected.trim() != fingerprint
+    {
+        return Err(BundleError::BadSignature(format!(
+            "signed by {fingerprint}, expected {}",
+            expected.trim()
+        )));
+    }
+
+    let payload = decrypt_lease_bundle(ciphertext, identity_pem, now_ms)?;
+    if payload.signer_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+        return Err(BundleError::BadSignature(
+            "signer does not match the key bound inside the bundle (re-signed)".to_owned(),
+        ));
+    }
+    validate_lease_host_scopes(&payload)?;
+    Ok(VerifiedLeaseBundle {
+        payload,
+        signer_fingerprint: fingerprint,
+    })
 }
 
 /// Persistent JSON metadata store tracking per-placeholder TTL expiries
@@ -341,38 +679,7 @@ impl SecretExpiryStore {
     }
 
     fn load_unlocked(&self) -> Result<BTreeMap<String, i64>, BundleError> {
-        let file = match fs::File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
-            }
-            Err(err) => {
-                return Err(BundleError::Io(format!(
-                    "failed to open expiry store '{}': {err}",
-                    self.path.display()
-                )));
-            }
-        };
-
-        let max_read = (MAX_EXPIRY_STORE_BYTES as u64).saturating_add(1);
-        let mut bytes = Vec::new();
-        file.take(max_read).read_to_end(&mut bytes).map_err(|err| {
-            BundleError::Io(format!(
-                "failed to read expiry store '{}': {err}",
-                self.path.display()
-            ))
-        })?;
-
-        if bytes.len() > MAX_EXPIRY_STORE_BYTES {
-            return Err(BundleError::TooLarge(bytes.len()));
-        }
-
-        serde_json::from_slice(&bytes).map_err(|err| {
-            BundleError::InvalidPayload(format!(
-                "corrupted expiry store '{}': {err}",
-                self.path.display()
-            ))
-        })
+        load_json_map(&self.path, "expiry store")
     }
 
     /// Records or updates the expiry timestamp (`expires_at_ms`) for `placeholder`.
@@ -423,44 +730,130 @@ impl SecretExpiryStore {
     }
 
     fn save_unlocked(&self, map: &BTreeMap<String, i64>) -> Result<(), BundleError> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
-                BundleError::Io(format!(
-                    "failed to create expiry store directory '{}': {err}",
-                    parent.display()
-                ))
-            })?;
+        save_json_map(&self.path, map, "secret-expiries")
+    }
+}
+
+/// File name of the per-placeholder lease host scope store inside `<hyperion_dir>`.
+pub const LEASE_SCOPES_FILENAME: &str = "secret-scopes.json";
+
+/// Persistent JSON store of the host scopes restored from lease bundles
+/// (`<hyperion_dir>/secret-scopes.json`, mode `0600`). Holds placeholder names and host
+/// patterns only, never secret values.
+#[derive(Debug, Clone)]
+pub struct LeaseScopeStore {
+    path: PathBuf,
+    io_lock: Arc<Mutex<()>>,
+}
+
+impl LeaseScopeStore {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            io_lock: Arc::new(Mutex::new(())),
         }
+    }
 
-        let encoded = serde_json::to_vec_pretty(map)
-            .map_err(|err| BundleError::InvalidPayload(format!("JSON encode failed: {err}")))?;
+    /// Loads the placeholder -> host patterns map (empty when the file does not exist).
+    pub fn load(&self) -> Result<BTreeMap<String, Vec<String>>, BundleError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| BundleError::Io("scope store lock poisoned".to_owned()))?;
+        load_json_map(&self.path, "scope store")
+    }
 
-        let stem = self
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("secret-expiries");
-        let mut suffix_bytes = [0u8; 6];
-        OsRng.fill_bytes(&mut suffix_bytes);
-        let mut tmp_name = format!("{stem}.");
-        for byte in suffix_bytes {
-            let _ = fmt::Write::write_fmt(&mut tmp_name, format_args!("{byte:02x}"));
+    /// Records `hosts` for `placeholder`; an empty list removes the entry.
+    pub fn set_hosts(&self, placeholder: &str, hosts: &[String]) -> Result<(), BundleError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| BundleError::Io("scope store lock poisoned".to_owned()))?;
+        let mut map: BTreeMap<String, Vec<String>> = load_json_map(&self.path, "scope store")?;
+        let changed = if hosts.is_empty() {
+            map.remove(placeholder).is_some()
+        } else {
+            map.insert(placeholder.to_owned(), hosts.to_vec());
+            true
+        };
+        if changed {
+            save_json_map(&self.path, &map, "secret-scopes")?;
         }
-        tmp_name.push_str(".tmp");
-
-        let tmp_path = parent.join(tmp_name);
-        write_restricted_new_file(&tmp_path, &encoded)?;
-        fs::rename(&tmp_path, &self.path).map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            BundleError::Io(format!(
-                "failed to replace expiry store '{}': {err}",
-                self.path.display()
-            ))
-        })?;
         Ok(())
     }
+}
+
+fn load_json_map<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    what: &str,
+) -> Result<BTreeMap<String, T>, BundleError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(err) => {
+            return Err(BundleError::Io(format!(
+                "failed to open {what} '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let max_read = (MAX_EXPIRY_STORE_BYTES as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes).map_err(|err| {
+        BundleError::Io(format!("failed to read {what} '{}': {err}", path.display()))
+    })?;
+
+    if bytes.len() > MAX_EXPIRY_STORE_BYTES {
+        return Err(BundleError::TooLarge(bytes.len()));
+    }
+
+    serde_json::from_slice(&bytes).map_err(|err| {
+        BundleError::InvalidPayload(format!("corrupted {what} '{}': {err}", path.display()))
+    })
+}
+
+fn save_json_map<T: Serialize>(
+    path: &Path,
+    map: &BTreeMap<String, T>,
+    default_stem: &str,
+) -> Result<(), BundleError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent).map_err(|err| {
+            BundleError::Io(format!(
+                "failed to create directory '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let encoded = serde_json::to_vec_pretty(map)
+        .map_err(|err| BundleError::InvalidPayload(format!("JSON encode failed: {err}")))?;
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_stem);
+    let mut suffix_bytes = [0u8; 6];
+    OsRng.fill_bytes(&mut suffix_bytes);
+    let mut tmp_name = format!("{stem}.");
+    for byte in suffix_bytes {
+        let _ = fmt::Write::write_fmt(&mut tmp_name, format_args!("{byte:02x}"));
+    }
+    tmp_name.push_str(".tmp");
+
+    let tmp_path = parent.join(tmp_name);
+    write_restricted_new_file(&tmp_path, &encoded)?;
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        BundleError::Io(format!("failed to replace '{}': {err}", path.display()))
+    })?;
+    Ok(())
 }
 
 fn write_restricted_new_file(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
@@ -552,6 +945,7 @@ UixBiow91akxIHzHR+WZAAAACGJvYkB0ZXN0AQIDBAU=
             created_at_ms,
             expires_at_ms,
             issuer: Some("alice".to_owned()),
+            signer_fingerprint: None,
             secrets,
         }
     }
@@ -641,6 +1035,7 @@ UixBiow91akxIHzHR+WZAAAACGJvYkB0ZXN0AQIDBAU=
             created_at_ms: 1_000,
             expires_at_ms: 2_000,
             issuer: None,
+            signer_fingerprint: None,
             secrets: BTreeMap::new(),
         };
         assert!(matches!(
@@ -653,6 +1048,139 @@ UixBiow91akxIHzHR+WZAAAACGJvYkB0ZXN0AQIDBAU=
             encrypt_lease_bundle(&bad_ttl, &[ALICE_PUB.to_owned()]),
             Err(BundleError::InvalidPayload(_))
         ));
+    }
+
+    const ALICE_FP: &str = "SHA256:ICQIv+e6JjCaONKpWCjDtwS/p85pdYAWr0zGbCPD+0s";
+
+    fn signed_bundle_for_bob() -> Vec<u8> {
+        let alice = SshEd25519Signer::from_openssh_private_key(ALICE_PRIV).expect("alice signer");
+        seal_signed_lease_bundle(
+            &sample_payload(1_700_000_000_000, 1_700_003_600_000),
+            &[BOB_PUB.to_owned()],
+            &alice,
+        )
+        .expect("seal")
+    }
+
+    #[test]
+    fn signer_fingerprint_and_public_key_match_openssh() {
+        let alice = SshEd25519Signer::from_openssh_private_key(ALICE_PRIV).expect("alice signer");
+        assert_eq!(alice.fingerprint(), ALICE_FP, "same as `ssh-keygen -l`");
+        assert!(ALICE_PUB.starts_with(&alice.public_key_line()));
+        assert!(!format!("{alice:?}").contains("BEGIN"));
+    }
+
+    #[test]
+    fn signed_bundle_round_trips_with_signer_and_host_scopes() {
+        let opened = open_signed_lease_bundle(
+            &signed_bundle_for_bob(),
+            BOB_PRIV,
+            1_700_000_001_000,
+            Some(ALICE_FP),
+        )
+        .expect("verify and decrypt");
+        assert_eq!(opened.signer_fingerprint, ALICE_FP);
+        assert_eq!(opened.payload.signer_fingerprint.as_deref(), Some(ALICE_FP));
+        assert_eq!(
+            opened.payload.secrets["HYP_GHOST_STRIPE_API_KEY"].allowed_hosts,
+            vec!["api.stripe.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn unsigned_tampered_resigned_or_unexpected_bundles_are_rejected() {
+        let now = 1_700_000_001_000;
+        let signed = signed_bundle_for_bob();
+        let bad_sig = |res: Result<VerifiedLeaseBundle, BundleError>| {
+            assert!(matches!(res, Err(BundleError::BadSignature(_))), "{res:?}");
+        };
+
+        // Unsigned: a raw age bundle (the old format) is refused.
+        let raw = encrypt_lease_bundle(
+            &sample_payload(1_700_000_000_000, 1_700_003_600_000),
+            &[BOB_PUB.to_owned()],
+        )
+        .expect("encrypt");
+        bad_sig(open_signed_lease_bundle(&raw, BOB_PRIV, now, None));
+
+        // Tampered ciphertext: one flipped byte fails the signature before decryption.
+        let mut flipped = signed.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        bad_sig(open_signed_lease_bundle(&flipped, BOB_PRIV, now, None));
+
+        // Tampered header: swapping in another signer key breaks verification.
+        let header_end = signed
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .expect("header");
+        let header = std::str::from_utf8(&signed[..header_end]).expect("utf8");
+        let alice_line = header.lines().nth(1).expect("signer line");
+        let bob_key = BOB_PUB.rsplit_once(' ').map_or(BOB_PUB, |(k, _)| k);
+        let swapped = [
+            header
+                .replace(alice_line, &format!("signer {bob_key}"))
+                .as_bytes(),
+            &signed[header_end..],
+        ]
+        .concat();
+        bad_sig(open_signed_lease_bundle(&swapped, BOB_PRIV, now, None));
+
+        // Re-signed: Mallory strips Alice's signature and signs the same ciphertext herself.
+        let mallory = SshEd25519Signer::from_openssh_private_key(BOB_PRIV).expect("mallory signer");
+        let ciphertext = &signed[header_end + 2..];
+        let resigned = {
+            use base64::Engine as _;
+            let sig = mallory
+                .key_pair
+                .sign(&signed_message(&mallory.public, ciphertext));
+            let mut out = format!(
+                "{SIGNED_LEASE_MAGIC}\nsigner {}\nsignature {}\n\n",
+                mallory.public_key_line(),
+                base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+            )
+            .into_bytes();
+            out.extend_from_slice(ciphertext);
+            out
+        };
+        bad_sig(open_signed_lease_bundle(&resigned, BOB_PRIV, now, None));
+
+        // Pinned signer mismatch.
+        bad_sig(open_signed_lease_bundle(
+            &signed,
+            BOB_PRIV,
+            now,
+            Some("SHA256:not-alice"),
+        ));
+    }
+
+    #[test]
+    fn invalid_host_scopes_are_refused_when_sealing() {
+        let alice = SshEd25519Signer::from_openssh_private_key(ALICE_PRIV).expect("alice signer");
+        let mut payload = sample_payload(1_700_000_000_000, 1_700_003_600_000);
+        if let Some(entry) = payload.secrets.get_mut("HYP_GHOST_STRIPE_API_KEY") {
+            entry.allowed_hosts = vec!["evil.com/path".to_owned()];
+        }
+        assert!(matches!(
+            seal_signed_lease_bundle(&payload, &[BOB_PUB.to_owned()], &alice),
+            Err(BundleError::InvalidHostScope { .. })
+        ));
+    }
+
+    #[test]
+    fn lease_scope_store_round_trips_and_clears() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LeaseScopeStore::new(tmp.path().join(LEASE_SCOPES_FILENAME));
+        assert!(store.load().expect("empty").is_empty());
+        store
+            .set_hosts("HYP_GHOST_X", &["api.x.com".to_owned()])
+            .expect("set");
+        assert_eq!(
+            store.load().expect("load")["HYP_GHOST_X"],
+            vec!["api.x.com".to_owned()]
+        );
+        store.set_hosts("HYP_GHOST_X", &[]).expect("clear");
+        assert!(store.load().expect("load").is_empty());
     }
 
     #[test]

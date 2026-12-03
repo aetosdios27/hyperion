@@ -40,6 +40,9 @@ pub enum SniParseStatus {
 pub enum SniDecision {
     Mitm,
     Splice,
+    /// Close the connection: the SNI disagrees with the CONNECT authority, or is missing for
+    /// a host that a policy rule or Ghost secret is bound to.
+    Reject,
 }
 
 /// Pure, bounds-checked byte cursor with zero panicking slice operations.

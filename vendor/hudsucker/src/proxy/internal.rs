@@ -123,6 +123,32 @@ fn spawn_with_trace<T: Send + Sync + 'static>(
     tokio::spawn(fut.instrument(span))
 }
 
+/// Hyperion patch: spawns `fut` under `guard` (when present) so graceful shutdown cancels it
+/// and waits for it to finish.
+fn spawn_guarded(
+    guard: Option<&tokio_graceful::ShutdownGuard>,
+    fut: impl Future<Output = ()> + Send + 'static,
+    span: Span,
+) {
+    match guard {
+        Some(guard) => {
+            let cancel = guard.clone();
+            guard.spawn_task(
+                async move {
+                    tokio::select! {
+                        () = fut => {}
+                        () = cancel.cancelled() => {}
+                    }
+                }
+                .instrument(span),
+            );
+        }
+        None => {
+            spawn_with_trace(fut, span);
+        }
+    }
+}
+
 pub(crate) struct InternalProxy<C, CA, H, W> {
     pub ca: Arc<CA>,
     pub client: Client<C, Body>,
@@ -131,6 +157,10 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
     pub client_addr: SocketAddr,
+    /// Hyperion patch: guard of the connection that spawned this proxy. Tasks spawned for
+    /// upgraded connections (CONNECT tunnels, WebSockets) hold it and are cancelled on
+    /// shutdown, so graceful shutdown waits for them instead of leaving them detached.
+    pub shutdown_guard: Option<tokio_graceful::ShutdownGuard>,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -148,6 +178,7 @@ where
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
             client_addr: self.client_addr,
+            shutdown_guard: self.shutdown_guard.clone(),
         }
     }
 }
@@ -220,6 +251,7 @@ where
         match req.uri().authority().cloned() {
             Some(authority) => {
                 let span = info_span!("process_connect");
+                let shutdown_guard = self.shutdown_guard.clone();
                 let fut = async move {
                     match hyper::upgrade::on(&mut req).await {
                         Ok(upgraded) => {
@@ -284,6 +316,16 @@ where
                                             return;
                                         }
                                     };
+
+                                    // Hyperion patch: close (neither MITM nor tunnel) when
+                                    // the handler rejects this ClientHello.
+                                    if self
+                                        .http_handler
+                                        .should_reject_tls(&self.context(), &start.client_hello())
+                                        .await
+                                    {
+                                        return;
+                                    }
 
                                     if !self
                                         .http_handler
@@ -402,7 +444,7 @@ where
                     };
                 };
 
-                spawn_with_trace(fut, span);
+                spawn_guarded(shutdown_guard.as_ref(), fut, span);
                 Response::new(Body::empty())
             }
             None => bad_request(),
@@ -437,6 +479,7 @@ where
         match hyper_tungstenite::upgrade(&mut req, None) {
             Ok((res, websocket)) => {
                 let span = info_span!("websocket");
+                let shutdown_guard = self.shutdown_guard.clone();
                 let fut = async move {
                     match websocket.await {
                         Ok(ws) => {
@@ -453,7 +496,7 @@ where
                     }
                 };
 
-                spawn_with_trace(fut, span);
+                spawn_guarded(shutdown_guard.as_ref(), fut, span);
                 res.map(Body::from)
             }
             Err(_) => bad_request(),
@@ -488,6 +531,7 @@ where
         } = self;
 
         spawn_message_forwarder(
+            self.shutdown_guard.as_ref(),
             server_stream,
             client_sink,
             websocket_handler.clone(),
@@ -498,6 +542,7 @@ where
         );
 
         spawn_message_forwarder(
+            self.shutdown_guard.as_ref(),
             client_stream,
             server_sink,
             websocket_handler,
@@ -572,6 +617,7 @@ where
 }
 
 fn spawn_message_forwarder(
+    guard: Option<&tokio_graceful::ShutdownGuard>,
     stream: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin + Send + 'static,
     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
     handler: impl WebSocketHandler,
@@ -579,7 +625,7 @@ fn spawn_message_forwarder(
 ) {
     let span = info_span!("message_forwarder", context = ?ctx);
     let fut = handler.handle_websocket(ctx, stream, sink);
-    spawn_with_trace(fut, span);
+    spawn_guarded(guard, fut, span);
 }
 
 #[instrument(skip_all)]
@@ -620,6 +666,7 @@ mod tests {
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
+            shutdown_guard: None,
         }
     }
 

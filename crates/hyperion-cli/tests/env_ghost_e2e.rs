@@ -1288,7 +1288,8 @@ fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_pass
     let project_dir = tempdir().expect("create temp project");
     fs::write(
         project_dir.path().join(".env"),
-        "DATABASE_URL=postgres://appuser:db-e2e-password@db.internal:5432/app\n",
+        "DATABASE_URL=postgres://appuser:db-e2e-password@db.internal:5432/app\n\
+         ANALYTICS_DATABASE_URL=postgres://reader:db-e2e-password@analytics.internal:5432/app\n",
     )
     .expect("write .env");
     let ghosted = cli_cmd(home_dir.path(), project_dir.path())
@@ -1308,7 +1309,7 @@ fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_pass
             "--",
             "sh",
             "-c",
-            "printf '%s' \"$DATABASE_URL\"",
+            "printf '%s\\n%s' \"$DATABASE_URL\" \"$ANALYTICS_DATABASE_URL\"",
         ])
         .output()
         .expect("run hyperion run");
@@ -1317,11 +1318,29 @@ fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_pass
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let child_dsn = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (child_dsn, analytics_dsn) = stdout.split_once('\n').expect("two DSNs");
+    let child_dsn = child_dsn.to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
 
+    // Same database name, different upstreams: each DSN gets its own listener and ghost user.
+    let user_port = |dsn: &str| -> (String, String) {
+        let rest = dsn.strip_prefix("postgres://").expect("scheme");
+        let (user, rest) = rest.split_once(':').expect("user");
+        let port = rest.split_once("@127.0.0.1:").expect("host").1;
+        (
+            user.to_owned(),
+            port.split_once('/').expect("port").0.to_owned(),
+        )
+    };
+    let (user_a, port_a) = user_port(&child_dsn);
+    let (user_b, port_b) = user_port(analytics_dsn);
+    assert!(user_a.starts_with("hyp_ghost_") && user_b.starts_with("hyp_ghost_"));
+    assert_ne!(user_a, user_b, "{stdout}");
+    assert_ne!(port_a, port_b, "{stdout}");
+
     let rest = child_dsn
-        .strip_prefix("postgres://hyp_ghost:")
+        .strip_prefix(format!("postgres://{user_a}:").as_str())
         .unwrap_or_else(|| panic!("child DSN is not a ghost loopback DSN: {child_dsn}"));
     let (password, rest) = rest.split_once("@127.0.0.1:").expect("loopback host");
     let (port, rest) = rest.split_once('/').expect("port");
@@ -1334,8 +1353,14 @@ fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_pass
         "{child_dsn}"
     );
     assert!(!child_dsn.contains("HYP_GHOST_"), "{child_dsn}");
-    for leak in ["db-e2e-password", "db.internal", "appuser"] {
-        assert!(!child_dsn.contains(leak), "child DSN leaked {leak}");
+    for leak in [
+        "db-e2e-password",
+        "db.internal",
+        "appuser",
+        "analytics.internal",
+        "reader",
+    ] {
+        assert!(!stdout.contains(leak), "child DSN leaked {leak}");
         assert!(!stderr.contains(leak), "stderr leaked {leak}");
     }
     assert!(

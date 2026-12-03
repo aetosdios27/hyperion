@@ -70,6 +70,29 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
     }
 
     let real_secret = "sk_live_v03_bundle_secret_999";
+    let internal_secret = "internal_v03_bundle_token_777";
+
+    // Sender policy scopes a custom secret to one host; the bundle must carry that scope.
+    fs::write(
+        sender_home.path().join("hyperion.toml"),
+        "version = 1\n[secrets.INTERNAL_API_TOKEN]\nhosts = [\"api.internal.example\"]\n",
+    )
+    .expect("write sender policy");
+    let set_internal = cli_cmd(sender_home.path(), project_dir.path())
+        .args([
+            "secret",
+            "set",
+            "INTERNAL_API_TOKEN",
+            "--value",
+            internal_secret,
+        ])
+        .output()
+        .expect("run hyperion secret set");
+    assert!(
+        set_internal.status.success(),
+        "secret set failed: {}",
+        String::from_utf8_lossy(&set_internal.stderr)
+    );
 
     // 1. Sender stores STRIPE_API_KEY in their vault.
     let set_out = cli_cmd(sender_home.path(), project_dir.path())
@@ -89,7 +112,9 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
             "lease",
             "share",
             "--keys",
-            "STRIPE_API_KEY",
+            "STRIPE_API_KEY,INTERNAL_API_TOKEN",
+            "--identity",
+            privkey_path.to_str().expect("utf8 privkey path"),
             "--to",
             pubkey_path.to_str().expect("utf8 pubkey path"),
             "--ttl",
@@ -125,8 +150,52 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
 
     // 3. Recipient has a ghosted .env and hydrates from the bundle.
     let dotenv_path = project_dir.path().join(".env");
-    let dotenv_contents = "STRIPE_API_KEY=HYP_GHOST_STRIPE_API_KEY\n";
+    let dotenv_contents = "STRIPE_API_KEY=HYP_GHOST_STRIPE_API_KEY\nINTERNAL_API_TOKEN=HYP_GHOST_INTERNAL_API_TOKEN\n";
     fs::write(&dotenv_path, dotenv_contents).expect("write ghosted .env");
+
+    // 3a. A tampered bundle, or one pinned to a different signer, is refused before anything
+    // is decrypted or written.
+    let mut tampered = raw_bundle.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let tampered_path = project_dir.path().join("tampered.hyp-lease");
+    fs::write(&tampered_path, &tampered).expect("write tampered bundle");
+    for (bundle, signer) in [
+        (&tampered_path, None),
+        (
+            &bundle_path,
+            Some("SHA256:AAAAnotTheSenderAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ),
+    ] {
+        let refused_home = tempdir().expect("tempdir for refused home");
+        let mut cmd = cli_cmd(refused_home.path(), project_dir.path());
+        cmd.args([
+            "env",
+            "hydrate",
+            "--file",
+            dotenv_path.to_str().expect("utf8 dotenv path"),
+            "--from-bundle",
+            bundle.to_str().expect("utf8 bundle path"),
+            "--identity",
+            privkey_path.to_str().expect("utf8 privkey path"),
+        ]);
+        if let Some(signer) = signer {
+            cmd.args(["--signer", signer]);
+        }
+        let out = cmd.output().expect("run hyperion env hydrate");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "refused bundle must fail");
+        assert!(
+            stderr.contains("signature") || stderr.contains("signed by"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(real_secret) && !stderr.contains(internal_secret));
+        assert!(
+            !refused_home.path().join("secret-scopes.json").exists()
+                && !refused_home.path().join("secret-expiries.json").exists(),
+            "nothing is imported from a refused bundle"
+        );
+    }
 
     let hydrate_out = cli_cmd(recipient_home.path(), project_dir.path())
         .args([
@@ -138,6 +207,8 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
             bundle_path.to_str().expect("utf8 bundle path"),
             "--identity",
             privkey_path.to_str().expect("utf8 privkey path"),
+            "--signer",
+            "SHA256:ICQIv+e6JjCaONKpWCjDtwS/p85pdYAWr0zGbCPD+0s",
         ])
         .output()
         .expect("run hyperion env hydrate");
@@ -172,6 +243,20 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
         .get("HYP_GHOST_STRIPE_API_KEY")
         .expect("hydrated secret must be readable before expiry");
     assert_eq!(hydrated.expose(), real_secret);
+
+    // Host scopes travel with the bundle and are restored on the recipient.
+    let scopes: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_slice(
+        &fs::read(recipient_home.path().join("secret-scopes.json")).expect("read scopes"),
+    )
+    .expect("scope json");
+    assert_eq!(
+        scopes.get("HYP_GHOST_INTERNAL_API_TOKEN"),
+        Some(&vec!["api.internal.example".to_owned()])
+    );
+    assert_eq!(
+        scopes.get("HYP_GHOST_STRIPE_API_KEY"),
+        Some(&vec!["api.stripe.com".to_owned()])
+    );
 
     // 4. Overwrite recipient_home/secret-expiries.json with an expired timestamp (1_000)
     // and assert the vault fails closed with VaultError::Expired.

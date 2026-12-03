@@ -43,6 +43,18 @@ pub struct PgDsn {
     pub query: Option<String>,
 }
 
+impl PgDsn {
+    /// The database libpq actually connects to: the DSN's, or the user name when it has none.
+    #[must_use]
+    pub fn effective_database(&self) -> &str {
+        if self.database.is_empty() {
+            &self.user
+        } else {
+            &self.database
+        }
+    }
+}
+
 impl fmt::Debug for PgDsn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PgDsn")
@@ -230,6 +242,51 @@ pub fn extract_ghost_pg_placeholder(url: &str) -> Option<String> {
 pub fn build_ghost_postgres_dsn(placeholder: &str, local_port: u16, database: &str) -> String {
     format!(
         "postgres://{GHOST_PG_USER}:{placeholder}@127.0.0.1:{local_port}/{database}?sslmode=disable"
+    )
+}
+
+/// The per-DSN local user for a granted placeholder: `hyp_ghost_<12 hex of sha256>`. Each
+/// granted DSN has its own listener and user, so two DSNs sharing a database name never collide.
+#[must_use]
+pub fn ghost_pg_user_for(placeholder: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(placeholder.as_bytes());
+    let mut out = String::from(GHOST_PG_USER);
+    out.push('_');
+    for byte in digest.iter().take(6) {
+        out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    out
+}
+
+/// Percent-encodes a URI userinfo or path component (RFC 3986 unreserved bytes pass through).
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The child-facing DSN for one granted Ghost Postgres listener: its per-DSN user, the per-run
+/// password, its own port, and the granted database, all percent-encoded.
+#[must_use]
+pub fn build_ghost_postgres_session_dsn(
+    ghost_user: &str,
+    session_token: &str,
+    local_port: u16,
+    database: &str,
+) -> String {
+    format!(
+        "postgres://{}:{}@127.0.0.1:{local_port}/{}?sslmode=disable",
+        percent_encode_component(ghost_user),
+        percent_encode_component(session_token),
+        percent_encode_component(database),
     )
 }
 
@@ -551,7 +608,8 @@ fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
         return Some(2);
     }
     let first = *bytes.get(j)?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
+    // PostgreSQL: dolq_start [A-Za-z\200-\377_], dolq_cont [A-Za-z\200-\377_0-9].
+    if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
         return None;
     }
     j += 1;
@@ -560,7 +618,7 @@ fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
         if ch == b'$' {
             return Some(j - start + 1);
         }
-        if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+        if !(ch.is_ascii_alphanumeric() || ch == b'_' || ch >= 0x80) {
             return None;
         }
         j += 1;
@@ -674,7 +732,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             out.push(b' ');
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                 i += 1;
             }
             continue;
@@ -955,9 +1013,546 @@ fn classify_scope_keywords(top_level: &[&str]) -> Option<SqlMutationKind> {
     }
 }
 
+/// Why a statement could not be classified as safe or destructive. Every variant requires a
+/// human decision: Hyperion never forwards SQL it cannot account for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlIndeterminate {
+    /// Unterminated literal, identifier, or comment; unbalanced or too-deep parentheses.
+    Unparseable,
+    /// A statement whose leading keyword is not on the known-statement allowlist.
+    UnknownStatement,
+    /// Dynamic execution (`EXECUTE`, `DO`, SQL-level `PREPARE`, fast-path calls).
+    DynamicExecution,
+    /// A server-side primitive that reaches the filesystem, programs, or other servers.
+    ServerPrimitive,
+    /// An extended-protocol execution of a statement Hyperion did not see prepared.
+    UnknownPreparedStatement,
+}
+
+impl SqlIndeterminate {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unparseable => "unparseable",
+            Self::UnknownStatement => "unknown_statement",
+            Self::DynamicExecution => "dynamic_execution",
+            Self::ServerPrimitive => "server_primitive",
+            Self::UnknownPreparedStatement => "unknown_prepared_statement",
+        }
+    }
+
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::Unparseable => "pg-indeterminate-unparseable",
+            Self::UnknownStatement => "pg-indeterminate-unknown-statement",
+            Self::DynamicExecution => "pg-indeterminate-dynamic-execution",
+            Self::ServerPrimitive => "pg-indeterminate-server-primitive",
+            Self::UnknownPreparedStatement => "pg-indeterminate-unknown-prepared-statement",
+        }
+    }
+}
+
+/// Fail-closed verdict for one SQL string (possibly several `;`-separated statements).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlRisk {
+    /// Recognised statements with no destructive or dangerous construct.
+    Safe,
+    /// A destructive mutation (requires approval).
+    Destructive(SqlMutationKind),
+    /// Could not be accounted for (requires approval).
+    Indeterminate(SqlIndeterminate),
+}
+
+impl SqlRisk {
+    /// Whether forwarding this SQL requires a human decision.
+    #[must_use]
+    pub const fn needs_approval(self) -> bool {
+        !matches!(self, Self::Safe)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Destructive(kind) => kind.as_str(),
+            Self::Indeterminate(why) => why.as_str(),
+        }
+    }
+
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::Safe => "pg-safe",
+            Self::Destructive(kind) => kind.rule_id(),
+            Self::Indeterminate(why) => why.rule_id(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lexeme {
+    /// Unquoted identifier or keyword (original text).
+    Word(String),
+    /// `"quoted identifier"` (original text including quotes).
+    QuotedIdent(String),
+    /// Any string literal (`'..'`, `E'..'`, `B'..'`, `X'..'`, `N'..'`, `$tag$..$tag$`).
+    Literal,
+    Number,
+    /// Positional parameter `$1`.
+    Param(String),
+    LParen,
+    RParen,
+    Semicolon,
+    Punct(char),
+}
+
+/// Strict lexer: any unterminated literal, identifier, or comment is an error.
+fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let quoted = |bytes: &[u8], mut i: usize, quote: u8, backslash: bool| -> Result<usize, ()> {
+        while i < bytes.len() {
+            let ch = bytes[i];
+            i += 1;
+            if backslash && ch == b'\\' {
+                i += 1;
+            } else if ch == quote {
+                if bytes.get(i) == Some(&quote) {
+                    i += 1;
+                } else {
+                    return Ok(i);
+                }
+            }
+        }
+        Err(())
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                if i + 1 >= bytes.len() {
+                    return Err(());
+                }
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth = depth.saturating_add(1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'\'' {
+            i = quoted(bytes, i + 1, b'\'', false)?;
+            out.push(Lexeme::Literal);
+        } else if b == b'"' {
+            let end = quoted(bytes, i + 1, b'"', false)?;
+            out.push(Lexeme::QuotedIdent(sql[i..end].to_owned()));
+            i = end;
+        } else if b == b'$' {
+            if let Some(tag_len) = match_dollar_quote_tag(bytes, i) {
+                let tag = &bytes[i..i + tag_len];
+                let mut j = i + tag_len;
+                loop {
+                    if j >= bytes.len() {
+                        return Err(());
+                    }
+                    if bytes[j..].starts_with(tag) {
+                        i = j + tag_len;
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push(Lexeme::Literal);
+            } else if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(Lexeme::Param(sql[start..i].to_owned()));
+            } else {
+                out.push(Lexeme::Punct('$'));
+                i += 1;
+            }
+        } else if b.is_ascii_digit()
+            || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            out.push(Lexeme::Number);
+        } else if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+            let start = i;
+            while i < bytes.len()
+                && (is_ident_byte(bytes[i]) || bytes[i] == b'$' || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            // Prefixed string literals: E'..' (backslash escapes), B'..', X'..', N'..'.
+            if bytes.get(i) == Some(&b'\'') && word.len() == 1 {
+                let backslash = word.eq_ignore_ascii_case("e");
+                if matches!(word.to_ascii_uppercase().as_str(), "E" | "B" | "X" | "N") {
+                    i = quoted(bytes, i + 1, b'\'', backslash)?;
+                    out.push(Lexeme::Literal);
+                    continue;
+                }
+            }
+            out.push(Lexeme::Word(word.to_owned()));
+        } else {
+            out.push(match b {
+                b'(' => Lexeme::LParen,
+                b')' => Lexeme::RParen,
+                b';' => Lexeme::Semicolon,
+                _ => Lexeme::Punct(char::from(b)),
+            });
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Leading keywords of statements Hyperion knows how to reason about. Anything else is
+/// indeterminate and needs approval.
+const KNOWN_STATEMENTS: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "VALUES",
+    "TABLE",
+    "SHOW",
+    "EXPLAIN",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "ABORT",
+    "SAVEPOINT",
+    "RELEASE",
+    "SET",
+    "RESET",
+    "DEALLOCATE",
+    "DECLARE",
+    "FETCH",
+    "MOVE",
+    "CLOSE",
+    "LISTEN",
+    "NOTIFY",
+    "UNLISTEN",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "COMMENT",
+    "GRANT",
+    "REVOKE",
+    "ANALYZE",
+    "VACUUM",
+    "LOCK",
+    "COPY",
+    "MERGE",
+];
+
+/// Leading keywords that run SQL Hyperion cannot see.
+const DYNAMIC_STATEMENTS: &[&str] = &["EXECUTE", "DO", "PREPARE", "CALL"];
+
+/// Server primitives that reach the filesystem, external programs, or other servers, matched
+/// anywhere (including quoted or schema-qualified function names).
+const SERVER_PRIMITIVES: &[&str] = &[
+    "PROGRAM",
+    "LO_IMPORT",
+    "LO_EXPORT",
+    "LO_FROM_BYTEA",
+    "LO_PUT",
+    "PG_READ_FILE",
+    "PG_READ_BINARY_FILE",
+    "PG_LS_DIR",
+    "PG_STAT_FILE",
+    "PG_FILE_WRITE",
+    "DBLINK",
+    "DBLINK_EXEC",
+    "DBLINK_CONNECT",
+    "DBLINK_OPEN",
+    "DBLINK_SEND_QUERY",
+    "PG_EXECUTE_SERVER_PROGRAM",
+];
+
+fn word_key(lexeme: &Lexeme) -> Option<String> {
+    match lexeme {
+        Lexeme::Word(w) => Some(w.to_ascii_uppercase()),
+        Lexeme::QuotedIdent(q) => Some(
+            q.trim_matches('"')
+                .replace("\"\"", "\"")
+                .to_ascii_uppercase(),
+        ),
+        _ => None,
+    }
+}
+
+/// True only when the first top-level `FROM`/`TO` of a `COPY` statement is `STDIN`/`STDOUT`
+/// (client-side transfer). Anything else, or a target that cannot be established, is false.
+fn copy_targets_client(statement: &[Lexeme]) -> bool {
+    let mut depth: usize = 0;
+    let mut iter = statement.iter().skip(1);
+    while let Some(lexeme) = iter.next() {
+        match lexeme {
+            Lexeme::LParen => depth = depth.saturating_add(1),
+            Lexeme::RParen => depth = depth.saturating_sub(1),
+            Lexeme::Word(_) if depth == 0 => {
+                let key = word_key(lexeme).unwrap_or_default();
+                if key == "FROM" || key == "TO" {
+                    // Only an unquoted STDIN/STDOUT keyword is the client stream.
+                    return matches!(
+                        iter.next(),
+                        Some(Lexeme::Word(w))
+                            if w.eq_ignore_ascii_case("STDIN") || w.eq_ignore_ascii_case("STDOUT")
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Fail-closed SQL risk assessment used by the wire proxies.
+///
+/// Destructive mutations come from [`classify_destructive_sql`]; on top of that, anything the
+/// strict lexer rejects, any unknown leading keyword, dynamic execution, or a dangerous server
+/// primitive is [`SqlRisk::Indeterminate`]. Nothing that cannot be accounted for is `Safe`.
+#[must_use]
+pub fn assess_sql(sql: &str) -> SqlRisk {
+    let Ok(lexemes) = lex_sql(sql) else {
+        return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
+    };
+    let mut depth: usize = 0;
+    for lexeme in &lexemes {
+        match lexeme {
+            Lexeme::LParen => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_PAREN_DEPTH {
+                    return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
+                }
+            }
+            Lexeme::RParen => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
+                };
+                depth = next;
+            }
+            Lexeme::Semicolon if depth > 0 => {
+                return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
+    }
+    if let Some(kind) = classify_destructive_sql(sql) {
+        return SqlRisk::Destructive(kind);
+    }
+    for statement in lexemes.split(|l| *l == Lexeme::Semicolon) {
+        let Some(first) = statement.first() else {
+            continue;
+        };
+        let Some(lead) = word_key(first) else {
+            return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement);
+        };
+        if DYNAMIC_STATEMENTS.contains(&lead.as_str()) {
+            return SqlRisk::Indeterminate(SqlIndeterminate::DynamicExecution);
+        }
+        if !KNOWN_STATEMENTS.contains(&lead.as_str()) {
+            return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement);
+        }
+        // Only client-side COPY (FROM STDIN / TO STDOUT) is plain data transfer; any other
+        // form reads or writes server files or runs a program.
+        if lead == "COPY" && !copy_targets_client(statement) {
+            return SqlRisk::Indeterminate(SqlIndeterminate::ServerPrimitive);
+        }
+        for lexeme in statement {
+            if let Some(key) = word_key(lexeme) {
+                if key == "EXECUTE" {
+                    return SqlRisk::Indeterminate(SqlIndeterminate::DynamicExecution);
+                }
+                if SERVER_PRIMITIVES.contains(&key.as_str()) {
+                    return SqlRisk::Indeterminate(SqlIndeterminate::ServerPrimitive);
+                }
+            }
+        }
+    }
+    SqlRisk::Safe
+}
+
+/// Structural SQL preview safe to persist and display: keywords, identifiers, operators and
+/// `$n` parameters are kept; every literal (strings, dollar-quoted bodies, numbers) becomes
+/// `[REDACTED]` and comments are dropped. SQL the strict lexer rejects is not echoed at all.
+#[must_use]
+pub fn redact_sql_preview(sql: &str) -> String {
+    let Ok(lexemes) = lex_sql(sql) else {
+        return format!("[unparseable SQL redacted: {} bytes]", sql.len());
+    };
+    let mut out = String::new();
+    let mut prev_tight = true;
+    for lexeme in lexemes {
+        let (text, tight_before, tight_after): (String, bool, bool) = match lexeme {
+            Lexeme::Word(w) => (w, false, false),
+            Lexeme::QuotedIdent(q) => (q, false, false),
+            Lexeme::Literal | Lexeme::Number => ("[REDACTED]".to_owned(), false, false),
+            Lexeme::Param(p) => (p, false, false),
+            Lexeme::LParen => ("(".to_owned(), true, true),
+            Lexeme::RParen => (")".to_owned(), true, false),
+            Lexeme::Semicolon => (";".to_owned(), true, false),
+            Lexeme::Punct(c @ ('.' | ',')) => (c.to_string(), true, c == '.'),
+            Lexeme::Punct(c) => (c.to_string(), false, false),
+        };
+        if !out.is_empty() && !prev_tight && !tight_before {
+            out.push(' ');
+        }
+        out.push_str(&text);
+        prev_tight = tight_after;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assess_sql_fails_closed_on_unparseable_dynamic_and_dangerous_sql() {
+        use SqlIndeterminate as I;
+        let cases: &[(&str, SqlRisk)] = &[
+            ("SELECT * FROM users WHERE id = 1", SqlRisk::Safe),
+            ("INSERT INTO t (a) VALUES ('x'); COMMIT", SqlRisk::Safe),
+            (
+                "SELECT 'unterminated",
+                SqlRisk::Indeterminate(I::Unparseable),
+            ),
+            (
+                "SELECT 1 /* open comment",
+                SqlRisk::Indeterminate(I::Unparseable),
+            ),
+            ("SELECT $$ body", SqlRisk::Indeterminate(I::Unparseable)),
+            ("SELECT (1", SqlRisk::Indeterminate(I::Unparseable)),
+            ("SELECT 1)", SqlRisk::Indeterminate(I::Unparseable)),
+            (
+                "FROBNICATE users",
+                SqlRisk::Indeterminate(I::UnknownStatement),
+            ),
+            (
+                "DO $$ BEGIN DELETE FROM users; END $$",
+                SqlRisk::Indeterminate(I::DynamicExecution),
+            ),
+            (
+                "EXECUTE purge_all",
+                SqlRisk::Indeterminate(I::DynamicExecution),
+            ),
+            (
+                "PREPARE p AS DELETE FROM users",
+                SqlRisk::Indeterminate(I::DynamicExecution),
+            ),
+            (
+                "COPY t FROM PROGRAM 'curl evil'",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "COPY t FROM '/etc/passwd'",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "COPY (SELECT 1) TO '/tmp/out'",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            ("COPY t FROM STDIN", SqlRisk::Safe),
+            ("COPY t (a, b) FROM STDIN WITH (FORMAT csv)", SqlRisk::Safe),
+            ("COPY (SELECT * FROM t) TO STDOUT", SqlRisk::Safe),
+            (
+                "COPY stdin_log FROM '/etc/passwd'",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "COPY t TO '/tmp/x' WITH (HEADER stdout)",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "SELECT lo_import('/etc/passwd')",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "SELECT \"LO_EXPORT\"(1, '/tmp/x')",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "SELECT pg_catalog.pg_read_file('/etc/shadow')",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "SELECT dblink_exec('host=x', 'DROP TABLE t')",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "DROP TABLE users",
+                SqlRisk::Destructive(SqlMutationKind::DropTable),
+            ),
+            ("SELECT 'lo_import' AS literal_only", SqlRisk::Safe),
+            (
+                "SELECT 1 --hidden\r; DROP TABLE users",
+                SqlRisk::Destructive(SqlMutationKind::DropTable),
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(assess_sql(sql), *expected, "{sql}");
+            assert_eq!(expected.needs_approval(), *expected != SqlRisk::Safe);
+        }
+    }
+
+    #[test]
+    fn redacted_previews_keep_structure_and_drop_every_literal() {
+        assert_eq!(
+            redact_sql_preview("DELETE FROM users WHERE id = 42 AND token = 'sk_live_secret'"),
+            "DELETE FROM users WHERE id = [REDACTED] AND token = [REDACTED]"
+        );
+        assert_eq!(
+            redact_sql_preview("UPDATE s SET v = $tag$hunter2$tag$ WHERE k = E'p\\'w' -- pw: x"),
+            "UPDATE s SET v = [REDACTED] WHERE k = [REDACTED]"
+        );
+        assert_ne!(
+            ghost_pg_user_for("HYP_GHOST_A"),
+            ghost_pg_user_for("HYP_GHOST_B")
+        );
+        assert!(ghost_pg_user_for("HYP_GHOST_A").starts_with("hyp_ghost_"));
+        let dsn = build_ghost_postgres_session_dsn("hyp_ghost_abc", "tok", 5555, "my db/x");
+        assert_eq!(
+            dsn,
+            "postgres://hyp_ghost_abc:tok@127.0.0.1:5555/my%20db%2Fx?sslmode=disable"
+        );
+        assert_eq!(
+            parse_postgres_dsn(&dsn).map(|d| d.database),
+            Some("my db/x".to_owned())
+        );
+        assert_eq!(
+            redact_sql_preview("SELECT a.b, f($1) FROM t"),
+            "SELECT a.b, f($1) FROM t"
+        );
+        let non_ascii_tag = redact_sql_preview("SELECT $\u{e9}t$hunter2 words$\u{e9}t$");
+        assert_eq!(non_ascii_tag, "SELECT [REDACTED]");
+        let unparseable = redact_sql_preview("SELECT 'sk_live_unterminated");
+        assert!(!unparseable.contains("sk_live"), "{unparseable}");
+    }
 
     #[test]
     fn parses_standard_and_ipv6_postgres_dsns() {
@@ -975,6 +1570,14 @@ mod tests {
         assert_eq!(
             dsn.query.as_deref(),
             Some("sslmode=require&connect_timeout=5")
+        );
+
+        assert_eq!(dsn.effective_database(), "prod_db");
+        let no_db = parse_postgres_dsn("postgres://alice:pw@db.example.com/").expect("no db");
+        assert_eq!(
+            no_db.effective_database(),
+            "alice",
+            "libpq defaults dbname to user"
         );
 
         // Debug must redact password and query.

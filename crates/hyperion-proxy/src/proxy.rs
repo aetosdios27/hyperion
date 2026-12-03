@@ -376,71 +376,84 @@ impl HyperionProxyHandler {
             .filter(|host| !host.is_empty());
     }
 
-    /// Decides whether a TLS `CONNECT` stream with the given SNI should be MITM-inspected or
-    /// spliced raw (bypassing TLS termination for cert-pinned hosts that match no Ghost secret
-    /// and no policy rule).
+    /// True when a policy rule, a secret scope or a built-in Ghost secret host is bound to
+    /// `host`. A vault listing error counts as bound (fail closed).
+    fn host_is_policy_bound(&self, host: &str) -> bool {
+        if self.shared.policy.matches_any_rule_host(host) {
+            return true;
+        }
+        if self
+            .shared
+            .policy
+            .secret_scopes()
+            .values()
+            .any(|scope| scope.hosts.iter().any(|p| host_matches_pattern(host, p)))
+        {
+            return true;
+        }
+        let Ok(placeholders) = self.shared.vault.list() else {
+            return true;
+        };
+        placeholders.iter().any(|placeholder| {
+            default_allowed_hosts_for_placeholder(placeholder)
+                .is_some_and(|hosts| hosts.iter().any(|p| host_matches_pattern(host, p)))
+        })
+    }
+
+    /// Decides whether a TLS `CONNECT` stream with the given SNI is rejected, MITM-inspected,
+    /// or spliced raw (bypassing TLS termination for cert-pinned hosts that match no Ghost
+    /// secret and no policy rule).
+    ///
+    /// The SNI must equal the CONNECT authority before either MITM or splice: the proxy dials
+    /// the authority, so a disagreeing SNI would let a client reach one host while every
+    /// host-based check looked at another. A missing SNI is rejected when the authority is
+    /// policy-bound, and otherwise MITM-inspected.
     fn decide_tls_sni(&self, sni: Option<&str>, has_active_lease: bool) -> SniDecision {
-        if has_active_lease {
+        let Some(authority_host) = self
+            .connect_authority_host
+            .as_deref()
+            .filter(|host| !host.is_empty())
+        else {
+            return SniDecision::Reject;
+        };
+        let normalized_sni = sni.map(normalize_host).unwrap_or_default();
+        if normalized_sni.is_empty() {
+            if self.host_is_policy_bound(authority_host) {
+                return SniDecision::Reject;
+            }
+            return SniDecision::Mitm;
+        }
+        if normalized_sni != authority_host {
+            return SniDecision::Reject;
+        }
+        if has_active_lease || !self.shared.policy.defaults().splice_unmatched_tls {
             return SniDecision::Mitm;
         }
         if self.shared.policy.defaults().unmatched_action != PolicyAction::Allow {
             return SniDecision::Mitm;
         }
-        let Some(authority_host) = self.connect_authority_host.as_deref() else {
+        if self.host_is_policy_bound(&normalized_sni) {
             return SniDecision::Mitm;
-        };
-        if authority_host.is_empty() {
-            return SniDecision::Mitm;
-        }
-        let Some(raw_sni) = sni else {
-            return SniDecision::Mitm;
-        };
-        let normalized_sni = normalize_host(raw_sni);
-        if normalized_sni.is_empty() {
-            return SniDecision::Mitm;
-        }
-        if normalized_sni != authority_host {
-            return SniDecision::Mitm;
-        }
-        if self.shared.policy.matches_any_rule_host(&normalized_sni) {
-            return SniDecision::Mitm;
-        }
-        let secret_scopes = self.shared.policy.secret_scopes();
-        for scope in secret_scopes.values() {
-            if scope
-                .hosts
-                .iter()
-                .any(|pattern| host_matches_pattern(&normalized_sni, pattern))
-            {
-                return SniDecision::Mitm;
-            }
         }
         let Ok(placeholders) = self.shared.vault.list() else {
             return SniDecision::Mitm;
         };
-        let tofu_enabled = self.shared.policy.defaults().tofu_pin_unscoped_secrets;
-        for placeholder in placeholders {
-            if placeholder == NOTIFY_SIGNING_SECRET_KEY {
-                continue;
-            }
-            if let Some(hosts) = default_allowed_hosts_for_placeholder(&placeholder)
-                && hosts
-                    .iter()
-                    .any(|pattern| host_matches_pattern(&normalized_sni, pattern))
-            {
-                return SniDecision::Mitm;
-            }
-            if tofu_enabled && is_unscoped_custom_placeholder(&placeholder, secret_scopes) {
-                let is_postgres_dsn =
-                    self.shared.vault.get(&placeholder).ok().is_some_and(|val| {
-                        hyperion_core::parse_postgres_dsn(val.expose()).is_some()
-                    });
-                if !is_postgres_dsn {
-                    return SniDecision::Mitm;
-                }
-            }
+        let secret_scopes = self.shared.policy.secret_scopes();
+        if self.shared.policy.defaults().tofu_pin_unscoped_secrets
+            && placeholders.iter().any(|placeholder| {
+                placeholder != NOTIFY_SIGNING_SECRET_KEY
+                    && is_unscoped_custom_placeholder(placeholder, secret_scopes)
+            })
+        {
+            return SniDecision::Mitm;
         }
         SniDecision::Splice
+    }
+
+    fn has_active_lease(&self) -> bool {
+        self.shared.is_gateway()
+            || self.shared.session_lease_id().is_some()
+            || self.tunnel_lease_id.is_some()
     }
 }
 
@@ -462,34 +475,56 @@ impl HttpHandler for HyperionProxyHandler {
         true
     }
 
+    /// Closes a TLS tunnel whose SNI disagrees with the CONNECT authority (or is missing for a
+    /// policy-bound host), and records it as a denied CONNECT.
+    async fn should_reject_tls(
+        &mut self,
+        _ctx: &HttpContext,
+        client_hello: &hudsucker::rustls::server::ClientHello<'_>,
+    ) -> bool {
+        let sni = client_hello.server_name();
+        if self.decide_tls_sni(sni, self.has_active_lease()) != SniDecision::Reject {
+            return false;
+        }
+        let authority = self.connect_authority_host.clone().unwrap_or_default();
+        let msg = format!(
+            "TLS SNI {} does not match CONNECT host; closed",
+            sanitize_host_for_audit(sni.unwrap_or("<none>"))
+        );
+        warn!(host = %sanitize_host_for_audit(&authority), "{msg}");
+        self.record_and_publish(AuditEvent {
+            id: generate_id("req"),
+            ts_ms: current_time_ms(),
+            method: http::Method::CONNECT.as_str().to_owned(),
+            host: sanitize_host_for_audit(&authority),
+            path: String::new(),
+            action: PolicyAction::Deny,
+            rule_id: Some(SNI_MISMATCH_RULE_ID.to_owned()),
+            ghost_placeholders: Vec::new(),
+            status_code: None,
+            escalation_id: None,
+            escalation_status: None,
+            latency_ms: None,
+            error: Some(msg),
+            lease_id: self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
+        });
+        true
+    }
+
     async fn should_intercept_tls(
         &mut self,
         _ctx: &HttpContext,
         client_hello: hudsucker::rustls::server::ClientHello<'_>,
     ) -> bool {
         let sni = client_hello.server_name();
-        let has_active_lease = self.shared.is_gateway()
-            || self.shared.session_lease_id().is_some()
-            || self.tunnel_lease_id.is_some();
-        let decision = self.decide_tls_sni(sni, has_active_lease);
-        match decision {
-            SniDecision::Mitm => {
-                tracing::debug!(
-                    sni = sni.unwrap_or("<none>"),
-                    decision = "mitm",
-                    "SNI-selective TLS routing"
-                );
-                true
-            }
-            SniDecision::Splice => {
-                tracing::debug!(
-                    sni = sni.unwrap_or("<none>"),
-                    decision = "splice",
-                    "SNI-selective TLS routing"
-                );
-                false
-            }
-        }
+        let decision = self.decide_tls_sni(sni, self.has_active_lease());
+        tracing::debug!(
+            sni = sni.unwrap_or("<none>"),
+            decision = ?decision,
+            "SNI-selective TLS routing"
+        );
+        // `Reject` was already handled by `should_reject_tls`; never splice it.
+        decision != SniDecision::Splice
     }
 
     /// Fail closed: a CONNECT tunnel that is neither TLS nor HTTP/1 cannot be inspected
@@ -2078,6 +2113,9 @@ fn sanitize_host_for_audit(raw_host: &str) -> String {
 
 /// Builds the audit row for a CONNECT tunnel (opened or refused). Only the target
 /// authority (with any userinfo redacted) is recorded; tunnel payload bytes are never logged.
+/// Audit rule id for TLS tunnels closed because the SNI disagreed with the CONNECT host.
+pub const SNI_MISMATCH_RULE_ID: &str = "tls-sni-mismatch";
+
 fn connect_audit_event(
     req: &Request<Body>,
     action: PolicyAction,
@@ -2643,26 +2681,31 @@ mod tests {
             version = 1
             [defaults]
             unmatched_action = "allow"
+            splice_unmatched_tls = true
             "#,
             vault,
         );
 
-        // Missing connect_authority_host -> Mitm
+        // Missing connect_authority_host -> Reject
         assert_eq!(
             handler.decide_tls_sni(Some("crates.io"), false),
-            SniDecision::Mitm
+            SniDecision::Reject
         );
 
-        // Missing SNI -> Mitm
+        // Missing SNI for a host nothing is bound to -> Mitm (never splice)
         handler.connect_authority_host = Some("crates.io".to_owned());
         assert_eq!(handler.decide_tls_sni(None, false), SniDecision::Mitm);
         assert_eq!(handler.decide_tls_sni(Some(""), false), SniDecision::Mitm);
 
-        // SNI disagrees with CONNECT authority -> Mitm
+        // SNI disagrees with CONNECT authority -> Reject, with or without a lease
         handler.connect_authority_host = Some("api.openai.com".to_owned());
         assert_eq!(
             handler.decide_tls_sni(Some("crates.io"), false),
-            SniDecision::Mitm
+            SniDecision::Reject
+        );
+        assert_eq!(
+            handler.decide_tls_sni(Some("crates.io"), true),
+            SniDecision::Reject
         );
 
         // Matching authority and SNI (case-insensitive) -> Splice
@@ -2670,6 +2713,43 @@ mod tests {
         assert_eq!(
             handler.decide_tls_sni(Some("CRATES.IO"), false),
             SniDecision::Splice
+        );
+
+        // Splicing is opt-in: without `splice_unmatched_tls` the same host is inspected.
+        let mut default_handler = make_sni_test_handler(
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\n",
+            Arc::new(hyperion_core::InMemoryVault::new()),
+        );
+        default_handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            default_handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Mitm
+        );
+    }
+
+    #[test]
+    fn decide_tls_sni_rejects_missing_sni_for_a_policy_bound_host() {
+        let vault = Arc::new(hyperion_core::InMemoryVault::new());
+        vault
+            .set(
+                "HYP_GHOST_OPENAI_API_KEY",
+                hyperion_core::SecretValue::new("sk-test"),
+            )
+            .expect("set openai key");
+        let mut handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            "#,
+            vault,
+        );
+        handler.connect_authority_host = Some("api.openai.com".to_owned());
+        assert_eq!(handler.decide_tls_sni(None, false), SniDecision::Reject);
+        assert_eq!(
+            handler.decide_tls_sni(Some("API.OPENAI.COM."), false),
+            SniDecision::Mitm
         );
     }
 
@@ -2680,6 +2760,7 @@ mod tests {
             version = 1
             [defaults]
             unmatched_action = "allow"
+            splice_unmatched_tls = true
             "#,
             Arc::new(FailingListVault),
         );
@@ -2691,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn decide_tls_sni_handles_unscoped_custom_secret_tofu_and_skips_postgres_dsns() {
+    fn decide_tls_sni_handles_unscoped_custom_secret_tofu_including_postgres_dsns() {
         let pg_vault = Arc::new(hyperion_core::InMemoryVault::new());
         pg_vault
             .set(
@@ -2704,6 +2785,7 @@ mod tests {
             version = 1
             [defaults]
             unmatched_action = "allow"
+            splice_unmatched_tls = true
             tofu_pin_unscoped_secrets = true
             "#,
             pg_vault,
@@ -2711,7 +2793,8 @@ mod tests {
         pg_handler.connect_authority_host = Some("crates.io".to_owned());
         assert_eq!(
             pg_handler.decide_tls_sni(Some("crates.io"), false),
-            SniDecision::Splice
+            SniDecision::Mitm,
+            "a Postgres DSN is still an unscoped custom secret; never splice past it"
         );
 
         let http_vault = Arc::new(hyperion_core::InMemoryVault::new());
@@ -2726,6 +2809,7 @@ mod tests {
             version = 1
             [defaults]
             unmatched_action = "allow"
+            splice_unmatched_tls = true
             tofu_pin_unscoped_secrets = true
             "#,
             http_vault,
@@ -2745,6 +2829,7 @@ mod tests {
             version = 1
             [defaults]
             unmatched_action = "allow"
+            splice_unmatched_tls = true
             "#,
             vault,
         );

@@ -240,6 +240,11 @@ pub struct DefaultsConfig {
     pub max_response_body_bytes: usize,
     #[serde(default = "default_tofu_pin_unscoped_secrets")]
     pub tofu_pin_unscoped_secrets: bool,
+    /// Opt-in: pass TLS for hosts no rule or Ghost secret touches through uninspected (for
+    /// cert-pinned tools). Off by default, because a spliced tunnel cannot enforce host rules
+    /// on the HTTP requests inside it (e.g. domain fronting).
+    #[serde(default)]
+    pub splice_unmatched_tls: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -250,6 +255,7 @@ impl Default for DefaultsConfig {
             max_request_body_bytes: default_max_request_body_bytes(),
             max_response_body_bytes: default_max_response_body_bytes(),
             tofu_pin_unscoped_secrets: default_tofu_pin_unscoped_secrets(),
+            splice_unmatched_tls: false,
         }
     }
 }

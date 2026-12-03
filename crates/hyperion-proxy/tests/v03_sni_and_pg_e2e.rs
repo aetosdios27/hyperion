@@ -219,6 +219,7 @@ version = 1
 
 [defaults]
 unmatched_action = "allow"
+splice_unmatched_tls = true
 "#;
     let policy = Arc::new(PolicyEngine::from_toml(policy_toml).expect("valid policy"));
     let vault = Arc::new(InMemoryVault::new());
@@ -229,6 +230,7 @@ unmatched_action = "allow"
         )
         .expect("store stripe secret");
     let ledger = Arc::new(AuditLedger::open_in_memory().expect("open ledger"));
+    let audit_ledger = Arc::clone(&ledger);
     let tokens = Arc::new(CapabilityTokenService::generate());
     let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
     let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
@@ -266,22 +268,34 @@ unmatched_action = "allow"
 
     let connect_target = format!("127.0.0.1:{}", upstream.port);
 
-    // Case A0 (SNI disagrees with the CONNECT authority -> MITM, never splice): the dial goes to
-    // the CONNECT authority, so splicing on an unrelated SNI would let a policy-protected
-    // destination skip request-level inspection. A client trusting only the upstream cert
-    // therefore fails the handshake against Hyperion's leaf.
-    {
+    // Case A0 (SNI disagrees with the CONNECT authority -> closed, neither MITM nor splice):
+    // the dial goes to the CONNECT authority, so honouring an unrelated SNI would let a client
+    // reach one host while every host-based check looked at another. Even a client that trusts
+    // Hyperion's LocalCa must fail, and the refusal is audited.
+    for trust in [
+        Arc::clone(&upstream.client_tls_config),
+        client_tls_config_trusting_only_pem(&ca_cert_pem_path),
+    ] {
         let tcp = open_connect_tunnel(proxy_addr, &connect_target).await;
         let server_name =
             ServerName::try_from("pinned.example.test".to_owned()).expect("valid SNI");
-        let res = TlsConnector::from(Arc::clone(&upstream.client_tls_config))
-            .connect(server_name, tcp)
-            .await;
+        let res = TlsConnector::from(trust).connect(server_name, tcp).await;
         assert!(
             res.is_err(),
-            "authority/SNI mismatch must be intercepted, not spliced"
+            "authority/SNI mismatch must be closed, never intercepted or spliced"
         );
     }
+    let mismatch_rows = audit_ledger
+        .list_audit_events(100)
+        .expect("list audit")
+        .into_iter()
+        .filter(|e| {
+            e.rule_id.as_deref() == Some(hyperion_proxy::proxy::SNI_MISMATCH_RULE_ID)
+                && e.action == hyperion_core::PolicyAction::Deny
+                && e.host == "127.0.0.1"
+        })
+        .count();
+    assert_eq!(mismatch_rows, 2, "each refused mismatch is audited");
 
     // Case A (Unmatched SNI that agrees with the CONNECT authority -> Raw Splice):
     // Client trusts ONLY the upstream server's self-signed cert (NOT Hyperion's LocalCa).
@@ -329,7 +343,8 @@ unmatched_action = "allow"
     // and present a leaf certificate signed by Hyperion's LocalCa.
     // Client trusts ONLY Hyperion's LocalCa (NOT the upstream self-signed cert).
     {
-        let tcp = open_connect_tunnel(proxy_addr, &connect_target).await;
+        let tcp =
+            open_connect_tunnel(proxy_addr, &format!("api.stripe.com:{}", upstream.port)).await;
         let local_ca_client_cfg = client_tls_config_trusting_only_pem(&ca_cert_pem_path);
         let server_name = ServerName::try_from("api.stripe.com".to_owned()).expect("valid SNI");
         let tls = TlsConnector::from(local_ca_client_cfg)
@@ -339,12 +354,30 @@ unmatched_action = "allow"
         drop(tls);
     }
 
+    // An idle spliced tunnel still open at shutdown is cancelled and joined: the daemon only
+    // finishes (and releases its liveness lock) once no upgraded task can forward traffic.
+    let mut open_tls = TlsConnector::from(Arc::clone(&upstream.client_tls_config))
+        .connect(
+            ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+            open_connect_tunnel(proxy_addr, &format!("localhost:{}", upstream.port)).await,
+        )
+        .await
+        .expect("spliced tunnel");
+
     let _ = shutdown_tx.send(());
     let daemon_res = tokio::time::timeout(Duration::from_secs(5), daemon_task)
         .await
         .expect("daemon shutdown timed out")
         .expect("daemon task panicked");
     daemon_res.expect("daemon exited cleanly");
+    let mut buf = [0u8; 16];
+    let closed = tokio::time::timeout(Duration::from_secs(2), open_tls.read(&mut buf))
+        .await
+        .expect("tunnel must be closed by shutdown, not left running");
+    assert!(
+        matches!(closed, Ok(0) | Err(_)),
+        "no bytes after shutdown: {closed:?}"
+    );
     upstream.shutdown().await;
 }
 
@@ -757,6 +790,13 @@ async fn handle_mock_pg_connection(
                     buf.drain(..consumed);
                     return Ok(());
                 }
+                PgFrontendFrame::Other { tag: b'E', .. } => {
+                    recorded_queries
+                        .lock()
+                        .expect("queries lock")
+                        .push("<Execute>".to_owned());
+                    None
+                }
                 PgFrontendFrame::Other { .. } => None,
             };
             buf.drain(..consumed);
@@ -899,7 +939,9 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
         escalation_timeout_secs: 30,
         upstream_tls_root_store: None,
         session_token: zeroize::Zeroizing::new(PG_SESSION_TOKEN.to_owned()),
-        allowed_placeholders: std::collections::BTreeSet::from([PG_GHOST_PLACEHOLDER.to_owned()]),
+        placeholder: PG_GHOST_PLACEHOLDER.to_owned(),
+        ghost_user: hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
+        upstream_host_scope: None,
     })
     .await
     .expect("start pg proxy");
@@ -930,7 +972,10 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
         );
 
         // 2. Send StartupMessage (user=hyp_ghost, database=appdb) + SCRAM-SHA-256 with ghost token.
-        let startup = build_startup_message("hyp_ghost", PG_DATABASE);
+        let startup = build_startup_message(
+            &hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
+            PG_DATABASE,
+        );
         client.write_all(&startup).await.expect("write startup");
         client.flush().await.expect("flush startup");
         client_scram_authenticate(&mut client, PG_SESSION_TOKEN)
@@ -1036,7 +1081,7 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
             "ErrorResponse must contain SQLSTATE 42501, got: {error_frame_text:?}"
         );
         assert!(
-            error_frame_text.contains("Hyperion policy blocked destructive SQL mutation"),
+            error_frame_text.contains("Hyperion policy blocked this SQL"),
             "ErrorResponse must contain blocked policy message, got: {error_frame_text:?}"
         );
         assert_eq!(
@@ -1065,12 +1110,13 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
                     .expect("timed out waiting for TRUNCATE EscalationCreated")
                     .expect("ws broadcast recv");
                 if let WsServerEvent::EscalationCreated { escalation: esc } = evt {
-                    let seen_trunc = queries_for_approve
+                    // Preparing is harmless and forwarded; executing waits for approval.
+                    let executed = queries_for_approve
                         .lock()
                         .expect("queries lock")
                         .iter()
-                        .any(|q| q.to_ascii_uppercase().contains("TRUNCATE"));
-                    assert!(!seen_trunc, "TRUNCATE must not reach upstream while frozen");
+                        .any(|q| q == "<Execute>");
+                    assert!(!executed, "Execute must not reach upstream while frozen");
 
                     let cap_path = esc.capability_path.as_deref().expect("capability_path");
                     let token = cap_path
@@ -1102,6 +1148,9 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
         });
 
         let mut extended_pipeline = build_parse_frame("", "TRUNCATE audit_logs;");
+        // Bind unnamed portal to unnamed statement, then Execute it: approval gates Execute.
+        extended_pipeline.extend_from_slice(&[b'B', 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0]);
+        extended_pipeline.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
         extended_pipeline.extend_from_slice(&build_sync_frame());
         client
             .write_all(&extended_pipeline)
@@ -1124,6 +1173,15 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
                 .any(|q| q == "TRUNCATE audit_logs;"),
             "mock postgres must receive approved TRUNCATE audit_logs;"
         );
+        assert!(
+            mock_pg
+                .recorded_queries
+                .lock()
+                .expect("queries lock")
+                .iter()
+                .any(|q| q == "<Execute>"),
+            "approved Execute must reach upstream"
+        );
 
         client
             .write_all(&build_terminate_frame())
@@ -1141,7 +1199,10 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
         let mut client = TcpStream::connect(pg_proxy.local_addr)
             .await
             .expect("connect to pg proxy (bad auth)");
-        let startup = build_startup_message("hyp_ghost", PG_DATABASE);
+        let startup = build_startup_message(
+            &hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
+            PG_DATABASE,
+        );
         client.write_all(&startup).await.expect("write startup");
         client.flush().await.expect("flush startup");
 
