@@ -379,6 +379,8 @@ mod tests {
             secrets: BTreeMap::new(),
             leases: crate::lease::LeasesConfig::default(),
             notifications: None,
+            ssh_agent: crate::SshAgentConfig::default(),
+            git_guard: crate::GitGuardConfig::default(),
         };
 
         // Combining Default + Stripe + Stripe must not fail on duplicate preset rule IDs
@@ -417,6 +419,8 @@ mod tests {
             secrets: BTreeMap::new(),
             leases: crate::lease::LeasesConfig::default(),
             notifications: None,
+            ssh_agent: crate::SshAgentConfig::default(),
+            git_guard: crate::GitGuardConfig::default(),
         };
         let engine2 =
             PolicyEngine::from_config_with_presets(override_same_id, &[PolicyPreset::Demo])

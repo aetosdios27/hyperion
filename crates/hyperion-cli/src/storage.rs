@@ -892,6 +892,8 @@ pub fn load_policy_engine_with_options(
                 secrets: std::collections::BTreeMap::new(),
                 leases: hyperion_core::LeasesConfig::default(),
                 notifications: None,
+                ssh_agent: hyperion_core::SshAgentConfig::default(),
+                git_guard: hyperion_core::GitGuardConfig::default(),
             },
             None,
         )
