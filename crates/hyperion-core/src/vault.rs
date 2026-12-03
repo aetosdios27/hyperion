@@ -31,6 +31,14 @@ pub enum VaultError {
     #[error("secret not found for placeholder '{0}'")]
     NotFound(String),
 
+    #[error(
+        "leased secret '{placeholder}' expired at {expires_at_ms} ms; renew with `hyp env hydrate --from-bundle <file>` or `hyp secret set`"
+    )]
+    Expired {
+        placeholder: String,
+        expires_at_ms: i64,
+    },
+
     #[error("vault backend unavailable: {0}")]
     BackendUnavailable(String),
 
@@ -50,6 +58,17 @@ pub enum VaultError {
 pub trait SecretVault: Send + Sync {
     fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError>;
     fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError>;
+    fn set_with_expiry(
+        &self,
+        placeholder: &str,
+        value: SecretValue,
+        expires_at_ms: i64,
+    ) -> Result<(), VaultError> {
+        let _ = (placeholder, value, expires_at_ms);
+        Err(VaultError::BackendUnavailable(
+            "expiry metadata unsupported".to_owned(),
+        ))
+    }
     fn remove(&self, placeholder: &str) -> Result<bool, VaultError>;
     fn list(&self) -> Result<Vec<String>, VaultError>;
 }
@@ -61,6 +80,15 @@ impl<T: SecretVault + ?Sized> SecretVault for Box<T> {
 
     fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
         (**self).set(placeholder, value)
+    }
+
+    fn set_with_expiry(
+        &self,
+        placeholder: &str,
+        value: SecretValue,
+        expires_at_ms: i64,
+    ) -> Result<(), VaultError> {
+        (**self).set_with_expiry(placeholder, value, expires_at_ms)
     }
 
     fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
@@ -79,6 +107,15 @@ impl<T: SecretVault + ?Sized> SecretVault for std::sync::Arc<T> {
 
     fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
         (**self).set(placeholder, value)
+    }
+
+    fn set_with_expiry(
+        &self,
+        placeholder: &str,
+        value: SecretValue,
+        expires_at_ms: i64,
+    ) -> Result<(), VaultError> {
+        (**self).set_with_expiry(placeholder, value, expires_at_ms)
     }
 
     fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
@@ -517,6 +554,97 @@ impl SecretVault for FallbackVault {
     }
 }
 
+/// Wraps any [`SecretVault`] and enforces per-placeholder UTC expiry timestamps stored in
+/// [`crate::bundle::SecretExpiryStore`].
+///
+/// Expired leased secrets fail closed with [`VaultError::Expired`] at wire-substitution time,
+/// and direct `set`/`remove` calls clear any stale expiry metadata for that placeholder.
+pub struct ExpiryCheckingVault<V> {
+    inner: V,
+    expiries: crate::bundle::SecretExpiryStore,
+}
+
+impl<V> fmt::Debug for ExpiryCheckingVault<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpiryCheckingVault")
+            .field("expiries_path", &self.expiries.path())
+            .finish()
+    }
+}
+
+impl<V> ExpiryCheckingVault<V> {
+    pub fn new(inner: V, expiries: crate::bundle::SecretExpiryStore) -> Self {
+        Self { inner, expiries }
+    }
+
+    pub fn expiry_store(&self) -> &crate::bundle::SecretExpiryStore {
+        &self.expiries
+    }
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(i64::MAX)
+}
+
+impl<V: SecretVault> SecretVault for ExpiryCheckingVault<V> {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        validate_placeholder(placeholder)?;
+        let now_ms = current_unix_ms();
+        match self.expiries.is_placeholder_expired(placeholder, now_ms) {
+            Ok(Some(expires_at_ms)) => {
+                return Err(VaultError::Expired {
+                    placeholder: placeholder.to_owned(),
+                    expires_at_ms,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(VaultError::Io(format!(
+                    "failed to check secret expiry metadata: {err}"
+                )));
+            }
+        }
+        self.inner.get(placeholder)
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        self.inner.set(placeholder, value)?;
+        let _ = self.expiries.clear_expiry(placeholder);
+        Ok(())
+    }
+
+    fn set_with_expiry(
+        &self,
+        placeholder: &str,
+        value: SecretValue,
+        expires_at_ms: i64,
+    ) -> Result<(), VaultError> {
+        validate_placeholder(placeholder)?;
+        // Record expiry metadata FIRST (fail-closed): if this fails or the process crashes
+        // before writing the secret, no unexpiring secret can ever exist in the vault.
+        self.expiries
+            .set_expiry(placeholder, expires_at_ms)
+            .map_err(|err| {
+                VaultError::Io(format!("failed to record secret expiry metadata: {err}"))
+            })?;
+        self.inner.set(placeholder, value)
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        let removed = self.inner.remove(placeholder)?;
+        let _ = self.expiries.clear_expiry(placeholder);
+        Ok(removed)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        self.inner.list()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +765,58 @@ mod tests {
         );
         assert_eq!(fallback.list().expect("list"), vec!["HYP_GHOST_GITHUB"]);
         assert!(fallback.remove("HYP_GHOST_GITHUB").expect("remove"));
+    }
+
+    #[test]
+    fn expiry_checking_vault_set_with_expiry_records_expiry_first_and_enforces_ttl() {
+        let dir = tempdir().expect("tempdir");
+        let expiries =
+            crate::bundle::SecretExpiryStore::new(dir.path().join("secret-expiries.json"));
+        let vault = ExpiryCheckingVault::new(InMemoryVault::new(), expiries.clone());
+
+        let future_ms = current_unix_ms().saturating_add(60_000);
+        vault
+            .set_with_expiry(
+                "HYP_GHOST_STRIPE",
+                SecretValue::new("sk_test_leased"),
+                future_ms,
+            )
+            .expect("set_with_expiry succeeds");
+
+        assert_eq!(
+            expiries.get_expiry("HYP_GHOST_STRIPE").expect("get_expiry"),
+            Some(future_ms)
+        );
+        assert_eq!(
+            vault.get("HYP_GHOST_STRIPE").expect("valid lease").expose(),
+            "sk_test_leased"
+        );
+
+        // Already-expired lease fails closed on get.
+        vault
+            .set_with_expiry("HYP_GHOST_EXPIRED", SecretValue::new("sk_old"), 1)
+            .expect("set_with_expiry");
+        assert!(matches!(
+            vault.get("HYP_GHOST_EXPIRED"),
+            Err(VaultError::Expired { .. })
+        ));
+
+        // Fail-closed: if expiry store path is a directory so writing expiry fails, inner vault
+        // must NOT receive the secret.
+        let bad_expiry_path = dir.path().join("not-a-file");
+        fs::create_dir(&bad_expiry_path).expect("create dir");
+        let failing_vault = ExpiryCheckingVault::new(
+            InMemoryVault::new(),
+            crate::bundle::SecretExpiryStore::new(bad_expiry_path),
+        );
+        assert!(
+            failing_vault
+                .set_with_expiry("HYP_GHOST_NEVER", SecretValue::new("sk_nope"), future_ms)
+                .is_err()
+        );
+        assert!(
+            failing_vault.list().expect("list").is_empty(),
+            "inner vault must stay empty when expiry persistence fails"
+        );
     }
 }

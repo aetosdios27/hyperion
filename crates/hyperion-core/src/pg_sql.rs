@@ -1,0 +1,1277 @@
+use std::fmt;
+
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::ghost::GHOST_PLACEHOLDER_PREFIX;
+
+/// Default loopback port for the Hyperion Ghost Postgres listener.
+pub const DEFAULT_PG_PROXY_PORT: u16 = 15432;
+
+/// Fixed username used in Ghost Postgres DSNs presented to child agents.
+pub const GHOST_PG_USER: &str = "hyp_ghost";
+
+/// PostgreSQL v3 SSLRequest protocol code (`80877103`).
+pub const PG_SSL_REQUEST_CODE: u32 = 0x04d2_162f;
+
+/// PostgreSQL v3.0 StartupMessage protocol version (`196608`).
+pub const PG_PROTOCOL_V3: u32 = 0x0003_0000;
+
+/// PostgreSQL CancelRequest protocol code (`80877102`).
+pub const PG_CANCEL_REQUEST_CODE: u32 = 0x04d2_162e;
+
+/// Maximum accepted size of a PostgreSQL startup packet (64 KiB).
+pub const MAX_PG_STARTUP_BYTES: usize = 64 * 1024;
+
+/// Maximum accepted size of a single PostgreSQL wire frame (16 MiB).
+pub const MAX_PG_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Parsed PostgreSQL connection DSN.
+///
+/// `password` is wrapped in [`Zeroizing`] so decrypted credentials are wiped on drop, and the
+/// custom [`fmt::Debug`] implementation always redacts both `password` and `query` so real
+/// upstream credentials can never leak into logs or error reports.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PgDsn {
+    pub scheme: String,
+    pub user: String,
+    pub password: Zeroizing<String>,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub sslmode: Option<String>,
+    pub query: Option<String>,
+}
+
+impl fmt::Debug for PgDsn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgDsn")
+            .field("scheme", &self.scheme)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("sslmode", &self.sslmode)
+            .field("query", &self.query.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Parses a `postgres://` or `postgresql://` DSN into its structured components.
+///
+/// Accepts case-insensitive schemes, optional `user[:password]@` with `%XX` percent-decoding,
+/// IPv4/hostname or bracketed IPv6 `[::1]` hosts with optional `:port` (defaulting to `5432`),
+/// optional `/database`, and optional `?query` (extracting `sslmode`).
+pub fn parse_postgres_dsn(url: &str) -> Option<PgDsn> {
+    if url.is_empty() || url.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return None;
+    }
+
+    let (raw_scheme, rest) = url.split_once("://")?;
+    if !raw_scheme.eq_ignore_ascii_case("postgres")
+        && !raw_scheme.eq_ignore_ascii_case("postgresql")
+    {
+        return None;
+    }
+    let scheme = raw_scheme.to_ascii_lowercase();
+
+    // Split authority from path/query at the first `/` or `?`.
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let after_authority = &rest[authority_end..];
+
+    let (raw_db, raw_query) = if let Some(after_slash) = after_authority.strip_prefix('/') {
+        match after_slash.split_once('?') {
+            Some((db, q)) => (db, Some(q)),
+            None => (after_slash, None),
+        }
+    } else if let Some(q) = after_authority.strip_prefix('?') {
+        ("", Some(q))
+    } else {
+        ("", None)
+    };
+
+    // Strip any URL fragment from the end of path or query.
+    let raw_db = raw_db.split('#').next().unwrap_or(raw_db);
+    let raw_query = raw_query.map(|q| q.split('#').next().unwrap_or(q));
+
+    let (user, password, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => match userinfo.split_once(':') {
+            Some((u, p)) => (percent_decode(u)?, percent_decode(p)?, hp),
+            None => (percent_decode(userinfo)?, String::new(), hp),
+        },
+        None => (String::new(), String::new(), authority),
+    };
+
+    let (host, port) = parse_host_port(hostport)?;
+    let database = percent_decode(raw_db)?;
+
+    let query = raw_query.filter(|q| !q.is_empty()).map(str::to_owned);
+    let sslmode = query.as_deref().and_then(extract_sslmode);
+
+    Some(PgDsn {
+        scheme,
+        user,
+        password: Zeroizing::new(password),
+        host,
+        port,
+        database,
+        sslmode,
+        query,
+    })
+}
+
+fn parse_host_port(hostport: &str) -> Option<(String, u16)> {
+    if hostport.is_empty() {
+        return None;
+    }
+
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let host = &after_open[..close_idx];
+        if host.is_empty() {
+            return None;
+        }
+        let remainder = &after_open[close_idx + 1..];
+        let port = if remainder.is_empty() {
+            5432
+        } else {
+            let port_str = remainder.strip_prefix(':')?;
+            if port_str.is_empty() {
+                return None;
+            }
+            let parsed = port_str.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        };
+        return Some((host.to_owned(), port));
+    }
+
+    match hostport.split_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty() || port_str.is_empty() || port_str.contains(':') {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some((host.to_owned(), port))
+        }
+        None => Some((hostport.to_owned(), 5432)),
+    }
+}
+
+fn extract_sslmode(query: &str) -> Option<String> {
+    let mut sslmode = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("sslmode")
+            && !v.is_empty()
+            && let Some(decoded) = percent_decode(v)
+        {
+            sslmode = Some(decoded);
+        }
+    }
+    sslmode
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Returns `true` when `url` is a Hyperion Ghost Postgres loopback DSN.
+pub fn is_ghost_postgres_dsn(url: &str) -> bool {
+    extract_ghost_pg_placeholder(url).is_some()
+}
+
+/// If `url` is a Ghost Postgres DSN, returns its `HYP_GHOST_*` placeholder password.
+pub fn extract_ghost_pg_placeholder(url: &str) -> Option<String> {
+    let dsn = parse_postgres_dsn(url)?;
+    let is_loopback =
+        dsn.host.eq_ignore_ascii_case("127.0.0.1") || dsn.host.eq_ignore_ascii_case("localhost");
+    if dsn.user == GHOST_PG_USER
+        && is_loopback
+        && dsn.password.starts_with(GHOST_PLACEHOLDER_PREFIX)
+    {
+        Some((*dsn.password).clone())
+    } else {
+        None
+    }
+}
+
+/// Builds a loopback Ghost Postgres DSN for child processes.
+pub fn build_ghost_postgres_dsn(placeholder: &str, local_port: u16, database: &str) -> String {
+    format!(
+        "postgres://{GHOST_PG_USER}:{placeholder}@127.0.0.1:{local_port}/{database}?sslmode=disable"
+    )
+}
+
+/// Errors produced by bounded PostgreSQL v3 wire framing parsers.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PgWireError {
+    #[error("invalid postgres packet length: {0}")]
+    InvalidLength(usize),
+
+    #[error("postgres frame too large: {0} bytes")]
+    FrameTooLarge(usize),
+
+    #[error("malformed postgres startup packet: {0}")]
+    MalformedStartup(&'static str),
+
+    #[error("invalid UTF-8 in postgres wire frame")]
+    InvalidUtf8,
+
+    #[error("unsupported postgres protocol version/code: 0x{0:08x}")]
+    UnsupportedProtocol(u32),
+}
+
+/// Parsed PostgreSQL initial startup packet (untagged 4-byte length + 4-byte code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgStartupPacket {
+    SslRequest,
+    Startup { params: Vec<(String, String)> },
+    CancelRequest { pid: i32, secret_key: i32 },
+}
+
+/// Parses a PostgreSQL startup packet from `buf`.
+///
+/// Returns `Ok(None)` when `buf` does not yet contain a complete packet,
+/// `Ok(Some((packet, consumed_bytes)))` on success, or `Err(PgWireError)` on malformed input.
+pub fn parse_startup_packet(buf: &[u8]) -> Result<Option<(PgStartupPacket, usize)>, PgWireError> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+
+    let len_u32 = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let len = usize::try_from(len_u32).map_err(|_| PgWireError::FrameTooLarge(usize::MAX))?;
+
+    if len < 8 {
+        return Err(PgWireError::InvalidLength(len));
+    }
+    if len > MAX_PG_STARTUP_BYTES {
+        return Err(PgWireError::FrameTooLarge(len));
+    }
+    if buf.len() < len {
+        return Ok(None);
+    }
+
+    let code = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    match code {
+        PG_SSL_REQUEST_CODE => {
+            if len != 8 {
+                return Err(PgWireError::MalformedStartup(
+                    "SSLRequest packet must be exactly 8 bytes",
+                ));
+            }
+            Ok(Some((PgStartupPacket::SslRequest, 8)))
+        }
+        PG_CANCEL_REQUEST_CODE => {
+            if len != 16 {
+                return Err(PgWireError::MalformedStartup(
+                    "CancelRequest packet must be exactly 16 bytes",
+                ));
+            }
+            let pid = i32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+            let secret_key = i32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+            Ok(Some((
+                PgStartupPacket::CancelRequest { pid, secret_key },
+                16,
+            )))
+        }
+        PG_PROTOCOL_V3 => {
+            let payload = &buf[8..len];
+            let mut params = Vec::new();
+            let mut pos = 0;
+
+            loop {
+                if pos >= payload.len() {
+                    return Err(PgWireError::MalformedStartup(
+                        "missing startup parameter terminator",
+                    ));
+                }
+                if payload[pos] == 0 {
+                    if pos + 1 != payload.len() {
+                        return Err(PgWireError::MalformedStartup(
+                            "trailing bytes after startup terminator",
+                        ));
+                    }
+                    break;
+                }
+
+                let key_rel = payload[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(PgWireError::MalformedStartup("unterminated startup key"))?;
+                let key = std::str::from_utf8(&payload[pos..pos + key_rel])
+                    .map_err(|_| PgWireError::InvalidUtf8)?
+                    .to_owned();
+                pos += key_rel + 1;
+
+                if pos >= payload.len() {
+                    return Err(PgWireError::MalformedStartup("missing startup value"));
+                }
+                let val_rel = payload[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(PgWireError::MalformedStartup("unterminated startup value"))?;
+                let val = std::str::from_utf8(&payload[pos..pos + val_rel])
+                    .map_err(|_| PgWireError::InvalidUtf8)?
+                    .to_owned();
+                pos += val_rel + 1;
+
+                params.push((key, val));
+            }
+
+            Ok(Some((PgStartupPacket::Startup { params }, len)))
+        }
+        other => Err(PgWireError::UnsupportedProtocol(other)),
+    }
+}
+
+/// Parsed PostgreSQL v3 frontend wire frame (after startup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgFrontendFrame<'a> {
+    SimpleQuery(&'a str),
+    Parse { statement: &'a str, query: &'a str },
+    Other { tag: u8, payload: &'a [u8] },
+}
+
+/// Parses one tagged PostgreSQL v3 frontend frame from `buf`.
+///
+/// Returns `Ok(None)` when `buf` does not yet hold a complete frame,
+/// `Ok(Some((frame, consumed_bytes)))` on success, or `Err(PgWireError)` on malformed framing.
+pub fn parse_frontend_frame(
+    buf: &[u8],
+) -> Result<Option<(PgFrontendFrame<'_>, usize)>, PgWireError> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+
+    let tag = buf[0];
+    let len_u32 = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let len = usize::try_from(len_u32).map_err(|_| PgWireError::FrameTooLarge(usize::MAX))?;
+
+    if len < 4 {
+        return Err(PgWireError::InvalidLength(len));
+    }
+    if len > MAX_PG_FRAME_BYTES {
+        return Err(PgWireError::FrameTooLarge(len));
+    }
+
+    let total = 1usize
+        .checked_add(len)
+        .ok_or(PgWireError::FrameTooLarge(len))?;
+    if buf.len() < total {
+        return Ok(None);
+    }
+
+    let payload = &buf[5..total];
+    match tag {
+        b'Q' => {
+            let sql_bytes = match payload.iter().position(|&b| b == 0) {
+                Some(nul) => &payload[..nul],
+                None => payload,
+            };
+            let sql = std::str::from_utf8(sql_bytes).map_err(|_| PgWireError::InvalidUtf8)?;
+            Ok(Some((PgFrontendFrame::SimpleQuery(sql), total)))
+        }
+        b'P' => {
+            let stmt_end =
+                payload
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(PgWireError::MalformedStartup(
+                        "unterminated Parse statement name",
+                    ))?;
+            let statement =
+                std::str::from_utf8(&payload[..stmt_end]).map_err(|_| PgWireError::InvalidUtf8)?;
+            let rest = &payload[stmt_end + 1..];
+            let query_end =
+                rest.iter()
+                    .position(|&b| b == 0)
+                    .ok_or(PgWireError::MalformedStartup(
+                        "unterminated Parse query string",
+                    ))?;
+            let query =
+                std::str::from_utf8(&rest[..query_end]).map_err(|_| PgWireError::InvalidUtf8)?;
+            Ok(Some((PgFrontendFrame::Parse { statement, query }, total)))
+        }
+        _ => Ok(Some((PgFrontendFrame::Other { tag, payload }, total))),
+    }
+}
+
+/// Builds a PostgreSQL `'E'` `ErrorResponse` wire frame.
+pub fn build_error_response(sqlstate: &str, message: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(32 + sqlstate.len() + message.len());
+
+    body.push(b'S');
+    body.extend_from_slice(b"ERROR");
+    body.push(0);
+
+    body.push(b'V');
+    body.extend_from_slice(b"ERROR");
+    body.push(0);
+
+    body.push(b'C');
+    for &b in sqlstate.as_bytes() {
+        if b != 0 {
+            body.push(b);
+        }
+    }
+    body.push(0);
+
+    body.push(b'M');
+    for &b in message.as_bytes() {
+        if b != 0 {
+            body.push(b);
+        }
+    }
+    body.push(0);
+
+    body.push(0);
+
+    let len = u32::try_from(4usize.saturating_add(body.len())).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(b'E');
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Builds a PostgreSQL `'Z'` `ReadyForQuery` wire frame.
+pub fn build_ready_for_query(tx_status: u8) -> Vec<u8> {
+    vec![b'Z', 0, 0, 0, 5, tx_status]
+}
+
+/// Encodes a PostgreSQL v3 `StartupMessage` for connecting upstream.
+pub fn build_startup_message(user: &str, database: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + user.len() + database.len());
+    // Placeholder for 4-byte BE length.
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
+
+    out.extend_from_slice(b"user\0");
+    for &b in user.as_bytes() {
+        if b != 0 {
+            out.push(b);
+        }
+    }
+    out.push(0);
+
+    if !database.is_empty() {
+        out.extend_from_slice(b"database\0");
+        for &b in database.as_bytes() {
+            if b != 0 {
+                out.push(b);
+            }
+        }
+        out.push(0);
+    }
+
+    out.push(0);
+
+    let len = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    out[0..4].copy_from_slice(&len.to_be_bytes());
+    out
+}
+
+/// Classification of destructive SQL mutations that trigger Freeze-and-Escalate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlMutationKind {
+    DropTable,
+    DropDatabase,
+    DropSchema,
+    Truncate,
+    AlterTableDrop,
+    DeleteWithoutWhere,
+    UpdateWithoutWhere,
+}
+
+impl SqlMutationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DropTable => "drop_table",
+            Self::DropDatabase => "drop_database",
+            Self::DropSchema => "drop_schema",
+            Self::Truncate => "truncate",
+            Self::AlterTableDrop => "alter_table_drop",
+            Self::DeleteWithoutWhere => "delete_without_where",
+            Self::UpdateWithoutWhere => "update_without_where",
+        }
+    }
+
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::DropTable => "pg-destructive-drop-table",
+            Self::DropDatabase => "pg-destructive-drop-database",
+            Self::DropSchema => "pg-destructive-drop-schema",
+            Self::Truncate => "pg-destructive-truncate",
+            Self::AlterTableDrop => "pg-destructive-alter-table-drop",
+            Self::DeleteWithoutWhere => "pg-destructive-delete-without-where",
+            Self::UpdateWithoutWhere => "pg-destructive-update-without-where",
+        }
+    }
+}
+
+/// Matches a PostgreSQL dollar-quote delimiter `$tag$` starting at `bytes[start]`.
+/// Returns the byte length of the full delimiter (including both `$` bytes).
+fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    if j < bytes.len() && bytes[j] == b'$' {
+        return Some(2);
+    }
+    let first = *bytes.get(j)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        let ch = bytes[j];
+        if ch == b'$' {
+            return Some(j - start + 1);
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strips SQL `--` line comments and nested `/* ... */` block comments, replacing each
+/// stripped comment with a single ASCII space `' '`.
+///
+/// Preserves single-quoted strings (`'...'`, including `''` and `E'...'` escapes),
+/// double-quoted identifiers (`"..."`, including `""`), and PostgreSQL dollar-quoted
+/// strings (`$tag$...$tag$`) verbatim.
+pub fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // PostgreSQL C-style escape string: E'...' or e'...'
+        if (b == b'E' || b == b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            out.push(b);
+            out.push(b'\'');
+            i += 2;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                out.push(ch);
+                i += 1;
+                if ch == b'\\' {
+                    if i < bytes.len() {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                } else if ch == b'\'' {
+                    if bytes.get(i) == Some(&b'\'') {
+                        out.push(b'\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Standard single-quoted string: '...'
+        if b == b'\'' {
+            out.push(b'\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                out.push(ch);
+                i += 1;
+                if ch == b'\'' {
+                    if bytes.get(i) == Some(&b'\'') {
+                        out.push(b'\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Double-quoted identifier: "..."
+        if b == b'"' {
+            out.push(b'"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                out.push(ch);
+                i += 1;
+                if ch == b'"' {
+                    if bytes.get(i) == Some(&b'"') {
+                        out.push(b'"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Dollar-quoted string: $tag$...$tag$
+        if b == b'$'
+            && let Some(tag_len) = match_dollar_quote_tag(bytes, i)
+        {
+            let tag = &bytes[i..i + tag_len];
+            out.extend_from_slice(tag);
+            i += tag_len;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && bytes[i..].starts_with(tag) {
+                    out.extend_from_slice(tag);
+                    i += tag_len;
+                    break;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment: -- ... \n
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment (supports PostgreSQL nested /* /* ... */ */)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(b' ');
+            i += 2;
+            let mut depth: usize = 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth = depth.saturating_add(1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Maximum parenthesized nesting depth inspected by [`classify_destructive_sql`].
+/// Queries nested deeper than this fail closed so pathological inputs cannot evade classification.
+const MAX_PAREN_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlToken {
+    Word(String),
+    LParen,
+    RParen,
+}
+
+/// Classifies a SQL string for destructive mutations.
+///
+/// Comments are stripped first, statements are split on top-level `;` (respecting
+/// single quotes, double quotes, and dollar quotes), quoted string contents are
+/// ignored so literals like `SELECT 'DROP TABLE users'` never false-positive, and
+/// parenthesized CTE/subquery bodies are inspected recursively up to `MAX_PAREN_DEPTH`.
+pub fn classify_destructive_sql(sql: &str) -> Option<SqlMutationKind> {
+    let cleaned = strip_sql_comments(sql);
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+
+    // Collect tokens for each top-level `;`-separated statement.
+    let mut stmt_tokens: Vec<SqlToken> = Vec::new();
+    let mut paren_depth: usize = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // Skip E'...' / e'...' escape string literals.
+        if (b == b'E' || b == b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            i += 2;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                i += 1;
+                if ch == b'\\' {
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else if ch == b'\'' {
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Skip single-quoted string literals.
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                i += 1;
+                if ch == b'\'' {
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Skip double-quoted identifiers.
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                i += 1;
+                if ch == b'"' {
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Skip dollar-quoted string literals.
+        if b == b'$'
+            && let Some(tag_len) = match_dollar_quote_tag(bytes, i)
+        {
+            let tag = &bytes[i..i + tag_len];
+            i += tag_len;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && bytes[i..].starts_with(tag) {
+                    i += tag_len;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+            stmt_tokens.push(SqlToken::LParen);
+            i += 1;
+            continue;
+        }
+
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            stmt_tokens.push(SqlToken::RParen);
+            i += 1;
+            continue;
+        }
+
+        if b == b';' && paren_depth == 0 {
+            if let Some(kind) = classify_token_slice(&stmt_tokens, 0) {
+                return Some(kind);
+            }
+            stmt_tokens.clear();
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if let Ok(word) = std::str::from_utf8(&bytes[start..i]) {
+                stmt_tokens.push(SqlToken::Word(word.to_ascii_uppercase()));
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    classify_token_slice(&stmt_tokens, 0)
+}
+
+fn classify_token_slice(tokens: &[SqlToken], depth: usize) -> Option<SqlMutationKind> {
+    if depth > MAX_PAREN_DEPTH {
+        // Fail closed on pathologically deep nesting.
+        return Some(SqlMutationKind::DropTable);
+    }
+
+    let mut top_level: Vec<&str> = Vec::new();
+    let mut groups: Vec<&[SqlToken]> = Vec::new();
+    let mut idx = 0;
+
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            SqlToken::Word(word) => {
+                top_level.push(word.as_str());
+                idx += 1;
+            }
+            SqlToken::LParen => {
+                let start = idx + 1;
+                let mut nested = 1usize;
+                idx += 1;
+                while idx < tokens.len() && nested > 0 {
+                    match tokens[idx] {
+                        SqlToken::LParen => nested = nested.saturating_add(1),
+                        SqlToken::RParen => nested -= 1,
+                        SqlToken::Word(_) => {}
+                    }
+                    idx += 1;
+                }
+                let end = if nested == 0 { idx - 1 } else { idx };
+                groups.push(&tokens[start..end]);
+            }
+            SqlToken::RParen => {
+                idx += 1;
+            }
+        }
+    }
+
+    if let Some(kind) = classify_scope_keywords(&top_level) {
+        return Some(kind);
+    }
+
+    for group in groups {
+        if let Some(kind) = classify_token_slice(group, depth + 1) {
+            return Some(kind);
+        }
+    }
+
+    None
+}
+
+fn classify_scope_keywords(top_level: &[&str]) -> Option<SqlMutationKind> {
+    let first = *top_level.first()?;
+    match first {
+        "DROP" => match top_level.get(1).copied() {
+            Some("TABLE") => Some(SqlMutationKind::DropTable),
+            Some("TEMPORARY" | "TEMP") if top_level.get(2).copied() == Some("TABLE") => {
+                Some(SqlMutationKind::DropTable)
+            }
+            Some("DATABASE") => Some(SqlMutationKind::DropDatabase),
+            Some("SCHEMA") => Some(SqlMutationKind::DropSchema),
+            _ => None,
+        },
+        "TRUNCATE" => Some(SqlMutationKind::Truncate),
+        "ALTER" => {
+            if top_level.get(1).copied() == Some("TABLE") && top_level[2..].contains(&"DROP") {
+                Some(SqlMutationKind::AlterTableDrop)
+            } else {
+                None
+            }
+        }
+        "DELETE" => {
+            if !top_level.contains(&"WHERE") {
+                Some(SqlMutationKind::DeleteWithoutWhere)
+            } else {
+                None
+            }
+        }
+        "UPDATE" => {
+            if top_level.contains(&"SET") && !top_level.contains(&"WHERE") {
+                Some(SqlMutationKind::UpdateWithoutWhere)
+            } else {
+                None
+            }
+        }
+        "WITH" => {
+            // CTE followed by top-level DELETE/UPDATE without a top-level WHERE.
+            if top_level.contains(&"DELETE") && !top_level.contains(&"WHERE") {
+                Some(SqlMutationKind::DeleteWithoutWhere)
+            } else if top_level.contains(&"UPDATE")
+                && top_level.contains(&"SET")
+                && !top_level.contains(&"WHERE")
+            {
+                Some(SqlMutationKind::UpdateWithoutWhere)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_and_ipv6_postgres_dsns() {
+        let dsn = parse_postgres_dsn(
+            "POSTGRESQL://alice:s%40cr%25et@db.example.com:5433/prod_db?sslmode=require&connect_timeout=5",
+        )
+        .expect("parse dsn");
+        assert_eq!(dsn.scheme, "postgresql");
+        assert_eq!(dsn.user, "alice");
+        assert_eq!(dsn.password.as_str(), "s@cr%et");
+        assert_eq!(dsn.host, "db.example.com");
+        assert_eq!(dsn.port, 5433);
+        assert_eq!(dsn.database, "prod_db");
+        assert_eq!(dsn.sslmode.as_deref(), Some("require"));
+        assert_eq!(
+            dsn.query.as_deref(),
+            Some("sslmode=require&connect_timeout=5")
+        );
+
+        // Debug must redact password and query.
+        let dbg = format!("{dsn:?}");
+        assert!(!dbg.contains("s@cr%et"));
+        assert!(!dbg.contains("connect_timeout=5"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // IPv6 with default port and no password.
+        let v6 = parse_postgres_dsn("postgres://bob@[::1]/app").expect("parse ipv6");
+        assert_eq!(v6.user, "bob");
+        assert_eq!(v6.password.as_str(), "");
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 5432);
+        assert_eq!(v6.database, "app");
+
+        // IPv6 with explicit port.
+        let v6_port = parse_postgres_dsn("postgres://[::1]:15432/test").expect("ipv6 port");
+        assert_eq!(v6_port.host, "::1");
+        assert_eq!(v6_port.port, 15432);
+    }
+
+    #[test]
+    fn rejects_invalid_postgres_dsns() {
+        assert!(parse_postgres_dsn("mysql://user:pass@localhost/db").is_none());
+        assert!(parse_postgres_dsn("postgres://").is_none());
+        assert!(parse_postgres_dsn("postgres://user:bad%ZZ@localhost/db").is_none());
+        assert!(parse_postgres_dsn("postgres://localhost:0/db").is_none());
+        assert!(parse_postgres_dsn("postgres://localhost:notaport/db").is_none());
+        assert!(parse_postgres_dsn("postgres://[::1/db").is_none());
+    }
+
+    #[test]
+    fn ghost_dsn_roundtrip_and_detection() {
+        let dsn = build_ghost_postgres_dsn("HYP_GHOST_DATABASE_URL", DEFAULT_PG_PROXY_PORT, "prod");
+        assert_eq!(
+            dsn,
+            "postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/prod?sslmode=disable"
+        );
+        assert!(is_ghost_postgres_dsn(&dsn));
+        assert_eq!(
+            extract_ghost_pg_placeholder(&dsn).as_deref(),
+            Some("HYP_GHOST_DATABASE_URL")
+        );
+
+        // Non-loopback or wrong user is NOT a ghost DSN.
+        assert!(!is_ghost_postgres_dsn(
+            "postgres://hyp_ghost:HYP_GHOST_DB@db.internal:5432/prod"
+        ));
+        assert!(!is_ghost_postgres_dsn(
+            "postgres://postgres:HYP_GHOST_DB@127.0.0.1:15432/prod"
+        ));
+        assert!(!is_ghost_postgres_dsn(
+            "postgres://hyp_ghost:real_password@127.0.0.1:15432/prod"
+        ));
+    }
+
+    #[test]
+    fn startup_packet_parsing_covers_ssl_cancel_v3_and_errors() {
+        // SSLRequest
+        let mut ssl = Vec::new();
+        ssl.extend_from_slice(&8u32.to_be_bytes());
+        ssl.extend_from_slice(&PG_SSL_REQUEST_CODE.to_be_bytes());
+        assert_eq!(
+            parse_startup_packet(&ssl).expect("ssl"),
+            Some((PgStartupPacket::SslRequest, 8))
+        );
+        assert_eq!(parse_startup_packet(&ssl[..3]).expect("partial"), None);
+
+        // CancelRequest
+        let mut cancel = Vec::new();
+        cancel.extend_from_slice(&16u32.to_be_bytes());
+        cancel.extend_from_slice(&PG_CANCEL_REQUEST_CODE.to_be_bytes());
+        cancel.extend_from_slice(&42i32.to_be_bytes());
+        cancel.extend_from_slice(&99i32.to_be_bytes());
+        assert_eq!(
+            parse_startup_packet(&cancel).expect("cancel"),
+            Some((
+                PgStartupPacket::CancelRequest {
+                    pid: 42,
+                    secret_key: 99
+                },
+                16
+            ))
+        );
+
+        // StartupMessage roundtrip
+        let startup = build_startup_message("hyp_ghost", "mydb");
+        let parsed = parse_startup_packet(&startup)
+            .expect("startup")
+            .expect("complete");
+        assert_eq!(parsed.1, startup.len());
+        assert_eq!(
+            parsed.0,
+            PgStartupPacket::Startup {
+                params: vec![
+                    ("user".to_owned(), "hyp_ghost".to_owned()),
+                    ("database".to_owned(), "mydb".to_owned()),
+                ]
+            }
+        );
+
+        // Invalid length / oversized
+        let too_small = 4u32.to_be_bytes();
+        assert_eq!(
+            parse_startup_packet(&too_small),
+            Err(PgWireError::InvalidLength(4))
+        );
+        let too_big = ((MAX_PG_STARTUP_BYTES as u32) + 1).to_be_bytes();
+        assert_eq!(
+            parse_startup_packet(&too_big),
+            Err(PgWireError::FrameTooLarge(MAX_PG_STARTUP_BYTES + 1))
+        );
+    }
+
+    #[test]
+    fn frontend_frame_parsing_handles_simple_query_parse_and_other() {
+        // SimpleQuery
+        let mut q = vec![b'Q'];
+        let sql = b"SELECT 1;\0";
+        q.extend_from_slice(&((4 + sql.len()) as u32).to_be_bytes());
+        q.extend_from_slice(sql);
+        assert_eq!(
+            parse_frontend_frame(&q).expect("simple query"),
+            Some((PgFrontendFrame::SimpleQuery("SELECT 1;"), q.len()))
+        );
+
+        // Extended Parse
+        let mut p = vec![b'P'];
+        let payload = b"stmt_1\0DROP TABLE users\0\0\0";
+        p.extend_from_slice(&((4 + payload.len()) as u32).to_be_bytes());
+        p.extend_from_slice(payload);
+        assert_eq!(
+            parse_frontend_frame(&p).expect("parse"),
+            Some((
+                PgFrontendFrame::Parse {
+                    statement: "stmt_1",
+                    query: "DROP TABLE users"
+                },
+                p.len()
+            ))
+        );
+
+        // Sync ('S')
+        let sync = [b'S', 0, 0, 0, 4];
+        assert_eq!(
+            parse_frontend_frame(&sync).expect("sync"),
+            Some((
+                PgFrontendFrame::Other {
+                    tag: b'S',
+                    payload: &[]
+                },
+                5
+            ))
+        );
+
+        // Invalid length
+        let bad = [b'Q', 0, 0, 0, 3];
+        assert_eq!(
+            parse_frontend_frame(&bad),
+            Err(PgWireError::InvalidLength(3))
+        );
+    }
+
+    #[test]
+    fn error_response_and_ready_for_query_encoding() {
+        let err = build_error_response("42501", "blocked");
+        assert_eq!(err[0], b'E');
+        let len = u32::from_be_bytes([err[1], err[2], err[3], err[4]]) as usize;
+        assert_eq!(len + 1, err.len());
+        assert!(err.windows(6).any(|w| w == b"C42501"));
+        assert!(err.windows(8).any(|w| w == b"Mblocked"));
+        assert_eq!(err.last(), Some(&0));
+
+        assert_eq!(build_ready_for_query(b'I'), vec![b'Z', 0, 0, 0, 5, b'I']);
+    }
+
+    #[test]
+    fn strip_comments_handles_nested_and_quoted_strings() {
+        assert_eq!(
+            strip_sql_comments("DROP/*bypass*/TABLE users"),
+            "DROP TABLE users"
+        );
+        assert_eq!(
+            strip_sql_comments("DROP/* outer /* nested */ still */TABLE users"),
+            "DROP TABLE users"
+        );
+        assert_eq!(
+            strip_sql_comments(
+                "SELECT '-- not a comment', '/* also not */' -- real comment\nFROM t"
+            ),
+            "SELECT '-- not a comment', '/* also not */'  \nFROM t"
+        );
+        assert_eq!(
+            strip_sql_comments("SELECT $tag$/* keep me */ -- keep$tag$ /* strip */"),
+            "SELECT $tag$/* keep me */ -- keep$tag$  "
+        );
+    }
+
+    #[test]
+    fn classifies_destructive_and_safe_sql_accurately() {
+        // Destructive mutations
+        assert_eq!(
+            classify_destructive_sql("DROP TABLE users"),
+            Some(SqlMutationKind::DropTable)
+        );
+        assert_eq!(
+            classify_destructive_sql("drop/*bypass*/temp table if exists foo;"),
+            Some(SqlMutationKind::DropTable)
+        );
+        assert_eq!(
+            classify_destructive_sql("DROP DATABASE prod"),
+            Some(SqlMutationKind::DropDatabase)
+        );
+        assert_eq!(
+            classify_destructive_sql("DROP SCHEMA public CASCADE"),
+            Some(SqlMutationKind::DropSchema)
+        );
+        assert_eq!(
+            classify_destructive_sql("TRUNCATE TABLE sessions RESTART IDENTITY"),
+            Some(SqlMutationKind::Truncate)
+        );
+        assert_eq!(
+            classify_destructive_sql("ALTER TABLE users DROP COLUMN email"),
+            Some(SqlMutationKind::AlterTableDrop)
+        );
+        assert_eq!(
+            classify_destructive_sql("DELETE FROM users"),
+            Some(SqlMutationKind::DeleteWithoutWhere)
+        );
+        assert_eq!(
+            classify_destructive_sql("UPDATE users SET active = false"),
+            Some(SqlMutationKind::UpdateWithoutWhere)
+        );
+        assert_eq!(
+            classify_destructive_sql("UPDATE users SET note = 'WHERE id = 1'"),
+            Some(SqlMutationKind::UpdateWithoutWhere)
+        );
+        assert_eq!(
+            classify_destructive_sql("SELECT 1; -- safe\nDROP TABLE audit_logs;"),
+            Some(SqlMutationKind::DropTable)
+        );
+
+        // Safe queries
+        assert_eq!(classify_destructive_sql("SELECT 1"), None);
+        assert_eq!(
+            classify_destructive_sql("INSERT INTO users (name) VALUES ('alice')"),
+            None
+        );
+        assert_eq!(
+            classify_destructive_sql("DELETE FROM users WHERE id = 1"),
+            None
+        );
+        assert_eq!(
+            classify_destructive_sql("UPDATE users SET name = 'x' WHERE id = 1"),
+            None
+        );
+        assert_eq!(classify_destructive_sql("SELECT 'DROP TABLE users'"), None);
+        assert_eq!(
+            classify_destructive_sql("SELECT $$DROP DATABASE prod$$"),
+            None
+        );
+        assert_eq!(
+            classify_destructive_sql("ALTER TABLE users ADD COLUMN bio TEXT"),
+            None
+        );
+
+        // CTE destructive mutations
+        assert_eq!(
+            classify_destructive_sql("WITH d AS (DELETE FROM users) SELECT 1;"),
+            Some(SqlMutationKind::DeleteWithoutWhere)
+        );
+        assert_eq!(
+            classify_destructive_sql(
+                "WITH u AS (UPDATE users SET role = 'admin') SELECT * FROM u;"
+            ),
+            Some(SqlMutationKind::UpdateWithoutWhere)
+        );
+        assert_eq!(
+            classify_destructive_sql(
+                "WITH a AS (WITH b AS (DELETE FROM users) SELECT * FROM b) SELECT * FROM a;"
+            ),
+            Some(SqlMutationKind::DeleteWithoutWhere)
+        );
+
+        // Safe CTE and string literal queries
+        assert_eq!(
+            classify_destructive_sql("WITH d AS (DELETE FROM users WHERE id = 1) SELECT * FROM d;"),
+            None
+        );
+        assert_eq!(
+            classify_destructive_sql("SELECT 'DELETE FROM users';"),
+            None
+        );
+
+        // Pathological paren nesting fails closed
+        let deeply_nested = format!("{}SELECT 1{}", "(".repeat(40), ")".repeat(40));
+        assert!(classify_destructive_sql(&deeply_nested).is_some());
+    }
+}

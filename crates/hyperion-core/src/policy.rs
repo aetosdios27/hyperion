@@ -713,6 +713,18 @@ impl PolicyEngine {
             timeout_secs: self.defaults.escalation_timeout_secs,
         }
     }
+
+    /// Returns `true` if `host` matches any compiled policy rule's host pattern
+    /// (including rules with no host filter, which apply to all hosts).
+    pub fn matches_any_rule_host(&self, host: &str) -> bool {
+        let normalized = normalize_host(host);
+        if normalized.is_empty() {
+            return false;
+        }
+        self.rules
+            .iter()
+            .any(|rule| rule.host_matcher.is_match(&normalized))
+    }
 }
 
 pub fn normalize_host(raw: &str) -> String {

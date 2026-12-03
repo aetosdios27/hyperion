@@ -5,7 +5,7 @@
 //! cargo kani -p hyperion-core
 //! ```
 //!
-//! Scope of these 4 harnesses:
+//! Scope of these 6 harnesses:
 //! - `proof_escalation_terminal_status_partition`: exhaustive over all 6 `EscalationStatus` variants.
 //! - `proof_lease_status_precedence_and_boundary`: exhaustive over all 64-bit `created_at_ms`,
 //!   `expires_at_ms`, `now_ms`, and `Option<u64>` `revoked_at_ms`.
@@ -15,16 +15,26 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
+//! - `tls_client_hello_sni_parser_bounded_and_unmatched_splices`: bounded symbolic 64-byte TLS
+//!   ClientHello SNI parser panic/OOB freedom + unmatched/missing SNI splicing invariants.
+//! - `pg_sql_classifier_and_lease_expiry_zero_false_negatives`: zero false negatives for canonical
+//!   destructive SQL mutations and exhaustive 64-bit fail-closed secret expiry bounds.
 //!
 //! String/byte-stream invariants (streaming redaction, `.env` parsing, host matching, relay path
-//! isolation, compressed-response fail-closed, and read-only scope write rejection) are tested via
-//! adversarial `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
+//! isolation, compressed-response fail-closed, read-only scope write rejection, fragmented TLS
+//! ClientHello SNI parsing, and Postgres wire/comment obfuscation) are tested via adversarial
+//! `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
 
 use std::collections::BTreeMap;
 
-use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
-use crate::policy::RequestMeta;
+use crate::bundle::is_secret_expired;
+use crate::lease::{
+    CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, LeasesConfig,
+};
+use crate::pg_sql::classify_destructive_sql;
+use crate::policy::{DefaultsConfig, HyperionConfig, RequestMeta};
 use crate::protocol::EscalationStatus;
+use crate::sni::{SniDecision, decide_sni_action, parse_client_hello_sni};
 
 fn symbolic_escalation_status() -> EscalationStatus {
     match kani::any::<u8>() % 6 {
@@ -206,5 +216,72 @@ fn proof_lease_status_precedence_and_boundary() {
         assert_eq!(status, LeaseStatus::Expired);
     } else {
         assert_eq!(status, LeaseStatus::Active);
+    }
+}
+
+/// Theorem 5: `parse_client_hello_sni` never panics or reads out-of-bounds on any bounded
+/// symbolic byte slice up to 64 bytes, and `decide_sni_action` splices unmatched or missing SNI
+/// hosts under default `Allow` policy when no capability lease is active.
+#[kani::proof]
+#[kani::unwind(66)]
+fn tls_client_hello_sni_parser_bounded_and_unmatched_splices() {
+    let buf: [u8; 64] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+
+    let _status = parse_client_hello_sni(&buf[..len]);
+
+    let default_allow_config = HyperionConfig {
+        version: 1,
+        defaults: DefaultsConfig::default(),
+        rules: Vec::new(),
+        secrets: BTreeMap::new(),
+        leases: LeasesConfig::default(),
+        notifications: None,
+    };
+    let placeholders = vec![String::from("HYP_GHOST_STRIPE_API_KEY")];
+
+    assert_eq!(
+        decide_sni_action(
+            Some("unmatched.example.com"),
+            &placeholders,
+            &default_allow_config,
+            &[],
+            false,
+        ),
+        SniDecision::Splice
+    );
+    assert_eq!(
+        decide_sni_action(None, &placeholders, &default_allow_config, &[], false),
+        SniDecision::Splice
+    );
+}
+
+/// Theorem 6: `classify_destructive_sql` has zero false negatives across all canonical
+/// destructive SQL mutation classes, and `is_secret_expired` always fails closed (`true`)
+/// for every 64-bit `(expires_at_ms, now_ms)` pair where `expires_at_ms <= 0 || now_ms >= expires_at_ms`.
+#[kani::proof]
+#[kani::unwind(40)]
+fn pg_sql_classifier_and_lease_expiry_zero_false_negatives() {
+    let destructive_samples = [
+        "DROP TABLE users;",
+        "DROP DATABASE prod;",
+        "DROP SCHEMA public;",
+        "TRUNCATE users;",
+        "ALTER TABLE users DROP COLUMN email;",
+        "DELETE FROM users;",
+        "UPDATE users SET role = 'admin';",
+    ];
+    let idx: usize = kani::any();
+    kani::assume(idx < destructive_samples.len());
+    assert!(classify_destructive_sql(destructive_samples[idx]).is_some());
+
+    let expires_at_ms: i64 = kani::any();
+    let now_ms: i64 = kani::any();
+    let expired = is_secret_expired(expires_at_ms, now_ms);
+    if expires_at_ms <= 0 || now_ms >= expires_at_ms {
+        assert!(expired);
+    } else {
+        assert!(!expired);
     }
 }

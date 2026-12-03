@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    CompositeVault, DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX,
-    HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretValue,
-    SecretVault, env_key_to_ghost_placeholder, is_valid_placeholder, parse_config_toml,
-    parse_dotenv,
+    CompositeVault, DefaultsConfig, EncryptedFileVault, ExpiryCheckingVault, FallbackVault,
+    GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine,
+    PolicyPreset, SecretExpiryStore, SecretValue, SecretVault, env_key_to_ghost_placeholder,
+    extract_ghost_pg_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -404,16 +404,15 @@ pub fn open_vault(dir: &Path) -> Result<Box<dyn SecretVault>> {
     ensure_data_dir(dir)?;
     let key = load_or_create_vault_key(&dir.join(VAULT_KEY_FILENAME))?;
     let file_vault = EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key);
+    let expiries = SecretExpiryStore::new(dir.join("secret-expiries.json"));
 
     if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
-        return Ok(Box::new(file_vault));
+        return Ok(Box::new(ExpiryCheckingVault::new(file_vault, expiries)));
     }
 
     let keyring_vault = KeyringVault::new(KEYRING_SERVICE_NAME);
-    Ok(Box::new(FallbackVault::new(
-        Box::new(keyring_vault),
-        Box::new(file_vault),
-    )))
+    let fallback = FallbackVault::new(Box::new(keyring_vault), Box::new(file_vault));
+    Ok(Box::new(ExpiryCheckingVault::new(fallback, expiries)))
 }
 
 /// Opens the configured secret vault in read-only mode without creating `dir`, creating
@@ -427,16 +426,15 @@ pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
         Some(key) => Box::new(EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key)),
         None => Box::new(InMemoryVault::new()),
     };
+    let expiries = SecretExpiryStore::new(dir.join("secret-expiries.json"));
 
     if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
-        return Ok(fallback);
+        return Ok(Box::new(ExpiryCheckingVault::new(fallback, expiries)));
     }
 
     let keyring_vault = KeyringVault::new(KEYRING_SERVICE_NAME);
-    Ok(Box::new(FallbackVault::new(
-        Box::new(keyring_vault),
-        fallback,
-    )))
+    let combined = FallbackVault::new(Box::new(keyring_vault), fallback);
+    Ok(Box::new(ExpiryCheckingVault::new(combined, expiries)))
 }
 
 /// Loads an existing 32-byte encryption key without creating any file or mutating permissions.
@@ -705,6 +703,8 @@ fn stage_env_files(
             }
             let entry = if is_valid_placeholder(secret.expose()) {
                 StagedEntry::Ghost(secret.expose().to_owned())
+            } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(secret.expose()) {
+                StagedEntry::Ghost(pg_placeholder)
             } else if classify(&env_key, secret.expose()).is_positive_config() {
                 // Only pass values through as plaintext config when we have positive evidence
                 // (known non-secret setting or safe public prefix without credential signals).

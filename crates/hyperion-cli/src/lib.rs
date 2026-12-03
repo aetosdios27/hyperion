@@ -7,6 +7,8 @@ pub mod docker_cmd;
 pub mod doctor_deep;
 pub mod env_cmd;
 pub mod gateway_cmd;
+pub mod hook_cmd;
+pub mod hydrate_cmd;
 pub mod lease_cmd;
 pub mod mcp;
 pub mod popup;

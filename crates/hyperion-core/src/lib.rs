@@ -1,18 +1,27 @@
 #![forbid(unsafe_code)]
 
+pub mod bundle;
 pub mod envfile;
 pub mod ghost;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lease;
 pub mod ledger;
+pub mod pg_sql;
 pub mod policy;
 pub mod presets;
 pub mod protocol;
+pub mod sni;
 pub mod token;
 pub mod untrusted;
 pub mod vault;
 
+pub use bundle::{
+    BundleError, LEASE_BUNDLE_VERSION, LeaseBundlePayload, LeasedSecretEntry,
+    MAX_LEASE_BUNDLE_BYTES, SecretExpiryStore, decrypt_lease_bundle,
+    decrypt_lease_bundle_from_key_path, encrypt_lease_bundle, is_secret_expired,
+    parse_ssh_recipient,
+};
 pub use envfile::{CompositeVault, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv};
 pub use ghost::{
     GHOST_PLACEHOLDER_PREFIX, GhostEngine, GhostError, InjectedSecret, KNOWN_LLM_API_HOSTS,
@@ -28,6 +37,14 @@ pub use lease::{
     is_well_formed_lease_token, mint_lease, validate_policy_scope_name, verify_lease_token,
 };
 pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
+pub use pg_sql::{
+    DEFAULT_PG_PROXY_PORT, GHOST_PG_USER, MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES,
+    PG_CANCEL_REQUEST_CODE, PG_PROTOCOL_V3, PG_SSL_REQUEST_CODE, PgDsn, PgFrontendFrame,
+    PgStartupPacket, PgWireError, SqlMutationKind, build_error_response, build_ghost_postgres_dsn,
+    build_ready_for_query, build_startup_message, classify_destructive_sql,
+    extract_ghost_pg_placeholder, is_ghost_postgres_dsn, parse_frontend_frame, parse_postgres_dsn,
+    parse_startup_packet, strip_sql_comments,
+};
 pub use policy::{
     DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,
     MAX_NOTIFICATION_TIMEOUT_SECS, NotificationsConfig, PolicyEngine, PolicyError, PolicyMatch,
@@ -43,12 +60,16 @@ pub use protocol::{
     MAX_PENDING_ESCALATIONS, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, PROXY_ENV_VARS,
     PolicyAction, WsServerEvent, is_relay_allowed_path,
 };
+pub use sni::{
+    MAX_TLS_CLIENT_HELLO_BYTES, MAX_TLS_RECORDS_PER_HELLO, SniDecision, SniParseStatus,
+    decide_sni_action, parse_client_hello_sni,
+};
 pub use token::{CapabilityTokenService, TokenError, VerifiedToken};
 pub use untrusted::{
     MAX_AGENT_CONTEXT_CHARS, UNTRUSTED_AGENT_CONTEXT_LABEL, escape_for_display,
     label_untrusted_agent_text, sanitize_untrusted_line, strip_terminal_escapes,
 };
 pub use vault::{
-    EncryptedFileVault, FallbackVault, InMemoryVault, KeyringVault, NOTIFY_SIGNING_SECRET_KEY,
-    SecretVault, VaultError,
+    EncryptedFileVault, ExpiryCheckingVault, FallbackVault, InMemoryVault, KeyringVault,
+    NOTIFY_SIGNING_SECRET_KEY, SecretVault, VaultError,
 };

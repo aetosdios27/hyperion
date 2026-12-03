@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
@@ -11,12 +11,12 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::{
     AuditEvent, AuditLedger, CapabilityTokenService, EscalationStatus, GHOST_PLACEHOLDER_PREFIX,
     NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault, VaultError,
-    is_valid_placeholder,
+    build_ghost_postgres_dsn, is_valid_placeholder, parse_postgres_dsn,
 };
 use hyperion_proxy::{
     ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
-    HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, ProxyShared, generate_operator_token,
-    local_router, relay_router, start_proxy,
+    HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, PgProxyConfig, PgProxyHandle, ProxyShared,
+    generate_operator_token, local_router, relay_router, start_pg_proxy, start_proxy,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -140,7 +140,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Env(args) => {
-            cmd_env(&data_dir, args)?;
+            cmd_env(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Notify(args) => {
@@ -156,7 +156,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             cmd_audit(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Lease(args) => cmd_lease(&data_dir, args),
+        Command::Lease(args) => cmd_lease(&data_dir, args).await,
         Command::Gateway(args) => {
             crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -186,6 +186,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Command::Completion(args) => {
             crate::ux_cmd::cmd_completion(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Hook(args) => {
+            crate::hook_cmd::run_hook(args.shell)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::External(cmd) => {
@@ -578,6 +582,8 @@ pub(crate) struct RunningDaemon {
     server_task: JoinHandle<Result<()>>,
     /// MITM proxy (or gateway data plane), spawned after the notifier.
     proxy_task: JoinHandle<Result<()>>,
+    pg_proxy: Option<PgProxyHandle>,
+    session_pg_token: Option<Zeroizing<String>>,
     notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
     policy: PolicyInfo,
@@ -602,6 +608,17 @@ struct PolicyInfo {
 }
 
 impl RunningDaemon {
+    /// The child-facing DSN for a granted Ghost Postgres placeholder: this run's listener and
+    /// per-run password. `None` when no listener runs (no grants, gateway, or leased run).
+    fn ghost_pg_child_dsn(&self, database: &str) -> Option<String> {
+        let (handle, token) = (self.pg_proxy.as_ref()?, self.session_pg_token.as_ref()?);
+        Some(build_ghost_postgres_dsn(
+            token.as_str(),
+            handle.local_addr.port(),
+            database,
+        ))
+    }
+
     fn tunnel_url(&self) -> Option<&str> {
         self.tunnel.as_ref().map(TunnelHandle::public_url)
     }
@@ -624,6 +641,9 @@ impl RunningDaemon {
         drop(self.daemon_ca_lock);
         if let Some(tunnel) = self.tunnel {
             tunnel.shutdown().await;
+        }
+        if let Some(pg_proxy) = self.pg_proxy {
+            pg_proxy.shutdown().await;
         }
         self.coordinator.cancel_all_pending();
         let _ = self.shutdown_watch_tx.send(true);
@@ -804,6 +824,9 @@ pub(crate) struct DaemonStartParams<'a> {
     /// Run the proxy as a lease-authenticated gateway data plane (`hyperion gateway`,
     /// `hyperion docker run`). The control plane must then be on loopback.
     pub(crate) gateway: bool,
+    /// Ghost Postgres placeholders this run's child was granted (env bindings that resolve to a
+    /// Postgres DSN). Non-empty starts a per-run loopback listener scoped to exactly these.
+    pub(crate) pg_grants: BTreeSet<String>,
 }
 
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
@@ -1045,6 +1068,35 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         params.data_dir.to_path_buf(),
     );
 
+    // Per-run Ghost Postgres listener: ephemeral loopback port, a random per-run password, and
+    // only the DSNs this run was granted. Public placeholder names never authenticate. Leased
+    // runs get no listener until SQL sessions enforce lease scope/expiry/revocation.
+    let (pg_proxy, session_pg_token) = if params.pg_grants.is_empty() || params.gateway {
+        (None, None)
+    } else if params.session_lease_id.is_some() {
+        anstream::eprintln!(
+            "  {} Ghost Postgres is disabled for --lease-scope runs; database URLs will not connect",
+            paint(WARN, "!")
+        );
+        (None, None)
+    } else {
+        let token = generate_operator_token();
+        let pg_cfg = PgProxyConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            vault: Arc::clone(&shared.vault),
+            coordinator: Arc::clone(&coordinator),
+            ledger: Arc::clone(&shared.ledger),
+            escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
+            upstream_tls_root_store: None,
+            session_token: token.clone(),
+            allowed_placeholders: params.pg_grants.clone(),
+        };
+        let handle = start_pg_proxy(pg_cfg)
+            .await
+            .context("failed to start the Ghost Postgres loopback listener")?;
+        (Some(handle), Some(token))
+    };
+
     // Serve the MITM proxy (also the gateway data plane) only once the approval base URL is
     // known and the notifier and feed are subscribed, so no escalation is raised before they
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
@@ -1076,6 +1128,8 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         shutdown_watch_tx,
         server_task,
         proxy_task,
+        pg_proxy,
+        session_pg_token,
         notifier_task,
         feed,
         policy: policy_info,
@@ -1125,6 +1179,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         vault: loaded_env.vault,
         session_lease_id: None,
         gateway: false,
+        pg_grants: BTreeSet::new(),
     })
     .await?;
 
@@ -1256,6 +1311,18 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         )?)
     };
 
+    // Env bindings whose placeholder resolves to a Postgres DSN become explicit grants for this
+    // run's Ghost Postgres listener; the child gets a working loopback DSN, never the real one.
+    let pg_bindings: Vec<(String, String, String)> = secret_env_bindings
+        .iter()
+        .filter_map(|(env_var, placeholder)| {
+            let value = vault.get(placeholder).ok()?;
+            let dsn = parse_postgres_dsn(value.expose())?;
+            Some((env_var.clone(), placeholder.clone(), dsn.database.clone()))
+        })
+        .collect();
+    let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
         config_path: args.config.as_deref(),
@@ -1271,6 +1338,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         vault,
         session_lease_id: session_lease.as_ref().map(SessionLease::id),
         gateway: false,
+        pg_grants,
     })
     .await?;
 
@@ -1292,6 +1360,19 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
     let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
+
+    // Swap granted Postgres placeholders for this run's loopback DSN (after the banner, which
+    // shows only placeholder names). Without a listener the bare placeholder stays.
+    let secret_env_bindings: Vec<(String, String)> = secret_env_bindings
+        .into_iter()
+        .map(|(env_var, placeholder)| {
+            let child_dsn = pg_bindings
+                .iter()
+                .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
+                .and_then(|(_, _, database)| daemon.ghost_pg_child_dsn(database));
+            (env_var, child_dsn.unwrap_or(placeholder))
+        })
+        .collect();
 
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
         let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
@@ -1358,6 +1439,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             command.env(var, &proxy_url);
         }
         command.env(NODE_USE_ENV_PROXY_ENV, "1");
+        command.env("HYPERION_ACTIVE", "1");
         for var in NO_PROXY_ENV_VARS {
             command.env(var, &no_proxy);
         }

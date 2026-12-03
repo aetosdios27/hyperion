@@ -305,6 +305,9 @@ version = 1
 [defaults]
 unmatched_action = "allow"
 tofu_pin_unscoped_secrets = false
+
+[secrets.DOCTOR_PROBE]
+hosts = ["localhost", "127.0.0.1"]
 "#;
     let Ok(policy) = PolicyEngine::from_toml(policy_toml) else {
         let _ = echo_shutdown_tx.send(());
