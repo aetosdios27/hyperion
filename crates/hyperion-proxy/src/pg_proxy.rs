@@ -1346,7 +1346,8 @@ async fn handle_pg_connection(
                         FrameInspection::SimpleQuery(sql) => {
                             // A simple Query destroys the unnamed statement and portal.
                             prepared.forget_unnamed();
-                            Some((assess_sql(sql), redact_sql_preview(sql)))
+                            let risk = assess_sql(sql);
+                            Some((risk, redact_sql_preview(sql), may_start_copy(risk, sql)))
                         }
                         FrameInspection::Parse { statement, sql } => {
                             if !prepared.record_statement(statement, sql) {
@@ -1370,14 +1371,13 @@ async fn handle_pg_connection(
                         FrameInspection::FunctionCall => Some((
                             SqlRisk::Indeterminate(SqlIndeterminate::DynamicExecution),
                             "[fast-path function call]".to_owned(),
+                            false,
                         )),
                         FrameInspection::Other(_) => None,
                     };
 
                     let executes = gate.is_some();
-                    let may_start_copy = gate
-                        .as_ref()
-                        .is_some_and(|(risk, preview)| may_start_copy(*risk, preview));
+                    let may_start_copy = gate.as_ref().is_some_and(|(_, _, may_copy)| *may_copy);
                     if executes && session.credential_expired() {
                         send_pg_error_and_flush(&mut client_w, "28000", CREDENTIAL_EXPIRED_MSG).await;
                         let _ = client_w.shutdown().await;
@@ -1385,7 +1385,7 @@ async fn handle_pg_connection(
                         return Err("database credential expired".to_owned());
                     }
 
-                    if let Some((risk, preview)) = gate
+                    if let Some((risk, preview, _)) = gate
                         && risk.needs_approval()
                     {
                         let allowed = session.escalate(risk, &preview).await;
@@ -1513,15 +1513,14 @@ const MAX_TRACKED_PREPARED: usize = 1024;
 
 /// Per-connection extended-protocol state: statement name -> (risk, redacted preview) and
 /// portal name -> statement name. Approval is evaluated on every Execute and never cached.
-/// Whether forwarding this gated frame could put the backend into COPY-in mode: its SQL mentions
-/// `COPY`, or Hyperion does not know what it runs.
-fn may_start_copy(risk: SqlRisk, preview: &str) -> bool {
-    matches!(
-        risk,
-        SqlRisk::Indeterminate(SqlIndeterminate::UnknownPreparedStatement)
-    ) || preview
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| word.eq_ignore_ascii_case("COPY"))
+/// Whether running `sql` could put the backend into COPY-in mode: its full, unredacted text
+/// mentions `COPY` anywhere, or Hyperion cannot classify it (any indeterminate verdict). Never
+/// decided from the bounded preview, which can cut a trailing `COPY` off.
+fn may_start_copy(risk: SqlRisk, sql: &str) -> bool {
+    matches!(risk, SqlRisk::Indeterminate(_))
+        || sql
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("COPY"))
 }
 
 /// Longest statement or portal name tracked (drivers use short generated names).
@@ -1561,6 +1560,8 @@ fn bounded_preview(sql: &str) -> String {
 struct Tracked {
     risk: SqlRisk,
     preview: String,
+    /// Decided from the full SQL text by [`may_start_copy`].
+    may_copy: bool,
     cycles: [u64; 2],
 }
 
@@ -1588,6 +1589,7 @@ impl PreparedState {
         Tracked {
             risk,
             preview,
+            may_copy: true,
             cycles: [self.client_cycle; 2],
         }
     }
@@ -1605,6 +1607,7 @@ impl PreparedState {
             if entry.cycles.contains(&cycle) {
                 entry.risk = risk;
                 entry.preview.clone_from(&preview);
+                entry.may_copy = true;
             }
         }
     }
@@ -1639,9 +1642,11 @@ impl PreparedState {
             if self.in_failed_cycle() || (!name.is_empty() && self.statements.contains_key(name)) {
                 self.uncertain()
             } else {
+                let risk = assess_sql(sql);
                 Tracked {
-                    risk: assess_sql(sql),
+                    risk,
                     preview: bounded_preview(sql),
+                    may_copy: may_start_copy(risk, sql),
                     cycles: [self.client_cycle; 2],
                 }
             };
@@ -1665,6 +1670,7 @@ impl PreparedState {
                 Some(stmt) => Tracked {
                     risk: stmt.risk,
                     preview: stmt.preview.clone(),
+                    may_copy: stmt.may_copy,
                     cycles: [stmt.cycles[0], self.client_cycle],
                 },
                 None => self.uncertain(),
@@ -1678,7 +1684,9 @@ impl PreparedState {
     /// in the current cycle (if that failed, PostgreSQL discards this Execute too) or in a cycle
     /// the backend has completed. A portal Hyperion never saw bound (e.g. SQL `DECLARE`) or one
     /// depending on a still-unconfirmed earlier cycle is indeterminate and needs approval.
-    fn risk_for_portal(&self, portal: &str) -> (SqlRisk, String) {
+    /// The third value is whether executing it may start COPY-in. It comes from the recorded
+    /// SQL only when the verdict is trusted; otherwise it is always true.
+    fn risk_for_portal(&self, portal: &str) -> (SqlRisk, String, bool) {
         match self.portals.get(portal) {
             Some(entry)
                 if !self.desynced
@@ -1687,9 +1695,13 @@ impl PreparedState {
                         .iter()
                         .all(|&c| c == self.client_cycle || c < self.confirmed) =>
             {
-                (entry.risk, entry.preview.clone())
+                (entry.risk, entry.preview.clone(), entry.may_copy)
             }
-            _ => uncertain_prepared(),
+            // Untrusted: the backend may be running different SQL than recorded.
+            _ => {
+                let (risk, preview) = uncertain_prepared();
+                (risk, preview, true)
+            }
         }
     }
 
@@ -2389,6 +2401,46 @@ mod tests {
         let long = format!("SELECT '{}'", "x".repeat(10_000));
         assert!(state.record_statement("big", &long));
         assert!(state.statements["big"].preview.len() <= MAX_TRACKED_PREVIEW_BYTES + 16);
+
+        // R7-1: PostgreSQL skips leading empty statements, so a COPY can sit past the preview
+        // cutoff. COPY-in detection must still see it.
+        let hidden_copy = format!(
+            "{}COPY t FROM STDIN",
+            ";".repeat(4 * MAX_TRACKED_PREVIEW_BYTES)
+        );
+        let mut hidden = PreparedState::default();
+        assert!(hidden.record_statement("h", &hidden_copy));
+        assert!(!hidden.statements["h"].preview.contains("COPY"));
+        assert!(hidden.record_portal("", "h"));
+        assert!(hidden.risk_for_portal("").2);
+        assert!(hidden.risk_for_portal("missing").2);
+
+        // R9-2: SQL Hyperion cannot classify may start COPY even without the word, so an
+        // approved Execute of it followed by Sync ends trust in later prepared verdicts.
+        let mut opaque = PreparedState::default();
+        assert!(opaque.record_statement("d", "DO $$ BEGIN PERFORM 1; END $$"));
+        assert!(opaque.record_statement("s", "SELECT 1"));
+        opaque.client_cycle += 1;
+        opaque.confirm_through(1);
+        assert!(opaque.record_portal("pd", "d"));
+        assert!(opaque.record_portal("ps", "s"));
+        let (risk, _, may_copy) = opaque.risk_for_portal("pd");
+        assert!(matches!(risk, SqlRisk::Indeterminate(_)) && may_copy);
+        assert_eq!(opaque.risk_for_portal("ps").0, SqlRisk::Safe);
+        opaque.note_possible_copy();
+        opaque.note_sync();
+        assert!(opaque.risk_for_portal("ps").0.needs_approval());
+
+        // R8-1: an untrusted portal (depends on an unconfirmed earlier cycle) may run different
+        // SQL than recorded, so it may start COPY even if the recorded SQL has none.
+        let mut stale = PreparedState::default();
+        assert!(stale.record_statement("s", "SELECT 1"));
+        assert!(!stale.statements["s"].may_copy);
+        stale.client_cycle += 1;
+        assert!(stale.record_portal("", "s"));
+        let (risk, _, may_copy) = stale.risk_for_portal("");
+        assert!(risk.needs_approval());
+        assert!(may_copy);
     }
 
     #[tokio::test]
