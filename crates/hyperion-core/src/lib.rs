@@ -11,6 +11,7 @@ pub mod pg_sql;
 pub mod policy;
 pub mod presets;
 pub mod protocol;
+pub mod redis_resp;
 pub mod sni;
 pub mod token;
 pub mod untrusted;
@@ -62,6 +63,11 @@ pub use protocol::{
     EscalationSummary, HealthResponse, MAX_BODY_PREVIEW_BYTES, MAX_ESCALATION_TIMEOUT_SECS,
     MAX_PENDING_ESCALATIONS, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, PROXY_ENV_VARS,
     PolicyAction, WsServerEvent, is_relay_allowed_path,
+};
+pub use redis_resp::{
+    DEFAULT_REDIS_PORT, GHOST_REDIS_USER_PREFIX, REDIS_BULK_DELETE_THRESHOLD, RedisDsn,
+    RedisRiskKind, build_ghost_redis_session_dsn, ghost_redis_user_for, is_redis_dsn,
+    parse_redis_dsn,
 };
 pub use sni::{
     MAX_TLS_CLIENT_HELLO_BYTES, MAX_TLS_RECORDS_PER_HELLO, SniDecision, SniParseStatus,
