@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "hyperion"
 
 [[bin]]
 name = "hyperion"
 path = "src/main.rs"
+
+[[bin]]
+name = "hyp"
+path = "src/bin/hyp.rs"
 
 [lints]
 workspace = true

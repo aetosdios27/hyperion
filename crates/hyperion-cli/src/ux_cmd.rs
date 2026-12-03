@@ -1143,7 +1143,9 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
             let hyp_canon = fs::canonicalize(&hyp_path).unwrap_or_else(|_| hyp_path.clone());
             let hyperion_canon =
                 fs::canonicalize(&hyperion_path).unwrap_or_else(|_| hyperion_path.clone());
-            if hyp_canon != hyperion_canon {
+            if hyp_canon != hyperion_canon
+                && !binaries_have_same_version(&hyp_canon, &hyperion_canon)
+            {
                 checks.push(DoctorCheck {
                     id: "cli_alias".to_owned(),
                     status: CheckStatus::Warn,
@@ -1653,6 +1655,26 @@ fn unix_is_owner_only(path: &Path) -> Option<bool> {
 #[cfg(not(unix))]
 fn unix_is_owner_only(_path: &Path) -> Option<bool> {
     None
+}
+
+fn binaries_have_same_version(a: &Path, b: &Path) -> bool {
+    let read_ver = |bin: &Path| -> Option<String> {
+        let out = std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+    matches!((read_ver(a), read_ver(b)), (Some(va), Some(vb)) if va == vb)
 }
 
 /// Searches `PATH` for an executable named `program`.
