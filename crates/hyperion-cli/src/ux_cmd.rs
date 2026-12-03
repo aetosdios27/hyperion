@@ -1012,7 +1012,15 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     let mut vault_keys_set: Option<HashSet<String>> = None;
     let mut has_webhook_signing_secret = false;
 
-    if vault_key_path.is_file() && matches!(unix_is_owner_only(&vault_key_path), Some(false)) {
+    if !data_dir.is_dir() {
+        checks.push(DoctorCheck {
+            id: "vault".to_owned(),
+            status: CheckStatus::Warn,
+            message: "vault is not initialized yet".to_owned(),
+            remediation: Some("hyp init".to_owned()),
+        });
+    } else if vault_key_path.is_file() && matches!(unix_is_owner_only(&vault_key_path), Some(false))
+    {
         checks.push(DoctorCheck {
             id: "vault".to_owned(),
             status: CheckStatus::Fail,

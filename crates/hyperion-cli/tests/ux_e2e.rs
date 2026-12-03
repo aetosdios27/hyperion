@@ -230,6 +230,14 @@ fn doctor_reports_failures_and_passes_after_init() {
     assert_eq!(before_json["schema_version"], 1);
     assert_eq!(before_json["healthy"], false);
     assert!(before_json["summary"]["fail"].as_u64().unwrap_or(0) >= 2);
+    let before_vault = before_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "vault")
+        .expect("vault check present");
+    assert_eq!(before_vault["status"], "warn");
+    assert_eq!(before_vault["remediation"], "hyp init");
 
     // Initialize and re-run doctor: must be healthy.
     let init = cli_cmd(&home).arg("init").output().expect("run init");

@@ -2,20 +2,25 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/svg/banner-light.svg">
-    <img alt="hyperion: zero-trust command fabric for AI agents" src="assets/brand/svg/banner-light.svg" width="100%">
+    <img alt="hyperion: runtime credential isolation and blast-radius control for AI agents" src="assets/brand/svg/banner-light.svg" width="100%">
   </picture>
 </p>
 
 # Hyperion
 
-**Single-binary zero-trust Ghost Credentials proxy and Freeze-and-Escalate human-in-the-loop approvals for AI agents.**
-Hyperion sits on the local wire between your agents (`claude`, `codex`, `opencode`, or any HTTP/S tool) and upstream APIs—keeping raw API keys out of agent processes and pausing high-risk writes for your approval before they ever hit production.
+**Runtime credential isolation and blast-radius control for AI agents.**
+
+Hyperion is a single-binary Rust runtime authority layer that sits on the wire between your AI agents (Codex, OpenCode, Claude Code, custom Python/Node/Go scripts, or containers) and upstream APIs—so a prompt-injected agent can neither steal your raw API keys nor execute destructive production writes without your approval:
+
+- **Zero raw secrets in agent RAM:** Agents only ever hold `HYP_GHOST_*` placeholders in `.env` and process memory (`echo $GITHUB_TOKEN` prints `HYP_GHOST_GITHUB_TOKEN`). Real credentials are swapped in memory at the TLS boundary—host-pinned to their intended API—and scrubbed back out of every response.
+- **Drop-in with unmodified tools:** Works out of the box with unmodified `gh`, `curl`, `python3`, `node`, `bun`, `deno`, and standard SDKs—no bespoke SaaS adapters, no OAuth apps, and zero application code changes.
+- **Mid-flight TLS packet freeze:** Destructive mutations (`gh repo delete`, Stripe charges/refunds, GitHub releases/merges, cloud deploys, Slack/email sends) pause at the TLS layer *before a single byte leaves the box*, opening a human approval card (`[a]` Approve · `[d]` Deny · `[e]` Edit).
 
 ---
 
-## Install
+## 30-Second Quickstart
 
-### Prebuilt binary (Linux, macOS & Windows)
+### 1. Install
 
 ```bash
 # macOS / Linux (curl)
@@ -30,107 +35,104 @@ brew install aetosdios27/tap/hyperion
 irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
 ```
 
-### Build from source
-
-Requires **Rust 1.88+** (and **Bun** if rebuilding the embedded web UI in `ui/`):
+<details>
+<summary>Build from source (Rust 1.88+)</summary>
 
 ```bash
 cargo build --release --bin hyperion
 ```
 
----
+</details>
 
-## 60-Second Quickstart
-
-Initialize your local MITM root CA, starter `hyperion.toml`, and SQLite audit ledger, then wrap your agent:
+### 2. Initialize, ghost your `.env`, and run unmodified `gh`
 
 ```bash
-hyperion init
-hyperion run --preset default --env-file .env -- <your-agent>   # e.g. codex, opencode, claude, python agent.py
+# Create ~/.hyperion, a 10-year local MITM CA, combined ca-bundle.pem, starter policy, and SQLite ledger
+hyp init
+
+# Move plaintext secrets from ./.env into the encrypted vault and rewrite .env with HYP_GHOST_* placeholders
+hyp env ghost
+
+# Run unmodified `gh pr list` — child sees GITHUB_TOKEN=HYP_GHOST_GITHUB_TOKEN, wire swap happens in memory
+hyp run -- gh pr list
+
+# Verify end-to-end MITM trust, Ghost swap + scrub, and SSE flush latency across installed runtimes
+hyp doctor --deep
 ```
 
-Hyperion starts an ephemeral MITM proxy and control plane, wires proxy and CA trust env vars across OpenSSL, Node.js, Python, and curl, replaces `.env` secrets with `HYP_GHOST_*` placeholders in memory, and freezes dangerous writes (Stripe charges, GitHub releases/merges/deletes, cloud deploys, Slack/email sends) for your approval.
-
-### 10-Second Safe Demo (`httpbin.org`)
-
-Test Ghost Credentials + Freeze-and-Escalate without touching a real API:
-
-```bash
-hyperion secret set DEMO_TOKEN --value "super-secret-value"
-hyperion run --preset demo --secret DEMO_TOKEN=DEMO_TOKEN -- \
-  sh -c 'curl -sS -X POST https://httpbin.org/post -H "Authorization: Bearer $DEMO_TOKEN" -d "{\"hello\":\"world\"}"'
-```
-
-1. The child process only sees `DEMO_TOKEN=HYP_GHOST_DEMO_TOKEN`.
-2. `--preset demo` freezes `POST https://httpbin.org/post` and opens the inline approval drawer.
-3. Approve it (`[a]`) — Hyperion injects the real token outbound and scrubs the echoed response back to `[REDACTED:HYP_GHOST_DEMO_TOKEN]`.
+> **Shorthand:** `hyp <agent>` is equivalent to `hyp run -- <agent>` (e.g. `hyp codex`, `hyp opencode`, `hyp claude`, `hyp python agent.py`).
+>
+> **macOS note for Go CLIs (`gh`, `kubectl`):** Linux Go reads `SSL_CERT_FILE` automatically; on macOS, Go's `crypto/x509` reads the system Keychain, so trust `~/.hyperion/ca.pem` in your login keychain if wrapping Go binaries on macOS.
 
 ---
 
-## How Ghost Credentials Work
+## Shipped vs. Roadmap
+
+Clear boundary between what works in the binary today and what is queued next:
+
+| Capability | Status | Command / Notes |
+| --- | --- | --- |
+| **Ghost Credentials (`HYP_GHOST_*`) + `.env` smart ghosting** | **Shipped (`v0.2`)** | `hyp env ghost`, `hyp secret set`, host-pinned header/body/URI swap, zeroized memory |
+| **Mid-flight TLS Freeze-and-Escalate + native surfaces** | **Shipped (`v0.2`)** | Inline PTY drawer, `tmux` popup, operator-authenticated local UI, `--tunnel` relay, Slack & HMAC webhooks |
+| **Cross-runtime CA bundle + `hyp doctor --deep` / `--fix`** | **Shipped (`v0.2`)** | Merged `ca-bundle.pem`, `NODE_USE_ENV_PROXY=1`, `ALL_PROXY` strip, live loopback probe across `curl`/`python3`/`node`/`bun`/`deno` |
+| **Revocable Capability Leases (`hyp lease`)** | **Shipped (`v0.2`)** | Time-bounded scoped leases (`github:read`, `stripe:write`, declarative `policy:<name>`) |
+| **Local / Docker Split-Plane Egress Gateway** | **Shipped (`v0.2`)** | `hyp gateway` + `hyp docker run` (zero-secret containers, strict Docker flag allowlist) |
+| **Remote Tailscale / WireGuard Split-Plane Egress** | **Roadmap (`v0.3–v1.0`)** | Remote multi-host gateway fleets & kernel-enforced egress over Tailscale/WireGuard |
+| **Live LLM Dollar / Token Spend Circuit Breakers** | **Roadmap (`v0.3–v1.0`)** | Real-time per-lease token & USD budget enforcement across inference providers |
+| **Host-Level OS Sandboxing (`hyp run --sandbox`)** | **Roadmap (`v0.3–v1.0`)** | macOS Seatbelt / Linux `bwrap`+Landlock wrapper preventing same-UID vault reads |
+
+---
+
+## How Runtime Credential Isolation Works
 
 ```text
-  AI Agent (sees HYP_GHOST_* only)
+  AI Agent / CLI (sees HYP_GHOST_* only — zero raw keys in env or RAM)
        │
-       │  HTTP/S + HYP_GHOST_* placeholders
+       │  HTTP/S (HTTP/1.1 & HTTP/2) + HYP_GHOST_* placeholders
        ▼
   Hyperion Local MITM Proxy
        ├── 1. Policy Engine (presets + hyperion.toml) → allow / deny / freeze
-       ├── 2. Ghost Vault (OS keyring / vault / --env-file) → host-scoped injection
-       ├── 3. Approval Surface → inline PTY / tmux / MCP / floating / tunnel card
-       └── 4. SQLite WAL Audit Ledger + response scrubbing ([REDACTED:HYP_GHOST_*])
+       ├── 2. Capability Lease Gate → host, method, scheme, port, path verification
+       ├── 3. Ghost Vault → host-pinned substitution (headers, body, PathAndQuery)
+       ├── 4. Freeze-and-Escalate → pause in-flight until human approves / edits / denies
+       └── 5. Response Scrubber + SQLite WAL Ledger → scrub raw/base64/percent/JSON leaks
        │
        │  Real credentials injected in memory on the wire
        ▼
-  Upstream APIs (Stripe, GitHub, Anthropic, OpenAI, Cloud, ...)
+  Upstream APIs (GitHub, Stripe, OpenAI, Anthropic, Cloud, Internal APIs...)
 ```
 
-**Security guarantees:**
+---
 
-- **Agents never see raw secrets:** Child processes only receive `HYP_GHOST_*` placeholders in environment variables and tool outputs. Resolved secret buffers are zeroized in memory on drop and never written to logs, errors, or audit rows.
-- **Response scrubbing & streaming SSE protection:** Real secrets are injected in memory outbound and stripped (`[REDACTED:HYP_GHOST_*]`) from upstream responses—both raw and percent-encoded—including rolling-window incremental scrubbing across streaming SSE (`text/event-stream`) and chunked responses. Hyperion forces `Accept-Encoding: identity` and fails closed if an upstream returns a compressed response on a secret-bearing request.
-- **Host-scoped & LLM body-protected:** Known keys (`STRIPE_*`, `GITHUB_*`, `ANTHROPIC_*`, `OPENAI_*`, etc.) only substitute on their real API hosts. Non-LLM secrets never substitute into LLM inference hosts (`api.anthropic.com`, `api.openai.com`, etc.), and LLM API request bodies are never substituted.
-- **Trust-On-First-Use (TOFU) host pinning:** Unscoped custom `.env` secrets automatically freeze on first contact with an unseen host so you explicitly approve and pin the destination for the session.
-- **Fail closed by default:** Policy parse/evaluation errors, unknown `HYP_GHOST_*` placeholders, vault errors, oversized bodies, non-TLS/non-HTTP `CONNECT` tunnels, and timed-out or dropped escalations all deny the request.
+## Security & Architecture
+
+Hyperion is engineered fail-closed with deterministic wire guarantees—not probabilistic LLM guardrails:
+
+- **Formal verification (`cargo kani`) & property testing (`proptest`):**
+  - 4 **Kani (CBMC) bounded model-checking harnesses** run as a required CI gate on `hyperion-core`, mathematically proving Ghost host-scoping isolation, streaming response scrubbing across arbitrary chunk boundaries, and escalation terminal-state invariants.
+  - **`proptest` fuzz suites** exercise rolling-window chunk-boundary secret splitting, percent/Base64/JSON-escaped secret encodings, and URL/path normalization edge cases.
+- **Memory & secret hygiene:** `#![forbid(unsafe_code)]` across all workspace crates; zero `.unwrap()`/`.expect()` in proxy request paths; secrets wrapped in `zeroize::Zeroizing` and compared in constant time (`subtle`); never logged to stdout, errors, or SQLite.
+- **Host-pinned substitution & LLM body protection:** Built-in provider host bindings (`api.github.com`, `api.stripe.com`, `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, etc.), Trust-On-First-Use (TOFU) host pinning for custom `.env` secrets, and hard blocking of secret substitution inside LLM inference request bodies.
+- **Streaming response scrubbing & bounded compression fallback:** Rolling-window `StreamScrubber` scrubs raw, percent-encoded, standard/URL-safe Base64, HTTP Basic Auth, and JSON-escaped secret forms across chunked/SSE responses. Forces `Accept-Encoding: identity` and falls back to bounded `gzip`/`deflate` decompression + scrubbing (16 MiB / 20× ratio cap) if an upstream ignores `Accept-Encoding`.
+- **Locked-down local control plane:** `127.0.0.1:8788` requires a 32-byte per-session operator token (`~/.hyperion/control.token`, `0600`) with strict `Origin`/`Host` loopback allowlisting (blocking agent self-approval and browser CSWSH) and `HttpOnly; SameSite=Strict` cookie bootstrap for the browser dashboard. Public `--relay` isolates strictly to single-use HMAC-SHA256 capability URLs.
+- **Honest trust boundaries:** See [`SECURITY.md`](./SECURITY.md) for the full threat model distinguishing local same-UID `hyp run` ergonomics from sterile container isolation via `hyp docker run` / `hyp gateway`.
 
 ---
 
-## Native-to-Source Approval Surfaces (`--surface`)
+## Built-in Policy Presets & Custom Rules
 
-Hyperion auto-detects the most native approval surface (`--surface auto|terminal|tmux|floating|browser|none`, or `HYPERION_SURFACE`, or `--no-popup`):
+Pass `--preset <name>` (or let `hyp run` auto-apply `default` when `hyperion.toml` has no custom rules):
 
-- **Terminal CLI agents (`claude`, `codex`, `opencode`, etc.):**
-  Bottom-docked inline PTY drawer right inside your session with single-keystroke controls:
-  `[a]` Approve · `[s]` Allow for session · `[d]` Deny · `[e]` Edit · `[v]` Details.
-  When running inside tmux, Hyperion automatically opens a centered `tmux display-popup`.
-- **AI Harnesses & ADEs (T3 Code, Claude Code, Cursor, VS Code, Codex, OpenCode):**
-  Run `hyperion mcp` so the agent can see pending escalations and tell you where to approve them (it is notify-only: no MCP tool can approve, because the harness is untrusted), and auto-configure any installed harness with:
-  ```bash
-  hyperion adapter detect
-  hyperion adapter show cursor
-  hyperion adapter install cursor --apply
-  ```
-- **Detached & Mobile (`hyperion up --tunnel`):**
-  On Wayland/Hyprland, Hyperion spawns a centered floating mini-terminal (`ghostty`, `foot`, `alacritty`, or `kitty`). Add `--tunnel` to expose an isolated `cloudflared` relay serving the embedded graphite/amber permission card over single-use HMAC-SHA256 capability URLs—strictly blocking `/api/audit` and `/api/events` on the public relay.
-
----
-
-## Built-in Policy Presets (`--preset`)
-
-Pass one or more `--preset` flags to `hyperion run` or `hyperion up`:
-
-| Preset | Freezes |
+| Preset | Freezes Mid-Flight |
 | --- | --- |
 | `default` | Combines `stripe`, `github`, `cloud`, and `messaging` |
+| `github` | `api.github.com` all `DELETE` requests (`gh repo delete`), plus releases, PR merges, and git ref mutations |
 | `stripe` | `api.stripe.com` `POST`/`PUT`/`DELETE` on charges, refunds, transfers, payouts, payment intents, subscriptions |
-| `github` | `api.github.com` all `DELETE` requests, plus releases, PR merges, and git ref mutations |
 | `cloud` | `api.vercel.com`, `api.machines.dev`, `api.cloudflare.com` `POST`/`PUT`/`DELETE` |
 | `messaging` | Slack `chat.postMessage`, Resend `/emails*`, SendGrid `/v3/mail/send*` |
 | `demo` | `httpbin.org` `POST`/`PUT`/`DELETE` (safe sandbox testing) |
 
-### Custom Policy (`hyperion.toml`)
-
-Rules evaluate top-to-bottom (**first match wins**). Supported rule fields: `id`, `description`, `action` (`"allow" | "deny" | "freeze"`), `hosts`, `methods`, `paths`, `header_present`, `body_contains`, and `timeout_secs` (`1..=3600`).
+Custom rules in `~/.hyperion/hyperion.toml` evaluate top-to-bottom (**first match wins**):
 
 ```toml
 version = 1
@@ -158,100 +160,35 @@ methods = ["DELETE"]
 
 ---
 
-## Capability Leases
+## Capability Leases, Docker Gateway & Multiplayer Approvals
 
-A lease gives an agent narrow, time-limited authority. Requests outside the lease are denied with `403` before any real key is swapped in. Revoking a lease takes effect on the next request.
-
-```bash
-# Scope a whole agent session; the lease is revoked when the command exits.
-hyperion run --lease-scope github:read -- <your-agent>
-
-# Or mint one by hand (the token is printed once) and revoke it later.
-hyperion lease mint --subject ci-bot --scope stripe:read --ttl 1h
-hyperion lease list
-hyperion lease revoke <lease_id>
-```
-
-Built-in scopes are `github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read` and `resend:send`. They only match HTTPS on port 443.
-
-Define your own scopes in `hyperion.toml` and reference them as `policy:<name>`:
-
-```toml
-[leases.scopes.linear_read]
-hosts = ["api.linear.app"]
-methods = ["POST"]
-paths = ["/graphql"]
-# schemes = ["https"]   # default
-# ports = [443]         # default
-```
-
-```bash
-hyperion run --lease-scope policy:linear_read -- <your-agent>
-```
-
-Custom scopes fail closed: an unknown scheme, a non-matching port, a mismatched method, or an ambiguous path (`..`, `;`, or encoded forms like `%2F` and `%3B`) is denied.
+- **Scoped Capability Leases (`hyp lease`):**
+  ```bash
+  hyp run --lease-scope github:read -- <your-agent>
+  hyp lease mint --subject ci-bot --scope stripe:read --ttl 1h
+  hyp lease revoke <lease_id>
+  ```
+  Define declarative custom scopes under `[leases.scopes.<name>]` in `hyperion.toml` and pass `--lease-scope policy:<name>`.
+- **Zero-Secret Containers (`hyp docker run` / `hyp gateway`):**
+  ```bash
+  hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
+  ```
+  Runs the container with zero host secrets behind an ephemeral lease-authenticated split-plane gateway, enforcing a fail-closed Docker flag/mount allowlist and automatic container/lease cleanup.
+- **Native Approval Surfaces & Multiplayer Alerts:**
+  - Inline PTY drawer (`[a]` Approve · `[s]` Allow for session · `[d]` Deny · `[e]` Edit), `tmux` popups, `--tunnel` remote approval cards, notify-only `hyp mcp` + `hyp adapter install`, and Slack / HMAC-SHA256 webhooks (`hyp notify set-secret`).
+- **Diagnostics & Audit Trail:**
+  ```bash
+  hyp status              # Read-only CA, vault, policy, lease & ledger summary (--json supported)
+  hyp doctor --deep       # Live loopback wire probe across curl, python3, node, bun, deno, SSE
+  hyp doctor --fix        # Safe auto-repair for permissions, init, legacy CA, and `hyp` symlink
+  hyp audit --limit 50    # Local SQLite WAL audit trail (--json supported)
+  ```
 
 ---
 
-## Committable Ghost `.env` (`hyp env`)
+## Demo Walkthrough
 
-Convert plaintext `.env` secrets into vault-backed `HYP_GHOST_*` placeholders while leaving non-secret config (`PORT`, `NODE_ENV`, etc.) untouched:
+Want to record or dry-run the 3-beat 15-second demo (`cat .env` -> `gh pr list` with ghost `$GITHUB_TOKEN` -> `gh repo delete` mid-flight freeze)? See [`docs/demo-15s.sh`](./docs/demo-15s.sh).
 
-```bash
-hyp env ghost              # smart-filter secrets into vault, rewrite .env with HYP_GHOST_*
-hyp env status             # inspect ready, missing, plaintext, and config entries
-hyp env unghost            # restore non-secret config values (refuses secrets unless --allow-secret)
-```
-
----
-
-## Container Egress Gateway & `hyp docker run`
-
-Run containers with **zero host secrets** behind Hyperion's split-plane egress gateway (data plane is lease-authenticated proxy *only*; control plane stays strictly on host loopback):
-
-```bash
-# One-command zero-secret container (ephemeral gateway + lease + 0600 temp --env-file + auto-cleanup)
-hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
-
-# Or run a long-lived split-plane gateway for multiple containers
-hyp gateway --listen 172.17.0.1:8787 --control-addr 127.0.0.1:8788
-```
-
-`hyp docker run` enforces a fail-closed Docker flag allowlist (blocking `--network=host`, `--privileged`, `--cap-add`, `--env-file`, `--sig-proxy`, sensitive bind mounts / Docker socket / `~/.hyperion`, and host-backed named volumes), pins the active Docker daemon (`DOCKER_HOST`/`DOCKER_CONTEXT`), tracks containers via `--cidfile` + a reserved `hyperion.run_id` label, stops/kills them on every exit, and revokes the lease before tearing down.
-
----
-
-## Multiplayer Approvals (Slack & Signed Webhooks)
-
-Send Freeze-and-Escalate approval cards to Slack or any HTTPS webhook endpoint with HMAC-SHA256 signatures (`X-Hyperion-Signature-256` + `X-Hyperion-Timestamp`):
-
-```bash
-# Store the webhook signing secret in the vault (outside HYP_GHOST_*; never in any process env)
-hyp notify set-secret
-```
-
-```toml
-[notifications]
-webhook_url = "https://hooks.example.com/hyperion"
-slack_webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
-timeout_secs = 5
-```
-
-Each sink runs with independent concurrency permits and bounded queues so a hung webhook never delays Slack.
-
----
-
-## Audit, Verification & Compliance
-
-Every policy decision, Ghost Credential substitution (placeholder name only—never secret values), and human approval outcome is recorded locally in a SQLite WAL ledger:
-
-```bash
-hyperion audit --limit 50
-hyperion audit --json
-```
-
-- **Memory safety:** `#![forbid(unsafe_code)]` across all workspace crates.
-- **Formal verification:** 4 Kani (CBMC) bounded model-checking harnesses on `hyperion-core` run as a required CI gate, proving Ghost host-scoping isolation, streaming response scrubbing across arbitrary chunk boundaries, and escalation terminal-state invariants.
-- **Zero-trust boundaries:** Localhost-only `/api/audit` and `/api/events`, single-use HMAC-SHA256 capability tokens, bounded request/response/queue limits, and fail-closed `CONNECT` tunnels.
-- **Security disclosures:** See [`SECURITY.md`](./SECURITY.md).
-- **License:** [Apache-2.0](./LICENSE).
+- **Security disclosures:** [`SECURITY.md`](./SECURITY.md)
+- **License:** [Apache-2.0](./LICENSE)
