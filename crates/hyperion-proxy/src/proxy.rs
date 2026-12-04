@@ -429,6 +429,10 @@ impl HyperionProxyHandler {
         if has_active_lease || !self.shared.policy.defaults().splice_unmatched_tls {
             return SniDecision::Mitm;
         }
+        // Any host may serve git pushes; a spliced tunnel would bypass the force-push guard.
+        if self.shared.policy.git_guard().enabled {
+            return SniDecision::Mitm;
+        }
         if self.shared.policy.defaults().unmatched_action != PolicyAction::Allow {
             return SniDecision::Mitm;
         }
@@ -853,6 +857,23 @@ impl HyperionProxyHandler {
                     "First time sending unscoped secret to {normalized_host}"
                 ));
             }
+        }
+
+        // v0.4 force-push guard: runs after session-allow, so a remembered approval for the
+        // endpoint never waives review of a destructive push to a protected ref.
+        if effective_action == PolicyAction::Allow
+            && let Some(hit) = crate::git_guard::assess_push(
+                self.shared.policy.git_guard(),
+                &method,
+                &path,
+                &headers_vec,
+                &body_bytes,
+            )
+            .await
+        {
+            effective_action = PolicyAction::Freeze;
+            effective_rule_id = Some(hit.rule_id);
+            effective_rule_description = Some(hit.description);
         }
 
         let mut escalation_id: Option<String> = None;

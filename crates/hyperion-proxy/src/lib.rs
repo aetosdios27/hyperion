@@ -5,6 +5,7 @@ pub mod control;
 pub mod error;
 pub mod escalate;
 pub mod gateway;
+pub mod git_guard;
 pub mod lease;
 pub mod notify;
 pub mod pg_proxy;
