@@ -240,12 +240,6 @@ fn parse_host_port(hostport: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
-/// Whether `value` is a Redis DSN Hyperion can serve through a Ghost Redis listener.
-#[must_use]
-pub fn is_redis_dsn(value: &str) -> bool {
-    parse_redis_dsn(value).is_some()
-}
-
 /// The per-DSN local user for a granted placeholder: `hyp_ghost_redis_<12 hex of sha256>`.
 #[must_use]
 pub fn ghost_redis_user_for(placeholder: &str) -> String {
@@ -330,15 +324,6 @@ impl RedisCommand {
         self.args
             .first()
             .map(|n| String::from_utf8_lossy(n).to_ascii_uppercase())
-            .unwrap_or_default()
-    }
-
-    /// Upper-cased argument `i` (lossy), or empty.
-    #[must_use]
-    pub fn arg_upper(&self, i: usize) -> String {
-        self.args
-            .get(i)
-            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
             .unwrap_or_default()
     }
 
@@ -550,12 +535,6 @@ impl RespReplyFramer {
             stack: Vec::new(),
             frame_open: false,
         }
-    }
-
-    /// Whether a top-level reply has started but not finished.
-    #[must_use]
-    pub fn mid_frame(&self) -> bool {
-        self.frame_open
     }
 
     /// Feeds one chunk, appending boundary events (offsets relative to `data`).
@@ -810,6 +789,9 @@ pub enum RedisVerdict {
     Allow,
     Escalate(RedisRiskKind),
     Control(RedisControl),
+    /// Refused outright, never escalated: the reply would reveal the real credential
+    /// (`CONFIG GET`, user-revealing `ACL` subcommands, `CLIENT INFO` / `CLIENT LIST`).
+    Deny,
 }
 
 /// Where a command's key arguments sit (for redacted previews).
@@ -1111,11 +1093,18 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         return RedisVerdict::Escalate(RedisRiskKind::Unknown);
     }
     let name = String::from_utf8_lossy(raw_name).to_ascii_uppercase();
+    // Redis compares option and subcommand names with `strcasecmp` on C strings, so `BY\0x`
+    // reads as `BY`. Deny checks use the C-string view (prefix before NUL); allow decisions
+    // treat any NUL in an option position as ambiguous and escalate.
     let sub = |i: usize| -> String {
         args.get(i)
-            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+            .map(|a| {
+                let c = a.split(|&b| b == 0).next().unwrap_or_default();
+                String::from_utf8_lossy(c).to_ascii_uppercase()
+            })
             .unwrap_or_default()
     };
+    let nul_in = |from: usize| args.iter().skip(from).any(|a| a.contains(&0));
 
     let control = match name.as_str() {
         "AUTH" => Some(RedisControl::Auth),
@@ -1132,8 +1121,19 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         return RedisVerdict::Control(control);
     }
 
+    match (name.as_str(), sub(1).as_str()) {
+        ("CONFIG", "GET")
+        | ("ACL", "WHOAMI" | "LIST" | "GETUSER" | "DRYRUN" | "USERS" | "LOG")
+        | ("CLIENT", "INFO" | "LIST") => return RedisVerdict::Deny,
+        _ => {}
+    }
+
     if let Some((_, kind)) = ESCALATE.iter().find(|(n, _)| *n == name) {
         return RedisVerdict::Escalate(*kind);
+    }
+
+    if matches!(name.as_str(), "CLIENT" | "OBJECT" | "MEMORY" | "XGROUP") && nul_in(1) {
+        return RedisVerdict::Escalate(RedisRiskKind::Unknown);
     }
 
     match name.as_str() {
@@ -1147,8 +1147,8 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         }
         "CLIENT" => {
             return match sub(1).as_str() {
-                "SETNAME" | "GETNAME" | "ID" | "INFO" | "SETINFO" | "NO-EVICT" | "NO-TOUCH"
-                | "GETREDIR" | "TRACKINGINFO" => RedisVerdict::Allow,
+                "SETNAME" | "GETNAME" | "ID" | "SETINFO" | "NO-EVICT" | "NO-TOUCH" | "GETREDIR"
+                | "TRACKINGINFO" => RedisVerdict::Allow,
                 "REPLY" => RedisVerdict::Escalate(RedisRiskKind::ReplyMode),
                 _ => RedisVerdict::Escalate(RedisRiskKind::Admin),
             };
@@ -1177,10 +1177,11 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         "XREADGROUP" => return RedisVerdict::Allow,
         "SORT" | "SORT_RO" => {
             // BY / GET dereference arbitrary other keys by pattern.
-            let reads_patterns = args
-                .iter()
-                .skip(2)
-                .any(|a| a.eq_ignore_ascii_case(b"BY") || a.eq_ignore_ascii_case(b"GET"));
+            let reads_patterns = nul_in(2)
+                || args
+                    .iter()
+                    .skip(2)
+                    .any(|a| a.eq_ignore_ascii_case(b"BY") || a.eq_ignore_ascii_case(b"GET"));
             return if reads_patterns {
                 RedisVerdict::Escalate(RedisRiskKind::KeyspaceScan)
             } else {
@@ -1188,7 +1189,7 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
             };
         }
         "COPY" => {
-            let other_db = args.iter().skip(3).any(|a| a.eq_ignore_ascii_case(b"DB"));
+            let other_db = nul_in(3) || args.iter().skip(3).any(|a| a.eq_ignore_ascii_case(b"DB"));
             return if other_db {
                 RedisVerdict::Escalate(RedisRiskKind::CrossDb)
             } else {
@@ -1354,6 +1355,238 @@ pub fn redact_redis_preview(args: &[Vec<u8>]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Credential scrubber
+// ---------------------------------------------------------------------------
+
+/// Bulk / verbatim / blob-error payloads up to this size are buffered and rewritten with the
+/// ghost value (length prefix recomputed). Larger payloads are streamed and masked in place
+/// with `*` of the same length, so memory stays bounded.
+pub const MAX_SCRUB_BUFFERED_BULK: usize = 1024 * 1024;
+
+#[derive(Debug)]
+enum ScrubState {
+    Line,
+    Buffered { kind: u8, need: usize, buf: Vec<u8> },
+    Streamed { remaining: u64 },
+    Crlf(u8),
+}
+
+/// Rewrites real credential bytes in upstream replies before they reach the client.
+///
+/// Simple strings, errors, bulk strings, verbatim strings and blob errors are scanned; every
+/// occurrence of a real value is replaced by its ghost counterpart, and RESP length prefixes
+/// are rewritten to match. Operates on the raw stream, so top-level frame boundaries are
+/// preserved for the reply framer that runs on its output.
+pub struct RespSecretScrubber {
+    /// (real, ghost), longest real value first. Empty values are never added.
+    pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    max_pattern: usize,
+    state: ScrubState,
+    line: Vec<u8>,
+    carry: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for RespSecretScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RespSecretScrubber")
+            .field("patterns", &self.pairs.len())
+            .finish()
+    }
+}
+
+impl RespSecretScrubber {
+    /// `pairs` are `(real, ghost)`; ghosts must not contain CR or LF (callers pass the ghost
+    /// user and per-run token, which never do). Empty real values are ignored.
+    #[must_use]
+    pub fn new(pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>) -> Self {
+        let mut pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = pairs
+            .into_iter()
+            .filter(|(real, ghost)| {
+                !real.is_empty() && !ghost.iter().any(|b| *b == b'\r' || *b == b'\n')
+            })
+            .collect();
+        pairs.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
+        let max_pattern = pairs.iter().map(|(r, _)| r.len()).max().unwrap_or(0);
+        Self {
+            pairs,
+            max_pattern,
+            state: ScrubState::Line,
+            line: Vec::new(),
+            carry: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    fn match_at(&self, data: &[u8], i: usize) -> Option<usize> {
+        self.pairs
+            .iter()
+            .position(|(real, _)| data.get(i..i + real.len()) == Some(real.as_slice()))
+    }
+
+    fn replace_all(&self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            match self.match_at(data, i) {
+                Some(p) => {
+                    out.extend_from_slice(&self.pairs[p].1);
+                    i += self.pairs[p].0.len();
+                }
+                None => {
+                    out.push(data[i]);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Masks matches that start before `limit` (and fit in `data`) with same-length `*`.
+    fn mask_prefix(&self, data: &[u8], limit: usize, out: &mut Vec<u8>) -> usize {
+        let mut i = 0;
+        while i < limit {
+            match self.match_at(data, i) {
+                Some(p) => {
+                    let len = self.pairs[p].0.len();
+                    out.extend(std::iter::repeat_n(b'*', len));
+                    i += len;
+                }
+                None => {
+                    out.push(data[i]);
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    /// Feeds raw upstream bytes; appends scrubbed bytes to `out`.
+    pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), RespError> {
+        if self.pairs.is_empty() {
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < data.len() {
+            match &mut self.state {
+                ScrubState::Crlf(n) => {
+                    let take = usize::from(*n).min(data.len() - i);
+                    out.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    // `take <= *n <= 2`.
+                    *n -= u8::try_from(take).unwrap_or(*n);
+                    if *n == 0 {
+                        self.state = ScrubState::Line;
+                    }
+                }
+                ScrubState::Buffered { kind, need, buf } => {
+                    let take = (*need).min(data.len() - i);
+                    buf.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    *need -= take;
+                    if *need == 0 {
+                        let kind = *kind;
+                        let buf = std::mem::take(buf);
+                        let buf = Zeroizing::new(buf);
+                        let Some(payload) = buf.strip_suffix(b"\r\n") else {
+                            return Err(RespError::BadBulkTerminator);
+                        };
+                        let rewritten = Zeroizing::new(self.replace_all(payload));
+                        out.push(kind);
+                        out.extend_from_slice(rewritten.len().to_string().as_bytes());
+                        out.extend_from_slice(b"\r\n");
+                        out.extend_from_slice(&rewritten);
+                        out.extend_from_slice(b"\r\n");
+                        self.state = ScrubState::Line;
+                    }
+                }
+                ScrubState::Streamed { remaining } => {
+                    let avail = (data.len() - i) as u64;
+                    let take_u64 = (*remaining).min(avail);
+                    let take = usize::try_from(take_u64).unwrap_or(data.len() - i);
+                    *remaining -= take_u64;
+                    let done = *remaining == 0;
+                    let mut window = Zeroizing::new(std::mem::take(&mut *self.carry));
+                    window.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    let limit = if done {
+                        window.len()
+                    } else {
+                        window
+                            .len()
+                            .saturating_sub(self.max_pattern.saturating_sub(1))
+                    };
+                    let consumed = self.mask_prefix(&window, limit, out);
+                    if done {
+                        self.state = ScrubState::Crlf(2);
+                    } else {
+                        self.carry.extend_from_slice(&window[consumed..]);
+                    }
+                }
+                ScrubState::Line => {
+                    let rest = &data[i..];
+                    let (piece, complete) = match rest.iter().position(|&b| b == b'\n') {
+                        Some(nl) => (&rest[..=nl], true),
+                        None => (rest, false),
+                    };
+                    if self.line.len().saturating_add(piece.len()) > MAX_RESP_LINE_BYTES + 2 {
+                        return Err(RespError::LineTooLong);
+                    }
+                    self.line.extend_from_slice(piece);
+                    i += piece.len();
+                    if complete {
+                        let line = Zeroizing::new(std::mem::take(&mut self.line));
+                        self.process_line(&line, out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<(), RespError> {
+        let Some(body) = line.strip_suffix(b"\r\n") else {
+            return Err(RespError::BadLineEnding);
+        };
+        let Some((&kind, rest)) = body.split_first() else {
+            return Err(RespError::BadType);
+        };
+        match kind {
+            b'+' | b'-' => {
+                out.push(kind);
+                out.extend_from_slice(&self.replace_all(rest));
+                out.extend_from_slice(b"\r\n");
+            }
+            b'$' | b'=' | b'!' => {
+                let len = parse_decimal(rest)?;
+                if len == -1 && kind == b'$' {
+                    out.extend_from_slice(line);
+                    return Ok(());
+                }
+                let len = u64::try_from(len).map_err(|_| RespError::BadBulkLength)?;
+                if len > MAX_RESP_REPLY_BULK_BYTES {
+                    return Err(RespError::BadBulkLength);
+                }
+                match usize::try_from(len) {
+                    Ok(n) if n <= MAX_SCRUB_BUFFERED_BULK => {
+                        self.state = ScrubState::Buffered {
+                            kind,
+                            need: n + 2,
+                            buf: Vec::with_capacity(n + 2),
+                        };
+                    }
+                    _ => {
+                        out.extend_from_slice(line);
+                        self.state = ScrubState::Streamed { remaining: len };
+                    }
+                }
+            }
+            _ => out.extend_from_slice(line),
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reply builders
 // ---------------------------------------------------------------------------
 
@@ -1506,6 +1739,7 @@ mod tests {
             vec!["MGET", "a", "b"],
             vec!["DEL", "a", "b"],
             vec!["CLIENT", "SETNAME", "x"],
+            vec!["COPY", "a", "b", "REPLACE"],
             vec!["SCAN", "0"],
             vec!["SORT", "list", "LIMIT", "0", "10"],
         ];
@@ -1519,7 +1753,7 @@ mod tests {
         let esc = [
             (vec!["FLUSHALL"], RedisRiskKind::Flush),
             (vec!["flushdb", "ASYNC"], RedisRiskKind::Flush),
-            (vec!["CONFIG", "GET", "requirepass"], RedisRiskKind::Admin),
+            (vec!["CONFIG", "REWRITE"], RedisRiskKind::Admin),
             (vec!["EVAL", "return 1", "0"], RedisRiskKind::Scripting),
             (vec!["KEYS", "*"], RedisRiskKind::KeyspaceScan),
             (vec!["CLIENT", "KILL", "ID", "1"], RedisRiskKind::Admin),
@@ -1554,6 +1788,60 @@ mod tests {
         assert_eq!(
             classify_redis_command(&[b"GET\x00".to_vec()]),
             RedisVerdict::Escalate(RedisRiskKind::Unknown)
+        );
+        for deny in [
+            vec!["CONFIG", "GET", "requirepass"],
+            vec!["config", "get", "masterauth"],
+            vec!["ACL", "WHOAMI"],
+            vec!["ACL", "LIST"],
+            vec!["ACL", "GETUSER", "app"],
+            vec!["ACL", "DRYRUN", "app", "GET", "k"],
+            vec!["CLIENT", "INFO"],
+            vec!["CLIENT", "LIST"],
+        ] {
+            assert_eq!(
+                classify_redis_command(&args(&deny)),
+                RedisVerdict::Deny,
+                "{deny:?}"
+            );
+        }
+        assert_eq!(
+            classify_redis_command(&args(&["CONFIG", "SET", "x", "y"])),
+            RedisVerdict::Escalate(RedisRiskKind::Admin)
+        );
+    }
+
+    #[test]
+    fn nul_in_option_tokens_is_ambiguous_and_escalates() {
+        let raw = |parts: &[&[u8]]| -> Vec<Vec<u8>> { parts.iter().map(|p| p.to_vec()).collect() };
+        assert_eq!(
+            classify_redis_command(&raw(&[b"SORT", b"l", b"BY\0x", b"w_*"])),
+            RedisVerdict::Escalate(RedisRiskKind::KeyspaceScan)
+        );
+        assert_eq!(
+            classify_redis_command(&raw(&[b"SORT_RO", b"l", b"get\0", b"#"])),
+            RedisVerdict::Escalate(RedisRiskKind::KeyspaceScan)
+        );
+        assert_eq!(
+            classify_redis_command(&raw(&[b"COPY", b"a", b"b", b"DB\0", b"3"])),
+            RedisVerdict::Escalate(RedisRiskKind::CrossDb)
+        );
+        assert_eq!(
+            classify_redis_command(&raw(&[b"CLIENT", b"SETNAME\0x", b"n"])),
+            RedisVerdict::Escalate(RedisRiskKind::Unknown)
+        );
+        assert_eq!(
+            classify_redis_command(&raw(&[b"OBJECT", b"ENCODING\0", b"k"])),
+            RedisVerdict::Escalate(RedisRiskKind::Unknown)
+        );
+        // C-string prefix matching still denies credential-revealing subcommands.
+        assert_eq!(
+            classify_redis_command(&raw(&[b"CONFIG", b"GET\0zz", b"requirepass"])),
+            RedisVerdict::Deny
+        );
+        assert_eq!(
+            classify_redis_command(&raw(&[b"CLIENT", b"list\0", b"x"])),
+            RedisVerdict::Deny
         );
     }
 
@@ -1636,6 +1924,59 @@ mod tests {
         assert_eq!(frame_all(&long, 4096), Err(RespError::LineTooLong));
     }
 
+    fn scrub_all(pairs: &[(&str, &str)], data: &[u8], chunk: usize) -> Result<Vec<u8>, RespError> {
+        let mut scrubber = RespSecretScrubber::new(
+            pairs
+                .iter()
+                .map(|(r, g)| (Zeroizing::new(r.as_bytes().to_vec()), g.as_bytes().to_vec()))
+                .collect(),
+        );
+        let mut out = Vec::new();
+        for piece in data.chunks(chunk.max(1)) {
+            scrubber.feed(piece, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn scrubber_rewrites_credentials_and_lengths() {
+        let pairs = [("realpw", "GHOST-TOKEN"), ("app", "hyp_ghost_redis_x")];
+        let data = b"*2\r\n$11\r\nrequirepass\r\n$6\r\nrealpw\r\n-WRONGPASS user app bad\r\n+realpw\r\n:5\r\n$-1\r\n";
+        for chunk in [1, 3, 7, 1000] {
+            let out = scrub_all(&pairs, data, chunk).expect("scrub");
+            assert_eq!(
+                out,
+                b"*2\r\n$11\r\nrequirepass\r\n$11\r\nGHOST-TOKEN\r\n-WRONGPASS user hyp_ghost_redis_x bad\r\n+GHOST-TOKEN\r\n:5\r\n$-1\r\n".to_vec(),
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrubber_masks_oversized_bulks_in_place() {
+        let mut payload = vec![b'a'; MAX_SCRUB_BUFFERED_BULK + 10];
+        payload[100..106].copy_from_slice(b"realpw");
+        let end = payload.len() - 6;
+        payload[end..].copy_from_slice(b"realpw");
+        let mut data = format!("${}\r\n", payload.len()).into_bytes();
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(b"\r\n+OK\r\n");
+        for chunk in [4096, 4099, 65_536] {
+            let out = scrub_all(&[("realpw", "GHOST")], &data, chunk).expect("scrub");
+            assert_eq!(out.len(), data.len(), "same length when masked");
+            assert!(!out.windows(6).any(|w| w == b"realpw"));
+            assert!(out.ends_with(b"******\r\n+OK\r\n"));
+        }
+    }
+
+    #[test]
+    fn scrubber_without_patterns_is_identity_and_rejects_bad_bulks() {
+        let data = b"$3\r\nabc\r\n";
+        assert_eq!(scrub_all(&[], data, 2).expect("ok"), data.to_vec());
+        assert!(scrub_all(&[("x", "y")], b"$3\r\nabcXY", 64).is_err());
+        assert!(scrub_all(&[("x", "y")], b"$?\r\n", 64).is_err());
+    }
+
     proptest! {
         #[test]
         fn prop_parse_command_never_panics(data in proptest::collection::vec(any::<u8>(), 0..512)) {
@@ -1687,6 +2028,23 @@ mod tests {
             let p = redact_redis_preview(&[b"SET".to_vec(), key.clone().into_bytes(), value.clone().into_bytes()]);
             prop_assert!(!p.contains(&value));
             prop_assert!(p.len() <= MAX_PREVIEW_BYTES + 4);
+        }
+
+        #[test]
+        fn prop_scrubber_is_chunk_invariant_and_removes_secret(
+            values in proptest::collection::vec("[a-z]{0,12}(realpw)?[a-z]{0,12}", 1..6),
+            chunk in 1usize..16
+        ) {
+            let mut data = format!("*{}\r\n", values.len()).into_bytes();
+            for v in &values {
+                data.extend_from_slice(format!("${}\r\n{v}\r\n", v.len()).as_bytes());
+            }
+            let whole = scrub_all(&[("realpw", "GHOST")], &data, data.len()).expect("whole");
+            let split = scrub_all(&[("realpw", "GHOST")], &data, chunk).expect("split");
+            prop_assert_eq!(&whole, &split);
+            prop_assert!(!whole.windows(6).any(|w| w == b"realpw"));
+            let events = frame_all(&whole, 7).expect("scrubbed output still frames");
+            prop_assert_eq!(ends(&events), vec![whole.len()]);
         }
 
         #[test]
