@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyperion_core::ssh_agent_wire::{
-    AgentRequest, DeniedRequest, SSH_AGENT_EXTENSION_FAILURE, SSH_AGENT_FAILURE,
-    SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SUCCESS, SessionBind,
-    check_frame_len, encode_agent_frame, encode_identities_answer, failure_frame,
-    parse_agent_request, parse_identities_answer, parse_userauth_sign_data, verify_session_bind,
+    AgentRequest, SSH_AGENT_EXTENSION_FAILURE, SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER,
+    SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SUCCESS, SSH_AGENTC_EXTENSION, SessionBind, check_frame_len,
+    encode_agent_frame, encode_identities_answer, failure_frame, parse_agent_request,
+    parse_identities_answer, parse_userauth_sign_data, verify_session_bind,
 };
 use hyperion_core::{
     AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SignDecision, SignVerdict,
@@ -45,6 +45,7 @@ const MAX_CONCURRENT_AGENT_CONNECTIONS: usize = 64;
 const MAX_SESSION_BINDINGS: usize = 16;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Generous: a hardware key may wait for a touch.
 const UPSTREAM_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -241,16 +242,37 @@ async fn read_frame<S: AsyncRead + Unpin>(
     Ok(Some((msg_type, body)))
 }
 
+/// Every write has a deadline; a peer that stops reading is dropped.
 async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> Result<(), FrameError> {
-    stream.write_all(bytes).await.map_err(|_| FrameError::Io)?;
-    stream.flush().await.map_err(|_| FrameError::Io)
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(bytes).await.map_err(|_| FrameError::Io)?;
+        stream.flush().await.map_err(|_| FrameError::Io)
+    })
+    .await
+    .map_err(|_| FrameError::Timeout)?
 }
 
-/// A destination host key proven by a verified `session-bind`.
+/// A destination host key proven by a Hyperion-verified `session-bind` that the real agent
+/// also accepted. Kept in arrival order, like OpenSSH.
 struct Binding {
     session_id: Vec<u8>,
     host_key: Vec<u8>,
+    forwarding: bool,
 }
+
+/// The real agent went away or desynchronised. Its session bindings are gone with it, so the
+/// client connection is closed rather than continued against a fresh, unbound upstream.
+struct UpstreamLost;
+
+/// Fixed audit reason codes for refusals that carry no sign decision. Payloads, host keys and
+/// signatures are never recorded.
+const REASON_MALFORMED: &str = "malformed-request";
+const REASON_OVERSIZED: &str = "oversized-frame";
+const REASON_BIND_UNVERIFIED: &str = "session-bind-unverified";
+const REASON_BIND_CONFLICT: &str = "session-bind-conflict";
+const REASON_BIND_AFTER_AUTH: &str = "session-bind-after-auth";
+const REASON_BIND_LIMIT: &str = "session-bind-limit";
+const REASON_BIND_UPSTREAM_REFUSED: &str = "session-bind-upstream-refused";
 
 /// Serves one client connection. `connect` opens the matching connection to the real agent
 /// (lazily, so a client that only sends refused messages never reaches it).
@@ -268,23 +290,45 @@ where
     let mut upstream: Option<U> = None;
     let mut bindings: Vec<Binding> = Vec::new();
     loop {
-        let Some((msg_type, payload)) = read_frame(&mut client, CLIENT_IDLE_TIMEOUT).await? else {
-            return Ok(());
+        let (msg_type, payload) = match read_frame(&mut client, CLIENT_IDLE_TIMEOUT).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(()),
+            Err(FrameError::BadLength) => {
+                audit_refused(cfg, REASON_OVERSIZED);
+                return Err(FrameError::BadLength);
+            }
+            Err(err) => return Err(err),
         };
         let reply = match parse_agent_request(msg_type, &payload) {
-            Err(_) => failure_frame().to_vec(),
+            Err(_) => {
+                audit_refused(cfg, REASON_MALFORMED);
+                failure_frame().to_vec()
+            }
             Ok(AgentRequest::Denied(kind)) => {
-                audit_denied(cfg, kind);
+                audit_refused(cfg, kind.as_str());
                 failure_frame().to_vec()
             }
             Ok(AgentRequest::RequestIdentities) => {
                 match relay(&mut upstream, &connect, msg_type, &payload).await {
-                    Some((SSH_AGENT_IDENTITIES_ANSWER, body)) => filter_identities(cfg, &body),
-                    _ => failure_frame().to_vec(),
+                    Ok((SSH_AGENT_IDENTITIES_ANSWER, body)) => filter_identities(cfg, &body),
+                    Ok(_) => failure_frame().to_vec(),
+                    Err(UpstreamLost) => return Err(FrameError::Io),
                 }
             }
             Ok(AgentRequest::SessionBind(bind)) => {
-                handle_session_bind(&mut upstream, &connect, &mut bindings, &bind, &payload).await
+                match handle_session_bind(
+                    cfg,
+                    &mut upstream,
+                    &connect,
+                    &mut bindings,
+                    &bind,
+                    &payload,
+                )
+                .await
+                {
+                    Ok(reply) => reply,
+                    Err(UpstreamLost) => return Err(FrameError::Io),
+                }
             }
             Ok(AgentRequest::Sign(sign)) => {
                 let (host_key, user) = destination_for(sign.key_blob, sign.data, &bindings);
@@ -295,18 +339,28 @@ where
                     SignVerdict::Deny => (false, None),
                     SignVerdict::Escalate => escalate_sign(cfg, &decision, user.as_deref()).await,
                 };
-                let reply = if allowed {
-                    match relay(&mut upstream, &connect, msg_type, &payload).await {
-                        Some((SSH_AGENT_SIGN_RESPONSE, body)) => {
-                            encode_agent_frame(SSH_AGENT_SIGN_RESPONSE, &body).ok()
-                        }
-                        _ => None,
-                    }
+                let relayed = if allowed {
+                    Some(relay(&mut upstream, &connect, msg_type, &payload).await)
                 } else {
                     None
                 };
-                let forwarded = reply.is_some();
-                audit_sign(cfg, &decision, allowed, forwarded, escalation, started);
+                let reply = match &relayed {
+                    Some(Ok((SSH_AGENT_SIGN_RESPONSE, body))) => {
+                        encode_agent_frame(SSH_AGENT_SIGN_RESPONSE, body).ok()
+                    }
+                    _ => None,
+                };
+                audit_sign(
+                    cfg,
+                    &decision,
+                    allowed,
+                    reply.is_some(),
+                    escalation,
+                    started,
+                );
+                if matches!(relayed, Some(Err(UpstreamLost))) {
+                    return Err(FrameError::Io);
+                }
                 reply.unwrap_or_else(|| failure_frame().to_vec())
             }
         };
@@ -314,13 +368,14 @@ where
     }
 }
 
-/// Forwards one request to the real agent and returns its bounded reply.
+/// Forwards one request to the real agent and returns its bounded reply. The upstream
+/// connection is opened once per client connection and never silently replaced.
 async fn relay<U, F, Fut>(
     upstream: &mut Option<U>,
     connect: &F,
     msg_type: u8,
     payload: &[u8],
-) -> Option<(u8, Vec<u8>)>
+) -> Result<(u8, Vec<u8>), UpstreamLost>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     F: Fn() -> Fut,
@@ -329,18 +384,13 @@ where
     if upstream.is_none() {
         *upstream = connect().await;
     }
-    let stream = upstream.as_mut()?;
-    let frame = encode_agent_frame(msg_type, payload).ok()?;
-    let result = async {
-        write_all(stream, &frame).await.ok()?;
-        read_frame(stream, UPSTREAM_REPLY_TIMEOUT).await.ok()?
+    let stream = upstream.as_mut().ok_or(UpstreamLost)?;
+    let frame = encode_agent_frame(msg_type, payload).map_err(|_| UpstreamLost)?;
+    write_all(stream, &frame).await.map_err(|_| UpstreamLost)?;
+    match read_frame(stream, UPSTREAM_REPLY_TIMEOUT).await {
+        Ok(Some(reply)) => Ok(reply),
+        _ => Err(UpstreamLost),
     }
-    .await;
-    if result.is_none() {
-        // A broken or desynchronised upstream is never reused.
-        *upstream = None;
-    }
-    result
 }
 
 fn filter_identities(cfg: &SshAgentProxyConfig, body: &[u8]) -> Vec<u8> {
@@ -351,73 +401,87 @@ fn filter_identities(cfg: &SshAgentProxyConfig, body: &[u8]) -> Vec<u8> {
     encode_identities_answer(&ids).unwrap_or_else(|_| failure_frame().to_vec())
 }
 
+/// Records a `session-bind` with OpenSSH's semantics (`process_ext_session_bind`): the host
+/// signature must verify; once a connection is bound for authentication (non-forwarding) no
+/// further binding is accepted; a session id already bound to the same key is a no-op and to
+/// a different key is refused; at most [`MAX_SESSION_BINDINGS`]. The binding is recorded only
+/// after the real agent replies SUCCESS.
 async fn handle_session_bind<U, F, Fut>(
+    cfg: &SshAgentProxyConfig,
     upstream: &mut Option<U>,
     connect: &F,
     bindings: &mut Vec<Binding>,
     bind: &SessionBind<'_>,
     payload: &[u8],
-) -> Vec<u8>
+) -> Result<Vec<u8>, UpstreamLost>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Option<U>>,
 {
-    // Only a binding whose host signature verifies can ever name a destination. An
-    // unverifiable one is refused rather than forwarded.
-    if !verify_session_bind(bind) || bindings.len() >= MAX_SESSION_BINDINGS {
-        return failure_frame().to_vec();
+    let refuse = |reason: &'static str| {
+        audit_refused(cfg, reason);
+        Ok(failure_frame().to_vec())
+    };
+    if !verify_session_bind(bind) {
+        return refuse(REASON_BIND_UNVERIFIED);
     }
-    bindings.push(Binding {
-        session_id: bind.session_id.to_vec(),
-        host_key: bind.host_key.to_vec(),
-    });
-    match relay(
-        upstream,
-        connect,
-        hyperion_core::ssh_agent_wire::SSH_AGENTC_EXTENSION,
-        payload,
-    )
-    .await
-    {
-        Some((t @ (SSH_AGENT_SUCCESS | SSH_AGENT_FAILURE | SSH_AGENT_EXTENSION_FAILURE), body))
-            if body.is_empty() =>
-        {
-            encode_agent_frame(t, &[]).unwrap_or_else(|_| failure_frame().to_vec())
+    if bindings.iter().any(|b| !b.forwarding) {
+        return refuse(REASON_BIND_AFTER_AUTH);
+    }
+    if let Some(existing) = bindings.iter().find(|b| b.session_id == bind.session_id) {
+        if existing.host_key == bind.host_key {
+            return Ok(encode_agent_frame(SSH_AGENT_SUCCESS, &[])
+                .unwrap_or_else(|_| failure_frame().to_vec()));
         }
-        _ => failure_frame().to_vec(),
+        return refuse(REASON_BIND_CONFLICT);
+    }
+    if bindings.len() >= MAX_SESSION_BINDINGS {
+        return refuse(REASON_BIND_LIMIT);
+    }
+    match relay(upstream, connect, SSH_AGENTC_EXTENSION, payload).await? {
+        (SSH_AGENT_SUCCESS, body) if body.is_empty() => {
+            bindings.push(Binding {
+                session_id: bind.session_id.to_vec(),
+                host_key: bind.host_key.to_vec(),
+                forwarding: bind.is_forwarding,
+            });
+            Ok(encode_agent_frame(SSH_AGENT_SUCCESS, &[])
+                .unwrap_or_else(|_| failure_frame().to_vec()))
+        }
+        (SSH_AGENT_FAILURE | SSH_AGENT_EXTENSION_FAILURE, body) if body.is_empty() => {
+            refuse(REASON_BIND_UPSTREAM_REFUSED)
+        }
+        // Any other reply means the real agent's state is unknown.
+        _ => Err(UpstreamLost),
     }
 }
 
 /// The proven destination host key for a sign request, plus the SSH user for display.
 ///
-/// A host key is proven only by a hostbound userauth request (the server checks the key it
-/// names) or by a verified `session-bind` for the same session id. Anything else (non-userauth
-/// data, a mismatched public key, conflicting bindings) yields `None`, which escalates.
+/// A destination is proven only by the most recent Hyperion-verified, upstream-accepted,
+/// non-forwarding `session-bind` whose session id equals the one in the (fully validated)
+/// userauth data. A hostbound request's host key is only a consistency check and must equal
+/// the bound key. Anything else yields `None`, which escalates.
 fn destination_for(
     key_blob: &[u8],
     data: &[u8],
     bindings: &[Binding],
 ) -> (Option<Vec<u8>>, Option<String>) {
-    let Some(auth) = parse_userauth_sign_data(data) else {
+    let Some(auth) = parse_userauth_sign_data(data, key_blob) else {
         return (None, None);
     };
     let user = Some(display_safe(auth.user));
-    if auth.pk_blob != key_blob {
+    let Some(bound) = bindings
+        .last()
+        .filter(|b| b.session_id == auth.session_id && !b.forwarding)
+    else {
+        return (None, user);
+    };
+    if auth.hostbound_key.is_some_and(|h| h != bound.host_key) {
         return (None, user);
     }
-    let bound = bindings
-        .iter()
-        .rev()
-        .find(|b| b.session_id == auth.session_id)
-        .map(|b| b.host_key.as_slice());
-    let host = match (auth.hostbound_key, bound) {
-        (Some(h), Some(b)) if h != b => None,
-        (Some(h), _) => Some(h.to_vec()),
-        (None, Some(b)) => Some(b.to_vec()),
-        (None, None) => None,
-    };
-    (host, user)
+    (Some(bound.host_key.clone()), user)
 }
 
 fn display_safe(raw: &[u8]) -> String {
@@ -529,7 +593,7 @@ fn audit_sign(
     );
 }
 
-fn audit_denied(cfg: &SshAgentProxyConfig, kind: DeniedRequest) {
+fn audit_refused(cfg: &SshAgentProxyConfig, reason: &'static str) {
     record(
         cfg,
         AuditEvent {
@@ -537,7 +601,7 @@ fn audit_denied(cfg: &SshAgentProxyConfig, kind: DeniedRequest) {
             ts_ms: current_time_ms(),
             method: "SSH-AGENT".to_owned(),
             host: "ssh-agent".to_owned(),
-            path: format!("/{}", kind.as_str()),
+            path: format!("/{reason}"),
             action: PolicyAction::Deny,
             rule_id: Some(SSH_AGENT_DENIED_RULE_ID.to_owned()),
             ghost_placeholders: Vec::new(),
@@ -545,7 +609,7 @@ fn audit_denied(cfg: &SshAgentProxyConfig, kind: DeniedRequest) {
             escalation_id: None,
             escalation_status: None,
             latency_ms: None,
-            error: Some("ssh-agent request type is not permitted through Hyperion".to_owned()),
+            error: Some(format!("ssh-agent request refused: {reason}")),
             lease_id: None,
         },
     );

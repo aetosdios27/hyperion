@@ -179,8 +179,12 @@ fn parse_known_hosts_line(line: &str) -> Option<KnownHostEntry> {
     if ssh_key_type(&key_blob) != Some(key_type) {
         return None;
     }
+    // A negated pattern (`host,!host`) makes the line's meaning depend on match order and
+    // negation semantics; such a line never maps a key to a name. A revoked line still
+    // revokes the key.
+    let has_negation = first.split(',').any(|raw| raw.starts_with('!'));
     let mut names = Vec::new();
-    for raw in first.split(',') {
+    for raw in first.split(',').filter(|_| !has_negation) {
         if let Some(hashed) = raw.strip_prefix("|1|") {
             let (salt, hash) = hashed.split_once('|')?;
             names.push(KnownHostName::Hashed {
@@ -189,7 +193,7 @@ fn parse_known_hosts_line(line: &str) -> Option<KnownHostEntry> {
             });
             continue;
         }
-        if raw.starts_with('!') || raw.contains('*') || raw.contains('?') {
+        if raw.contains('*') || raw.contains('?') {
             continue;
         }
         // `[host]:port` keeps only the host: auto-sign names are host names.
@@ -466,6 +470,37 @@ mod tests {
         ));
         assert_eq!(kh.len(), 1);
         assert_eq!(kh.names_for(&ed_blob(2), &[]), vec!["git.corp".to_owned()]);
+    }
+
+    #[test]
+    fn lines_with_any_negation_never_map_a_host() {
+        let cfg = SshAgentConfig {
+            auto_sign_hosts: vec!["github.com".into()],
+            ..SshAgentConfig::default()
+        };
+        for names in [
+            "github.com,!github.com",
+            "!github.com,github.com",
+            "github.com,!evil.example",
+        ] {
+            let p = policy(cfg.clone(), &line(names, 1));
+            assert_eq!(
+                p.decide(&ed_blob(9), Some(&ed_blob(1))).verdict,
+                SignVerdict::Escalate,
+                "{names}"
+            );
+        }
+        let mut kh = KnownHosts::default();
+        kh.parse(&format!(
+            "{}\n{}\n",
+            line(&hashed("github.com", b"saltsaltsaltsalt"), 1),
+            line("!x", 1)
+        ));
+        // The negated line contributes nothing; the clean hashed line still resolves.
+        assert_eq!(
+            kh.names_for(&ed_blob(1), &["github.com".to_owned()]),
+            vec!["github.com".to_owned()]
+        );
     }
 
     proptest! {

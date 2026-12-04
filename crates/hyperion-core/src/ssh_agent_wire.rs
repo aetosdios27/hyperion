@@ -37,6 +37,7 @@ pub const SSH_AGENT_EXTENSION_FAILURE: u8 = 28;
 pub const SESSION_BIND_EXTENSION: &str = "session-bind@openssh.com";
 
 const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
+const USERAUTH_SERVICE: &[u8] = b"ssh-connection";
 const USERAUTH_METHOD_PUBLICKEY: &[u8] = b"publickey";
 const USERAUTH_METHOD_HOSTBOUND: &[u8] = b"publickey-hostbound-v00@openssh.com";
 /// Exchange hashes are digests: anything longer than SHA-512 output is not a session id.
@@ -329,9 +330,16 @@ pub struct UserauthSignData<'a> {
     pub hostbound_key: Option<&'a [u8]>,
 }
 
-/// Parses sign-request data as an SSH userauth request. Anything else (git commit signing,
-/// arbitrary blobs) returns `None`, so the caller cannot learn a destination host from it.
-pub fn parse_userauth_sign_data(data: &[u8]) -> Option<UserauthSignData<'_>> {
+/// Parses sign-request data as an SSH userauth request made with `signing_key`, validating
+/// the full shape the way OpenSSH's `parse_userauth_request` does: message 50, service
+/// `ssh-connection`, method `publickey` or `publickey-hostbound-v00@openssh.com`, has-signature
+/// flag exactly 1, a signature algorithm compatible with the embedded key, the embedded key
+/// equal to `signing_key`, and no trailing bytes. Anything else (git commit signing, arbitrary
+/// blobs, near-misses) returns `None`, so the caller cannot learn a destination host from it.
+pub fn parse_userauth_sign_data<'a>(
+    data: &'a [u8],
+    signing_key: &[u8],
+) -> Option<UserauthSignData<'a>> {
     let mut r = SshReader::new(data);
     let session_id = r.string().ok()?;
     if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
@@ -342,6 +350,9 @@ pub fn parse_userauth_sign_data(data: &[u8]) -> Option<UserauthSignData<'_>> {
     }
     let user = r.string().ok()?;
     let service = r.string().ok()?;
+    if service != USERAUTH_SERVICE {
+        return None;
+    }
     let method = r.string().ok()?;
     let hostbound = if method == USERAUTH_METHOD_PUBLICKEY {
         false
@@ -350,11 +361,14 @@ pub fn parse_userauth_sign_data(data: &[u8]) -> Option<UserauthSignData<'_>> {
     } else {
         return None;
     };
-    if !r.bool().ok()? {
+    if r.u8().ok()? != 1 {
         return None;
     }
     let pk_algorithm = r.string().ok()?;
     let pk_blob = r.string().ok()?;
+    if pk_blob != signing_key || !sig_alg_matches_key(pk_algorithm, pk_blob) {
+        return None;
+    }
     let hostbound_key = if hostbound {
         Some(r.string().ok()?).filter(|k| !k.is_empty())
     } else {
@@ -372,6 +386,24 @@ pub fn parse_userauth_sign_data(data: &[u8]) -> Option<UserauthSignData<'_>> {
         pk_blob,
         hostbound_key,
     })
+}
+
+/// The userauth signature algorithm must belong to the embedded key's type (RSA keys may use
+/// the SHA-2 algorithm names, as in OpenSSH's `sshkey_check_sigtype`).
+fn sig_alg_matches_key(alg: &[u8], key_blob: &[u8]) -> bool {
+    let Some(key_type) = ssh_key_type(key_blob) else {
+        return false;
+    };
+    match key_type.as_bytes() {
+        b"ssh-rsa" => matches!(alg, b"ssh-rsa" | b"rsa-sha2-256" | b"rsa-sha2-512"),
+        b"ssh-rsa-cert-v01@openssh.com" => matches!(
+            alg,
+            b"ssh-rsa-cert-v01@openssh.com"
+                | b"rsa-sha2-256-cert-v01@openssh.com"
+                | b"rsa-sha2-512-cert-v01@openssh.com"
+        ),
+        other => alg == other,
+    }
 }
 
 /// OpenSSH-style `SHA256:<base64 without padding>` fingerprint of a public key blob.
@@ -607,24 +639,166 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ua(
+        session: &[u8],
+        msg: u8,
+        service: &[u8],
+        method: &[u8],
+        flag: u8,
+        alg: &[u8],
+        key: &[u8],
+        hostbound: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = string(session);
+        out.push(msg);
+        out.extend(string(b"git"));
+        out.extend(string(service));
+        out.extend(string(method));
+        out.push(flag);
+        out.extend(string(alg));
+        out.extend(string(key));
+        if let Some(h) = hostbound {
+            out.extend(string(h));
+        }
+        out
+    }
+
     #[test]
     fn userauth_data_is_recognised_and_other_data_is_not() {
+        let key = ed25519_blob(&[7u8; 32]);
         let plain = userauth(&[1u8; 32], None);
-        let parsed = parse_userauth_sign_data(&plain).expect("userauth");
+        let parsed = parse_userauth_sign_data(&plain, &key).expect("userauth");
         assert_eq!(parsed.user, b"git");
         assert_eq!(parsed.hostbound_key, None);
         let hb = userauth(&[1u8; 32], Some(b"hostkey"));
         assert_eq!(
-            parse_userauth_sign_data(&hb)
+            parse_userauth_sign_data(&hb, &key)
                 .expect("hostbound")
                 .hostbound_key,
             Some(&b"hostkey"[..])
         );
-        assert!(parse_userauth_sign_data(b"SSHSIG\0\0\0\x03git").is_none());
+        assert!(parse_userauth_sign_data(b"SSHSIG\0\0\0\x03git", &key).is_none());
         let mut trailing = plain.clone();
         trailing.push(0);
-        assert!(parse_userauth_sign_data(&trailing).is_none());
-        assert!(parse_userauth_sign_data(&userauth(&[], None)).is_none());
+        assert!(parse_userauth_sign_data(&trailing, &key).is_none());
+        assert!(parse_userauth_sign_data(&userauth(&[], None), &key).is_none());
+        // Signing with a different key than the one embedded.
+        assert!(parse_userauth_sign_data(&plain, &ed25519_blob(&[8u8; 32])).is_none());
+    }
+
+    #[test]
+    fn userauth_shape_is_validated_like_openssh() {
+        let key = ed25519_blob(&[7u8; 32]);
+        let sid = [1u8; 32];
+        let ok = |d: &[u8]| parse_userauth_sign_data(d, &key).is_some();
+        let pk = USERAUTH_METHOD_PUBLICKEY;
+        assert!(ok(&ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            pk,
+            1,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            51,
+            b"ssh-connection",
+            pk,
+            1,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            50,
+            b"ssh-userauth",
+            pk,
+            1,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            b"password",
+            1,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            pk,
+            2,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            pk,
+            0,
+            b"ssh-ed25519",
+            &key,
+            None
+        )));
+        assert!(!ok(&ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            pk,
+            1,
+            b"rsa-sha2-256",
+            &key,
+            None
+        )));
+        // RSA keys accept SHA-2 algorithm names.
+        let mut rsa = string(b"ssh-rsa");
+        rsa.extend(string(&[1, 0, 1]));
+        rsa.extend(string(&[0xc5; 64]));
+        assert!(
+            parse_userauth_sign_data(
+                &ua(
+                    &sid,
+                    50,
+                    b"ssh-connection",
+                    pk,
+                    1,
+                    b"rsa-sha2-512",
+                    &rsa,
+                    None
+                ),
+                &rsa
+            )
+            .is_some()
+        );
+        assert!(
+            parse_userauth_sign_data(
+                &ua(
+                    &sid,
+                    50,
+                    b"ssh-connection",
+                    pk,
+                    1,
+                    b"ssh-ed25519",
+                    &rsa,
+                    None
+                ),
+                &rsa
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -745,7 +919,7 @@ mod tests {
         #[test]
         fn request_parser_never_panics(t in any::<u8>(), payload in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = parse_agent_request(t, &payload);
-            let _ = parse_userauth_sign_data(&payload);
+            let _ = parse_userauth_sign_data(&payload, &payload);
             let _ = parse_identities_answer(&payload);
             let _ = verify_host_signature(&payload, b"sid", &payload);
         }

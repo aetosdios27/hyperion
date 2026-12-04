@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -39,9 +40,21 @@ fn ed_blob(pk: &[u8]) -> Vec<u8> {
 
 type Seen = Arc<Mutex<Vec<u8>>>;
 
+/// Knobs for the fake real agent: the reply to `session-bind`, and whether it hangs up on the
+/// next sign request (simulating a crashed or restarted agent).
+#[derive(Clone, Default)]
+struct UpstreamMode {
+    refuse_bind: Arc<AtomicBool>,
+    hangup_on_sign: Arc<AtomicBool>,
+}
+
 /// A fake real agent: two identities, signs everything, accepts session-bind, records every
 /// message type it receives.
-async fn fake_upstream(dir: &std::path::Path, ids: Vec<Vec<u8>>) -> (PathBuf, Seen) {
+async fn fake_upstream(
+    dir: &std::path::Path,
+    ids: Vec<Vec<u8>>,
+    mode: UpstreamMode,
+) -> (PathBuf, Seen) {
     let path = dir.join("upstream.sock");
     let listener = UnixListener::bind(&path).expect("bind upstream");
     let seen: Seen = Arc::default();
@@ -53,6 +66,7 @@ async fn fake_upstream(dir: &std::path::Path, ids: Vec<Vec<u8>>) -> (PathBuf, Se
             };
             let seen = Arc::clone(&seen_task);
             let ids = ids.clone();
+            let mode = mode.clone();
             tokio::spawn(async move {
                 loop {
                     let mut len = [0u8; 4];
@@ -72,6 +86,12 @@ async fn fake_upstream(dir: &std::path::Path, ids: Vec<Vec<u8>>) -> (PathBuf, Se
                                 p.extend(string(b"comment"));
                             }
                             encode_agent_frame(SSH_AGENT_IDENTITIES_ANSWER, &p)
+                        }
+                        SSH_AGENTC_SIGN_REQUEST if mode.hangup_on_sign.load(Ordering::SeqCst) => {
+                            return;
+                        }
+                        SSH_AGENTC_EXTENSION if mode.refuse_bind.load(Ordering::SeqCst) => {
+                            encode_agent_frame(SSH_AGENT_FAILURE, &[])
                         }
                         SSH_AGENTC_SIGN_REQUEST => {
                             let mut sig = string(b"ssh-ed25519");
@@ -97,6 +117,7 @@ struct Harness {
     coordinator: Arc<EscalationCoordinator>,
     ledger: Arc<AuditLedger>,
     seen: Seen,
+    mode: UpstreamMode,
     _dir: tempfile::TempDir,
 }
 
@@ -105,9 +126,11 @@ const CLIENT_KEY_B: [u8; 32] = [0xB2; 32];
 
 async fn harness(cfg: SshAgentConfig, known_hosts: &str, timeout_secs: u64) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
+    let mode = UpstreamMode::default();
     let (upstream, seen) = fake_upstream(
         dir.path(),
         vec![ed_blob(&CLIENT_KEY_A), ed_blob(&CLIENT_KEY_B)],
+        mode.clone(),
     )
     .await;
     let mut kh = KnownHosts::default();
@@ -131,6 +154,7 @@ async fn harness(cfg: SshAgentConfig, known_hosts: &str, timeout_secs: u64) -> H
         coordinator,
         ledger,
         seen,
+        mode,
         _dir: dir,
     }
 }
@@ -241,26 +265,81 @@ async fn identities_are_filtered_and_unlisted_keys_cannot_sign() {
     assert!(!upstream_seen(&h).contains(&SSH_AGENTC_SIGN_REQUEST));
 }
 
-#[tokio::test]
-async fn sign_for_allowlisted_host_via_hostbound_userauth_is_forwarded_and_audited() {
-    let host = ed_blob(&[0x11; 32]);
-    let h = harness(github_cfg(), &known_hosts_line("github.com", &host), 5).await;
-    let mut c = UnixStream::connect(h.handle.socket_path())
+/// A real host key plus helpers to build signed `session-bind` payloads for it.
+struct Host {
+    kp: Ed25519KeyPair,
+    blob: Vec<u8>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let kp = Ed25519KeyPair::generate().expect("keypair");
+        let blob = ed_blob(kp.public_key().as_ref());
+        Self { kp, blob }
+    }
+
+    fn bind(&self, session_id: &[u8], forwarding: bool) -> Vec<u8> {
+        let mut sig = string(b"ssh-ed25519");
+        sig.extend(string(self.kp.sign(session_id).as_ref()));
+        bind_payload(&self.blob, session_id, &sig, forwarding)
+    }
+}
+
+fn bind_payload(host: &[u8], session_id: &[u8], sig: &[u8], forwarding: bool) -> Vec<u8> {
+    let mut p = string(b"session-bind@openssh.com");
+    p.extend(string(host));
+    p.extend(string(session_id));
+    p.extend(string(sig));
+    p.push(u8::from(forwarding));
+    p
+}
+
+async fn connect(h: &Harness) -> UnixStream {
+    UnixStream::connect(h.handle.socket_path())
         .await
-        .expect("connect");
-    let (t, body) = roundtrip(
+        .expect("connect")
+}
+
+#[tokio::test]
+async fn hostbound_userauth_alone_never_auto_signs() {
+    // The client writes the hostbound key itself, so it can name any host: without a verified
+    // KEX binding the sign escalates (and is denied on timeout).
+    let host = Host::new();
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(
         &mut c,
         SSH_AGENTC_SIGN_REQUEST,
-        &sign_payload(&CLIENT_KEY_A, &[1; 32], Some(&host)),
+        &sign_payload(&CLIENT_KEY_A, &[1; 32], Some(&host.blob)),
     )
     .await;
-    assert_eq!(t, SSH_AGENT_SIGN_RESPONSE);
-    assert!(
-        body.windows(FAKE_SIGNATURE.len())
-            .any(|w| w == FAKE_SIGNATURE)
-    );
-    assert_eq!(h.coordinator.pending_count(), 0);
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    assert!(!upstream_seen(&h).contains(&SSH_AGENTC_SIGN_REQUEST));
+}
 
+#[tokio::test]
+async fn verified_binding_auto_signs_for_allowlisted_host_and_is_audited() {
+    let host = Host::new();
+    let sid = [7u8; 32];
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&sid, false)).await;
+    assert_eq!(t, SSH_AGENT_SUCCESS);
+    // Plain publickey and a consistent hostbound request both auto-sign.
+    for hb in [None, Some(host.blob.as_slice())] {
+        let (t, body) = roundtrip(
+            &mut c,
+            SSH_AGENTC_SIGN_REQUEST,
+            &sign_payload(&CLIENT_KEY_A, &sid, hb),
+        )
+        .await;
+        assert_eq!(t, SSH_AGENT_SIGN_RESPONSE);
+        assert!(
+            body.windows(FAKE_SIGNATURE.len())
+                .any(|w| w == FAKE_SIGNATURE)
+        );
+    }
+    assert_eq!(h.coordinator.pending_count(), 0);
     let events = h.ledger.list_audit_events(10).expect("audit");
     let row = events
         .iter()
@@ -277,53 +356,16 @@ async fn sign_for_allowlisted_host_via_hostbound_userauth_is_forwarded_and_audit
         !dump.contains("fake-signature"),
         "signature bytes never audited"
     );
-}
 
-#[tokio::test]
-async fn verified_session_bind_names_the_host_and_forged_bind_is_refused() {
-    let kp = Ed25519KeyPair::generate().expect("keypair");
-    let host = ed_blob(kp.public_key().as_ref());
-    let session_id = [7u8; 32];
-    let bind = |sig: &[u8]| {
-        let mut p = string(b"session-bind@openssh.com");
-        p.extend(string(&host));
-        p.extend(string(&session_id));
-        p.extend(string(sig));
-        p.push(0);
-        p
-    };
-    let mut good_sig = string(b"ssh-ed25519");
-    good_sig.extend(string(kp.sign(&session_id).as_ref()));
-    let mut bad_sig = string(b"ssh-ed25519");
-    bad_sig.extend(string(&[0u8; 64]));
-
-    let h = harness(github_cfg(), &known_hosts_line("github.com", &host), 1).await;
-    let mut c = UnixStream::connect(h.handle.socket_path())
-        .await
-        .expect("connect");
-    // A forged binding (bad host signature) is refused and never forwarded.
-    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &bind(&bad_sig)).await;
-    assert_eq!(t, SSH_AGENT_FAILURE);
-    assert!(!upstream_seen(&h).contains(&SSH_AGENTC_EXTENSION));
-    // ...so a plain publickey sign for that session is not trusted: escalate, deny on timeout.
+    // A hostbound key that disagrees with the bound key escalates.
+    let other = Host::new();
     let (t, _) = roundtrip(
         &mut c,
         SSH_AGENTC_SIGN_REQUEST,
-        &sign_payload(&CLIENT_KEY_A, &session_id, None),
+        &sign_payload(&CLIENT_KEY_A, &sid, Some(&other.blob)),
     )
     .await;
     assert_eq!(t, SSH_AGENT_FAILURE);
-
-    // A verified binding is recorded and forwarded; the same sign now auto-approves.
-    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &bind(&good_sig)).await;
-    assert_eq!(t, SSH_AGENT_SUCCESS);
-    let (t, _) = roundtrip(
-        &mut c,
-        SSH_AGENTC_SIGN_REQUEST,
-        &sign_payload(&CLIENT_KEY_A, &session_id, None),
-    )
-    .await;
-    assert_eq!(t, SSH_AGENT_SIGN_RESPONSE);
     // A different session id is not covered by the binding.
     let (t, _) = roundtrip(
         &mut c,
@@ -332,6 +374,113 @@ async fn verified_session_bind_names_the_host_and_forged_bind_is_refused() {
     )
     .await;
     assert_eq!(t, SSH_AGENT_FAILURE);
+}
+
+#[tokio::test]
+async fn forged_bind_is_refused_audited_and_never_forwarded() {
+    let host = Host::new();
+    let sid = [7u8; 32];
+    let mut bad_sig = string(b"ssh-ed25519");
+    bad_sig.extend(string(&[0u8; 64]));
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(
+        &mut c,
+        SSH_AGENTC_EXTENSION,
+        &bind_payload(&host.blob, &sid, &bad_sig, false),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    assert!(!upstream_seen(&h).contains(&SSH_AGENTC_EXTENSION));
+    let (t, _) = roundtrip(
+        &mut c,
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &sid, None),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    let events = h.ledger.list_audit_events(10).expect("audit");
+    assert!(events.iter().any(|e| e.path == "/session-bind-unverified"));
+    assert!(!format!("{events:?}").contains("0, 0, 0, 0"));
+}
+
+#[tokio::test]
+async fn binding_rules_follow_openssh() {
+    let host = Host::new();
+    let other = Host::new();
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+
+    // A forwarding binding never qualifies a sign for auto-approval.
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&[1; 32], true)).await;
+    assert_eq!(t, SSH_AGENT_SUCCESS);
+    let (t, _) = roundtrip(
+        &mut c,
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &[1; 32], None),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    // The same session id re-bound to a different key is refused.
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &other.bind(&[1; 32], true)).await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    // Once bound for authentication, no further binding is accepted.
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&[2; 32], false)).await;
+    assert_eq!(t, SSH_AGENT_SUCCESS);
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&[3; 32], false)).await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    // The auth binding is the last one, so its session signs; the earlier one does not.
+    let (t, _) = roundtrip(
+        &mut c,
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &[2; 32], None),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_SIGN_RESPONSE);
+
+    // A binding the real agent refuses is not recorded.
+    h.mode.refuse_bind.store(true, Ordering::SeqCst);
+    let mut c2 = connect(&h).await;
+    let (t, _) = roundtrip(&mut c2, SSH_AGENTC_EXTENSION, &host.bind(&[4; 32], false)).await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    let (t, _) = roundtrip(
+        &mut c2,
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &[4; 32], None),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    let events = h.ledger.list_audit_events(20).expect("audit");
+    for code in [
+        "/session-bind-conflict",
+        "/session-bind-after-auth",
+        "/session-bind-upstream-refused",
+    ] {
+        assert!(events.iter().any(|e| e.path == code), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn losing_the_real_agent_closes_the_client_connection() {
+    let host = Host::new();
+    let sid = [7u8; 32];
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&sid, false)).await;
+    assert_eq!(t, SSH_AGENT_SUCCESS);
+    h.mode.hangup_on_sign.store(true, Ordering::SeqCst);
+    let frame = encode_agent_frame(
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &sid, None),
+    )
+    .expect("encode");
+    c.write_all(&frame).await.expect("write");
+    let mut buf = [0u8; 8];
+    let n = c.read(&mut buf).await.unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "client is disconnected, not continued against a fresh upstream"
+    );
 }
 
 #[tokio::test]
@@ -435,7 +584,9 @@ async fn management_messages_are_denied_and_never_reach_the_real_agent() {
         .into_iter()
         .filter(|e| e.action == PolicyAction::Deny)
         .count();
-    assert_eq!(denied, 4);
+    assert_eq!(denied, 5, "four refused types plus one malformed request");
+    let events = h.ledger.list_audit_events(10).expect("audit");
+    assert!(events.iter().any(|e| e.path == "/malformed-request"));
 }
 
 #[tokio::test]
