@@ -759,11 +759,12 @@ where
     }
 
     async fn try_release_held(&mut self) -> Result<(), String> {
-        if self.held.is_some() && self.slots.is_empty() && !self.disposition_open() {
-            if let Some(bytes) = self.held.take() {
-                self.streaming = true;
-                self.forward(&bytes, Slot::Forward).await?;
-            }
+        if self.slots.is_empty()
+            && !self.disposition_open()
+            && let Some(bytes) = self.held.take()
+        {
+            self.streaming = true;
+            self.forward(&bytes, Slot::Forward).await?;
         }
         Ok(())
     }
@@ -935,7 +936,6 @@ where
         kind: RedisRiskKind,
         cmd: &RedisCommand,
     ) -> Result<Flow, String> {
-        let preview = redact_redis_preview(&cmd.args);
         if self.multi.active {
             // Queued, not run: record the risk now and gate EXEC on the worst one.
             if self
@@ -952,7 +952,7 @@ where
         }
         self.start_escalation(
             kind,
-            preview,
+            redact_redis_preview(&cmd.args),
             AfterDecision::Forward {
                 bytes: cmd.encode(),
                 streaming: kind.changes_reply_stream(),
@@ -1030,7 +1030,7 @@ where
                     Some(kind) => {
                         let mut preview = format!("MULTI ({} queued):", multi.queued);
                         for p in &multi.previews {
-                            preview.push_str(" ");
+                            preview.push(' ');
                             preview.push_str(p);
                             preview.push(';');
                         }

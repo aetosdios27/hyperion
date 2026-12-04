@@ -585,6 +585,8 @@ pub(crate) struct RunningDaemon {
     /// One Ghost Postgres listener per granted DSN: (placeholder, ghost user, handle).
     pg_proxies: Vec<(String, String, PgProxyHandle)>,
     session_pg_token: Option<Zeroizing<String>>,
+    /// Ghost Redis listeners (v0.4), one per granted DSN.
+    redis_ghosts: crate::redis_ghost::RedisGhosts,
     notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
     policy: PolicyInfo,
@@ -653,6 +655,7 @@ impl RunningDaemon {
         for (_, _, pg_proxy) in self.pg_proxies {
             pg_proxy.shutdown().await;
         }
+        self.redis_ghosts.shutdown().await;
         self.coordinator.cancel_all_pending();
         let _ = self.shutdown_watch_tx.send(true);
         let _ = self.shutdown_tx.send(());
@@ -836,6 +839,9 @@ pub(crate) struct DaemonStartParams<'a> {
     /// Ghost Postgres placeholders this run's child was granted (env bindings that resolve to a
     /// Postgres DSN). Non-empty starts a per-run loopback listener scoped to exactly these.
     pub(crate) pg_grants: BTreeSet<String>,
+    /// Ghost Redis placeholders this run's child was granted (env bindings resolving to a
+    /// `redis://` / `rediss://` DSN). Non-empty starts one loopback listener per DSN.
+    pub(crate) redis_grants: BTreeSet<String>,
 }
 
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
@@ -1127,6 +1133,45 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         (listeners, Some(token))
     };
 
+    // Per-run Ghost Redis listeners, with the same gating as Ghost Postgres.
+    let redis_ghosts = if params.redis_grants.is_empty() || params.gateway {
+        crate::redis_ghost::RedisGhosts::default()
+    } else if params.session_lease_id.is_some() {
+        anstream::eprintln!(
+            "  {} Ghost Redis is disabled for --lease-scope runs; Redis URLs will not connect",
+            paint(WARN, "!")
+        );
+        crate::redis_ghost::RedisGhosts::default()
+    } else {
+        let host_scopes = params
+            .redis_grants
+            .iter()
+            .filter_map(|ph| {
+                let scope = shared.policy.secret_scopes().get(ph)?;
+                Some((ph.clone(), scope.hosts.clone()))
+            })
+            .collect();
+        let started =
+            crate::redis_ghost::start_redis_ghosts(crate::redis_ghost::RedisGhostParams {
+                grants: &params.redis_grants,
+                vault: Arc::clone(&shared.vault),
+                coordinator: Arc::clone(&coordinator),
+                ledger: Arc::clone(&shared.ledger),
+                escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
+                host_scopes,
+            })
+            .await;
+        match started {
+            Ok(ghosts) => ghosts,
+            Err(err) => {
+                for (_, _, handle) in pg_proxies {
+                    handle.shutdown().await;
+                }
+                return Err(err);
+            }
+        }
+    };
+
     // Serve the MITM proxy (also the gateway data plane) only once the approval base URL is
     // known and the notifier and feed are subscribed, so no escalation is raised before they
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
@@ -1160,6 +1205,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         proxy_task,
         pg_proxies,
         session_pg_token,
+        redis_ghosts,
         notifier_task,
         feed,
         policy: policy_info,
@@ -1210,6 +1256,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         session_lease_id: None,
         gateway: false,
         pg_grants: BTreeSet::new(),
+        redis_grants: BTreeSet::new(),
     })
     .await?;
 
@@ -1356,6 +1403,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+    let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
+    let redis_grants: BTreeSet<String> =
+        redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
 
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
@@ -1373,6 +1423,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         session_lease_id: session_lease.as_ref().map(SessionLease::id),
         gateway: false,
         pg_grants,
+        redis_grants,
     })
     .await?;
 
@@ -1403,7 +1454,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             let child_dsn = pg_bindings
                 .iter()
                 .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database));
+                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database))
+                .or_else(|| {
+                    redis_bindings
+                        .iter()
+                        .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
+                        .and_then(|(_, ph, db)| daemon.redis_ghosts.child_dsn(ph, *db))
+                });
             (env_var, child_dsn.unwrap_or(placeholder))
         })
         .collect();

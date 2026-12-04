@@ -1293,12 +1293,14 @@ pub fn redact_redis_preview(args: &[Vec<u8>]) -> String {
             | "SLOWLOG"
             | "LATENCY"
     );
-    if has_subcommand && let Some(sub) = args.get(1) {
-        if sub.len() <= 32 && sub.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
-            out.push(' ');
-            out.push_str(&String::from_utf8_lossy(sub).to_ascii_uppercase());
-            shown_args += 1;
-        }
+    if has_subcommand
+        && let Some(sub) = args.get(1)
+        && sub.len() <= 32
+        && sub.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        out.push(' ');
+        out.push_str(&String::from_utf8_lossy(sub).to_ascii_uppercase());
+        shown_args += 1;
     }
 
     // Authentication commands never show anything after the name.
