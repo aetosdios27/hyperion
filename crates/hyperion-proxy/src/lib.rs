@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod aws_broker;
 pub mod ca;
 pub mod control;
 pub mod error;
@@ -10,6 +11,10 @@ pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 
+pub use aws_broker::{
+    AWS_BROKER_RULE_ID, AWS_SIGNATURE_MISMATCH_RULE_ID, AWS_STREAMING_RULE_ID, AwsBroker,
+    AwsBrokerError, AwsGhostCredentials, AwsInspection,
+};
 pub use ca::{
     CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
     CaInspection, CaLock, DEFAULT_CA_CACHE_SIZE, LocalCa,

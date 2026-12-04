@@ -61,6 +61,7 @@ pub struct ProxyShared {
     gateway: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
+    aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
 }
 
 impl ProxyShared {
@@ -82,7 +83,19 @@ impl ProxyShared {
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
+            aws_broker: None,
         }
+    }
+
+    /// v0.4: enables the AWS credential broker (ghost SigV4 verification + real re-signing).
+    pub fn with_aws_broker(mut self, broker: Arc<crate::aws_broker::AwsBroker>) -> Self {
+        self.aws_broker = Some(broker);
+        self
+    }
+
+    /// The AWS credential broker, when enabled.
+    pub fn aws_broker(&self) -> Option<&Arc<crate::aws_broker::AwsBroker>> {
+        self.aws_broker.as_ref()
     }
 
     /// Binds a Capability Lease to this proxy session: every outbound request, with or without
@@ -855,6 +868,55 @@ impl HyperionProxyHandler {
             }
         }
 
+        // v0.4 AWS credential broker: verify ghost SigV4, apply `[aws]` policy. Runs after the
+        // session-allow check so an AWS escalation can never be pre-approved for a session.
+        let mut aws_brokered: Option<Box<crate::aws_broker::BrokeredAwsRequest>> = None;
+        if let Some(broker) = self.shared.aws_broker() {
+            use crate::aws_broker::AwsInspection;
+            match broker.inspect(
+                &method,
+                &host,
+                &parts.uri,
+                &parts.headers,
+                &body_bytes,
+                &placeholders,
+            ) {
+                AwsInspection::NotBrokered => {}
+                AwsInspection::Reject { rule_id, message } => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(rule_id),
+                        ghost_placeholders: vec![broker.placeholder().to_owned()],
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id: None,
+                        escalation_status: None,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(message.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &message).into();
+                }
+                AwsInspection::Brokered(brokered) => {
+                    if let hyperion_core::AwsVerdict::Freeze {
+                        rule_id,
+                        description,
+                    } = &brokered.verdict
+                        && effective_action != PolicyAction::Deny
+                    {
+                        effective_action = PolicyAction::Freeze;
+                        effective_rule_id = Some(rule_id.clone());
+                        effective_rule_description = Some(description.clone());
+                    }
+                    aws_brokered = Some(brokered);
+                }
+            }
+        }
+
         let mut escalation_id: Option<String> = None;
         let mut escalation_status: Option<EscalationStatus> = None;
         let mut pending_session_allow = false;
@@ -1075,6 +1137,11 @@ impl HyperionProxyHandler {
             }
         }
         drop(presented_lease);
+        if aws_brokered.is_some() {
+            // Session approvals are keyed by method/host/path, which for AWS query APIs is
+            // `POST /` for every action: never remember them for brokered requests.
+            pending_session_allow = false;
+        }
 
         // Apply remembered session approvals and TOFU pins ONLY after final lease authorization
         // succeeds, so a lease-vetoed escalation cannot mutate session state.
@@ -1247,6 +1314,51 @@ impl HyperionProxyHandler {
                         path,
                         action: effective_action,
                         rule_id: effective_rule_id,
+                        ghost_placeholders: placeholders,
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(msg.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                }
+            }
+        }
+
+        if let (Some(brokered), Some(broker)) = (aws_brokered.as_deref(), self.shared.aws_broker())
+        {
+            // Ghost substitution must not have rewritten a ghost-signed AWS request; the
+            // broker owns its credentials end to end.
+            let resigned = if all_injected.is_empty() {
+                broker
+                    .resign(
+                        brokered,
+                        self.shared.vault.as_ref(),
+                        &method,
+                        &parts.uri,
+                        &mut new_headers,
+                        &substituted.body,
+                    )
+                    .map_err(|err| format!("AWS broker failed closed: {err}"))
+            } else {
+                Err(
+                    "AWS broker failed closed: Ghost placeholders inside a SigV4 request"
+                        .to_owned(),
+                )
+            };
+            match resigned {
+                Ok(real) => all_injected.extend(real),
+                Err(msg) => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                         ghost_placeholders: placeholders,
                         status_code: Some(StatusCode::FORBIDDEN.as_u16()),
                         escalation_id,
