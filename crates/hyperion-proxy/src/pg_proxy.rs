@@ -291,7 +291,7 @@ fn build_password_message(payload: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(out)
 }
 
-enum UpstreamStream {
+pub(crate) enum UpstreamStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
@@ -695,7 +695,7 @@ async fn authenticate_local_client_cleartext(
     })
 }
 
-fn build_default_root_store() -> RootCertStore {
+pub(crate) fn build_default_root_store() -> RootCertStore {
     let mut store = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     store.add_parsable_certificates(native.certs);
@@ -1465,12 +1465,12 @@ static TOTAL_BUFFERED_PG_BYTES: std::sync::atomic::AtomicUsize =
 
 /// A session's share of [`MAX_TOTAL_BUFFERED_PG_BYTES`], released on drop.
 #[derive(Default)]
-struct BufferBudget {
+pub(crate) struct BufferBudget {
     held: usize,
 }
 
 impl BufferBudget {
-    fn reserve(&mut self, n: usize) -> bool {
+    pub(crate) fn reserve(&mut self, n: usize) -> bool {
         use std::sync::atomic::Ordering;
         let mut cur = TOTAL_BUFFERED_PG_BYTES.load(Ordering::Acquire);
         loop {
@@ -1495,7 +1495,7 @@ impl BufferBudget {
         }
     }
 
-    fn release(&mut self, n: usize) {
+    pub(crate) fn release(&mut self, n: usize) {
         let n = n.min(self.held);
         self.held -= n;
         TOTAL_BUFFERED_PG_BYTES.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);

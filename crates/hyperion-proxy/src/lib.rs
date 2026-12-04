@@ -9,6 +9,7 @@ pub mod lease;
 pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
+pub mod redis_proxy;
 
 pub use ca::{
     CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
@@ -43,3 +44,4 @@ pub use proxy::{
     build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
     start_proxy_with_connector, start_proxy_with_tls_config,
 };
+pub use redis_proxy::{RedisProxyConfig, RedisProxyHandle, start_redis_proxy};
