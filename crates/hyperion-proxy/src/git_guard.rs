@@ -1,27 +1,63 @@
-//! Force-push guard for git smart-HTTP pushes (v0.4, `[git_guard]`).
+//! Force-push guard for git smart-HTTP pushes (v0.4, `[git_guard]`, on by default).
 //!
 //! A `POST .../git-receive-pack` body starts with pkt-line ref-update commands followed by the
 //! packfile. The guard reads only the command list (decoding at most
 //! [`MAX_DECODED_COMMAND_BYTES`] of a compressed body) and flags, for every protected ref:
-//! deletions, and updates it cannot *prove* are fast-forwards. Proof is
-//! `git merge-base --is-ancestor <old> <new>` in the local repository (the directory `hyp run`
-//! started the child in); a missing object, timeout, or any git error counts as unproven.
-//! When in doubt, the push is escalated.
+//! deletions, and updates it cannot *prove* are fast-forwards.
+//!
+//! Proof never trusts the local repository's own notion of ancestry: the child can write it
+//! (commit-graph, replace refs, grafts, forged loose objects, `GIT_*` env). Instead Hyperion
+//! reads raw commit objects through a pinned `git cat-file --batch` with an empty environment,
+//! recomputes every object id itself (SHA-1 or SHA-256), parses parents from the verified
+//! bytes, and walks breadth-first from `new` looking for `old`, within [`MAX_WALK_COMMITS`]
+//! commits and [`WALK_TIMEOUT`]. Anything else (missing objects, hash mismatch, caps, a busy
+//! checker, no git) counts as unproven, and the push is escalated.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use hyperion_core::git_push::{RefUpdate, is_receive_pack_request, parse_receive_pack_commands};
 use hyperion_core::{GIT_FORCE_PUSH_RULE_ID, GitGuardConfig};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
 
 /// Upper bound on decompressed bytes read to find the command list.
 pub const MAX_DECODED_COMMAND_BYTES: u64 = 1024 * 1024;
-/// Upper bound on ancestry checks per push; beyond it updates count as unproven.
+/// Upper bound on commits visited per ancestry proof.
+pub const MAX_WALK_COMMITS: usize = 10_000;
+/// Upper bound on wall time per ancestry proof.
+pub const WALK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on concurrent ancestry proofs across all requests.
+pub const MAX_CONCURRENT_ANCESTRY_CHECKS: usize = 4;
+/// Upper bound on ancestry proofs per push; beyond it updates count as unproven.
 const MAX_ANCESTRY_CHECKS: usize = 16;
-const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Commit objects are small; anything larger is not walked.
+const MAX_COMMIT_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_LISTED_REFS: usize = 4;
+
+static ANCESTRY_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_ANCESTRY_CHECKS);
+static PINNED_GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Resolves `git` on `PATH` to an absolute, canonical path once, and pins it for the process.
+/// Call this before the child starts so the child cannot plant a different `git` first.
+pub fn pin_git_binary() -> Option<&'static Path> {
+    PINNED_GIT
+        .get_or_init(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+                .and_then(|candidate| candidate.canonicalize().ok())
+        })
+        .as_deref()
+}
 
 /// Why a push must be frozen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +88,19 @@ pub async fn assess_push_in(
     body: &[u8],
     repo_dir: Option<PathBuf>,
 ) -> Option<GuardHit> {
-    if !cfg.enabled || !is_receive_pack_request(method, path) {
+    assess_with_slots(cfg, method, path, headers, body, repo_dir, &ANCESTRY_SLOTS).await
+}
+
+async fn assess_with_slots(
+    cfg: &GitGuardConfig,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    repo_dir: Option<PathBuf>,
+    slots: &Semaphore,
+) -> Option<GuardHit> {
+    if !cfg.is_enabled() || !is_receive_pack_request(method, path) {
         return None;
     }
     let decoded = match decode_command_prefix(headers, body) {
@@ -66,6 +114,8 @@ pub async fn assess_push_in(
 
     let mut flagged: Vec<String> = Vec::new();
     let mut checks = 0usize;
+    // Held for every proof in this push; a saturated checker means "unproven".
+    let mut permit = None;
     for cmd in commands.iter().filter(|c| cfg.is_protected(&c.refname)) {
         let finding = if cmd.is_delete() {
             Some("deletion")
@@ -73,7 +123,11 @@ pub async fn assess_push_in(
             None
         } else {
             checks += 1;
+            if permit.is_none() {
+                permit = slots.try_acquire().ok();
+            }
             let proven = checks <= MAX_ANCESTRY_CHECKS
+                && permit.is_some()
                 && match repo_dir.as_deref() {
                     Some(dir) => is_fast_forward(dir, cmd).await,
                     None => false,
@@ -84,6 +138,7 @@ pub async fn assess_push_in(
             flagged.push(format!("{} ({what})", cmd.refname));
         }
     }
+    drop(permit);
     if flagged.is_empty() {
         return None;
     }
@@ -107,56 +162,188 @@ fn hit(description: String) -> GuardHit {
     }
 }
 
-/// Returns the (decoded) front of the body that holds the command list.
+/// Returns the (decoded) front of the body that holds the command list. Any decode error
+/// (truncation, bad checksum, trailing garbage) is an error even when a prefix decoded; only
+/// reaching the [`MAX_DECODED_COMMAND_BYTES`] cap stops decoding early without one.
 fn decode_command_prefix(headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>, String> {
     let encoding = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.trim().to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let mut out = Vec::new();
-    let read = match encoding.as_slice() {
-        [] => return Ok(body.to_vec()),
-        [e] if e == "identity" => return Ok(body.to_vec()),
-        [e] if e == "gzip" || e == "x-gzip" => flate2::read::GzDecoder::new(body)
-            .take(MAX_DECODED_COMMAND_BYTES)
-            .read_to_end(&mut out),
-        [e] if e == "deflate" => flate2::read::ZlibDecoder::new(body)
-            .take(MAX_DECODED_COMMAND_BYTES)
-            .read_to_end(&mut out),
-        _ => return Err("unsupported content-encoding".to_owned()),
-    };
-    // A truncated stream is fine as long as the commands decoded; the parser fails closed if not.
-    match read {
-        Ok(_) => Ok(out),
-        Err(_) if !out.is_empty() => Ok(out),
-        Err(_) => Err("undecodable body".to_owned()),
+    match encoding.as_slice() {
+        [] => Ok(body.to_vec()),
+        [e] if e == "identity" => Ok(body.to_vec()),
+        [e] if e == "gzip" || e == "x-gzip" => {
+            let mut decoder = flate2::bufread::GzDecoder::new(body);
+            let out = inflate_capped(&mut decoder)?;
+            finish_inflate(out, decoder.into_inner())
+        }
+        [e] if e == "deflate" => {
+            let mut decoder = flate2::bufread::ZlibDecoder::new(body);
+            let out = inflate_capped(&mut decoder)?;
+            finish_inflate(out, decoder.into_inner())
+        }
+        _ => Err("unsupported content-encoding".to_owned()),
     }
 }
 
-/// `git merge-base --is-ancestor old new`, hardened against repository tricks that could fake
-/// ancestry (replace refs, grafts) and bounded by a timeout. Any failure is "not proven".
+fn inflate_capped<R: Read>(decoder: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    decoder
+        .take(MAX_DECODED_COMMAND_BYTES)
+        .read_to_end(&mut out)
+        .map_err(|_| "undecodable body".to_owned())?;
+    Ok(out)
+}
+
+fn finish_inflate(out: Vec<u8>, rest: &[u8]) -> Result<Vec<u8>, String> {
+    let capped = u64::try_from(out.len()).unwrap_or(u64::MAX) >= MAX_DECODED_COMMAND_BYTES;
+    if !capped && !rest.is_empty() {
+        return Err("trailing bytes after compressed body".to_owned());
+    }
+    Ok(out)
+}
+
+/// True only when a hash-verified walk from `new` reaches `old`.
 async fn is_fast_forward(repo_dir: &Path, cmd: &RefUpdate) -> bool {
-    // Parser guarantees both are hex object ids, so neither can be read as an option.
-    let mut git = tokio::process::Command::new("git");
-    git.arg("--no-replace-objects")
-        .args(["-c", "core.fsmonitor=false"])
-        .args(["merge-base", "--is-ancestor", &cmd.old, &cmd.new])
-        .current_dir(repo_dir)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", "/nonexistent/hyperion-no-grafts")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(child) = git.spawn() else {
+    if cmd.old == cmd.new {
+        return true;
+    }
+    let Some(git) = pin_git_binary() else {
         return false;
     };
-    match tokio::time::timeout(GIT_CHECK_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) => output.status.success(),
-        _ => false,
+    tokio::time::timeout(
+        WALK_TIMEOUT,
+        walk_for_ancestor(git, repo_dir, &cmd.old, &cmd.new),
+    )
+    .await
+    .unwrap_or(false)
+}
+
+async fn walk_for_ancestor(git: &Path, repo_dir: &Path, old: &str, new: &str) -> bool {
+    let mut command = tokio::process::Command::new(git);
+    command
+        .arg("--no-replace-objects")
+        .args(["-c", "core.commitGraph=false"])
+        .args(["-c", "core.useReplaceRefs=false"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["cat-file", "--batch"])
+        .current_dir(repo_dir)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for keep in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(keep) {
+            command.env(keep, value);
+        }
     }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return false;
+    };
+    let mut stdout = BufReader::new(stdout);
+    let mut queue = VecDeque::from([new.to_owned()]);
+    let mut seen: HashSet<String> = HashSet::from([new.to_owned()]);
+    let mut visited = 0usize;
+    while let Some(oid) = queue.pop_front() {
+        visited += 1;
+        if visited > MAX_WALK_COMMITS {
+            return false;
+        }
+        let Some(parents) = read_verified_commit(&mut stdin, &mut stdout, &oid).await else {
+            return false;
+        };
+        for parent in parents {
+            if parent == old {
+                return true;
+            }
+            if seen.len() < MAX_WALK_COMMITS && seen.insert(parent.clone()) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    false
+}
+
+/// Fetches one commit through `cat-file --batch`, verifies that its content hashes to `oid`,
+/// and returns its parents. `None` for a missing, oversized, non-commit or forged object.
+async fn read_verified_commit<W, R>(stdin: &mut W, stdout: &mut R, oid: &str) -> Option<Vec<String>>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    stdin.write_all(format!("{oid}\n").as_bytes()).await.ok()?;
+    stdin.flush().await.ok()?;
+    let mut header = String::new();
+    (&mut *stdout).take(256).read_line(&mut header).await.ok()?;
+    let mut fields = header.trim_end().split(' ');
+    let (Some(got), Some(kind), Some(size), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    let size: usize = size.parse().ok()?;
+    if got != oid || kind != "commit" || size > MAX_COMMIT_OBJECT_BYTES {
+        return None;
+    }
+    let mut body = vec![0u8; size + 1];
+    stdout.read_exact(&mut body).await.ok()?;
+    if body.pop() != Some(b'\n') {
+        return None;
+    }
+    if object_id(oid.len(), &body)? != oid {
+        return None;
+    }
+    commit_parents(&body, oid.len())
+}
+
+/// Recomputes a commit's object id: hash of `commit <len>\0<body>`.
+fn object_id(oid_len: usize, body: &[u8]) -> Option<String> {
+    let header = format!("commit {}\0", body.len());
+    let digest: Vec<u8> = match oid_len {
+        40 => {
+            let mut h = Sha1::new();
+            h.update(header.as_bytes());
+            h.update(body);
+            h.finalize().to_vec()
+        }
+        64 => {
+            let mut h = Sha256::new();
+            h.update(header.as_bytes());
+            h.update(body);
+            h.finalize().to_vec()
+        }
+        _ => return None,
+    };
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Parents from a verified commit body's header (before the first blank line).
+fn commit_parents(body: &[u8], oid_len: usize) -> Option<Vec<String>> {
+    let headers_end = body
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(body.len());
+    let headers = std::str::from_utf8(body.get(..headers_end)?).ok()?;
+    let mut parents = Vec::new();
+    for line in headers.lines() {
+        if let Some(parent) = line.strip_prefix("parent ") {
+            if parent.len() != oid_len
+                || !parent
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            parents.push(parent.to_owned());
+        }
+    }
+    Some(parents)
 }
 
 #[cfg(test)]
@@ -168,7 +355,7 @@ mod tests {
 
     fn enabled() -> GitGuardConfig {
         GitGuardConfig {
-            enabled: true,
+            enabled: Some(true),
             ..GitGuardConfig::default()
         }
     }
@@ -318,13 +505,156 @@ mod tests {
         let zero = "0".repeat(40);
         let a = "1".repeat(40);
         let del = push_body(&[(&a, &zero, "refs/heads/main")]);
+        let off = GitGuardConfig {
+            enabled: Some(false),
+            ..GitGuardConfig::default()
+        };
         assert_eq!(
-            assess_push_in(&GitGuardConfig::default(), "POST", PATH, &[], &del, None).await,
+            assess_push_in(&off, "POST", PATH, &[], &del, None).await,
             None
+        );
+        // On by default.
+        assert!(
+            assess_push_in(&GitGuardConfig::default(), "POST", PATH, &[], &del, None)
+                .await
+                .is_some()
         );
         assert_eq!(
             assess_push_in(&enabled(), "POST", "/repo/git-upload-pack", &[], &del, None).await,
             None
         );
+    }
+
+    /// Writes `content` as the loose object stored under `oid`, replacing the real one.
+    fn forge_loose_object(repo: &Path, oid: &str, content: &[u8]) {
+        let path = repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        assert!(path.exists(), "object must be loose");
+        std::fs::remove_file(&path).expect("remove");
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(format!("commit {}\0", content.len()).as_bytes())
+            .expect("zlib");
+        enc.write_all(content).expect("zlib");
+        std::fs::write(&path, enc.finish().expect("zlib")).expect("write");
+    }
+
+    #[tokio::test]
+    async fn forged_parent_that_fools_merge_base_still_escalates() {
+        let (dir, _base, ff, diverged) = repo();
+        let p = dir.path();
+        // Replace `diverged` with a commit claiming `ff` as its parent. Its real hash differs,
+        // but git stores and returns it under the old name without checking.
+        let tree = git(p, &["rev-parse", &format!("{diverged}^{{tree}}")]);
+        let forged = format!(
+            "tree {tree}\nparent {ff}\nauthor t <t@example.invalid> 0 +0000\ncommitter t <t@example.invalid> 0 +0000\n\nforged\n"
+        );
+        forge_loose_object(p, &diverged, forged.as_bytes());
+        let fooled = std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", &ff, &diverged])
+            .current_dir(p)
+            .status()
+            .expect("git");
+        assert!(
+            fooled.success(),
+            "plain merge-base is fooled by the forged parent"
+        );
+
+        let forced = push_body(&[(&ff, &diverged, "refs/heads/main")]);
+        assert!(
+            assess_push_in(
+                &enabled(),
+                "POST",
+                PATH,
+                &[],
+                &forced,
+                Some(p.to_path_buf())
+            )
+            .await
+            .is_some(),
+            "hash-verified walk rejects the forged object"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_refs_and_commit_graph_are_ignored() {
+        let (dir, _base, ff, diverged) = repo();
+        let p = dir.path();
+        // A replace ref making `diverged` look like a child of `ff`, plus a commit-graph.
+        let tree = git(p, &["rev-parse", &format!("{diverged}^{{tree}}")]);
+        let fake = git(p, &["commit-tree", &tree, "-p", &ff, "-m", "fake"]);
+        git(p, &["replace", &diverged, &fake]);
+        git(p, &["commit-graph", "write", "--reachable"]);
+        let forced = push_body(&[(&ff, &diverged, "refs/heads/main")]);
+        assert!(
+            assess_push_in(
+                &enabled(),
+                "POST",
+                PATH,
+                &[],
+                &forced,
+                Some(p.to_path_buf())
+            )
+            .await
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn saturated_checker_means_unproven() {
+        let (dir, base, ff, _) = repo();
+        let ok = push_body(&[(&base, &ff, "refs/heads/main")]);
+        let none = Semaphore::new(0);
+        assert!(
+            assess_with_slots(
+                &enabled(),
+                "POST",
+                PATH,
+                &[],
+                &ok,
+                Some(dir.path().to_path_buf()),
+                &none
+            )
+            .await
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn any_decode_error_escalates_even_after_a_good_prefix() {
+        let a = "1".repeat(40);
+        let b = "2".repeat(40);
+        // An unprotected ref, so only a decode failure could escalate.
+        let body = push_body(&[(&a, &b, "refs/heads/feature")]);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&body).expect("gzip");
+        let gz = enc.finish().expect("gzip");
+        let headers = vec![("Content-Encoding".to_owned(), "gzip".to_owned())];
+        assert_eq!(
+            assess_push_in(&enabled(), "POST", PATH, &headers, &gz, None).await,
+            None
+        );
+        let truncated = &gz[..gz.len() - 4];
+        let mut trailing = gz.clone();
+        trailing.extend_from_slice(b"junk");
+        let mut bad_crc = gz.clone();
+        let n = bad_crc.len();
+        bad_crc[n - 8] ^= 0xff;
+        for broken in [truncated.to_vec(), trailing, bad_crc] {
+            assert!(
+                assess_push_in(&enabled(), "POST", PATH, &headers, &broken, None)
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn object_ids_are_recomputed_for_sha1_and_sha256() {
+        // sha1("commit 0\0")
+        assert_eq!(
+            object_id(40, b"").as_deref(),
+            Some("dcf5b16e76cce7425d0beaef62d79a7d10fce1f5")
+        );
+        assert_eq!(object_id(64, b"x").map(|s| s.len()), Some(64));
+        assert_eq!(object_id(41, b"x"), None);
     }
 }

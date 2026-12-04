@@ -430,7 +430,9 @@ impl HyperionProxyHandler {
             return SniDecision::Mitm;
         }
         // Any host may serve git pushes; a spliced tunnel would bypass the force-push guard.
-        if self.shared.policy.git_guard().enabled {
+        // Only an explicit `[git_guard] enabled = true` overrides splicing; the default-on
+        // guard leaves `splice_unmatched_tls` behaviour unchanged.
+        if self.shared.policy.git_guard().is_explicitly_enabled() {
             return SniDecision::Mitm;
         }
         if self.shared.policy.defaults().unmatched_action != PolicyAction::Allow {
@@ -2692,6 +2694,26 @@ mod tests {
         let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
         let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
         HyperionProxyHandler::new(shared)
+    }
+
+    #[test]
+    fn only_an_explicit_git_guard_overrides_tls_splicing() {
+        let base =
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\nsplice_unmatched_tls = true\n";
+        for (extra, expected) in [
+            ("", SniDecision::Splice),
+            ("[git_guard]\nenabled = false\n", SniDecision::Splice),
+            ("[git_guard]\nenabled = true\n", SniDecision::Mitm),
+        ] {
+            let vault = Arc::new(hyperion_core::InMemoryVault::new());
+            let mut handler = make_sni_test_handler(&format!("{base}{extra}"), vault);
+            handler.connect_authority_host = Some("crates.io".to_owned());
+            assert_eq!(
+                handler.decide_tls_sni(Some("crates.io"), false),
+                expected,
+                "{extra}"
+            );
+        }
     }
 
     #[test]

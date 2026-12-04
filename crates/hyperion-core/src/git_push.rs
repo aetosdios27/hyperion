@@ -20,12 +20,15 @@ fn default_protected_refs() -> Vec<String> {
     vec!["refs/heads/main".to_owned(), "refs/heads/master".to_owned()]
 }
 
-/// `[git_guard]` section. Off unless `enabled = true`.
+/// `[git_guard]` section. On by default; `enabled = false` turns it off.
+///
+/// `enabled` stays an `Option` so an *explicit* `enabled = true` can be told apart from the
+/// default: only the explicit form also forces TLS inspection over `splice_unmatched_tls`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitGuardConfig {
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     /// Exact ref names, or a prefix ending in `*` (e.g. `refs/heads/release/*`).
     #[serde(default = "default_protected_refs")]
     pub protected_refs: Vec<String>,
@@ -34,18 +37,33 @@ pub struct GitGuardConfig {
 impl Default for GitGuardConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             protected_refs: default_protected_refs(),
         }
     }
 }
 
 impl GitGuardConfig {
+    /// On unless the policy says `enabled = false`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// True only for an explicit `enabled = true` in the policy.
+    pub fn is_explicitly_enabled(&self) -> bool {
+        self.enabled == Some(true)
+    }
+
+    /// Case-insensitive, so a server with a case-insensitive ref store cannot alias a
+    /// protected ref (`refs/heads/MAIN`).
     pub fn is_protected(&self, refname: &str) -> bool {
+        let refname = refname.to_ascii_lowercase();
         self.protected_refs.iter().any(|pattern| {
-            pattern
-                .strip_suffix('*')
-                .map_or(pattern == refname, |prefix| refname.starts_with(prefix))
+            let pattern = pattern.to_ascii_lowercase();
+            match pattern.strip_suffix('*') {
+                Some(prefix) => refname.starts_with(prefix),
+                None => refname == pattern,
+            }
         })
     }
 }
@@ -181,14 +199,7 @@ pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPus
         else {
             return Err(GitPushError::Malformed);
         };
-        if !is_oid(old)
-            || !is_oid(new)
-            || old.len() != new.len()
-            || refname.is_empty()
-            || refname
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        {
+        if !is_oid(old) || !is_oid(new) || old.len() != new.len() || !is_valid_refname(refname) {
             return Err(GitPushError::Malformed);
         }
         commands.push(RefUpdate {
@@ -199,10 +210,105 @@ pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPus
     }
 }
 
+/// `git check-ref-format` rules for a full ref name: starts with `refs/`, no empty component,
+/// no component starting with `.` or ending in `.lock`, no `..`, no `@{`, no control
+/// characters or any of ` ~^:?*[\\`, and no trailing `/` or `.`.
+pub fn is_valid_refname(refname: &str) -> bool {
+    if !refname.starts_with("refs/")
+        || refname.ends_with('/')
+        || refname.ends_with('.')
+        || refname.contains("..")
+        || refname.contains("@{")
+        || refname == "@"
+    {
+        return false;
+    }
+    if refname.bytes().any(|b| {
+        b.is_ascii_control() || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        return false;
+    }
+    refname
+        .split('/')
+        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+/// Percent-decodes once; `None` on an invalid escape.
+fn percent_decode(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Removes `//`, `/./` and `/../` segments.
+fn normalize_segments(path: &str) -> Vec<&str> {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    segments
+}
+
 /// True for the smart-HTTP push endpoint (`POST .../git-receive-pack`).
+///
+/// The path is percent-decoded and `//`, `/./`, `/../` are normalised before a
+/// case-insensitive match on the final `git-receive-pack` segment. A path that stays
+/// ambiguous (encoded `/` or `\\`, backslashes, invalid or nested encodings) counts as a push
+/// whenever any decoding of it mentions `receive-pack`, so the guard errs towards escalation.
 pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    method.eq_ignore_ascii_case("POST") && path.trim_end_matches('/').ends_with("/git-receive-pack")
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let raw = path.split(['?', '#']).next().unwrap_or(path);
+    let lower_raw = raw.to_ascii_lowercase();
+    let decoded = percent_decode(raw).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let ambiguous = decoded.is_none()
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
+        || raw.contains('\\')
+        || decoded
+            .as_deref()
+            .is_some_and(|d| d.contains('%') || d.contains('\\'));
+    if let Some(decoded) = decoded.as_deref()
+        && normalize_segments(decoded)
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case("git-receive-pack"))
+    {
+        return true;
+    }
+    if !ambiguous {
+        return false;
+    }
+    // Decode repeatedly (bounded) and look for the endpoint name anywhere.
+    let mut current = raw.to_owned();
+    for _ in 0..4 {
+        if current.to_ascii_lowercase().contains("receive-pack") {
+            return true;
+        }
+        match percent_decode(&current) {
+            Some(next) => current = String::from_utf8_lossy(&next).into_owned(),
+            None => break,
+        }
+    }
+    current.to_ascii_lowercase().contains("receive-pack")
 }
 
 #[cfg(test)]
@@ -333,7 +439,7 @@ mod tests {
         assert!(cfg.is_protected("refs/heads/master"));
         assert!(!cfg.is_protected("refs/heads/main2"));
         let cfg = GitGuardConfig {
-            enabled: true,
+            enabled: Some(true),
             protected_refs: vec!["refs/heads/release/*".to_owned()],
         };
         assert!(cfg.is_protected("refs/heads/release/1.0"));
@@ -342,12 +448,57 @@ mod tests {
         for bad in ["heads/main", "refs/*/main", "refs/heads/a b"] {
             assert!(
                 validate_git_guard_config(&GitGuardConfig {
-                    enabled: true,
+                    enabled: Some(true),
                     protected_refs: vec![bad.to_owned()],
                 })
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn refnames_follow_check_ref_format() {
+        for ok in [
+            "refs/heads/main",
+            "refs/heads/feature/x-1",
+            "refs/tags/v1.0",
+        ] {
+            assert!(is_valid_refname(ok), "{ok}");
+        }
+        for bad in [
+            "heads/main",
+            "refs/heads//main",
+            "refs/heads/a..b",
+            "refs/heads/a@{1}",
+            "refs/heads/main.lock",
+            "refs/heads/main/",
+            "refs/heads/main.",
+            "refs/heads/.hidden",
+            "refs/heads/a\x01b",
+            "refs/heads/a~1",
+            "refs/heads/a:b",
+            "refs/heads/a\\b",
+        ] {
+            assert!(!is_valid_refname(bad), "{bad}");
+            assert_eq!(
+                parse_receive_pack_commands(&body(&[format!("{A} {B} {bad}\n").into_bytes()], b"")),
+                Err(GitPushError::Malformed),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_refs_match_case_insensitively() {
+        let cfg = GitGuardConfig::default();
+        assert!(cfg.is_protected("refs/heads/MAIN"));
+        assert!(cfg.is_protected("REFS/HEADS/Master"));
+        assert!(cfg.is_enabled() && !cfg.is_explicitly_enabled());
+        let off = GitGuardConfig {
+            enabled: Some(false),
+            ..GitGuardConfig::default()
+        };
+        assert!(!off.is_enabled());
     }
 
     #[test]
@@ -366,6 +517,27 @@ mod tests {
             "GET",
             "/repo/info/refs?service=git-receive-pack"
         ));
+        // B3: encodings, dot segments and case cannot hide the endpoint.
+        for evasive in [
+            "/repo/git-receive-pack/",
+            "/repo/GIT-Receive-Pack",
+            "/repo/git-%72eceive-pack",
+            "/repo/x/../git-receive-pack",
+            "/repo//./git-receive-pack",
+            "/repo/git-receive-pack/.",
+            "/repo%2fgit-receive-pack",
+            "/repo%5cgit-receive-pack",
+            "/repo\\git-receive-pack",
+            "/repo/git-%2572eceive-pack",
+            "/repo/git-receive-pack%zz",
+        ] {
+            assert!(is_receive_pack_request("POST", evasive), "{evasive}");
+        }
+        assert!(!is_receive_pack_request(
+            "POST",
+            "/repo/git-receive-pack/../info"
+        ));
+        assert!(!is_receive_pack_request("POST", "/api/v3/repos"));
     }
 
     proptest! {
@@ -376,7 +548,7 @@ mod tests {
 
         #[test]
         fn roundtrips_generated_commands(
-            cmds in proptest::collection::vec(("[0-9a-f]{40}", "[0-9a-f]{40}", "refs/heads/[a-z0-9/._-]{1,40}"), 1..20),
+            cmds in proptest::collection::vec(("[0-9a-f]{40}", "[0-9a-f]{40}", "refs/heads/[a-z0-9][a-z0-9_-]{0,20}(/[a-z0-9][a-z0-9_-]{0,10}){0,3}"), 1..20),
             pack in proptest::collection::vec(any::<u8>(), 0..64),
         ) {
             let lines: Vec<Vec<u8>> = cmds.iter().enumerate().map(|(i, (o, n, r))| {

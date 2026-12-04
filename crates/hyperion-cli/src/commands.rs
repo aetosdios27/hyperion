@@ -879,6 +879,8 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         default_preset_auto_applied: loaded_policy.default_preset_auto_applied,
     };
     let policy = loaded_policy.engine;
+    // v0.4 force-push guard: pin `git` to an absolute path before any child can run.
+    let _ = hyperion_proxy::git_guard::pin_git_binary();
     let notifications_cfg = policy
         .notifications()
         .filter(|cfg| cfg.has_any_sink())

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b1d836af8ea9fddeee55d3226508e257da133e3b48aa877512574779e268830a # shrinks to cmds = [("00aa0aaa0aaaaaa0a000a000aaa0000aaaa0a000", "a0a0aa0a00aa000a00a0aaa0a0aaa0aa00a0a00a", "refs/heads/.")], pack = []

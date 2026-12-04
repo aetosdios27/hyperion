@@ -89,12 +89,43 @@ async fn unprotected_refs_and_disabled_guard_pass_through() {
         .await;
     assert!(matches!(out, RequestOrResponse::Request(_)));
 
-    let off = shared("version = 1\n[defaults]\nescalation_timeout_secs = 1\n");
+    let off = shared(
+        "version = 1\n[defaults]\nescalation_timeout_secs = 1\n[git_guard]\nenabled = false\n",
+    );
     let mut handler = HyperionProxyHandler::new(off);
     let out = handler
         .process_request(push("refs/heads/main", &"1".repeat(40), &"0".repeat(40)))
         .await;
     assert!(matches!(out, RequestOrResponse::Request(_)));
+}
+
+#[tokio::test]
+async fn guard_is_on_by_default_without_a_git_guard_section() {
+    let s = shared("version = 1\n[defaults]\nescalation_timeout_secs = 1\n");
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&s));
+    let out = handler
+        .process_request(push("refs/heads/MAIN", &"1".repeat(40), &"0".repeat(40)))
+        .await;
+    assert!(
+        matches!(out, RequestOrResponse::Response(_)),
+        "deleting a case-variant of main is frozen by default"
+    );
+}
+
+#[tokio::test]
+async fn evasive_endpoint_paths_are_still_guarded() {
+    let s = shared(GUARDED);
+    for uri in [
+        "https://git.example.com/org/repo.git/GIT-RECEIVE-PACK",
+        "https://git.example.com/org/repo.git/x/../git-receive-pack",
+        "https://git.example.com/org/repo.git/git-%72eceive-pack",
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&s));
+        let mut req = push("refs/heads/main", &"1".repeat(40), &"0".repeat(40));
+        *req.uri_mut() = uri.parse().expect("uri");
+        let out = handler.process_request(req).await;
+        assert!(matches!(out, RequestOrResponse::Response(_)), "{uri}");
+    }
 }
 
 #[test]
@@ -120,7 +151,8 @@ protected_refs = ["refs/heads/main", "refs/heads/release/*"]
         PolicyEngine::from_toml("version = 1\n[ssh_agent]\nallowed_keys = [\"nope\"]\n").is_err()
     );
     assert!(PolicyEngine::from_toml("version = 1\n[ssh_agent]\nbogus = 1\n").is_err());
-    // Defaults: both off.
+    // Defaults: ssh-agent proxy off, force-push guard on (but not explicitly).
     let d = PolicyEngine::from_toml("version = 1").expect("valid");
-    assert!(!d.ssh_agent().enabled && !d.git_guard().enabled);
+    assert!(!d.ssh_agent().enabled && d.git_guard().is_enabled());
+    assert!(!d.git_guard().is_explicitly_enabled());
 }
