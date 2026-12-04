@@ -145,7 +145,7 @@ pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPus
         if len == 0 {
             return Ok(commands);
         }
-        if len < 4 || len > MAX_PKT_LINE_BYTES {
+        if !(4..=MAX_PKT_LINE_BYTES).contains(&len) {
             return Err(GitPushError::BadLength);
         }
         let payload_len = len - 4;

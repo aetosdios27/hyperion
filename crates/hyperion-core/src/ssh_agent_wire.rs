@@ -108,11 +108,14 @@ impl<'a> SshReader<'a> {
     }
 }
 
+/// `(msg_type, payload, bytes consumed)` for one complete frame.
+pub type AgentFrame<'a> = (u8, &'a [u8], usize);
+
 /// Splits one complete agent frame off the front of `buf`.
 ///
 /// Returns `Ok(None)` when more bytes are needed, or `(msg_type, payload, consumed)`.
 /// A zero or oversized declared length is rejected before any payload is awaited.
-pub fn split_agent_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, SshWireError> {
+pub fn split_agent_frame(buf: &[u8]) -> Result<Option<AgentFrame<'_>>, SshWireError> {
     let Some((len_bytes, rest)) = buf.split_first_chunk::<4>() else {
         return Ok(None);
     };

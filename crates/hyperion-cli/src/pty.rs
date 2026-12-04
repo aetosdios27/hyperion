@@ -40,6 +40,8 @@ pub struct PtyRunConfig<'a> {
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
     pub secret_env_bindings: &'a [(String, String)],
     pub coordinator: Arc<EscalationCoordinator>,
+    /// v0.4: per-run ssh-agent proxy socket, when enabled.
+    pub ssh_auth_sock: Option<&'a Path>,
 }
 
 /// Coordinates pausing raw stdin/stdout forwarding while the alternate-screen permission card
@@ -182,6 +184,9 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     }
     for var in ADDITIVE_CA_CERT_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
+    }
+    if let Some(sock) = config.ssh_auth_sock {
+        cmd.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
     }
 
     let mut child = pair

@@ -455,13 +455,14 @@ mod tests {
     #[test]
     fn known_hosts_skips_wildcards_markers_and_garbage() {
         let mut kh = KnownHosts::default();
+        let mismatched = format!("x.example ssh-rsa {}", STANDARD.encode(ed_blob(4)));
         kh.parse(&format!(
             "# comment\n\n{}\n{}\n@cert-authority {}\ngarbage line\nhost ssh-rsa !!!\n{}\n",
             line("*.wild,!neg", 1),
             line("[git.corp]:2222", 2),
             line("ca.example", 3),
             // key type disagrees with the blob
-            format!("x.example ssh-rsa {}", STANDARD.encode(ed_blob(4))),
+            mismatched,
         ));
         assert_eq!(kh.len(), 1);
         assert_eq!(kh.names_for(&ed_blob(2), &[]), vec!["git.corp".to_owned()]);

@@ -219,6 +219,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 tunnel: false,
                 sandbox_agent: false,
                 no_pty: false,
+                ssh_agent: false,
                 lease_scopes: Vec::new(),
                 lease_ttl: None,
                 surface: std::env::var("HYPERION_SURFACE")
@@ -584,6 +585,8 @@ pub(crate) struct RunningDaemon {
     proxy_task: JoinHandle<Result<()>>,
     /// One Ghost Postgres listener per granted DSN: (placeholder, ghost user, handle).
     pg_proxies: Vec<(String, String, PgProxyHandle)>,
+    /// v0.4: policy snapshot used to start the per-run ssh-agent proxy.
+    pub(crate) policy_engine: Arc<hyperion_core::PolicyEngine>,
     session_pg_token: Option<Zeroizing<String>>,
     notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
@@ -1131,6 +1134,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // known and the notifier and feed are subscribed, so no escalation is raised before they
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
     let mut proxy_rx = shutdown_tx.subscribe();
+    let policy_engine = Arc::clone(&shared.policy);
     let handler = HyperionProxyHandler::new(shared);
     let proxy_task = tokio::spawn(async move {
         start_proxy(
@@ -1159,6 +1163,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         server_task,
         proxy_task,
         pg_proxies,
+        policy_engine,
         session_pg_token,
         notifier_task,
         feed,
@@ -1395,6 +1400,22 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let proxy_url = format!("http://{}", daemon.proxy_addr);
     let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
 
+    // v0.4: opt-in per-run ssh-agent proxy; the child never sees the real agent socket.
+    let ssh_agent = match crate::ssh_agent_cmd::start_for_run(
+        args.ssh_agent,
+        &daemon.policy_engine,
+        &daemon.coordinator,
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err);
+        }
+    };
+    let ssh_auth_sock = ssh_agent.as_ref().map(|h| h.socket_path().to_path_buf());
+
     // Swap granted Postgres placeholders for this run's loopback DSN (after the banner, which
     // shows only placeholder names). Without a listener the bare placeholder stays.
     let secret_env_bindings: Vec<(String, String)> = secret_env_bindings
@@ -1424,6 +1445,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             coordinator: Arc::clone(&daemon.coordinator),
+            ssh_auth_sock: ssh_auth_sock.as_deref(),
         })
         .await
         {
@@ -1483,6 +1505,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in ADDITIVE_CA_CERT_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
         }
+        if let Some(sock) = &ssh_auth_sock {
+            command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+        }
 
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1517,6 +1542,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         (id, lease.revoke())
     });
 
+    if let Some(handle) = ssh_agent {
+        handle.shutdown().await;
+    }
     let stats = daemon.shutdown().await?;
     anstream::eprint!(
         "{}",

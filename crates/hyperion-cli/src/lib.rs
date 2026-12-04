@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod popup;
 pub mod prompt;
 pub mod pty;
+pub mod ssh_agent_cmd;
 pub mod storage;
 pub mod term;
 pub mod tunnel;
