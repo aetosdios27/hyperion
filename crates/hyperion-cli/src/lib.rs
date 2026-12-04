@@ -71,6 +71,9 @@ pub fn run_main() -> std::process::ExitCode {
         Ok(code) => code,
         Err(err) => {
             term::print_error(&err);
+            if sandbox::is_strict_setup_error(&err) {
+                return ExitCode::from(sandbox::SANDBOX_SETUP_FAILED_EXIT);
+            }
             ExitCode::FAILURE
         }
     }

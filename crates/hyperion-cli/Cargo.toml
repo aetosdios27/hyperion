@@ -58,6 +58,9 @@ tar.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
+libc = "0.2.191"
+nix = { version = "0.25", default-features = false, features = ["fs"] }
+seccompiler = "0.5.0"
 
 [dev-dependencies]
 http-body-util.workspace = true
@@ -66,3 +69,6 @@ rcgen.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+linux-keyutils = "0.2"

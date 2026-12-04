@@ -1524,7 +1524,10 @@ dependencies = [
  "hyperion-core",
  "hyperion-proxy",
  "landlock",
+ "libc",
+ "linux-keyutils",
  "mime_guess",
+ "nix",
  "portable-pty",
  "proptest",
  "rand 0.8.8",
@@ -1533,6 +1536,7 @@ dependencies = [
  "rust-embed",
  "rustix 1.1.6",
  "rustls",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2777,6 +2781,15 @@ dependencies = [
  "pbkdf2",
  "salsa20",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

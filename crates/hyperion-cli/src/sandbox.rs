@@ -19,6 +19,15 @@
 //! is re-checked against the path the kernel actually opened (via `/proc/self/fd`), so a
 //! symlink such as `~/x -> ~/.hyperion` can never widen access to a protected path.
 //!
+//! Known limitation: Landlock TCP rules match the port number only, not the address, so a
+//! remote host that listens on the same (randomly chosen) port as this run's proxy or Ghost
+//! listener is reachable. Address-scoped egress needs a network-namespace design.
+//!
+//! The vault's OS keyring backend is the kernel keyring (keyutils; no Secret Service in this
+//! build), which Landlock does not mediate, so `keyctl`/`add_key`/`request_key` are denied
+//! with a seccomp filter. Inherited descriptors are marked close-on-exec and protected files
+//! with extra hard links are refused, since Landlock checks paths, not inodes or open fds.
+//!
 //! Minimum: Landlock ABI v4 (TCP connect rules). Newer ABIs are used when present and
 //! reported: v6 scopes (no signals to Hyperion, no abstract UNIX sockets), v9 path UNIX
 //! socket blocking (D-Bus keyring, docker.sock) and v10 UDP blocking (DNS/QUIC egress).
@@ -143,6 +152,25 @@ impl StrictPlan {
     }
 }
 
+/// Marker attached to every parent-side `--strict` setup failure so `run_main` exits with
+/// [`SANDBOX_SETUP_FAILED_EXIT`] instead of the generic failure code.
+#[derive(Debug)]
+pub struct StrictSetupError;
+
+impl std::fmt::Display for StrictSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("--strict sandbox setup failed; the command was not started")
+    }
+}
+
+impl std::error::Error for StrictSetupError {}
+
+/// `true` when `err` is (or wraps) a strict sandbox setup failure.
+pub fn is_strict_setup_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<StrictSetupError>().is_some()
+        || err.chain().any(|e| e.is::<StrictSetupError>())
+}
+
 /// Inputs for the plan of one `hyperion run --strict` session.
 pub struct RunPlanInputs<'a> {
     pub data_dir: &'a Path,
@@ -152,16 +180,14 @@ pub struct RunPlanInputs<'a> {
     pub ca_paths: &'a [&'a Path],
     /// The policy file actually loaded for this run, if any.
     pub policy_path: Option<&'a Path>,
-    pub extra_ports: &'a [u16],
-    pub extra_hidden: &'a [PathBuf],
 }
 
 /// Builds the strict plan for a run: hide the data dir (except the CA certs and the loaded
 /// policy, which stay read-only), make the policy read-only wherever it lives, and allow
-/// TCP connect only to this run's listeners plus explicit extras.
+/// TCP connect only to this run's listeners.
 pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
     let mut plan = StrictPlan::default();
-    for port in inputs.listener_ports.iter().chain(inputs.extra_ports) {
+    for port in inputs.listener_ports {
         plan.allow_port(*port)?;
     }
     let data_dir = absolutize(inputs.data_dir)?;
@@ -171,9 +197,6 @@ pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
     }
     if let Some(policy) = inputs.policy_path {
         plan.protect(absolutize(policy)?, PathAccess::ReadOnly)?;
-    }
-    for hidden in inputs.extra_hidden {
-        plan.protect(absolutize(hidden)?, PathAccess::Hidden)?;
     }
     Ok(plan)
 }
@@ -240,8 +263,6 @@ pub fn parse_sandbox_exec_args(args: &[OsString]) -> Result<(StrictPlan, Vec<OsS
 /// Access granted on one filesystem object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Grant {
-    /// Directory listing only (an ancestor of a hidden path).
-    ListOnly,
     /// Read, list and execute.
     Read,
     /// Everything (except connecting to path UNIX sockets; see module docs).
@@ -280,10 +301,6 @@ fn is_rule_ancestor(rules: &BTreeMap<PathBuf, PathAccess>, path: &Path) -> bool 
 /// Whether granting `grant` on the object whose real path is `real` would expose a protected
 /// path beyond its allowed access.
 pub fn grant_is_safe(rules: &BTreeMap<PathBuf, PathAccess>, real: &Path, grant: Grant) -> bool {
-    if grant == Grant::ListOnly {
-        // ReadDir on an ancestor only reveals names, never contents.
-        return true;
-    }
     if level_of(rules, real).is_none_or(|lvl| lvl < grant) {
         return false;
     }
@@ -292,8 +309,8 @@ pub fn grant_is_safe(rules: &BTreeMap<PathBuf, PathAccess>, real: &Path, grant: 
     })
 }
 
-/// Canonicalizes protected paths. Nonexistent paths are dropped (nothing to read); the
-/// filesystem root and non-absolute results are rejected.
+/// Canonicalizes protected paths. Every protected path is mandatory: a path that does not
+/// resolve (including `NotFound`) aborts, as do the filesystem root and non-absolute results.
 pub fn canonicalize_rules(
     protected: &BTreeMap<PathBuf, PathAccess>,
 ) -> Result<BTreeMap<PathBuf, PathAccess>> {
@@ -301,7 +318,6 @@ pub fn canonicalize_rules(
     for (path, access) in protected {
         let real = match std::fs::canonicalize(path) {
             Ok(real) => real,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!(
@@ -358,9 +374,6 @@ fn push_grant<R: Resolver>(
     if !grant_is_safe(rules, &real, grant) {
         return Ok(());
     }
-    if grant == Grant::ListOnly && !is_dir {
-        return Ok(());
-    }
     if out.len() >= MAX_FS_GRANTS {
         bail!("strict sandbox: more than {MAX_FS_GRANTS} filesystem grants");
     }
@@ -375,17 +388,16 @@ fn visit_dir<R: Resolver>(
     level: Option<Grant>,
     out: &mut Vec<(R::Handle, FsGrant, bool)>,
 ) -> Result<()> {
-    // Grant on the ancestor directory itself.
+    // Grant on the ancestor directory itself. Landlock rights are recursive, so an ancestor
+    // of a hidden path gets nothing at all (not even ReadDir, which would list the hidden
+    // directory); its siblings carry the grants instead.
     if let Some(level) = level {
         let hidden_beneath = rules
             .iter()
             .any(|(p, a)| p != dir && p.starts_with(dir) && *a == PathAccess::Hidden);
-        let grant = if hidden_beneath {
-            Grant::ListOnly
-        } else {
-            level.min(Grant::Read)
-        };
-        push_grant(rules, resolver, dir, grant, out)?;
+        if !hidden_beneath {
+            push_grant(rules, resolver, dir, level.min(Grant::Read), out)?;
+        }
     }
 
     if level.is_none() {
@@ -461,7 +473,7 @@ impl StrictSupport {
     pub fn scopes(&self) -> bool {
         self.abi >= 6
     }
-    /// v9+: connecting to path UNIX sockets (D-Bus keyring, docker.sock) is blocked.
+    /// v9+: connecting to path UNIX sockets (D-Bus, docker.sock) is blocked.
     pub fn unix_sockets(&self) -> bool {
         self.abi >= 9
     }
@@ -477,7 +489,7 @@ impl StrictSupport {
             gaps.push("abstract UNIX sockets and signals (needs Landlock ABI 6)");
         }
         if !self.unix_sockets() {
-            gaps.push("path UNIX sockets such as the D-Bus keyring or docker.sock (needs ABI 9)");
+            gaps.push("path UNIX sockets such as D-Bus or docker.sock (needs ABI 9)");
         }
         if !self.udp() {
             gaps.push("UDP egress such as DNS or QUIC (needs ABI 10)");
@@ -626,7 +638,10 @@ mod imp {
     pub(super) fn apply(plan: &StrictPlan) -> Result<()> {
         let support = super::probe_support()?;
         let abi = abi_for(support.abi);
+        // Landlock never revokes descriptors that are already open: none may cross the exec.
+        mark_inherited_fds_cloexec()?;
         let rules = super::canonicalize_rules(&plan.protected)?;
+        check_no_hard_links(&rules)?;
         let grants = super::compute_fs_grants(&rules, &mut ProcResolver)?;
 
         let all = handled_fs(abi);
@@ -642,7 +657,6 @@ mod imp {
             let mut access = match grant.grant {
                 Grant::Full => full,
                 Grant::Read => read,
-                Grant::ListOnly => AccessFs::ReadDir.into(),
             };
             if !is_dir {
                 access &= file_mask;
@@ -665,6 +679,118 @@ mod imp {
             .map_err(|e| anyhow!("strict sandbox: cannot enforce Landlock ruleset: {e}"))?;
         if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
             bail!("strict sandbox: Landlock ruleset only partially enforced");
+        }
+        // The vault's OS keyring backend is the kernel keyring (keyutils): Landlock does not
+        // mediate keyctl on any ABI, so the keyring syscalls are denied with seccomp.
+        install_keyring_seccomp()
+    }
+
+    /// Syscalls that reach kernel keyrings (session, user, persistent).
+    pub(super) fn keyring_syscalls() -> Vec<i64> {
+        let mut nrs = vec![libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key];
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x32 shares AUDIT_ARCH_X86_64; its numbers carry __X32_SYSCALL_BIT.
+            const X32: i64 = 0x4000_0000;
+            nrs.extend([250 | X32, 248 | X32, 249 | X32]);
+        }
+        nrs
+    }
+
+    fn install_keyring_seccomp() -> Result<()> {
+        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+        let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| {
+            anyhow!("strict sandbox: seccomp is unsupported on this architecture: {e}")
+        })?;
+        let rules = keyring_syscalls()
+            .into_iter()
+            .map(|nr| (nr, Vec::new()))
+            .collect();
+        let errno = u32::try_from(libc::EPERM).map_err(|_| anyhow!("invalid errno"))?;
+        let filter = SeccompFilter::new(
+            rules,
+            SeccompAction::Allow,
+            SeccompAction::Errno(errno),
+            arch,
+        )
+        .map_err(|e| anyhow!("strict sandbox: cannot build seccomp filter: {e}"))?;
+        let program = BpfProgram::try_from(filter)
+            .map_err(|e| anyhow!("strict sandbox: cannot compile seccomp filter: {e}"))?;
+        seccompiler::apply_filter(&program)
+            .map_err(|e| anyhow!("strict sandbox: cannot install seccomp filter: {e}"))
+    }
+
+    /// Marks every descriptor above stderr close-on-exec (fail closed if `/proc` is missing).
+    fn mark_inherited_fds_cloexec() -> Result<()> {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let entries = std::fs::read_dir("/proc/self/fd")
+            .map_err(|e| anyhow!("strict sandbox: cannot enumerate open descriptors: {e}"))?;
+        let mut fds = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| anyhow!("strict sandbox: cannot enumerate descriptors: {e}"))?;
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok())
+                .ok_or_else(|| anyhow!("strict sandbox: unexpected /proc/self/fd entry"))?;
+            if fd > 2 {
+                fds.push(fd);
+            }
+            if fds.len() > super::MAX_DIR_ENTRIES {
+                bail!("strict sandbox: too many open descriptors");
+            }
+        }
+        for fd in fds {
+            match fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)) {
+                Ok(_) => {}
+                // The read_dir handle itself, already closed.
+                Err(nix::errno::Errno::EBADF) => {}
+                Err(e) => bail!("strict sandbox: cannot mark descriptor {fd} close-on-exec: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Upper bound on files inspected under protected directories for hard links.
+    const MAX_LINK_SCAN: usize = 16_384;
+
+    /// Landlock rules follow paths, but a hard link is the same inode under another path:
+    /// refuse when any protected regular file (or one beneath a protected dir) has nlink > 1.
+    pub(super) fn check_no_hard_links(
+        rules: &std::collections::BTreeMap<PathBuf, super::PathAccess>,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mut stack: Vec<PathBuf> = rules.keys().cloned().collect();
+        let mut seen = 0usize;
+        while let Some(path) = stack.pop() {
+            seen += 1;
+            if seen > MAX_LINK_SCAN {
+                bail!("strict sandbox: too many files under protected paths to verify");
+            }
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| anyhow!("strict sandbox: cannot inspect {}: {e}", path.display()))?;
+            if meta.is_file() && meta.nlink() > 1 {
+                bail!(
+                    "strict sandbox: protected file {} has {} hard links; a link elsewhere \
+                     would bypass the sandbox (remove the extra links)",
+                    path.display(),
+                    meta.nlink()
+                );
+            }
+            if meta.is_dir() {
+                let entries = std::fs::read_dir(&path)
+                    .map_err(|e| anyhow!("strict sandbox: cannot list {}: {e}", path.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        anyhow!("strict sandbox: cannot list {}: {e}", path.display())
+                    })?;
+                    stack.push(entry.path());
+                    if stack.len() > MAX_LINK_SCAN {
+                        bail!("strict sandbox: too many files under protected paths to verify");
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -816,13 +942,11 @@ mod tests {
                 Path::new("/home/u/.hyperion/ca-bundle.pem"),
             ],
             policy_path: Some(Path::new("/home/u/.hyperion/hyperion.toml")),
-            extra_ports: &[5173],
-            extra_hidden: &[PathBuf::from("/work/.env")],
         })
         .expect("plan");
         assert_eq!(
             plan.allow_tcp_ports.iter().copied().collect::<Vec<_>>(),
-            vec![5173, 40001, 40002]
+            vec![40001, 40002]
         );
         assert_eq!(
             plan.protected.get(Path::new("/home/u/.hyperion")),
@@ -833,10 +957,7 @@ mod tests {
                 .get(Path::new("/home/u/.hyperion/hyperion.toml")),
             Some(&PathAccess::ReadOnly)
         );
-        assert_eq!(
-            plan.protected.get(Path::new("/work/.env")),
-            Some(&PathAccess::Hidden)
-        );
+        assert_eq!(plan.protected.len(), 4);
     }
 
     #[test]
@@ -859,7 +980,6 @@ mod tests {
         ));
         assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Full));
         assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Read));
-        assert!(grant_is_safe(&rules, Path::new("/h"), Grant::ListOnly));
         assert!(grant_is_safe(
             &rules,
             Path::new("/h/.hyperion/ca.pem"),
@@ -908,8 +1028,10 @@ mod tests {
         let rules = canonicalize_rules(&plan.protected).expect("rules");
         let grants = grants_for(&rules);
 
-        assert_eq!(grant_on(&grants, Path::new("/")), Some(Grant::ListOnly));
-        assert_eq!(grant_on(&grants, &home), Some(Grant::ListOnly));
+        // Ancestors of the hidden dir get nothing: Landlock ReadDir would be recursive.
+        assert_eq!(grant_on(&grants, Path::new("/")), None);
+        assert_eq!(grant_on(&grants, &home), None);
+        assert_eq!(grant_on(&grants, &root), None);
         assert_eq!(grant_on(&grants, &data), None);
         assert_eq!(grant_on(&grants, &data.join("vault.age")), None);
         assert_eq!(grant_on(&grants, &data.join("ca.pem")), Some(Grant::Read));
@@ -925,9 +1047,6 @@ mod tests {
         );
         // No grant may land on, or contain, the hidden data dir except the CA cert.
         for g in &grants {
-            if g.grant == Grant::ListOnly {
-                continue;
-            }
             assert!(
                 !data.starts_with(&g.path),
                 "grant {g:?} would expose the data dir"
@@ -939,17 +1058,59 @@ mod tests {
     }
 
     #[test]
-    fn missing_protected_paths_are_dropped_and_root_is_refused() {
+    fn missing_protected_paths_abort_and_root_is_refused() {
         let mut rules = BTreeMap::new();
         rules.insert(
             PathBuf::from("/definitely/not/here/hyperion"),
             PathAccess::Hidden,
         );
-        assert!(canonicalize_rules(&rules).expect("ok").is_empty());
+        assert!(canonicalize_rules(&rules).is_err());
 
         let mut plan = StrictPlan::default();
         assert!(plan.protect("/", PathAccess::Hidden).is_err());
         assert!(plan.protect("relative", PathAccess::Hidden).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_links_to_protected_files_refuse() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let data = root.join(".hyperion");
+        let project = root.join("project");
+        std::fs::create_dir_all(data.join("nested")).expect("mkdir");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::write(data.join("ca-key.pem"), "key").expect("write");
+        std::fs::write(data.join("nested").join("scope.json"), "{}").expect("write");
+        std::fs::write(project.join("hyperion.toml"), "version = 1").expect("write");
+
+        let mut rules = BTreeMap::new();
+        rules.insert(data.clone(), PathAccess::Hidden);
+        rules.insert(project.join("hyperion.toml"), PathAccess::ReadOnly);
+        imp::check_no_hard_links(&rules).expect("no links yet");
+
+        // A hard link to the CA key under a fully granted sibling: same inode, other path.
+        std::fs::hard_link(data.join("ca-key.pem"), project.join("key-copy")).expect("link");
+        let err = imp::check_no_hard_links(&rules).expect_err("must refuse");
+        assert!(format!("{err:#}").contains("hard links"), "{err:#}");
+        std::fs::remove_file(project.join("key-copy")).expect("unlink");
+
+        // Nested files and read-only files are covered too.
+        std::fs::hard_link(data.join("nested").join("scope.json"), project.join("s"))
+            .expect("link");
+        assert!(imp::check_no_hard_links(&rules).is_err());
+        std::fs::remove_file(project.join("s")).expect("unlink");
+        std::fs::hard_link(project.join("hyperion.toml"), project.join("p")).expect("link");
+        assert!(imp::check_no_hard_links(&rules).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyring_syscalls_are_listed() {
+        let nrs = imp::keyring_syscalls();
+        for nr in [libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key] {
+            assert!(nrs.contains(&nr));
+        }
     }
 
     #[test]

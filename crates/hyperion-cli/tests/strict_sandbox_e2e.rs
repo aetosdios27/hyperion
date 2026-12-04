@@ -119,6 +119,28 @@ fn zz_strict_probe_child() {
         let write = fs::OpenOptions::new().append(true).open(&path).is_ok();
         report("write_policy", write);
     }
+    if let Ok(path) = std::env::var("HYP_PROBE_LIST_DIR") {
+        report("list_home", fs::read_dir(path).is_ok());
+    }
+    if let Ok(fd) = std::env::var("HYP_PROBE_INHERITED_FD") {
+        // Present in /proc/self/fd only if the descriptor survived the exec.
+        report(
+            "inherited_fd",
+            fs::read_link(format!("/proc/self/fd/{fd}")).is_ok(),
+        );
+    }
+    if let Ok(desc) = std::env::var("HYP_PROBE_KEY_DESC") {
+        use linux_keyutils::{KeyRing, KeyRingIdentifier};
+        let read = KeyRing::from_special_id(KeyRingIdentifier::User, false)
+            .and_then(|ring| ring.search(&desc))
+            .and_then(|key| key.read_to_vec())
+            .is_ok_and(|v| v == b"strict-e2e-disposable");
+        report("read_keyring", read);
+        let add = KeyRing::from_special_id(KeyRingIdentifier::Session, false)
+            .and_then(|ring| ring.add_key("hyperion-strict-e2e-add", b"x"))
+            .is_ok();
+        report("add_keyring", add);
+    }
     if let Ok(path) = std::env::var("HYP_PROBE_WRITE_OK_FILE") {
         report("write_workdir", fs::write(path, "ok").is_ok());
     }
@@ -155,6 +177,7 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
         .env("HYP_PROBE_SECRET_FILE", home.path().join("vault.age"))
         .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca.pem"))
         .env("HYP_PROBE_WRITE_OK_FILE", work.path().join("out.txt"))
+        .env("HYP_PROBE_LIST_DIR", home.path())
         .env_remove(SIMULATE_UNSUPPORTED_ENV);
     let out = cmd.output().expect("run sandbox-exec");
     assert!(
@@ -168,6 +191,7 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
     assert_eq!(probe_result(&out, "read_secret"), "denied");
     assert_eq!(probe_result(&out, "read_ca"), "ok");
     assert_eq!(probe_result(&out, "write_workdir"), "ok");
+    assert_eq!(probe_result(&out, "list_home"), "denied");
     // Sanity: outside the sandbox the denied port really is reachable.
     assert!(try_connect(denied_port));
 }
@@ -209,6 +233,7 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
             "HYP_PROBE_WRITE_OK_FILE",
             work.path().join("agent-output.txt"),
         )
+        .env("HYP_PROBE_LIST_DIR", home.path())
         .output()
         .expect("hyperion run --strict");
     assert!(
@@ -224,6 +249,7 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
     assert_eq!(probe_result(&out, "read_policy"), "ok");
     assert_eq!(probe_result(&out, "write_policy"), "denied");
     assert_eq!(probe_result(&out, "write_workdir"), "ok");
+    assert_eq!(probe_result(&out, "list_home"), "denied");
     assert_eq!(fs::read(&policy).expect("policy"), policy_before);
     assert!(String::from_utf8_lossy(&out.stderr).contains("strict sandbox"));
 }
@@ -240,7 +266,11 @@ fn run_strict_refuses_to_start_when_unsupported() {
         .env(SIMULATE_UNSUPPORTED_ENV, "1")
         .output()
         .expect("hyperion run --strict");
-    assert!(!out.status.success(), "must refuse to start");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+        "must refuse to start with the setup-failure code"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--strict cannot be enforced"),
@@ -319,24 +349,6 @@ fn sandbox_exec_fails_closed_without_running_the_command() {
 }
 
 #[test]
-fn strict_only_flags_require_strict() {
-    let home = tempdir().expect("home");
-    let work = tempdir().expect("work");
-    for flag in [["--strict-allow-port", "5173"], ["--strict-hide", ".env"]] {
-        let out = cli_cmd(home.path(), work.path())
-            .arg("run")
-            .args(flag)
-            .args(["--", "true"])
-            .output()
-            .expect("run");
-        assert!(
-            !out.status.success(),
-            "{flag:?} without --strict must error"
-        );
-    }
-}
-
-#[test]
 fn doctor_reports_strict_support() {
     let home = tempdir().expect("home");
     let work = tempdir().expect("work");
@@ -357,4 +369,132 @@ fn doctor_reports_strict_support() {
         Ok(_) => assert!(msg.contains("supported"), "{msg}"),
         Err(_) => assert!(msg.contains("unavailable"), "{msg}"),
     }
+}
+
+fn probe_cmd() -> Command {
+    let argv = probe_argv();
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).env(PROBE_ENV, "1");
+    cmd
+}
+
+fn sandbox_exec_probe(home: &Path) -> Command {
+    let mut cmd = Command::new(hyperion_bin());
+    cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
+        .args(["--hide", home.to_str().expect("utf-8")])
+        .arg("--")
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env_remove(SIMULATE_UNSUPPORTED_ENV);
+    cmd
+}
+
+#[test]
+fn strict_child_cannot_use_kernel_keyrings() {
+    use linux_keyutils::{KeyRing, KeyRingIdentifier};
+    if !landlock_or_skip("strict_child_cannot_use_kernel_keyrings") {
+        return;
+    }
+    let desc = format!("hyperion-strict-e2e-{}", std::process::id());
+    let ring = match KeyRing::from_special_id(KeyRingIdentifier::User, false) {
+        Ok(ring) => ring,
+        Err(err) => {
+            eprintln!("SKIP strict_child_cannot_use_kernel_keyrings: no user keyring: {err:?}");
+            return;
+        }
+    };
+    let key = ring
+        .add_key(&desc, b"strict-e2e-disposable")
+        .expect("add disposable key");
+    let home = tempdir().expect("home");
+
+    // Outside strict the same probe reads the key; inside strict keyctl/add_key fail.
+    let open = probe_cmd()
+        .env("HYP_PROBE_KEY_DESC", &desc)
+        .output()
+        .expect("probe");
+    let strict = sandbox_exec_probe(home.path())
+        .env("HYP_PROBE_KEY_DESC", &desc)
+        .output()
+        .expect("sandboxed probe");
+    let _ = key.invalidate();
+
+    assert_eq!(probe_result(&open, "read_keyring"), "ok");
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert_eq!(probe_result(&strict, "read_keyring"), "denied");
+    assert_eq!(probe_result(&strict, "add_keyring"), "denied");
+}
+
+#[test]
+fn strict_child_does_not_inherit_open_descriptors() {
+    use std::os::fd::AsRawFd;
+    if !landlock_or_skip("strict_child_does_not_inherit_open_descriptors") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let secret = home.path().join("ca-key.pem");
+    fs::write(&secret, "key").expect("write");
+    let file = fs::File::open(&secret).expect("open");
+    // Make the descriptor inheritable, as a careless parent of `hyperion` might leave it.
+    nix::fcntl::fcntl(
+        file.as_raw_fd(),
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+    )
+    .expect("clear cloexec");
+    let fd = file.as_raw_fd().to_string();
+
+    let open = probe_cmd()
+        .env("HYP_PROBE_INHERITED_FD", &fd)
+        .output()
+        .expect("probe");
+    let strict = sandbox_exec_probe(home.path())
+        .env("HYP_PROBE_INHERITED_FD", &fd)
+        .output()
+        .expect("sandboxed probe");
+    drop(file);
+
+    assert_eq!(probe_result(&open, "inherited_fd"), "ok");
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert_eq!(probe_result(&strict, "inherited_fd"), "denied");
+}
+
+#[test]
+fn run_strict_refuses_hard_linked_protected_files() {
+    if !landlock_or_skip("run_strict_refuses_hard_linked_protected_files") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let init = cli_cmd(home.path(), work.path())
+        .arg("init")
+        .output()
+        .expect("init");
+    assert!(init.status.success());
+    // A pre-existing hard link to the CA key under a fully granted sibling (the workdir).
+    if fs::hard_link(home.path().join("ca-key.pem"), work.path().join("k")).is_err() {
+        eprintln!("SKIP run_strict_refuses_hard_linked_protected_files: cannot hard link");
+        return;
+    }
+    let marker = work.path().join("child-ran");
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .expect("run --strict");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hard links"));
+    assert!(!marker.exists(), "child must never run");
 }

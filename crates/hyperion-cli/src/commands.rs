@@ -235,8 +235,6 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         )
                     }),
                 strict: false,
-                strict_allow_ports: Vec::new(),
-                strict_hide: Vec::new(),
                 cmd,
             };
             cmd_run(&data_dir, args).await
@@ -1297,6 +1295,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 format!("--strict cannot be enforced here: {err:#}"),
                 "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
             ))
+            .context(crate::sandbox::StrictSetupError)
         })?)
     } else {
         None
@@ -1427,7 +1426,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         Ok(wrapped) => wrapped,
         Err(err) => {
             let _ = daemon.shutdown().await;
-            return Err(err);
+            return Err(err.context(crate::sandbox::StrictSetupError));
         }
     };
 
@@ -1603,8 +1602,6 @@ fn strict_command(
         listener_ports: &listener_ports,
         ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
         policy_path: daemon.policy.path.as_deref(),
-        extra_ports: &args.strict_allow_ports,
-        extra_hidden: &args.strict_hide,
     })?;
     let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
         ("sandbox-agent", &args.cmd)
