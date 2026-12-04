@@ -114,6 +114,9 @@ pub enum PolicyError {
 
     #[error("invalid notifications.timeout_secs {value}; must be in 1..={max}")]
     InvalidNotificationTimeout { value: u64, max: u64 },
+
+    #[error("invalid [aws] table: {0}")]
+    InvalidAws(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +201,9 @@ pub struct HyperionConfig {
     pub leases: LeasesConfig,
     #[serde(default)]
     pub notifications: Option<NotificationsConfig>,
+    /// v0.4 AWS credential broker (`[aws]`).
+    #[serde(default)]
+    pub aws: crate::aws::AwsConfig,
 }
 
 impl HyperionConfig {
@@ -339,6 +345,7 @@ pub struct PolicyEngine {
     secrets: BTreeMap<String, SecretScopeConfig>,
     lease_scopes: BTreeMap<String, CustomLeaseScope>,
     notifications: Option<NotificationsConfig>,
+    aws: crate::aws::AwsConfig,
 }
 
 /// Parses a `hyperion.toml` string into [`HyperionConfig`] without echoing raw TOML source
@@ -384,6 +391,7 @@ impl PolicyEngine {
             secrets: BTreeMap::new(),
             leases: LeasesConfig::default(),
             notifications: None,
+            aws: crate::aws::AwsConfig::default(),
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -615,12 +623,15 @@ impl PolicyEngine {
             None => None,
         };
 
+        config.aws.validate().map_err(PolicyError::InvalidAws)?;
+
         Ok(Self {
             defaults: config.defaults,
             rules: compiled_rules,
             secrets: compiled_secrets,
             lease_scopes: compiled_lease_scopes,
             notifications,
+            aws: config.aws,
         })
     }
 
@@ -641,6 +652,11 @@ impl PolicyEngine {
     /// Optional outbound escalation notification sinks (`[notifications]` in `hyperion.toml`).
     pub fn notifications(&self) -> Option<&NotificationsConfig> {
         self.notifications.as_ref()
+    }
+
+    /// `[aws]` credential broker settings (v0.4).
+    pub fn aws(&self) -> &crate::aws::AwsConfig {
+        &self.aws
     }
 
     /// Number of configured rules.

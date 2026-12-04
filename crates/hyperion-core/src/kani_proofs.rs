@@ -238,6 +238,7 @@ fn tls_client_hello_sni_parser_bounded_and_unmatched_splices() {
         secrets: BTreeMap::new(),
         leases: LeasesConfig::default(),
         notifications: None,
+        aws: Default::default(),
     };
     let placeholders = vec![String::from("HYP_GHOST_STRIPE_API_KEY")];
 

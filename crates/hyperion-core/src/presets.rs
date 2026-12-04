@@ -379,6 +379,7 @@ mod tests {
             secrets: BTreeMap::new(),
             leases: crate::lease::LeasesConfig::default(),
             notifications: None,
+            aws: Default::default(),
         };
 
         // Combining Default + Stripe + Stripe must not fail on duplicate preset rule IDs
@@ -417,6 +418,7 @@ mod tests {
             secrets: BTreeMap::new(),
             leases: crate::lease::LeasesConfig::default(),
             notifications: None,
+            aws: Default::default(),
         };
         let engine2 =
             PolicyEngine::from_config_with_presets(override_same_id, &[PolicyPreset::Demo])

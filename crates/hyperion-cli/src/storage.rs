@@ -892,6 +892,7 @@ pub fn load_policy_engine_with_options(
                 secrets: std::collections::BTreeMap::new(),
                 leases: hyperion_core::LeasesConfig::default(),
                 notifications: None,
+                aws: Default::default(),
             },
             None,
         )
