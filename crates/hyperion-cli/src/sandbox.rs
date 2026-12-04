@@ -1,0 +1,1019 @@
+//! `hyperion run --strict` (v0.4): a kernel-enforced sandbox around the agent child so it cannot
+//! bypass Hyperion.
+//!
+//! The child must not be able to (1) open TCP connections anywhere but this run's own loopback
+//! listeners (MITM proxy + Ghost listeners) — so ignoring `HTTP_PROXY` fails — or (2) read the
+//! Hyperion data dir (vault, CA key, ledger, lease scopes, control tokens) or write the policy.
+//!
+//! # Design (Linux, no `unsafe`)
+//!
+//! `pre_exec` is unsafe, so the parent never touches the child between `fork` and `exec`.
+//! Instead it spawns *itself* as `hyperion __sandbox-exec <plan> -- <cmd>`. That helper
+//! computes the filesystem grants, applies a Landlock ruleset to itself (plus `no_new_privs`)
+//! and `exec`s the real command, which inherits the domain irrevocably. Any failure before the
+//! `exec` exits with [`SANDBOX_SETUP_FAILED_EXIT`]: the real command never runs unconfined.
+//!
+//! Landlock is allow-list based, so "everything except the data dir" is expressed by walking
+//! from `/` down each protected path: every ancestor directory gets a narrow grant (list-only
+//! when a hidden path lies beneath it), and every sibling entry gets full access. Each grant
+//! is re-checked against the path the kernel actually opened (via `/proc/self/fd`), so a
+//! symlink such as `~/x -> ~/.hyperion` can never widen access to a protected path.
+//!
+//! Minimum: Landlock ABI v4 (TCP connect rules). Newer ABIs are used when present and
+//! reported: v6 scopes (no signals to Hyperion, no abstract UNIX sockets), v9 path UNIX
+//! socket blocking (D-Bus keyring, docker.sock) and v10 UDP blocking (DNS/QUIC egress).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+
+/// Hidden internal subcommand the parent re-execs to apply the sandbox before the real `exec`.
+pub const SANDBOX_EXEC_SUBCOMMAND: &str = "__sandbox-exec";
+/// Exit code of `__sandbox-exec` when the sandbox could not be applied (command never ran).
+pub const SANDBOX_SETUP_FAILED_EXIT: u8 = 125;
+/// Exit code of `__sandbox-exec` when the sandbox applied but `exec` of the command failed.
+pub const SANDBOX_EXEC_FAILED_EXIT: u8 = 127;
+
+/// Upper bound on allowed loopback TCP ports in one plan.
+pub const MAX_ALLOWED_PORTS: usize = 256;
+/// Upper bound on protected (hidden / read-only) paths in one plan.
+pub const MAX_PROTECTED_PATHS: usize = 64;
+/// Upper bound on entries read from any single ancestor directory while building grants.
+pub const MAX_DIR_ENTRIES: usize = 16_384;
+/// Upper bound on the total number of filesystem grants (kernel rule count).
+pub const MAX_FS_GRANTS: usize = 65_536;
+/// Upper bound on the encoded argument count of `__sandbox-exec` before `--`.
+const MAX_PLAN_ARGS: usize = 2 * (MAX_ALLOWED_PORTS + MAX_PROTECTED_PATHS);
+
+const ARG_ALLOW_PORT: &str = "--allow-tcp-port";
+const ARG_HIDE: &str = "--hide";
+const ARG_READ_ONLY: &str = "--read-only";
+
+/// What the sandboxed child may do with a protected path (and everything beneath it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PathAccess {
+    /// No read, write, exec or create access at all.
+    Hidden,
+    /// Read/execute only: no write, truncate, create, remove or rename.
+    ReadOnly,
+}
+
+/// Everything `__sandbox-exec` needs: which loopback ports the child may connect to and
+/// which paths it must not read (or write).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrictPlan {
+    pub allow_tcp_ports: BTreeSet<u16>,
+    pub protected: BTreeMap<PathBuf, PathAccess>,
+}
+
+impl StrictPlan {
+    /// Adds a TCP port the child may connect to. Port 0 is meaningless and rejected.
+    pub fn allow_port(&mut self, port: u16) -> Result<()> {
+        if port == 0 {
+            bail!("strict sandbox: refusing to allow TCP port 0");
+        }
+        self.allow_tcp_ports.insert(port);
+        if self.allow_tcp_ports.len() > MAX_ALLOWED_PORTS {
+            bail!("strict sandbox: more than {MAX_ALLOWED_PORTS} allowed TCP ports");
+        }
+        Ok(())
+    }
+
+    /// Protects `path`. When a path is protected twice the stricter access wins.
+    pub fn protect(&mut self, path: impl Into<PathBuf>, access: PathAccess) -> Result<()> {
+        let path = path.into();
+        if !path.is_absolute() {
+            bail!(
+                "strict sandbox: protected path {} must be absolute",
+                path.display()
+            );
+        }
+        if path.parent().is_none() {
+            bail!("strict sandbox: refusing to protect the filesystem root");
+        }
+        let entry = self.protected.entry(path).or_insert(access);
+        *entry = (*entry).min(access);
+        if self.protected.len() > MAX_PROTECTED_PATHS {
+            bail!("strict sandbox: more than {MAX_PROTECTED_PATHS} protected paths");
+        }
+        Ok(())
+    }
+
+    /// Encodes the plan as `__sandbox-exec` arguments (without the subcommand or `--`).
+    /// Paths must be valid UTF-8 so the plan can travel through the PTY spawner's `&[String]`.
+    pub fn to_args(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for port in &self.allow_tcp_ports {
+            out.push(ARG_ALLOW_PORT.to_owned());
+            out.push(port.to_string());
+        }
+        for (path, access) in &self.protected {
+            let flag = match access {
+                PathAccess::Hidden => ARG_HIDE,
+                PathAccess::ReadOnly => ARG_READ_ONLY,
+            };
+            let Some(s) = path.to_str() else {
+                bail!("strict sandbox: protected path is not valid UTF-8");
+            };
+            out.push(flag.to_owned());
+            out.push(s.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Wraps `program args...` so it runs as `<exe> __sandbox-exec <plan> -- program args...`.
+    pub fn wrap_command(
+        &self,
+        hyperion_exe: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<(String, Vec<String>)> {
+        let Some(exe) = hyperion_exe.to_str() else {
+            bail!("strict sandbox: hyperion executable path is not valid UTF-8");
+        };
+        let mut wrapped = vec![SANDBOX_EXEC_SUBCOMMAND.to_owned()];
+        wrapped.extend(self.to_args()?);
+        wrapped.push("--".to_owned());
+        wrapped.push(program.to_owned());
+        wrapped.extend(args.iter().cloned());
+        Ok((exe.to_owned(), wrapped))
+    }
+}
+
+/// Inputs for the plan of one `hyperion run --strict` session.
+pub struct RunPlanInputs<'a> {
+    pub data_dir: &'a Path,
+    /// The MITM proxy port and every Ghost listener port of this run.
+    pub listener_ports: &'a [u16],
+    /// CA files the child needs (read-only) for TLS through the proxy.
+    pub ca_paths: &'a [&'a Path],
+    /// The policy file actually loaded for this run, if any.
+    pub policy_path: Option<&'a Path>,
+    pub extra_ports: &'a [u16],
+    pub extra_hidden: &'a [PathBuf],
+}
+
+/// Builds the strict plan for a run: hide the data dir (except the CA certs and the loaded
+/// policy, which stay read-only), make the policy read-only wherever it lives, and allow
+/// TCP connect only to this run's listeners plus explicit extras.
+pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
+    let mut plan = StrictPlan::default();
+    for port in inputs.listener_ports.iter().chain(inputs.extra_ports) {
+        plan.allow_port(*port)?;
+    }
+    let data_dir = absolutize(inputs.data_dir)?;
+    plan.protect(data_dir, PathAccess::Hidden)?;
+    for ca in inputs.ca_paths {
+        plan.protect(absolutize(ca)?, PathAccess::ReadOnly)?;
+    }
+    if let Some(policy) = inputs.policy_path {
+        plan.protect(absolutize(policy)?, PathAccess::ReadOnly)?;
+    }
+    for hidden in inputs.extra_hidden {
+        plan.protect(absolutize(hidden)?, PathAccess::Hidden)?;
+    }
+    Ok(plan)
+}
+
+fn absolutize(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().context("strict sandbox: cannot resolve the current dir")?;
+    Ok(cwd.join(path))
+}
+
+/// Parses the arguments after `__sandbox-exec` into a plan and the command to exec.
+///
+/// Strict: unknown flags, missing values, bad ports, relative paths, a missing `--` or an
+/// empty command are all errors (the caller then refuses to run the command).
+pub fn parse_sandbox_exec_args(args: &[OsString]) -> Result<(StrictPlan, Vec<OsString>)> {
+    let mut plan = StrictPlan::default();
+    let mut i = 0usize;
+    loop {
+        let Some(flag) = args.get(i) else {
+            bail!("strict sandbox: missing `--` before the command");
+        };
+        if i > MAX_PLAN_ARGS {
+            bail!("strict sandbox: too many sandbox arguments");
+        }
+        if flag == "--" {
+            i += 1;
+            break;
+        }
+        let Some(flag) = flag.to_str() else {
+            bail!("strict sandbox: sandbox flag is not valid UTF-8");
+        };
+        let Some(value) = args.get(i + 1) else {
+            bail!("strict sandbox: missing value for {flag}");
+        };
+        match flag {
+            ARG_ALLOW_PORT => {
+                let port = value
+                    .to_str()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .context("strict sandbox: invalid TCP port")?;
+                plan.allow_port(port)?;
+            }
+            ARG_HIDE | ARG_READ_ONLY => {
+                let access = if flag == ARG_HIDE {
+                    PathAccess::Hidden
+                } else {
+                    PathAccess::ReadOnly
+                };
+                plan.protect(PathBuf::from(value), access)?;
+            }
+            other => bail!("strict sandbox: unknown sandbox flag {other:?}"),
+        }
+        i += 2;
+    }
+    let cmd: Vec<OsString> = args.get(i..).unwrap_or_default().to_vec();
+    if cmd.is_empty() {
+        bail!("strict sandbox: no command to execute after `--`");
+    }
+    Ok((plan, cmd))
+}
+
+/// Access granted on one filesystem object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Grant {
+    /// Directory listing only (an ancestor of a hidden path).
+    ListOnly,
+    /// Read, list and execute.
+    Read,
+    /// Everything (except connecting to path UNIX sockets; see module docs).
+    Full,
+}
+
+/// One filesystem grant: `grant` on `path` and everything beneath it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsGrant {
+    pub path: PathBuf,
+    pub grant: Grant,
+}
+
+/// Effective level of a path: `None` = hidden, otherwise the maximal grant.
+fn level_of(rules: &BTreeMap<PathBuf, PathAccess>, path: &Path) -> Option<Grant> {
+    for ancestor in path.ancestors() {
+        if let Some(access) = rules.get(ancestor) {
+            return access_to_grant(*access);
+        }
+    }
+    Some(Grant::Full)
+}
+
+fn access_to_grant(access: PathAccess) -> Option<Grant> {
+    match access {
+        PathAccess::Hidden => None,
+        PathAccess::ReadOnly => Some(Grant::Read),
+    }
+}
+
+/// `true` when `path` is a strict ancestor of at least one rule path.
+fn is_rule_ancestor(rules: &BTreeMap<PathBuf, PathAccess>, path: &Path) -> bool {
+    rules.keys().any(|p| p != path && p.starts_with(path))
+}
+
+/// Whether granting `grant` on the object whose real path is `real` would expose a protected
+/// path beyond its allowed access.
+pub fn grant_is_safe(rules: &BTreeMap<PathBuf, PathAccess>, real: &Path, grant: Grant) -> bool {
+    if grant == Grant::ListOnly {
+        // ReadDir on an ancestor only reveals names, never contents.
+        return true;
+    }
+    if level_of(rules, real).is_none_or(|lvl| lvl < grant) {
+        return false;
+    }
+    !rules.iter().any(|(p, access)| {
+        p.starts_with(real) && access_to_grant(*access).is_none_or(|l| l < grant)
+    })
+}
+
+/// Canonicalizes protected paths. Nonexistent paths are dropped (nothing to read); the
+/// filesystem root and non-absolute results are rejected.
+pub fn canonicalize_rules(
+    protected: &BTreeMap<PathBuf, PathAccess>,
+) -> Result<BTreeMap<PathBuf, PathAccess>> {
+    let mut out: BTreeMap<PathBuf, PathAccess> = BTreeMap::new();
+    for (path, access) in protected {
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "strict sandbox: cannot resolve protected path {}",
+                        path.display()
+                    )
+                });
+            }
+        };
+        if real.parent().is_none() || !real.is_absolute() {
+            bail!("strict sandbox: refusing to protect the filesystem root");
+        }
+        let entry = out.entry(real).or_insert(*access);
+        *entry = (*entry).min(*access);
+    }
+    Ok(out)
+}
+
+/// Callback abstraction over "open this path and tell me what the kernel really opened".
+/// Production uses `O_PATH` + `/proc/self/fd`; tests may use canonicalize.
+pub trait Resolver {
+    type Handle;
+    /// Opens `path` (following symlinks) and returns the handle plus its real path.
+    fn open(&mut self, path: &Path) -> std::io::Result<(Self::Handle, PathBuf, bool)>;
+}
+
+/// Computes the filesystem grants for `rules` (already canonical), opening each granted
+/// object through `resolver`. Grants whose real target fails [`grant_is_safe`] are dropped.
+pub fn compute_fs_grants<R: Resolver>(
+    rules: &BTreeMap<PathBuf, PathAccess>,
+    resolver: &mut R,
+) -> Result<Vec<(R::Handle, FsGrant, bool)>> {
+    let mut out = Vec::new();
+    if rules.is_empty() {
+        push_grant(rules, resolver, Path::new("/"), Grant::Full, &mut out)?;
+        return Ok(out);
+    }
+    visit_dir(rules, resolver, Path::new("/"), Some(Grant::Full), &mut out)?;
+    Ok(out)
+}
+
+fn push_grant<R: Resolver>(
+    rules: &BTreeMap<PathBuf, PathAccess>,
+    resolver: &mut R,
+    path: &Path,
+    grant: Grant,
+    out: &mut Vec<(R::Handle, FsGrant, bool)>,
+) -> Result<()> {
+    let (handle, real, is_dir) = match resolver.open(path) {
+        Ok(opened) => opened,
+        // Dangling symlinks, races and permission errors: grant nothing (fail closed).
+        Err(_) => return Ok(()),
+    };
+    if !grant_is_safe(rules, &real, grant) {
+        return Ok(());
+    }
+    if grant == Grant::ListOnly && !is_dir {
+        return Ok(());
+    }
+    if out.len() >= MAX_FS_GRANTS {
+        bail!("strict sandbox: more than {MAX_FS_GRANTS} filesystem grants");
+    }
+    out.push((handle, FsGrant { path: real, grant }, is_dir));
+    Ok(())
+}
+
+fn visit_dir<R: Resolver>(
+    rules: &BTreeMap<PathBuf, PathAccess>,
+    resolver: &mut R,
+    dir: &Path,
+    level: Option<Grant>,
+    out: &mut Vec<(R::Handle, FsGrant, bool)>,
+) -> Result<()> {
+    // Grant on the ancestor directory itself.
+    if let Some(level) = level {
+        let hidden_beneath = rules
+            .iter()
+            .any(|(p, a)| p != dir && p.starts_with(dir) && *a == PathAccess::Hidden);
+        let grant = if hidden_beneath {
+            Grant::ListOnly
+        } else {
+            level.min(Grant::Read)
+        };
+        push_grant(rules, resolver, dir, grant, out)?;
+    }
+
+    if level.is_none() {
+        // Inside a hidden region only the explicit (looser) rules beneath matter: walk just
+        // the components leading to them instead of listing the hidden directory.
+        let mut children: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in rules.keys() {
+            if p != dir
+                && let Ok(rest) = p.strip_prefix(dir)
+                && let Some(Component::Normal(first)) = rest.components().next()
+            {
+                children.insert(dir.join(first));
+            }
+        }
+        for child in children {
+            visit_entry(rules, resolver, &child, level, out)?;
+        }
+        return Ok(());
+    }
+
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("strict sandbox: cannot list {}", dir.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("strict sandbox: cannot list {}", dir.display()))?;
+        names.push(entry.path());
+        if names.len() > MAX_DIR_ENTRIES {
+            bail!(
+                "strict sandbox: {} has more than {MAX_DIR_ENTRIES} entries",
+                dir.display()
+            );
+        }
+    }
+    names.sort();
+    for child in names {
+        visit_entry(rules, resolver, &child, level, out)?;
+    }
+    Ok(())
+}
+
+fn visit_entry<R: Resolver>(
+    rules: &BTreeMap<PathBuf, PathAccess>,
+    resolver: &mut R,
+    child: &Path,
+    parent_level: Option<Grant>,
+    out: &mut Vec<(R::Handle, FsGrant, bool)>,
+) -> Result<()> {
+    let level = match rules.get(child) {
+        Some(access) => access_to_grant(*access),
+        None => parent_level,
+    };
+    // Rule paths are canonical, so only real directories (never symlinks) are walked into.
+    let is_real_dir = std::fs::symlink_metadata(child).is_ok_and(|m| m.file_type().is_dir());
+    if is_rule_ancestor(rules, child) && is_real_dir {
+        return visit_dir(rules, resolver, child, level, out);
+    }
+    match level {
+        Some(grant) => push_grant(rules, resolver, child, grant, out),
+        None => Ok(()),
+    }
+}
+
+/// Kernel support for the strict sandbox, as probed on the running system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrictSupport {
+    /// Highest Landlock ABI this build can use on this kernel (>= 4 when supported).
+    pub abi: u8,
+}
+
+impl StrictSupport {
+    /// v6+: signals to and abstract UNIX sockets outside the sandbox are blocked.
+    pub fn scopes(&self) -> bool {
+        self.abi >= 6
+    }
+    /// v9+: connecting to path UNIX sockets (D-Bus keyring, docker.sock) is blocked.
+    pub fn unix_sockets(&self) -> bool {
+        self.abi >= 9
+    }
+    /// v10+: all UDP (DNS, QUIC) is blocked.
+    pub fn udp(&self) -> bool {
+        self.abi >= 10
+    }
+
+    /// Residual escape routes on this kernel, for an honest warning.
+    pub fn open_gaps(&self) -> Vec<&'static str> {
+        let mut gaps = Vec::new();
+        if !self.scopes() {
+            gaps.push("abstract UNIX sockets and signals (needs Landlock ABI 6)");
+        }
+        if !self.unix_sockets() {
+            gaps.push("path UNIX sockets such as the D-Bus keyring or docker.sock (needs ABI 9)");
+        }
+        if !self.udp() {
+            gaps.push("UDP egress such as DNS or QUIC (needs ABI 10)");
+        }
+        gaps
+    }
+
+    /// One-line human summary.
+    pub fn describe(&self) -> String {
+        let gaps = self.open_gaps();
+        if gaps.is_empty() {
+            format!(
+                "strict sandbox supported (Landlock ABI {}: TCP, filesystem, UNIX sockets, UDP, scopes)",
+                self.abi
+            )
+        } else {
+            format!(
+                "strict sandbox supported (Landlock ABI {}) but cannot block: {}",
+                self.abi,
+                gaps.join("; ")
+            )
+        }
+    }
+}
+
+/// Test hook: when set to a truthy value, the kernel is treated as unable to enforce
+/// `--strict`. It can only make Hyperion refuse more, never enforce less.
+pub const SIMULATE_UNSUPPORTED_ENV: &str = "HYPERION_STRICT_SIMULATE_UNSUPPORTED";
+
+/// Probes the kernel. `Err` (with a reason) when `--strict` cannot be enforced here.
+pub fn probe_support() -> Result<StrictSupport> {
+    if std::env::var(SIMULATE_UNSUPPORTED_ENV)
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+    {
+        bail!("Landlock support disabled by {SIMULATE_UNSUPPORTED_ENV}");
+    }
+    imp::probe_support()
+}
+
+/// Entry point of the hidden `__sandbox-exec` subcommand. `args` excludes the program name
+/// and the subcommand itself. Never returns on success (the process image is replaced).
+pub fn sandbox_exec_main(args: &[OsString]) -> ExitCode {
+    let (plan, cmd) = match parse_sandbox_exec_args(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("hyperion: {err:#}");
+            return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
+        }
+    };
+    if let Err(err) = imp::apply(&plan) {
+        eprintln!("hyperion: refusing to run the command unsandboxed: {err:#}");
+        return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
+    }
+    let err = imp::exec(&cmd);
+    eprintln!(
+        "hyperion: failed to execute {:?} inside the strict sandbox: {err}",
+        cmd.first()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    ExitCode::from(SANDBOX_EXEC_FAILED_EXIT)
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::ffi::OsString;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Result, anyhow, bail};
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
+        Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+    };
+
+    use super::{Grant, Resolver, StrictPlan, StrictSupport};
+
+    const PROBE_ORDER: [(ABI, u8); 7] = [
+        (ABI::V10, 10),
+        (ABI::V9, 9),
+        (ABI::V8, 8),
+        (ABI::V7, 7),
+        (ABI::V6, 6),
+        (ABI::V5, 5),
+        (ABI::V4, 4),
+    ];
+
+    fn abi_for(level: u8) -> ABI {
+        PROBE_ORDER
+            .iter()
+            .find(|(_, n)| *n == level)
+            .map_or(ABI::V4, |(abi, _)| *abi)
+    }
+
+    fn handled_fs(abi: ABI) -> BitFlags<AccessFs> {
+        AccessFs::from_all(abi)
+    }
+
+    fn handled_net(abi: ABI) -> BitFlags<AccessNet> {
+        // Bind is left unhandled so local dev servers still work; only egress is restricted.
+        let mut net: BitFlags<AccessNet> = AccessNet::ConnectTcp.into();
+        if abi >= ABI::V10 {
+            net |= AccessNet::BindUdp | AccessNet::ConnectSendUdp;
+        }
+        net
+    }
+
+    fn ruleset_for(abi: ABI) -> Result<Ruleset, landlock::RulesetError> {
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(handled_fs(abi))?
+            .handle_access(handled_net(abi))?;
+        if abi >= ABI::V6 {
+            ruleset = ruleset.scope(Scope::from_all(ABI::V6))?;
+        }
+        Ok(ruleset)
+    }
+
+    pub(super) fn probe_support() -> Result<StrictSupport> {
+        for (abi, level) in PROBE_ORDER {
+            if ruleset_for(abi).and_then(|r| r.create()).is_ok() {
+                return Ok(StrictSupport { abi: level });
+            }
+        }
+        bail!("Landlock with TCP network rules (ABI 4, Linux 6.7+) is not available on this kernel")
+    }
+
+    struct ProcResolver;
+
+    impl Resolver for ProcResolver {
+        type Handle = OwnedFd;
+
+        fn open(&mut self, path: &Path) -> std::io::Result<(OwnedFd, PathBuf, bool)> {
+            use rustix::fs::{Mode, OFlags};
+            let fd: OwnedFd =
+                rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+            // What the kernel actually opened, after every symlink: TOCTOU-free.
+            let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+            let is_dir = rustix::fs::fstat(&fd)
+                .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())?;
+            Ok((fd, real, is_dir))
+        }
+    }
+
+    pub(super) fn apply(plan: &StrictPlan) -> Result<()> {
+        let support = super::probe_support()?;
+        let abi = abi_for(support.abi);
+        let rules = super::canonicalize_rules(&plan.protected)?;
+        let grants = super::compute_fs_grants(&rules, &mut ProcResolver)?;
+
+        let all = handled_fs(abi);
+        // Connecting to path UNIX sockets is never granted (keyring/docker bypass).
+        let full = all & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+        let read = AccessFs::from_read(abi);
+        let file_mask = AccessFs::from_file(abi);
+
+        let mut created = ruleset_for(abi)
+            .and_then(|r| r.create())
+            .map_err(|e| anyhow!("strict sandbox: cannot create Landlock ruleset: {e}"))?;
+        for (fd, grant, is_dir) in grants {
+            let mut access = match grant.grant {
+                Grant::Full => full,
+                Grant::Read => read,
+                Grant::ListOnly => AccessFs::ReadDir.into(),
+            };
+            if !is_dir {
+                access &= file_mask;
+            }
+            if access.is_empty() {
+                continue;
+            }
+            created = created
+                .add_rule(PathBeneath::new(fd, access))
+                .map_err(|e| anyhow!("strict sandbox: cannot add filesystem rule: {e}"))?;
+        }
+        for port in &plan.allow_tcp_ports {
+            created = created
+                .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
+                .map_err(|e| anyhow!("strict sandbox: cannot add TCP rule: {e}"))?;
+        }
+        let status = created
+            .no_new_privs(true)
+            .restrict_self()
+            .map_err(|e| anyhow!("strict sandbox: cannot enforce Landlock ruleset: {e}"))?;
+        if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+            bail!("strict sandbox: Landlock ruleset only partially enforced");
+        }
+        Ok(())
+    }
+
+    pub(super) fn exec(cmd: &[OsString]) -> std::io::Error {
+        let Some((program, args)) = cmd.split_first() else {
+            return std::io::Error::other("empty command");
+        };
+        std::process::Command::new(program).args(args).exec()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use std::ffi::OsString;
+
+    use anyhow::{Result, bail};
+
+    use super::{StrictPlan, StrictSupport};
+
+    pub(super) fn probe_support() -> Result<StrictSupport> {
+        bail!("--strict is unsupported on this platform (Linux with Landlock ABI 4+ only)")
+    }
+
+    pub(super) fn apply(_plan: &StrictPlan) -> Result<()> {
+        super::probe_support().map(|_| ())
+    }
+
+    pub(super) fn exec(_cmd: &[OsString]) -> std::io::Error {
+        std::io::Error::other("--strict is unsupported on this platform")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// Test resolver: canonicalize stands in for `/proc/self/fd`.
+    struct CanonResolver;
+
+    impl Resolver for CanonResolver {
+        type Handle = ();
+        fn open(&mut self, path: &Path) -> std::io::Result<((), PathBuf, bool)> {
+            let real = std::fs::canonicalize(path)?;
+            let is_dir = std::fs::metadata(&real)?.is_dir();
+            Ok(((), real, is_dir))
+        }
+    }
+
+    fn grants_for(rules: &BTreeMap<PathBuf, PathAccess>) -> Vec<FsGrant> {
+        compute_fs_grants(rules, &mut CanonResolver)
+            .expect("grants")
+            .into_iter()
+            .map(|(_, g, _)| g)
+            .collect()
+    }
+
+    fn grant_on(grants: &[FsGrant], path: &Path) -> Option<Grant> {
+        grants.iter().find(|g| g.path == path).map(|g| g.grant)
+    }
+
+    #[test]
+    fn plan_roundtrips_through_sandbox_exec_args() {
+        let mut plan = StrictPlan::default();
+        plan.allow_port(8787).expect("port");
+        plan.allow_port(54321).expect("port");
+        plan.protect("/home/u/.hyperion", PathAccess::Hidden)
+            .expect("hide");
+        plan.protect("/home/u/.hyperion/ca.pem", PathAccess::ReadOnly)
+            .expect("ro");
+        let (exe, args) = plan
+            .wrap_command(
+                Path::new("/usr/bin/hyperion"),
+                "claude",
+                &["--x".to_owned()],
+            )
+            .expect("wrap");
+        assert_eq!(exe, "/usr/bin/hyperion");
+        assert_eq!(args[0], SANDBOX_EXEC_SUBCOMMAND);
+        let tail: Vec<OsString> = args[1..].iter().map(OsString::from).collect();
+        let (parsed, cmd) = parse_sandbox_exec_args(&tail).expect("parse");
+        assert_eq!(parsed, plan);
+        assert_eq!(cmd, os(&["claude", "--x"]));
+    }
+
+    #[test]
+    fn stricter_protection_wins() {
+        let mut plan = StrictPlan::default();
+        plan.protect("/a/b", PathAccess::ReadOnly).expect("ro");
+        plan.protect("/a/b", PathAccess::Hidden).expect("hide");
+        plan.protect("/a/b", PathAccess::ReadOnly).expect("ro");
+        assert_eq!(
+            plan.protected.get(Path::new("/a/b")),
+            Some(&PathAccess::Hidden)
+        );
+    }
+
+    #[test]
+    fn malformed_sandbox_exec_args_are_rejected() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &["--allow-tcp-port", "80"],
+            &["--allow-tcp-port", "0", "--", "true"],
+            &["--allow-tcp-port", "65536", "--", "true"],
+            &["--allow-tcp-port", "eighty", "--", "true"],
+            &["--allow-tcp-port"],
+            &["--hide", "relative/path", "--", "true"],
+            &["--hide", "/", "--", "true"],
+            &["--read-only"],
+            &["--bogus", "x", "--", "true"],
+            &["--"],
+            &["true"],
+        ];
+        for case in cases {
+            assert!(
+                parse_sandbox_exec_args(&os(case)).is_err(),
+                "must reject {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_bounds_are_enforced() {
+        let mut plan = StrictPlan::default();
+        for port in 1..=MAX_ALLOWED_PORTS as u16 {
+            plan.allow_port(port).expect("within bound");
+        }
+        assert!(plan.allow_port(60000).is_err());
+
+        let mut plan = StrictPlan::default();
+        for i in 0..MAX_PROTECTED_PATHS {
+            plan.protect(format!("/p/{i}"), PathAccess::Hidden)
+                .expect("within bound");
+        }
+        assert!(plan.protect("/p/overflow", PathAccess::Hidden).is_err());
+    }
+
+    #[test]
+    fn run_plan_hides_data_dir_and_allows_only_listener_ports() {
+        let plan = build_run_plan(&RunPlanInputs {
+            data_dir: Path::new("/home/u/.hyperion"),
+            listener_ports: &[40001, 40002],
+            ca_paths: &[
+                Path::new("/home/u/.hyperion/ca.pem"),
+                Path::new("/home/u/.hyperion/ca-bundle.pem"),
+            ],
+            policy_path: Some(Path::new("/home/u/.hyperion/hyperion.toml")),
+            extra_ports: &[5173],
+            extra_hidden: &[PathBuf::from("/work/.env")],
+        })
+        .expect("plan");
+        assert_eq!(
+            plan.allow_tcp_ports.iter().copied().collect::<Vec<_>>(),
+            vec![5173, 40001, 40002]
+        );
+        assert_eq!(
+            plan.protected.get(Path::new("/home/u/.hyperion")),
+            Some(&PathAccess::Hidden)
+        );
+        assert_eq!(
+            plan.protected
+                .get(Path::new("/home/u/.hyperion/hyperion.toml")),
+            Some(&PathAccess::ReadOnly)
+        );
+        assert_eq!(
+            plan.protected.get(Path::new("/work/.env")),
+            Some(&PathAccess::Hidden)
+        );
+    }
+
+    #[test]
+    fn grant_safety_rejects_widening_onto_protected_paths() {
+        let mut rules = BTreeMap::new();
+        rules.insert(PathBuf::from("/h/.hyperion"), PathAccess::Hidden);
+        rules.insert(PathBuf::from("/h/.hyperion/ca.pem"), PathAccess::ReadOnly);
+        rules.insert(PathBuf::from("/w/hyperion.toml"), PathAccess::ReadOnly);
+
+        assert!(grant_is_safe(&rules, Path::new("/h/src"), Grant::Full));
+        assert!(!grant_is_safe(
+            &rules,
+            Path::new("/h/.hyperion"),
+            Grant::Read
+        ));
+        assert!(!grant_is_safe(
+            &rules,
+            Path::new("/h/.hyperion/vault"),
+            Grant::Read
+        ));
+        assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Full));
+        assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Read));
+        assert!(grant_is_safe(&rules, Path::new("/h"), Grant::ListOnly));
+        assert!(grant_is_safe(
+            &rules,
+            Path::new("/h/.hyperion/ca.pem"),
+            Grant::Read
+        ));
+        assert!(!grant_is_safe(
+            &rules,
+            Path::new("/h/.hyperion/ca.pem"),
+            Grant::Full
+        ));
+        assert!(grant_is_safe(&rules, Path::new("/w"), Grant::Read));
+        assert!(!grant_is_safe(&rules, Path::new("/w"), Grant::Full));
+        assert!(!grant_is_safe(
+            &rules,
+            Path::new("/w/hyperion.toml"),
+            Grant::Full
+        ));
+    }
+
+    #[test]
+    fn fs_grants_hide_data_dir_but_keep_siblings_usable() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let home = root.join("home");
+        let data = home.join(".hyperion");
+        let project = home.join("project");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::write(data.join("vault.age"), "secret").expect("write");
+        std::fs::write(data.join("ca.pem"), "cert").expect("write");
+        std::fs::write(project.join("hyperion.toml"), "version = 1").expect("write");
+        std::fs::write(project.join("main.rs"), "fn main() {}").expect("write");
+        std::fs::write(home.join(".bashrc"), "").expect("write");
+        // A symlink pointing into the data dir must never receive a grant.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&data, home.join("sneaky")).expect("symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(data.join("vault.age"), project.join("v")).expect("symlink");
+
+        let mut plan = StrictPlan::default();
+        plan.protect(&data, PathAccess::Hidden).expect("hide");
+        plan.protect(data.join("ca.pem"), PathAccess::ReadOnly)
+            .expect("ro");
+        plan.protect(project.join("hyperion.toml"), PathAccess::ReadOnly)
+            .expect("ro");
+        let rules = canonicalize_rules(&plan.protected).expect("rules");
+        let grants = grants_for(&rules);
+
+        assert_eq!(grant_on(&grants, Path::new("/")), Some(Grant::ListOnly));
+        assert_eq!(grant_on(&grants, &home), Some(Grant::ListOnly));
+        assert_eq!(grant_on(&grants, &data), None);
+        assert_eq!(grant_on(&grants, &data.join("vault.age")), None);
+        assert_eq!(grant_on(&grants, &data.join("ca.pem")), Some(Grant::Read));
+        assert_eq!(grant_on(&grants, &home.join(".bashrc")), Some(Grant::Full));
+        assert_eq!(grant_on(&grants, &project), Some(Grant::Read));
+        assert_eq!(
+            grant_on(&grants, &project.join("main.rs")),
+            Some(Grant::Full)
+        );
+        assert_eq!(
+            grant_on(&grants, &project.join("hyperion.toml")),
+            Some(Grant::Read)
+        );
+        // No grant may land on, or contain, the hidden data dir except the CA cert.
+        for g in &grants {
+            if g.grant == Grant::ListOnly {
+                continue;
+            }
+            assert!(
+                !data.starts_with(&g.path),
+                "grant {g:?} would expose the data dir"
+            );
+            if g.path.starts_with(&data) {
+                assert_eq!(g.path, data.join("ca.pem"));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_protected_paths_are_dropped_and_root_is_refused() {
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            PathBuf::from("/definitely/not/here/hyperion"),
+            PathAccess::Hidden,
+        );
+        assert!(canonicalize_rules(&rules).expect("ok").is_empty());
+
+        let mut plan = StrictPlan::default();
+        assert!(plan.protect("/", PathAccess::Hidden).is_err());
+        assert!(plan.protect("relative", PathAccess::Hidden).is_err());
+    }
+
+    #[test]
+    fn support_reports_gaps_honestly() {
+        let v4 = StrictSupport { abi: 4 };
+        assert_eq!(v4.open_gaps().len(), 3);
+        assert!(v4.describe().contains("cannot block"));
+        let v9 = StrictSupport { abi: 9 };
+        assert_eq!(v9.open_gaps().len(), 1);
+        let v10 = StrictSupport { abi: 10 };
+        assert!(v10.open_gaps().is_empty());
+    }
+
+    #[test]
+    fn simulated_unsupported_kernel_refuses() {
+        // `set_var` is unsafe in edition 2024, so exercise the env hook in a child process.
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args(["--exact", "sandbox::tests::probe_child", "--nocapture"])
+            .env(SIMULATE_UNSUPPORTED_ENV, "1")
+            .env("HYP_SANDBOX_PROBE_CHILD", "1")
+            .output()
+            .expect("run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("PROBE=unsupported"), "{stdout}");
+    }
+
+    #[test]
+    fn probe_child() {
+        if std::env::var("HYP_SANDBOX_PROBE_CHILD").is_err() {
+            return;
+        }
+        match probe_support() {
+            Ok(_) => println!("PROBE=supported"),
+            Err(_) => println!("PROBE=unsupported"),
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn parse_never_panics(args in proptest::collection::vec(".{0,24}", 0..12)) {
+            let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let _ = parse_sandbox_exec_args(&args);
+        }
+
+        #[test]
+        fn valid_plans_roundtrip(
+            ports in proptest::collection::btree_set(1u16.., 0..8),
+            paths in proptest::collection::btree_map("[a-z]{1,8}(/[a-z]{1,8}){0,3}", proptest::bool::ANY, 0..8),
+            cmd in proptest::collection::vec("[ -~]{0,16}", 1..4),
+        ) {
+            let mut plan = StrictPlan::default();
+            for p in ports { plan.allow_port(p).expect("port"); }
+            for (p, hidden) in paths {
+                let access = if hidden { PathAccess::Hidden } else { PathAccess::ReadOnly };
+                plan.protect(format!("/{p}"), access).expect("path");
+            }
+            let (_, wrapped) = plan
+                .wrap_command(Path::new("/bin/hyperion"), &cmd[0], &cmd[1..])
+                .expect("wrap");
+            let tail: Vec<OsString> = wrapped[1..].iter().map(OsString::from).collect();
+            let (parsed, parsed_cmd) = parse_sandbox_exec_args(&tail).expect("parse");
+            proptest::prop_assert_eq!(parsed, plan);
+            let expected: Vec<OsString> = cmd.iter().map(OsString::from).collect();
+            proptest::prop_assert_eq!(parsed_cmd, expected);
+        }
+    }
+}

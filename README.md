@@ -83,7 +83,7 @@ Clear boundary between what works in the binary today and what is queued next:
 | **Native Postgres Ghost Loopback Proxy** | **Shipped (`v0.3`)** | Per-run loopback Postgres v3 proxy under `hyp run` (random per-run password, only the DSNs bound to that run; strict upstream TLS) + mid-flight destructive SQL freeze (SQLSTATE `42501`). Not yet available with `--lease-scope`. |
 | **Remote Tailscale / WireGuard Split-Plane Egress** | **Roadmap (`v0.4–v1.0`)** | Remote multi-host gateway fleets & kernel-enforced egress over Tailscale/WireGuard |
 | **Live LLM Dollar / Token Spend Circuit Breakers** | **Roadmap (`v0.4–v1.0`)** | Real-time per-lease token & USD budget enforcement across inference providers |
-| **Host-Level OS Sandboxing (`hyp run --sandbox`)** | **Roadmap (`v0.4–v1.0`)** | macOS Seatbelt / Linux `bwrap`+Landlock wrapper preventing same-UID vault reads |
+| **Strict Landlock Sandbox (`hyp run --strict`)** | **Shipped (`v0.4`, Linux)** | Kernel-enforced (Landlock ABI 4+, no root): the agent can only open TCP connections to this run's proxy and Ghost listeners (direct egress and ignoring `HTTP_PROXY` fail), cannot read `HYPERION_HOME` (vault, CA key, ledger, tokens) or write the policy; ABI 9/10 also block UNIX sockets (keyring D-Bus, `docker.sock`) and UDP. Refuses to start where it can't be enforced; `hyp doctor` reports support. macOS: roadmap. |
 
 ---
 

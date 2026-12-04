@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod popup;
 pub mod prompt;
 pub mod pty;
+pub mod sandbox;
 pub mod storage;
 pub mod term;
 pub mod tunnel;
@@ -40,6 +41,13 @@ pub fn run_main() -> std::process::ExitCode {
         .init();
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // `--strict` re-exec: apply the sandbox and exec the agent before anything else runs.
+    if raw_args
+        .get(1)
+        .is_some_and(|a| a == sandbox::SANDBOX_EXEC_SUBCOMMAND)
+    {
+        return sandbox::sandbox_exec_main(raw_args.get(2..).unwrap_or_default());
+    }
     if raw_args.len() <= 1
         || (raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-h" | "--help")))
     {

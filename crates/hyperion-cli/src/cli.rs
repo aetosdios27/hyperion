@@ -599,6 +599,20 @@ pub struct RunArgs {
     )]
     pub no_popup: bool,
 
+    /// Kernel-enforced sandbox (Linux Landlock ABI 4+): the command may only open TCP
+    /// connections to this run's Hyperion listeners and cannot read the Hyperion data dir or
+    /// write the policy. Refuses to start where it cannot be enforced.
+    #[arg(long)]
+    pub strict: bool,
+
+    /// With --strict: also allow TCP connections to this port (repeatable; any host).
+    #[arg(long = "strict-allow-port", value_name = "PORT", requires = "strict")]
+    pub strict_allow_ports: Vec<u16>,
+
+    /// With --strict: also hide this path from the command (repeatable), e.g. ./.env.
+    #[arg(long = "strict-hide", value_name = "PATH", requires = "strict")]
+    pub strict_hide: Vec<PathBuf>,
+
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub cmd: Vec<String>,

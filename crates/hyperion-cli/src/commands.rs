@@ -234,6 +234,9 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             "1" | "true" | "yes" | "on"
                         )
                     }),
+                strict: false,
+                strict_allow_ports: Vec::new(),
+                strict_hide: Vec::new(),
                 cmd,
             };
             cmd_run(&data_dir, args).await
@@ -1287,6 +1290,18 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .into());
     }
 
+    // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
+    let strict_support = if args.strict {
+        Some(crate::sandbox::probe_support().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot be enforced here: {err:#}"),
+                "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
+            ))
+        })?)
+    } else {
+        None
+    };
+
     ensure_initialized(data_dir, false)?;
 
     let base_vault = open_vault(data_dir)?;
@@ -1408,8 +1423,18 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
 
+    let strict_wrapped = match strict_command(&daemon, data_dir, &args, strict_support) {
+        Ok(wrapped) => wrapped,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err);
+        }
+    };
+
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
-        let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        let (program, child_args): (&str, &[String]) = if let Some((p, a)) = &strict_wrapped {
+            (p.as_str(), a.as_slice())
+        } else if args.sandbox_agent {
             ("sandbox-agent", &args.cmd)
         } else {
             (args.cmd[0].as_str(), &args.cmd[1..])
@@ -1434,7 +1459,11 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             }
         }
     } else {
-        let mut command = if args.sandbox_agent {
+        let mut command = if let Some((p, a)) = &strict_wrapped {
+            let mut cmd = TokioCommand::new(p);
+            cmd.args(a);
+            cmd
+        } else if args.sandbox_agent {
             let mut cmd = TokioCommand::new("sandbox-agent");
             cmd.args(&args.cmd);
             cmd
@@ -1549,6 +1578,57 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         None => {}
     }
     Ok(exit_code)
+}
+
+/// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
+/// around the agent command, or `None` when strict mode is off.
+fn strict_command(
+    daemon: &RunningDaemon,
+    data_dir: &Path,
+    args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+) -> Result<Option<(String, Vec<String>)>> {
+    let Some(support) = support else {
+        return Ok(None);
+    };
+    let mut listener_ports = vec![daemon.proxy_addr.port()];
+    listener_ports.extend(
+        daemon
+            .pg_proxies
+            .iter()
+            .map(|(_, _, h)| h.local_addr.port()),
+    );
+    let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
+        data_dir,
+        listener_ports: &listener_ports,
+        ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
+        policy_path: daemon.policy.path.as_deref(),
+        extra_ports: &args.strict_allow_ports,
+        extra_hidden: &args.strict_hide,
+    })?;
+    let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        ("sandbox-agent", &args.cmd)
+    } else {
+        (args.cmd[0].as_str(), &args.cmd[1..])
+    };
+    let exe = std::env::current_exe().context("--strict: cannot locate the hyperion binary")?;
+    let wrapped = plan.wrap_command(&exe, program, child_args)?;
+    anstream::eprintln!(
+        "  {} {}",
+        paint(ACCENT, "▣"),
+        paint(DIM, format!("strict sandbox · {}", support.describe()))
+    );
+    for gap in support.open_gaps() {
+        anstream::eprintln!(
+            "  {} {}",
+            paint(WARN, "!"),
+            paint(
+                BOLD,
+                format!("--strict on this kernel does not block {gap}")
+            )
+        );
+    }
+    Ok(Some(wrapped))
 }
 
 fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
