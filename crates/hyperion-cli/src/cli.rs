@@ -567,6 +567,12 @@ pub struct RunArgs {
     #[arg(long = "no-pty")]
     pub no_pty: bool,
 
+    /// Enable the AWS credential broker for this run (v0.4): the child gets ghost AWS
+    /// credentials and Hyperion re-signs requests with the real ones from the vault
+    /// (`[aws] credentials`, default HYP_GHOST_AWS). Same as `[aws] enabled = true`.
+    #[arg(long = "aws")]
+    pub aws: bool,
+
     /// Bind an ephemeral Capability Lease to this session: every outbound request must fit
     /// one of these scopes (repeatable). The lease is revoked when the command exits.
     #[arg(long = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]

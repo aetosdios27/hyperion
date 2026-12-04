@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod aws_env;
 pub mod cli;
 pub mod commands;
 pub mod docker_cmd;

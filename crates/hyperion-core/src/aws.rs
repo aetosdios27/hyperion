@@ -895,6 +895,39 @@ mod tests {
         assert_ne!(*s1, *s2);
     }
 
+    #[test]
+    fn aws_table_parses_from_policy_toml_and_rejects_bad_entries() {
+        let engine = crate::policy::PolicyEngine::from_toml(
+            r#"
+            version = 1
+            [aws]
+            enabled = true
+            credentials = "HYP_GHOST_AWS_PROD"
+            allowed_services = ["s3", "sts"]
+            escalate = ["s3:Delete*"]
+            deny = ["s3:PutBucketPolicy"]
+            extra_hosts = ["localhost"]
+            "#,
+        )
+        .expect("valid [aws]");
+        assert!(engine.aws().enabled);
+        assert_eq!(engine.aws().credentials, "HYP_GHOST_AWS_PROD");
+        // Defaults when the table is absent: opt-in off, default escalations present.
+        let default = crate::policy::PolicyEngine::from_toml("version = 1").expect("default");
+        assert!(!default.aws().enabled);
+        assert!(default.aws().escalate.iter().any(|p| p == "iam:*"));
+        for bad in [
+            "version = 1\n[aws]\nunknown = 1",
+            "version = 1\n[aws]\nescalate = [\"iam\"]",
+            "version = 1\n[aws]\ncredentials = \"AWS\"",
+        ] {
+            assert!(
+                crate::policy::PolicyEngine::from_toml(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn credential_parser_never_panics(s in ".{0,300}") {
