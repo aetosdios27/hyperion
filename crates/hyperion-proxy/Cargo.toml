@@ -41,4 +41,5 @@ webpki-root-certs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
 tempfile.workspace = true
