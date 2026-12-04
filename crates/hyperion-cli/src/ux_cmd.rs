@@ -771,6 +771,7 @@ fn sanitize_policy_error(err: &PolicyError) -> String {
         PolicyError::InvalidNotificationTimeout { .. } => {
             "invalid notifications.timeout_secs".to_owned()
         }
+        PolicyError::InvalidAws(_) => "invalid [aws] configuration".to_owned(),
     }
 }
 
