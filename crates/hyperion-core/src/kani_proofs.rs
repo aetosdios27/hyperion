@@ -17,8 +17,8 @@
 //!   request.
 //! - `tls_client_hello_sni_parser_bounded`: bounded symbolic 32-byte TLS
 //!   ClientHello SNI parser panic/OOB freedom (splice decisions are unit-tested in `sni.rs`).
-//! - `pg_sql_classifier_and_lease_expiry_zero_false_negatives`: zero false negatives for canonical
-//!   destructive SQL mutations and exhaustive 64-bit fail-closed secret expiry bounds.
+//! - `secret_expiry_fails_closed_for_all_i64`: exhaustive 64-bit fail-closed secret expiry
+//!   bounds (canonical destructive SQL samples are unit-tested in `pg_sql.rs`).
 //!
 //! String/byte-stream invariants (streaming redaction, `.env` parsing, host matching, relay path
 //! isolation, compressed-response fail-closed, read-only scope write rejection, fragmented TLS
@@ -29,7 +29,6 @@ use std::collections::BTreeMap;
 
 use crate::bundle::is_secret_expired;
 use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
-use crate::pg_sql::classify_destructive_sql;
 use crate::policy::RequestMeta;
 use crate::protocol::EscalationStatus;
 use crate::sni::parse_client_hello_sni;
@@ -230,25 +229,10 @@ fn tls_client_hello_sni_parser_bounded() {
     let _status = parse_client_hello_sni(&buf[..len]);
 }
 
-/// Theorem 6: `classify_destructive_sql` has zero false negatives across all canonical
-/// destructive SQL mutation classes, and `is_secret_expired` always fails closed (`true`)
-/// for every 64-bit `(expires_at_ms, now_ms)` pair where `expires_at_ms <= 0 || now_ms >= expires_at_ms`.
+/// Theorem 6: `is_secret_expired` always fails closed (`true`) for every 64-bit
+/// `(expires_at_ms, now_ms)` pair where `expires_at_ms <= 0 || now_ms >= expires_at_ms`.
 #[kani::proof]
-#[kani::unwind(40)]
-fn pg_sql_classifier_and_lease_expiry_zero_false_negatives() {
-    let destructive_samples = [
-        "DROP TABLE users;",
-        "DROP DATABASE prod;",
-        "DROP SCHEMA public;",
-        "TRUNCATE users;",
-        "ALTER TABLE users DROP COLUMN email;",
-        "DELETE FROM users;",
-        "UPDATE users SET role = 'admin';",
-    ];
-    let idx: usize = kani::any();
-    kani::assume(idx < destructive_samples.len());
-    assert!(classify_destructive_sql(destructive_samples[idx]).is_some());
-
+fn secret_expiry_fails_closed_for_all_i64() {
     let expires_at_ms: i64 = kani::any();
     let now_ms: i64 = kani::any();
     let expired = is_secret_expired(expires_at_ms, now_ms);

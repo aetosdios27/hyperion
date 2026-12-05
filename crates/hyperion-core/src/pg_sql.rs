@@ -1778,6 +1778,21 @@ mod tests {
     }
 
     #[test]
+    fn canonical_destructive_samples_have_no_false_negatives() {
+        for sql in [
+            "DROP TABLE users;",
+            "DROP DATABASE prod;",
+            "DROP SCHEMA public;",
+            "TRUNCATE users;",
+            "ALTER TABLE users DROP COLUMN email;",
+            "DELETE FROM users;",
+            "UPDATE users SET role = 'admin';",
+        ] {
+            assert!(classify_destructive_sql(sql).is_some(), "missed: {sql}");
+        }
+    }
+
+    #[test]
     fn classifies_destructive_and_safe_sql_accurately() {
         // Destructive mutations
         assert_eq!(
