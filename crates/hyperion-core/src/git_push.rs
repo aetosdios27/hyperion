@@ -150,8 +150,8 @@ fn parse_pkt_len(hex: &[u8]) -> Result<usize, GitPushError> {
 /// Upper bound on push-certificate header lines.
 const MAX_PUSH_CERT_HEADER_LINES: usize = 64;
 
-/// Reads one pkt-line: `Ok(None)` for a flush packet.
-fn next_pkt<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, GitPushError> {
+/// Reads one pkt-line with its payload untouched: `Ok(None)` for a flush packet.
+fn next_raw_pkt<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, GitPushError> {
     let Some((len_hex, after)) = rest.split_first_chunk::<4>() else {
         return Err(GitPushError::Truncated);
     };
@@ -169,7 +169,12 @@ fn next_pkt<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, GitPushError> {
     }
     let (payload, next) = after.split_at(payload_len);
     *rest = next;
-    Ok(Some(payload.strip_suffix(b"\n").unwrap_or(payload)))
+    Ok(Some(payload))
+}
+
+/// Reads one pkt-line minus a trailing LF: `Ok(None)` for a flush packet.
+fn next_pkt<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, GitPushError> {
+    Ok(next_raw_pkt(rest)?.map(|p| p.strip_suffix(b"\n").unwrap_or(p)))
 }
 
 /// Parses `<old> <new> <ref>`.
@@ -227,58 +232,68 @@ pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPus
     Ok(commands)
 }
 
-/// Parses a push certificate after its `push-cert\0<caps>` line: header lines (starting with
-/// `certificate version 0.1`) up to a blank line, then `<old> <new> <ref>` commands up to the
-/// signature (`-----BEGIN ...`) or `push-cert-end`, then the signature lines, `push-cert-end`,
-/// and a flush. Anything else, or exceeding the line limits, is [`GitPushError::PushCert`].
+/// Upper bound on the concatenated push certificate.
+const MAX_PUSH_CERT_BYTES: usize = 1 << 20;
+
+/// Parses a push certificate after its `push-cert\0<caps>` line the way receive-pack does:
+/// packet payloads are concatenated, unmodified, up to a packet that is exactly
+/// `push-cert-end\n`, which must be followed by a flush. The text is then split into lines:
+/// `certificate version 0.1`, header lines up to the first blank line, `<old> <new> <ref>`
+/// commands, and one signature starting with a `-----BEGIN` line. Anything ambiguous (no or
+/// several signature starts, a lookalike end marker, an unterminated line, NUL, over-size)
+/// is [`GitPushError::PushCert`].
 fn parse_push_cert(rest: &mut &[u8], mut lines: usize) -> Result<Vec<RefUpdate>, GitPushError> {
-    let mut next_line = |rest: &mut &[u8]| -> Result<String, GitPushError> {
+    let mut cert = Vec::new();
+    loop {
         lines += 1;
         if lines > MAX_RECEIVE_PACK_COMMANDS {
             return Err(GitPushError::TooManyCommands);
         }
-        let line = next_pkt(rest)?.ok_or(GitPushError::PushCert)?;
-        if line.contains(&0) {
+        let payload = next_raw_pkt(rest)?.ok_or(GitPushError::PushCert)?;
+        if payload == b"push-cert-end\n" {
+            break;
+        }
+        if payload.starts_with(b"push-cert-end") || cert.len() + payload.len() > MAX_PUSH_CERT_BYTES
+        {
             return Err(GitPushError::PushCert);
         }
-        String::from_utf8(line.to_vec()).map_err(|_| GitPushError::PushCert)
+        cert.extend_from_slice(payload);
+    }
+    if next_pkt(rest)?.is_some() {
+        return Err(GitPushError::PushCert);
+    }
+    parse_cert_text(&cert)
+}
+
+fn parse_cert_text(cert: &[u8]) -> Result<Vec<RefUpdate>, GitPushError> {
+    let text = std::str::from_utf8(cert).map_err(|_| GitPushError::PushCert)?;
+    if text.contains('\0') || !text.ends_with('\n') {
+        return Err(GitPushError::PushCert);
+    }
+    let all: Vec<&str> = text.split_terminator('\n').collect();
+    // Exactly one signature start, anywhere: Git looks for it across the whole buffer.
+    let mut starts = all
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("-----BEGIN"));
+    let (Some((sig_at, _)), None) = (starts.next(), starts.next()) else {
+        return Err(GitPushError::PushCert);
     };
-
-    if next_line(rest)? != "certificate version 0.1" {
+    if all.first() != Some(&"certificate version 0.1") {
         return Err(GitPushError::PushCert);
     }
-    let mut header_lines = 1usize;
-    loop {
-        let line = next_line(rest)?;
-        if line.is_empty() {
-            break;
-        }
-        header_lines += 1;
-        if header_lines > MAX_PUSH_CERT_HEADER_LINES {
-            return Err(GitPushError::PushCert);
-        }
-    }
-
-    let mut commands = Vec::new();
-    let mut in_signature = false;
-    loop {
-        let line = next_line(rest)?;
-        if line == "push-cert-end" {
-            break;
-        }
-        if in_signature {
-            continue;
-        }
-        if line.starts_with("-----BEGIN ") {
-            in_signature = true;
-            continue;
-        }
-        commands.push(parse_command(&line).map_err(|_| GitPushError::PushCert)?);
-    }
-    if !in_signature || next_pkt(rest)?.is_some() {
+    let blank = all
+        .iter()
+        .position(|l| l.is_empty())
+        .ok_or(GitPushError::PushCert)?;
+    if blank > MAX_PUSH_CERT_HEADER_LINES || blank > sig_at {
         return Err(GitPushError::PushCert);
     }
-    Ok(commands)
+    all.get(blank + 1..sig_at)
+        .ok_or(GitPushError::PushCert)?
+        .iter()
+        .map(|line| parse_command(line).map_err(|_| GitPushError::PushCert))
+        .collect()
 }
 
 /// `git check-ref-format` rules for a full ref name: starts with `refs/`, no empty component,
@@ -312,6 +327,9 @@ fn percent_decode(raw: &str) -> Option<Vec<u8>> {
     while let Some(&b) = bytes.get(i) {
         if b == b'%' {
             let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
             let hex = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
@@ -338,15 +356,30 @@ fn normalize_segments(path: &str) -> Vec<&str> {
     segments
 }
 
-/// True for the smart-HTTP push endpoint (`POST .../git-receive-pack`).
+/// How a request path relates to the smart-HTTP push endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushEndpoint {
+    /// Not a push.
+    NotGit,
+    /// A clean `POST .../git-receive-pack`.
+    Push,
+    /// An ambiguously encoded path shaped like receive-pack: frozen without parsing the body.
+    Ambiguous,
+}
+
+/// Maximum percent-decoding rounds for an ambiguous path.
+const MAX_DECODE_ROUNDS: usize = 4;
+
+/// Classifies a request against the smart-HTTP push endpoint (`POST .../git-receive-pack`).
 ///
-/// The path is percent-decoded and `//`, `/./`, `/../` are normalised before a
-/// case-insensitive match on the final `git-receive-pack` segment. A path that stays
-/// ambiguous (encoded `/` or `\\`, backslashes, invalid or nested encodings) counts as a push
-/// whenever any decoding of it mentions `receive-pack`, so the guard errs towards escalation.
-pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
+/// A cleanly decoded, `//` / `/./` / `/../`-normalised path whose final segment is
+/// `git-receive-pack` (any case) is [`PushEndpoint::Push`]. A path that stays ambiguous
+/// (invalid escapes, invalid UTF-8, encoded `/` or `\\`, backslashes, nested encodings) is
+/// [`PushEndpoint::Ambiguous`] only when some decoding of it (decoded until stable, bounded,
+/// or with every `%` dropped) contains `git-receive-pack` or has a `receive-pack` segment.
+pub fn classify_push_endpoint(method: &str, path: &str) -> PushEndpoint {
     if !method.eq_ignore_ascii_case("POST") {
-        return false;
+        return PushEndpoint::NotGit;
     }
     let raw = path.split(['?', '#']).next().unwrap_or(path);
     let lower_raw = raw.to_ascii_lowercase();
@@ -355,6 +388,13 @@ pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
         .as_deref()
         .is_some_and(|b| std::str::from_utf8(b).is_err());
     let decoded = decoded_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
+    if let Some(decoded) = decoded.as_deref()
+        && normalize_segments(decoded)
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case("git-receive-pack"))
+    {
+        return PushEndpoint::Push;
+    }
     let ambiguous = decoded.is_none()
         || invalid_utf8
         || lower_raw.contains("%2f")
@@ -363,39 +403,64 @@ pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
         || decoded
             .as_deref()
             .is_some_and(|d| d.contains('%') || d.contains('\\'));
-    if let Some(decoded) = decoded.as_deref()
-        && normalize_segments(decoded)
-            .last()
-            .is_some_and(|last| last.eq_ignore_ascii_case("git-receive-pack"))
-    {
-        return true;
-    }
     if !ambiguous {
-        return false;
+        return PushEndpoint::NotGit;
     }
-    // Decode repeatedly (bounded) and look for the endpoint name anywhere. If decoding fails
-    // or the bound is hit first, fail closed on anything that still looks git-ish once all
-    // punctuation is ignored, so a broken escape cannot hide the endpoint.
-    let mut current = raw.to_owned();
-    for _ in 0..4 {
-        if current.to_ascii_lowercase().contains("receive-pack") {
-            return true;
+    let mut variants = vec![raw.replace('%', ""), raw.to_owned()];
+    let mut current = lenient_percent_decode(raw);
+    variants.push(current.clone());
+    for _ in 0..MAX_DECODE_ROUNDS {
+        let Some(next) = percent_decode(&current) else {
+            break;
+        };
+        let next = String::from_utf8_lossy(&next).into_owned();
+        if next == current {
+            break;
         }
-        match percent_decode(&current) {
-            Some(next) => current = String::from_utf8_lossy(&next).into_owned(),
-            None => return looks_git_ish(&current),
-        }
+        variants.push(next.clone());
+        current = next;
     }
-    current.to_ascii_lowercase().contains("receive-pack") || looks_git_ish(raw)
+    if variants.iter().any(|v| has_receive_pack_shape(v)) {
+        PushEndpoint::Ambiguous
+    } else {
+        PushEndpoint::NotGit
+    }
 }
 
-fn looks_git_ish(path: &str) -> bool {
-    let squashed: String = path
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    squashed.contains("receive") || squashed.contains("pack")
+/// True unless [`classify_push_endpoint`] says [`PushEndpoint::NotGit`].
+pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
+    classify_push_endpoint(method, path) != PushEndpoint::NotGit
+}
+
+/// Decodes valid `%XX` escapes and keeps invalid ones literally, as lenient servers do.
+fn lenient_percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let escaped = (b == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(decoded) => {
+                out.push(decoded);
+                i += 3;
+            }
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_receive_pack_shape(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("git-receive-pack") || lower.split(['/', '\\']).any(|seg| seg == "receive-pack")
 }
 
 #[cfg(test)]
@@ -600,11 +665,78 @@ mod tests {
     }
 
     #[test]
+    fn push_cert_is_parsed_as_one_concatenated_stream() {
+        let del = format!("{A} {Z} refs/heads/main\n");
+        let feat = format!("{A} {B} refs/heads/feature\n");
+        let head = "certificate version 0.1\npusher P <p@example.invalid> 0 +0000\n\n";
+        let sig = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+        let raw = |payloads: &[&str]| {
+            let mut lines = vec![b"push-cert\0report-status\n".to_vec()];
+            lines.extend(payloads.iter().map(|p| p.as_bytes().to_vec()));
+            lines.push(b"push-cert-end\n".to_vec());
+            body(&lines, b"PACK")
+        };
+        // Two commands in one packet, and one command split across packets, both count.
+        let both = format!("{del}{feat}");
+        let cmds = parse_receive_pack_commands(&raw(&[head, &both, sig])).expect("parses");
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[0].is_delete() && cmds[0].refname == "refs/heads/main");
+        let (front, back) = del.split_at(30);
+        let cmds = parse_receive_pack_commands(&raw(&[head, front, back, sig])).expect("parses");
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].is_delete());
+        // Ambiguous signature boundary or end marker: refused.
+        let two_sigs = format!("{sig}{sig}");
+        let in_header = "certificate version 0.1\n-----BEGIN PGP SIGNATURE-----\n\n";
+        let unterminated = format!("{A} {Z} refs/heads/main");
+        for bad in [
+            raw(&[head, &del, &two_sigs]),
+            raw(&[in_header, &del, sig]),
+            raw(&[head, &del, sig, "push-cert-end"]),
+            raw(&[head, &del, &sig[..sig.len() - 1]]),
+            raw(&[head, &unterminated]),
+        ] {
+            assert_eq!(
+                parse_receive_pack_commands(&bad),
+                Err(GitPushError::PushCert)
+            );
+        }
+    }
+
+    #[test]
     fn undecodable_git_ish_paths_fail_closed() {
         assert!(is_receive_pack_request("POST", "/repo/git-rece%ive-pack"));
-        assert!(is_receive_pack_request("POST", "/repo%2f%zzreceive"));
+        assert!(is_receive_pack_request("POST", "/repo%2f%zz/receive-pack"));
         assert!(is_receive_pack_request("POST", "/repo/git-receive-p%ack"));
         assert!(!is_receive_pack_request("POST", "/api/%zz/upload"));
+    }
+
+    #[test]
+    fn endpoint_classifier_is_tri_state_and_ignores_generic_pack_paths() {
+        assert_eq!(
+            classify_push_endpoint("POST", "/repo/git-receive-pack"),
+            PushEndpoint::Push
+        );
+        assert_eq!(
+            classify_push_endpoint("POST", "/repo/git-%2572eceive-pack"),
+            PushEndpoint::Ambiguous
+        );
+        assert_eq!(
+            classify_push_endpoint("POST", "/repo%5creceive-pack/%zz"),
+            PushEndpoint::Ambiguous
+        );
+        for unrelated in [
+            "/api/package%2Fmetadata",
+            "/api/%zz/pack",
+            "/receive%2Fstatus",
+            "/packages%5cmeta",
+        ] {
+            assert_eq!(
+                classify_push_endpoint("POST", unrelated),
+                PushEndpoint::NotGit,
+                "{unrelated}"
+            );
+        }
     }
 
     #[test]

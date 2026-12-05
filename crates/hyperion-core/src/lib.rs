@@ -36,8 +36,8 @@ pub use ghost::{
     is_valid_placeholder, validate_response_encoding,
 };
 pub use git_push::{
-    GIT_FORCE_PUSH_RULE_ID, GitGuardConfig, GitPushError, RefUpdate, is_receive_pack_request,
-    parse_receive_pack_commands,
+    GIT_FORCE_PUSH_RULE_ID, GitGuardConfig, GitPushError, PushEndpoint, RefUpdate,
+    classify_push_endpoint, is_receive_pack_request, parse_receive_pack_commands,
 };
 pub use lease::{
     CapabilityScope, CustomLeaseScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision,

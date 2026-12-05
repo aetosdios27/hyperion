@@ -20,7 +20,9 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use hyperion_core::git_push::{RefUpdate, is_receive_pack_request, parse_receive_pack_commands};
+use hyperion_core::git_push::{
+    PushEndpoint, RefUpdate, classify_push_endpoint, parse_receive_pack_commands,
+};
 use hyperion_core::{GIT_FORCE_PUSH_RULE_ID, GitGuardConfig};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -57,14 +59,70 @@ pub fn pin_git_binary() -> Option<&'static Path> {
         .as_deref()
 }
 
-/// The first `git` on `path_var` whose canonical path is trusted for `uid`.
+/// The first `git` on `path_var` whose canonical path is trusted for `uid` and which is at
+/// least [`MIN_GIT_VERSION`]. A root daemon never pins: nothing is out of its own reach, so
+/// ancestry stays unproven.
 fn resolve_trusted_git(path_var: &std::ffi::OsStr, uid: u32) -> Option<PathBuf> {
+    if uid == 0 {
+        return None;
+    }
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git"))
         .filter(|candidate| candidate.is_file())
         .filter_map(|candidate| candidate.canonicalize().ok())
         .find(|canonical| is_trusted_path(canonical, uid))
+        .filter(|git| git_version(git).is_some_and(|v| v >= MIN_GIT_VERSION))
+}
+
+/// Oldest git trusted to honour the verifier's hardening (`GIT_NO_LAZY_FETCH` et al.).
+const MIN_GIT_VERSION: (u32, u32) = (2, 44);
+const GIT_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs `git --version` with an empty environment, bounded in time.
+fn git_version(git: &Path) -> Option<(u32, u32)> {
+    let mut child = std::process::Command::new(git)
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + GIT_VERSION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child
+        .stdout
+        .take()?
+        .take(256)
+        .read_to_string(&mut out)
+        .ok()?;
+    parse_git_version(&out)
+}
+
+/// `git version 2.44.0 (...)` -> `(2, 44)`.
+fn parse_git_version(out: &str) -> Option<(u32, u32)> {
+    let version = out
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 /// The daemon's uid, read from a file it just created (no `unsafe`, no libc).
@@ -146,8 +204,14 @@ async fn assess_with_slots(
                     .to_ascii_lowercase()
                     .starts_with("application/x-git-receive-pack-request")
         });
-    if !cfg.is_enabled() || !(push_content_type || is_receive_pack_request(method, path)) {
+    if !cfg.is_enabled() {
         return None;
+    }
+    match classify_push_endpoint(method, path) {
+        // An ambiguously encoded receive-pack path freezes whatever its body says.
+        PushEndpoint::Ambiguous => return Some(hit("ambiguous git push endpoint".to_owned())),
+        PushEndpoint::NotGit if !push_content_type => return None,
+        PushEndpoint::NotGit | PushEndpoint::Push => {}
     }
     let decoded = match decode_command_prefix(headers, body) {
         Ok(bytes) => bytes,
@@ -298,6 +362,7 @@ fn verifier_command(git: &Path, repo_dir: &Path) -> tokio::process::Command {
     }
     command
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("SSH_ASKPASS", "");
@@ -399,20 +464,22 @@ fn commit_parents(body: &[u8], oid_len: usize) -> Option<Vec<String>> {
             && b.iter()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
     };
-    let mut lines = body.split(|&b| b == b'\n');
-    let tree = lines.next()?.strip_prefix(b"tree ")?;
-    if !is_oid(tree) {
+    // Like Git's parse_commit_buffer: every accepted line is `<name> <oid>\n` and is followed
+    // by more bytes; a header cut short is unproven rather than guessed at.
+    let entry = |rest: &[u8], name: &[u8]| -> Option<usize> {
+        let end = name.len() + oid_len;
+        let oid = rest.get(name.len()..end)?;
+        (rest.len() > end + 1 && rest.get(end) == Some(&b'\n') && is_oid(oid)).then_some(end)
+    };
+    if !body.starts_with(b"tree ") {
         return None;
     }
+    let mut rest = body.get(entry(body, b"tree ")? + 1..)?;
     let mut parents = Vec::new();
-    for line in lines {
-        let Some(parent) = line.strip_prefix(b"parent ") else {
-            break;
-        };
-        if !is_oid(parent) {
-            return None;
-        }
-        parents.push(String::from_utf8(parent.to_vec()).ok()?);
+    while rest.starts_with(b"parent ") {
+        let end = entry(rest, b"parent ")?;
+        parents.push(String::from_utf8(rest.get(7..end)?.to_vec()).ok()?);
+        rest = rest.get(end + 1..)?;
     }
     Some(parents)
 }
@@ -750,6 +817,41 @@ mod tests {
         assert_eq!(commit_parents(short.as_bytes(), 40), None);
     }
 
+    #[test]
+    fn a_root_daemon_never_pins_git() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        assert_eq!(resolve_trusted_git(&path, 0), None);
+    }
+
+    #[test]
+    fn git_older_than_2_44_is_not_trusted() {
+        assert_eq!(parse_git_version("git version 2.56.0\n"), Some((2, 56)));
+        assert_eq!(
+            parse_git_version("git version 2.44.1 (Apple Git-150)\n"),
+            Some((2, 44))
+        );
+        assert!(parse_git_version("git version 2.43.0\n").is_some_and(|v| v < MIN_GIT_VERSION));
+        assert_eq!(parse_git_version("hub version 2.50"), None);
+        assert_eq!(parse_git_version("git version x.y"), None);
+        assert_eq!(git_version(Path::new("/nonexistent/git")), None);
+    }
+
+    #[test]
+    fn parent_lines_must_be_terminated_and_followed_by_more_bytes() {
+        let t = "a".repeat(40);
+        let p = "b".repeat(40);
+        for cut in [
+            format!("tree {t}\nparent {p}"),
+            format!("tree {t}\nparent {p}\n"),
+            format!("tree {t}"),
+            format!("tree {t}\n"),
+        ] {
+            assert_eq!(commit_parents(cut.as_bytes(), 40), None, "{cut:?}");
+        }
+        let ok = format!("tree {t}\nparent {p}\n\n");
+        assert_eq!(commit_parents(ok.as_bytes(), 40), Some(vec![p]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn git_owned_by_the_current_user_is_never_pinned() {
@@ -790,6 +892,7 @@ mod tests {
             .collect();
         for (key, value) in [
             ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_ASKPASS", ""),
             ("SSH_ASKPASS", ""),
@@ -825,6 +928,37 @@ mod tests {
             assess_push_in(&enabled(), "POST", "/weird/endpoint", &headers, &del, None)
                 .await
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_endpoint_freezes_without_relying_on_the_body() {
+        let zero = "0".repeat(40);
+        let a = "1".repeat(40);
+        // A harmless-looking body (a create of an unprotected ref) does not clear it.
+        let create = push_body(&[(&zero, &a, "refs/heads/feature")]);
+        let hit = assess_push_in(
+            &enabled(),
+            "POST",
+            "/r/git-%2572eceive-pack",
+            &[],
+            &create,
+            None,
+        )
+        .await
+        .expect("ambiguous endpoint freezes");
+        assert!(hit.description.contains("ambiguous"));
+        assert!(
+            assess_push_in(
+                &enabled(),
+                "POST",
+                "/api/package%2Fmetadata",
+                &[],
+                b"{}",
+                None
+            )
+            .await
+            .is_none()
         );
     }
 }
