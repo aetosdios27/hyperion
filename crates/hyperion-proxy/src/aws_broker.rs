@@ -728,15 +728,14 @@ fn decode_component(raw: &str) -> Result<String, &'static str> {
         .ok_or("invalid percent-encoding in query auth parameters")
 }
 
-/// Cheap, lenient check for recognisable AWS auth: an `AWS4-HMAC-SHA256` Authorization
-/// header, or an `X-Amz-Algorithm` / `X-Amz-Credential` / `X-Amz-Signature` /
+/// Cheap, lenient check for recognisable AWS auth: an AWS Authorization header, or an `X-Amz-Algorithm` / `X-Amz-Credential` / `X-Amz-Signature` /
 /// `AWSAccessKeyId` query parameter. Malformed input is never an error here.
 fn carries_aws_auth(headers: &HeaderMap, query: Option<&str>) -> bool {
-    const PREFIX: &[u8] = b"AWS4-HMAC-SHA256";
-    let header = headers.get_all(header::AUTHORIZATION).iter().any(|v| {
-        let b = v.as_bytes().trim_ascii_start();
-        b.len() >= PREFIX.len() && b[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-    });
+    // Same recogniser as the validator (SigV4, SigV4a and SigV2 `AWS ` headers).
+    let header = headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .any(|v| is_aws_authorization(&String::from_utf8_lossy(v.as_bytes())));
     header
         || query.unwrap_or("").split('&').any(|pair| {
             let k = pair.split_once('=').map_or(pair, |(k, _)| k);
@@ -1298,6 +1297,29 @@ mod tests {
             b"",
             &[]
         )));
+    }
+
+    #[test]
+    fn off_aws_prefilter_recognises_sigv4a_and_sigv2_headers() {
+        let (b, _vault) = broker();
+        let ghost = b.ghost_credentials().access_key_id;
+        let uri: Uri = "https://api.example.com/x".parse().expect("uri");
+        for auth in [
+            format!(
+                "AWS4-ECDSA-P256-SHA256 Credential={ghost}/20150830/s3/aws4_request, SignedHeaders=host, Signature=ab"
+            ),
+            format!("AWS {ghost}:c2lnbmF0dXJl"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).expect("hv"),
+            );
+            assert!(
+                rejected(&b.inspect("GET", "api.example.com", &uri, &h, b"", &[])),
+                "{auth}"
+            );
+        }
     }
 
     #[test]

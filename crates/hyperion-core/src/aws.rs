@@ -358,18 +358,15 @@ fn alias_service(label: &str) -> String {
 /// client claims in its credential scope), e.g. `bucket.s3.us-east-1.amazonaws.com` → `s3`.
 pub fn aws_service_from_host(host: &str) -> Option<String> {
     let labels = aws_host_labels(host)?;
+    // Interface VPC endpoints (`vpce-<id>[-<az>].[prefix.]<service>.<region>.vpce...`) are
+    // only trusted via `[aws] extra_hosts`; their service comes from the signed scope.
+    if labels.last().is_some_and(|l| l == "vpce") {
+        return None;
+    }
     if labels.iter().any(|l| is_s3_endpoint_label(l)) {
         return Some("s3".to_owned());
     }
     let first = labels.first()?;
-    // Interface VPC endpoint: `vpce-<id>[-<az>].<service>.<region>.vpce.amazonaws.com`.
-    if let [id, svc, region, vpce] = labels.as_slice()
-        && id.starts_with("vpce-")
-        && vpce == "vpce"
-        && is_region(region)
-    {
-        return Some(alias_service(svc.strip_suffix("-fips").unwrap_or(svc)));
-    }
     if first == "portal" && labels.get(1).is_some_and(|l| l == "sso") {
         return Some("awsssoportal".to_owned());
     }
@@ -613,6 +610,7 @@ fn s3_action(
     path: &str,
     query: Option<&str>,
     host: &str,
+    copy: bool,
 ) -> Result<(Option<String>, bool), String> {
     let keys = s3_query_keys(query.unwrap_or(""))?;
     let has = |name: &str| keys.iter().any(|k| k == name);
@@ -621,7 +619,7 @@ fn s3_action(
     let virtual_hosted = h
         .split('.')
         .next()
-        .is_some_and(|first| !is_s3_endpoint_label(first));
+        .is_some_and(|first| !is_s3_endpoint_label(first) && !first.starts_with("vpce-"));
     let trimmed = path.trim_start_matches('/');
     let has_key = if virtual_hosted {
         !trimmed.is_empty()
@@ -668,10 +666,12 @@ fn s3_action(
         "POST" if has("uploadId") => "CompleteMultipartUpload",
         "POST" if has("restore") => "RestoreObject",
         "POST" if has("select") => "SelectObjectContent",
+        "PUT" if has("uploadId") && copy => "UploadPartCopy",
         "PUT" if has("uploadId") => "UploadPart",
         _ if operation_subs > 0 => return Ok((None, uncertain)),
         "DELETE" if has_key => "DeleteObject",
         "DELETE" => "DeleteBucket",
+        "PUT" if has_key && copy => "CopyObject",
         "PUT" if has_key => "PutObject",
         "PUT" => "CreateBucket",
         "GET" | "HEAD" if has_key => "GetObject",
@@ -731,7 +731,12 @@ pub fn classify_aws_request(
     let mut uncertain = false;
     let action = match protocol {
         Protocol::S3 => {
-            let (action, u) = s3_action(&method.to_ascii_uppercase(), path, query, host)?;
+            // `x-amz-copy-source` (which the broker requires to be signed) turns a PUT into
+            // a server-side copy that READS another object.
+            let copy = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-amz-copy-source"));
+            let (action, u) = s3_action(&method.to_ascii_uppercase(), path, query, host, copy)?;
             uncertain = u;
             action
         }
@@ -865,6 +870,15 @@ impl AwsConfig {
             return AwsVerdict::Freeze {
                 rule_id: format!("aws:{label}"),
                 description: format!("AWS {label} requires approval (matched {p})"),
+            };
+        }
+        // An operation the classifier is unsure of never reaches the default-allow path.
+        if op.uncertain {
+            return AwsVerdict::Freeze {
+                rule_id: format!("aws:{label}"),
+                description: format!(
+                    "AWS {label} could not be classified with certainty and requires approval"
+                ),
             };
         }
         AwsVerdict::Defer
@@ -1368,7 +1382,7 @@ mod tests {
             ..cfg.clone()
         };
         assert!(matches!(deny_cfg.evaluate(&odd), AwsVerdict::Deny { .. }));
-        assert_eq!(cfg.evaluate(&odd), AwsVerdict::Defer);
+        assert!(matches!(cfg.evaluate(&odd), AwsVerdict::Freeze { .. }));
         let plain = classify("GET", "versionId=3&response-content-type=x");
         assert!(!plain.uncertain);
         // Two selectors in one request are a conflict.
@@ -1387,9 +1401,9 @@ mod tests {
     }
 
     #[test]
-    fn vpc_endpoint_hosts_use_the_service_label() {
+    fn vpc_endpoint_hosts_use_the_signed_scope_service() {
         let host = "vpce-0123456789abcdef0-abcd1234.ec2.us-east-1.vpce.amazonaws.com";
-        assert_eq!(aws_service_from_host(host).as_deref(), Some("ec2"));
+        assert_eq!(aws_service_from_host(host), None);
         let op = classify_aws_request(
             "ec2",
             host,
@@ -1401,6 +1415,57 @@ mod tests {
         )
         .expect("classify");
         assert_eq!(op.action.as_deref(), Some("DescribeInstances"));
+        // Prefixed endpoints never yield the endpoint id as a service.
+        let prefixed = "vpce-0abc-xyz.api.sagemaker.us-east-1.vpce.amazonaws.com";
+        assert_eq!(aws_service_from_host(prefixed), None);
+        let op = classify_aws_request(
+            "sagemaker",
+            prefixed,
+            "POST",
+            "/",
+            None,
+            &hv(&[("x-amz-target", "SageMaker.DeleteEndpoint")]),
+            b"{}",
+        )
+        .expect("classify");
+        assert_eq!(op.label(), "sagemaker:DeleteEndpoint");
+    }
+
+    #[test]
+    fn uncertain_s3_operations_always_escalate() {
+        // An unknown subresource is labelled with the default action but never defers to
+        // the regular policy's default allow.
+        let op = classify_aws_request(
+            "s3",
+            "b.s3.amazonaws.com",
+            "PUT",
+            "/k",
+            Some("annotation"),
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert!(op.uncertain);
+        assert!(matches!(
+            AwsConfig::default().evaluate(&op),
+            AwsVerdict::Freeze { .. }
+        ));
+    }
+
+    #[test]
+    fn s3_copy_requests_are_classified_as_copies() {
+        let copy = hv(&[("x-amz-copy-source", "/other-bucket/secret.txt")]);
+        let classify = |q: Option<&str>, h: &[(String, String)]| {
+            classify_aws_request("s3", "b.s3.amazonaws.com", "PUT", "/k", q, h, b"")
+                .expect("classify")
+                .action
+        };
+        assert_eq!(classify(None, &copy).as_deref(), Some("CopyObject"));
+        assert_eq!(
+            classify(Some("partNumber=1&uploadId=u"), &copy).as_deref(),
+            Some("UploadPartCopy")
+        );
+        assert_eq!(classify(None, &[]).as_deref(), Some("PutObject"));
     }
 
     #[test]
