@@ -101,7 +101,7 @@ pub enum GitPushError {
     Malformed,
     #[error("too many receive-pack commands")]
     TooManyCommands,
-    #[error("signed pushes (push-cert) are not inspected")]
+    #[error("malformed signed push certificate")]
     PushCert,
 }
 
@@ -147,44 +147,72 @@ fn parse_pkt_len(hex: &[u8]) -> Result<usize, GitPushError> {
     Ok(len)
 }
 
+/// Upper bound on push-certificate header lines.
+const MAX_PUSH_CERT_HEADER_LINES: usize = 64;
+
+/// Reads one pkt-line: `Ok(None)` for a flush packet.
+fn next_pkt<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, GitPushError> {
+    let Some((len_hex, after)) = rest.split_first_chunk::<4>() else {
+        return Err(GitPushError::Truncated);
+    };
+    let len = parse_pkt_len(len_hex)?;
+    if len == 0 {
+        *rest = after;
+        return Ok(None);
+    }
+    if !(4..=MAX_PKT_LINE_BYTES).contains(&len) {
+        return Err(GitPushError::BadLength);
+    }
+    let payload_len = len - 4;
+    if after.len() < payload_len {
+        return Err(GitPushError::Truncated);
+    }
+    let (payload, next) = after.split_at(payload_len);
+    *rest = next;
+    Ok(Some(payload.strip_suffix(b"\n").unwrap_or(payload)))
+}
+
+/// Parses `<old> <new> <ref>`.
+fn parse_command(command: &str) -> Result<RefUpdate, GitPushError> {
+    let mut parts = command.splitn(3, ' ');
+    let (Some(old), Some(new), Some(refname)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(GitPushError::Malformed);
+    };
+    if !is_oid(old) || !is_oid(new) || old.len() != new.len() || !is_valid_refname(refname) {
+        return Err(GitPushError::Malformed);
+    }
+    Ok(RefUpdate {
+        old: old.to_owned(),
+        new: new.to_owned(),
+        refname: refname.to_owned(),
+    })
+}
+
 /// Parses the ref-update commands of a receive-pack request, stopping at the first flush.
 ///
-/// Fails closed: a missing flush (truncated input), any malformed line, a delimiter packet, a
-/// push certificate, or more than [`MAX_RECEIVE_PACK_COMMANDS`] lines is an error.
+/// A signed push (`push-cert`) carries its commands inside the certificate; those are parsed
+/// (see [`parse_push_cert`]) so protected-ref rules still apply. Fails closed: a missing
+/// flush (truncated input), any malformed line, a delimiter packet, an unparseable
+/// certificate, or more than [`MAX_RECEIVE_PACK_COMMANDS`] lines is an error.
 pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPushError> {
     let mut rest = body;
     let mut commands = Vec::new();
     let mut lines = 0usize;
-    loop {
-        let Some((len_hex, after)) = rest.split_first_chunk::<4>() else {
-            return Err(GitPushError::Truncated);
-        };
-        let len = parse_pkt_len(len_hex)?;
-        if len == 0 {
-            return Ok(commands);
-        }
-        if !(4..=MAX_PKT_LINE_BYTES).contains(&len) {
-            return Err(GitPushError::BadLength);
-        }
-        let payload_len = len - 4;
-        if after.len() < payload_len {
-            return Err(GitPushError::Truncated);
-        }
-        let (payload, next) = after.split_at(payload_len);
-        rest = next;
+    while let Some(payload) = next_pkt(&mut rest)? {
         lines += 1;
         if lines > MAX_RECEIVE_PACK_COMMANDS {
             return Err(GitPushError::TooManyCommands);
         }
-
-        let payload = payload.strip_suffix(b"\n").unwrap_or(payload);
         // Capabilities follow a NUL on the first command only.
-        let command = match payload.iter().position(|&b| b == 0) {
-            Some(nul) if commands.is_empty() => &payload[..nul],
+        let (command, had_caps) = match payload.iter().position(|&b| b == 0) {
+            Some(nul) if commands.is_empty() => (&payload[..nul], true),
             Some(_) => return Err(GitPushError::Malformed),
-            None => payload,
+            None => (payload, false),
         };
         let command = std::str::from_utf8(command).map_err(|_| GitPushError::Malformed)?;
+        if command == "push-cert" && had_caps {
+            return parse_push_cert(&mut rest, lines);
+        }
         if command.starts_with("push-cert") {
             return Err(GitPushError::PushCert);
         }
@@ -194,20 +222,63 @@ pub fn parse_receive_pack_commands(body: &[u8]) -> Result<Vec<RefUpdate>, GitPus
             }
             continue;
         }
-        let mut parts = command.splitn(3, ' ');
-        let (Some(old), Some(new), Some(refname)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return Err(GitPushError::Malformed);
-        };
-        if !is_oid(old) || !is_oid(new) || old.len() != new.len() || !is_valid_refname(refname) {
-            return Err(GitPushError::Malformed);
-        }
-        commands.push(RefUpdate {
-            old: old.to_owned(),
-            new: new.to_owned(),
-            refname: refname.to_owned(),
-        });
+        commands.push(parse_command(command)?);
     }
+    Ok(commands)
+}
+
+/// Parses a push certificate after its `push-cert\0<caps>` line: header lines (starting with
+/// `certificate version 0.1`) up to a blank line, then `<old> <new> <ref>` commands up to the
+/// signature (`-----BEGIN ...`) or `push-cert-end`, then the signature lines, `push-cert-end`,
+/// and a flush. Anything else, or exceeding the line limits, is [`GitPushError::PushCert`].
+fn parse_push_cert(rest: &mut &[u8], mut lines: usize) -> Result<Vec<RefUpdate>, GitPushError> {
+    let mut next_line = |rest: &mut &[u8]| -> Result<String, GitPushError> {
+        lines += 1;
+        if lines > MAX_RECEIVE_PACK_COMMANDS {
+            return Err(GitPushError::TooManyCommands);
+        }
+        let line = next_pkt(rest)?.ok_or(GitPushError::PushCert)?;
+        if line.contains(&0) {
+            return Err(GitPushError::PushCert);
+        }
+        String::from_utf8(line.to_vec()).map_err(|_| GitPushError::PushCert)
+    };
+
+    if next_line(rest)? != "certificate version 0.1" {
+        return Err(GitPushError::PushCert);
+    }
+    let mut header_lines = 1usize;
+    loop {
+        let line = next_line(rest)?;
+        if line.is_empty() {
+            break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_PUSH_CERT_HEADER_LINES {
+            return Err(GitPushError::PushCert);
+        }
+    }
+
+    let mut commands = Vec::new();
+    let mut in_signature = false;
+    loop {
+        let line = next_line(rest)?;
+        if line == "push-cert-end" {
+            break;
+        }
+        if in_signature {
+            continue;
+        }
+        if line.starts_with("-----BEGIN ") {
+            in_signature = true;
+            continue;
+        }
+        commands.push(parse_command(&line).map_err(|_| GitPushError::PushCert)?);
+    }
+    if !in_signature || next_pkt(rest)?.is_some() {
+        return Err(GitPushError::PushCert);
+    }
+    Ok(commands)
 }
 
 /// `git check-ref-format` rules for a full ref name: starts with `refs/`, no empty component,
@@ -279,8 +350,13 @@ pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
     }
     let raw = path.split(['?', '#']).next().unwrap_or(path);
     let lower_raw = raw.to_ascii_lowercase();
-    let decoded = percent_decode(raw).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let decoded_bytes = percent_decode(raw);
+    let invalid_utf8 = decoded_bytes
+        .as_deref()
+        .is_some_and(|b| std::str::from_utf8(b).is_err());
+    let decoded = decoded_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
     let ambiguous = decoded.is_none()
+        || invalid_utf8
         || lower_raw.contains("%2f")
         || lower_raw.contains("%5c")
         || raw.contains('\\')
@@ -297,7 +373,9 @@ pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
     if !ambiguous {
         return false;
     }
-    // Decode repeatedly (bounded) and look for the endpoint name anywhere.
+    // Decode repeatedly (bounded) and look for the endpoint name anywhere. If decoding fails
+    // or the bound is hit first, fail closed on anything that still looks git-ish once all
+    // punctuation is ignored, so a broken escape cannot hide the endpoint.
     let mut current = raw.to_owned();
     for _ in 0..4 {
         if current.to_ascii_lowercase().contains("receive-pack") {
@@ -305,10 +383,19 @@ pub fn is_receive_pack_request(method: &str, path: &str) -> bool {
         }
         match percent_decode(&current) {
             Some(next) => current = String::from_utf8_lossy(&next).into_owned(),
-            None => break,
+            None => return looks_git_ish(&current),
         }
     }
-    current.to_ascii_lowercase().contains("receive-pack")
+    current.to_ascii_lowercase().contains("receive-pack") || looks_git_ish(raw)
+}
+
+fn looks_git_ish(path: &str) -> bool {
+    let squashed: String = path
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    squashed.contains("receive") || squashed.contains("pack")
 }
 
 #[cfg(test)]
@@ -454,6 +541,70 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn cert_body(cert_lines: &[&str]) -> Vec<u8> {
+        let mut lines = vec![b"push-cert\0report-status push-cert=nonce\n".to_vec()];
+        lines.extend(cert_lines.iter().map(|l| format!("{l}\n").into_bytes()));
+        body(&lines, b"PACK")
+    }
+
+    #[test]
+    fn signed_push_commands_are_parsed_from_the_certificate() {
+        let del = format!("{A} {Z} refs/heads/main");
+        let feat = format!("{A} {B} refs/heads/feature");
+        let good = [
+            "certificate version 0.1",
+            "pusher Someone <s@example.invalid> 0 +0000",
+            "pushee https://git.example.com/repo.git",
+            "nonce 123",
+            "",
+            del.as_str(),
+            feat.as_str(),
+            "-----BEGIN SSH SIGNATURE-----",
+            "AAAA",
+            "-----END SSH SIGNATURE-----",
+            "push-cert-end",
+        ];
+        let cmds = parse_receive_pack_commands(&cert_body(&good)).expect("signed push parses");
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[0].is_delete() && cmds[0].refname == "refs/heads/main");
+
+        // Unsigned, unterminated, wrong version, junk command, or data after the end: refused.
+        let mut no_sig = good.to_vec();
+        no_sig.retain(|l| !l.starts_with("-----") && *l != "AAAA");
+        let mut no_end = good.to_vec();
+        no_end.pop();
+        let mut bad_version = good.to_vec();
+        bad_version[0] = "certificate version 9";
+        let mut junk = good.to_vec();
+        junk[5] = "not a command";
+        for bad in [no_sig, no_end, bad_version, junk] {
+            assert_eq!(
+                parse_receive_pack_commands(&cert_body(&bad)),
+                Err(GitPushError::PushCert)
+            );
+        }
+        let mut trailing = cert_body(&good);
+        let flush_at = trailing.len() - 4 - 4; // before "0000PACK"
+        trailing.splice(flush_at..flush_at, b"0008junk".iter().copied());
+        assert!(parse_receive_pack_commands(&trailing).is_err());
+        let many_headers: Vec<String> = std::iter::once("certificate version 0.1".to_owned())
+            .chain((0..=MAX_PUSH_CERT_HEADER_LINES).map(|i| format!("x-{i} y")))
+            .collect();
+        let refs: Vec<&str> = many_headers.iter().map(String::as_str).collect();
+        assert_eq!(
+            parse_receive_pack_commands(&cert_body(&refs)),
+            Err(GitPushError::PushCert)
+        );
+    }
+
+    #[test]
+    fn undecodable_git_ish_paths_fail_closed() {
+        assert!(is_receive_pack_request("POST", "/repo/git-rece%ive-pack"));
+        assert!(is_receive_pack_request("POST", "/repo%2f%zzreceive"));
+        assert!(is_receive_pack_request("POST", "/repo/git-receive-p%ack"));
+        assert!(!is_receive_pack_request("POST", "/api/%zz/upload"));
     }
 
     #[test]

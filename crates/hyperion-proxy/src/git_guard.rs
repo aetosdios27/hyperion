@@ -44,19 +44,57 @@ const MAX_LISTED_REFS: usize = 4;
 static ANCESTRY_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_ANCESTRY_CHECKS);
 static PINNED_GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Resolves `git` on `PATH` to an absolute, canonical path once, and pins it for the process.
-/// Call this before the child starts so the child cannot plant a different `git` first.
+/// Resolves `git` from the daemon's own `PATH` (captured on first call, which `hyp run` makes
+/// before spawning the child) and pins it for the process. Only a *trusted* executable is
+/// pinned (see [`is_trusted_path`]); with none, every ancestry proof is unproven and protected
+/// updates freeze.
 pub fn pin_git_binary() -> Option<&'static Path> {
     PINNED_GIT
         .get_or_init(|| {
             let path = std::env::var_os("PATH")?;
-            std::env::split_paths(&path)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("git"))
-                .find(|candidate| candidate.is_file())
-                .and_then(|candidate| candidate.canonicalize().ok())
+            resolve_trusted_git(&path, current_uid()?)
         })
         .as_deref()
+}
+
+/// The first `git` on `path_var` whose canonical path is trusted for `uid`.
+fn resolve_trusted_git(path_var: &std::ffi::OsStr, uid: u32) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("git"))
+        .filter(|candidate| candidate.is_file())
+        .filter_map(|candidate| candidate.canonicalize().ok())
+        .find(|canonical| is_trusted_path(canonical, uid))
+}
+
+/// The daemon's uid, read from a file it just created (no `unsafe`, no libc).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let probe = tempfile::tempfile().ok()?;
+    probe.metadata().ok().map(|m| m.uid())
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+/// A path is trusted when it and every ancestor directory are neither group- nor
+/// world-writable, and each is owned by root or by someone other than `uid` (so the child,
+/// running as `uid`, cannot replace any of them).
+#[cfg(unix)]
+fn is_trusted_path(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.ancestors().all(|p| {
+        std::fs::metadata(p)
+            .is_ok_and(|m| m.mode() & 0o022 == 0 && (m.uid() == 0 || m.uid() != uid))
+    })
+}
+
+#[cfg(not(unix))]
+fn is_trusted_path(_path: &Path, _uid: u32) -> bool {
+    false
 }
 
 /// Why a push must be frozen.
@@ -100,7 +138,15 @@ async fn assess_with_slots(
     repo_dir: Option<PathBuf>,
     slots: &Semaphore,
 ) -> Option<GuardHit> {
-    if !cfg.is_enabled() || !is_receive_pack_request(method, path) {
+    // The receive-pack request content type marks a push whatever the path looks like.
+    let push_content_type = method.eq_ignore_ascii_case("POST")
+        && headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type")
+                && v.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("application/x-git-receive-pack-request")
+        });
+    if !cfg.is_enabled() || !(push_content_type || is_receive_pack_request(method, path)) {
         return None;
     }
     let decoded = match decode_command_prefix(headers, body) {
@@ -116,8 +162,14 @@ async fn assess_with_slots(
     let mut checks = 0usize;
     // Held for every proof in this push; a saturated checker means "unproven".
     let mut permit = None;
-    for cmd in commands.iter().filter(|c| cfg.is_protected(&c.refname)) {
-        let finding = if cmd.is_delete() {
+    // Non-ASCII ref names are never folded against protected patterns: they freeze.
+    for cmd in commands
+        .iter()
+        .filter(|c| !c.refname.is_ascii() || cfg.is_protected(&c.refname))
+    {
+        let finding = if !cmd.refname.is_ascii() {
+            Some("non-ASCII ref name")
+        } else if cmd.is_delete() {
             Some("deletion")
         } else if cmd.is_create() {
             None
@@ -221,13 +273,17 @@ async fn is_fast_forward(repo_dir: &Path, cmd: &RefUpdate) -> bool {
     .unwrap_or(false)
 }
 
-async fn walk_for_ancestor(git: &Path, repo_dir: &Path, old: &str, new: &str) -> bool {
+/// The verifier process: raw object reads only. No replace refs, commit-graph or fsmonitor,
+/// no lazy fetch from a promisor remote, no transport at all, and no credential prompts, so a
+/// missing object stays missing (and the update stays unproven).
+fn verifier_command(git: &Path, repo_dir: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(git);
     command
         .arg("--no-replace-objects")
         .args(["-c", "core.commitGraph=false"])
         .args(["-c", "core.useReplaceRefs=false"])
         .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "protocol.allow=never"])
         .args(["cat-file", "--batch"])
         .current_dir(repo_dir)
         .env_clear()
@@ -240,6 +296,16 @@ async fn walk_for_ancestor(git: &Path, repo_dir: &Path, old: &str, new: &str) ->
             command.env(keep, value);
         }
     }
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "");
+    command
+}
+
+async fn walk_for_ancestor(git: &Path, repo_dir: &Path, old: &str, new: &str) -> bool {
+    let mut command = verifier_command(git, repo_dir);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -323,25 +389,30 @@ fn object_id(oid_len: usize, body: &[u8]) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Parents from a verified commit body's header (before the first blank line).
+/// Parents from a verified commit body, read the way Git does: the first line must be
+/// `tree <oid>`, and parents are only the contiguous `parent <oid>` lines right after it
+/// (parsing stops at the first other line). Object ids must be lowercase hex of the repo's
+/// width (40 for SHA-1, 64 for SHA-256).
 fn commit_parents(body: &[u8], oid_len: usize) -> Option<Vec<String>> {
-    let headers_end = body
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .unwrap_or(body.len());
-    let headers = std::str::from_utf8(body.get(..headers_end)?).ok()?;
+    let is_oid = |b: &[u8]| {
+        b.len() == oid_len
+            && b.iter()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    };
+    let mut lines = body.split(|&b| b == b'\n');
+    let tree = lines.next()?.strip_prefix(b"tree ")?;
+    if !is_oid(tree) {
+        return None;
+    }
     let mut parents = Vec::new();
-    for line in headers.lines() {
-        if let Some(parent) = line.strip_prefix("parent ") {
-            if parent.len() != oid_len
-                || !parent
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return None;
-            }
-            parents.push(parent.to_owned());
+    for line in lines {
+        let Some(parent) = line.strip_prefix(b"parent ") else {
+            break;
+        };
+        if !is_oid(parent) {
+            return None;
         }
+        parents.push(String::from_utf8(parent.to_vec()).ok()?);
     }
     Some(parents)
 }
@@ -656,5 +727,104 @@ mod tests {
         );
         assert_eq!(object_id(64, b"x").map(|s| s.len()), Some(64));
         assert_eq!(object_id(41, b"x"), None);
+    }
+
+    #[test]
+    fn only_the_contiguous_parent_block_after_tree_counts() {
+        let t = "a".repeat(40);
+        let p1 = "b".repeat(40);
+        let p2 = "c".repeat(40);
+        let ok = format!("tree {t}\nparent {p1}\nparent {p2}\nauthor x\n\nmsg\n");
+        assert_eq!(
+            commit_parents(ok.as_bytes(), 40),
+            Some(vec![p1.clone(), p2.clone()])
+        );
+        // A `parent` line after another header is not a parent to Git.
+        let late = format!("tree {t}\nauthor x\nparent {p1}\n\nmsg\n");
+        assert_eq!(commit_parents(late.as_bytes(), 40), Some(vec![]));
+        // `tree` must come first, with an oid of the repository's width.
+        let no_tree = format!("parent {p1}\ntree {t}\n\n");
+        assert_eq!(commit_parents(no_tree.as_bytes(), 40), None);
+        assert_eq!(commit_parents(ok.as_bytes(), 64), None);
+        let short = format!("tree {t}\nparent {}\n\n", "b".repeat(39));
+        assert_eq!(commit_parents(short.as_bytes(), 40), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_owned_by_the_current_user_is_never_pinned() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(uid) = current_uid() else { return };
+        if uid == 0 {
+            return; // root owns everything; the ownership rule cannot be exercised.
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let planted = dir.path().join("git");
+        std::fs::write(&planted, b"#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let canonical = planted.canonicalize().expect("canonical");
+        assert!(!is_trusted_path(&canonical, uid));
+        let path_var = std::env::join_paths([dir.path()]).expect("join");
+        assert_eq!(resolve_trusted_git(&path_var, uid), None);
+        // A world-writable ancestor is untrusted even when root-owned files sit below it.
+        assert!(!is_trusted_path(Path::new("/tmp"), u32::MAX));
+    }
+
+    #[test]
+    fn verifier_never_fetches_or_prompts() {
+        let cmd = verifier_command(Path::new("/usr/bin/git"), Path::new("/"));
+        let std_cmd = cmd.as_std();
+        let args: Vec<_> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["-c", "protocol.allow=never"]));
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for (key, value) in [
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", ""),
+            ("SSH_ASKPASS", ""),
+        ] {
+            assert!(
+                envs.contains(&(key.to_owned(), Some(value.to_owned()))),
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_ascii_ref_names_freeze_even_when_created() {
+        let zero = "0".repeat(40);
+        let a = "1".repeat(40);
+        let body = push_body(&[(&zero, &a, "refs/heads/ma\u{0130}n")]);
+        let hit = assess_push_in(&enabled(), "POST", PATH, &[], &body, None)
+            .await
+            .expect("freeze");
+        assert!(hit.description.contains("non-ASCII"));
+    }
+
+    #[tokio::test]
+    async fn receive_pack_content_type_is_guarded_whatever_the_path() {
+        let zero = "0".repeat(40);
+        let a = "1".repeat(40);
+        let del = push_body(&[(&a, &zero, "refs/heads/main")]);
+        let headers = vec![(
+            "Content-Type".to_owned(),
+            "application/x-git-receive-pack-request".to_owned(),
+        )];
+        assert!(
+            assess_push_in(&enabled(), "POST", "/weird/endpoint", &headers, &del, None)
+                .await
+                .is_some()
+        );
     }
 }
