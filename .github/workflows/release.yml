@@ -67,6 +67,10 @@ jobs:
             bin: hyperion.exe
             archive_ext: zip
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -131,6 +135,11 @@ jobs:
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           fi
 
+      - name: Attest build provenance for archive and checksum
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: dist/*
+
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -145,6 +154,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -160,6 +171,11 @@ jobs:
           cd release-artifacts
           LC_ALL=C cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest build provenance for SHA256SUMS.txt
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: release-artifacts/SHA256SUMS.txt
 
       - name: Create GitHub Release
         shell: bash

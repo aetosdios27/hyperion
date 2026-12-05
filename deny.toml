@@ -1,0 +1,47 @@
+# cargo-deny configuration. Run locally with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on any RustSec vulnerability, unmaintained or unsound advisory
+# affecting a crate in the dependency graph.
+ignore = [
+    # Bundled SQLite < 3.54 (libsqlite3-sys 0.30 via rusqlite 0.32). Fixed in
+    # rusqlite 0.41; exposure needs an attacker-written db + -wal pair, and
+    # Hyperion only opens its own state files. Remove once rusqlite is bumped.
+    { id = "RUSTSEC-2026-0459", reason = "tracked: bump rusqlite to >= 0.41" },
+    # rsa 0.9 Marvin timing side channel (via age 0.11 ssh recipients, which pins
+    # ^0.9; no fixed 0.9). Needs remote timing of many decryptions; Hyperion only
+    # decrypts local bundles, and only for RSA ssh keys. Remove when age moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "no fix in rsa 0.9; local-only decryption" },
+    # curve25519-dalek 4.1.x AVX-512 bug: only reachable on nightly builds with the
+    # runtime AVX-512 backend. Hyperion builds on stable. Remove on the next dalek bump.
+    { id = "RUSTSEC-2026-0620", reason = "stable toolchain never enables the AVX-512 backend" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+# Only the licenses that are actually in use in the dependency graph.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
