@@ -2430,6 +2430,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn privileged_callers_are_refused() {
         let status = |cap: &str| format!("Name:\thyperion\nCapEff:\t{cap}\n");
