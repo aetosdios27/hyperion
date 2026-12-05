@@ -612,6 +612,11 @@ fn s3_action(
     host: &str,
     copy: bool,
 ) -> Result<(Option<String>, bool), String> {
+    // S3 Control (account-level APIs) is never classified as bucket/object operations: it
+    // is always uncertain, so it escalates.
+    if aws_host_labels(host).is_some_and(|l| l.iter().any(|x| x == "s3-control")) {
+        return Ok((None, true));
+    }
     let keys = s3_query_keys(query.unwrap_or(""))?;
     let has = |name: &str| keys.iter().any(|k| k == name);
     let h = normalize_host(host);
@@ -863,26 +868,21 @@ impl AwsConfig {
                 reason: format!("AWS service for {label} is not in [aws] allowed_services"),
             };
         }
-        if op.action.is_some()
-            && !op.uncertain
-            && any(self.allow.iter().map(String::as_str).collect()).is_some()
-        {
-            return AwsVerdict::Defer;
-        }
-        if let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
-            return AwsVerdict::Freeze {
-                rule_id: format!("aws:{label}"),
-                description: format!("AWS {label} requires approval (matched {p})"),
-            };
-        }
-        // Only a confidently classified action may defer to the regular policy (and its
-        // default allow): an unidentified or uncertain operation always escalates.
+        // Only a confidently classified action may reach `allow` or the regular policy (and
+        // its default allow): an unidentified or uncertain operation always escalates.
         if op.action.is_none() || op.uncertain {
             return AwsVerdict::Freeze {
                 rule_id: format!("aws:{label}"),
                 description: format!(
                     "AWS {label} could not be classified with certainty and requires approval"
                 ),
+            };
+        }
+        let allowed = any(self.allow.iter().map(String::as_str).collect()).is_some();
+        if !allowed && let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
+            return AwsVerdict::Freeze {
+                rule_id: format!("aws:{label}"),
+                description: format!("AWS {label} requires approval (matched {p})"),
             };
         }
         AwsVerdict::Defer
@@ -1452,6 +1452,35 @@ mod tests {
             AwsConfig::default().evaluate(&op),
             AwsVerdict::Freeze { .. }
         ));
+    }
+
+    #[test]
+    fn s3_control_requests_always_escalate() {
+        for host in [
+            "123456789012.s3-control.us-east-1.amazonaws.com",
+            "s3-control.us-east-1.amazonaws.com",
+            "123456789012.s3-control.dualstack.us-east-1.amazonaws.com",
+        ] {
+            let op = classify_aws_request(
+                "s3",
+                host,
+                "DELETE",
+                "/v20180820/configuration/publicAccessBlock",
+                None,
+                &[],
+                b"",
+            )
+            .expect("classify");
+            assert!(op.uncertain, "{host}");
+            assert_eq!(op.action, None, "{host}");
+            assert!(
+                matches!(
+                    AwsConfig::default().evaluate(&op),
+                    AwsVerdict::Freeze { .. }
+                ),
+                "{host}"
+            );
+        }
     }
 
     #[test]
