@@ -362,6 +362,14 @@ pub fn aws_service_from_host(host: &str) -> Option<String> {
         return Some("s3".to_owned());
     }
     let first = labels.first()?;
+    // Interface VPC endpoint: `vpce-<id>[-<az>].<service>.<region>.vpce.amazonaws.com`.
+    if let [id, svc, region, vpce] = labels.as_slice()
+        && id.starts_with("vpce-")
+        && vpce == "vpce"
+        && is_region(region)
+    {
+        return Some(alias_service(svc.strip_suffix("-fips").unwrap_or(svc)));
+    }
     if first == "portal" && labels.get(1).is_some_and(|l| l == "sso") {
         return Some("awsssoportal".to_owned());
     }
@@ -383,6 +391,9 @@ pub struct AwsOperation {
     pub host_service: Option<String>,
     /// API action, when derivable from the service's own protocol.
     pub action: Option<String>,
+    /// The selector carried inputs the classifier does not recognise (e.g. an unknown S3
+    /// subresource): `[aws] allow` exemptions never apply, deny/escalate still do.
+    pub uncertain: bool,
 }
 
 impl AwsOperation {
@@ -421,11 +432,17 @@ const QUERY_PROTOCOL_SERVICES: &[&str] = &[
 ];
 
 /// Services whose credential-issuing operations are REST paths.
-const REST_CREDENTIAL_SERVICES: &[&str] = &["sso-oidc", "awsssoportal"];
+const REST_CREDENTIAL_SERVICES: &[&str] = &["sso-oidc", "awsssoportal", "codeartifact"];
 
 /// Credential-issuing services: an operation that cannot be classified there is denied.
-pub const CREDENTIAL_ISSUING_SERVICES: &[&str] =
-    &["sts", "sso", "sso-oidc", "awsssoportal", "cognito-identity"];
+pub const CREDENTIAL_ISSUING_SERVICES: &[&str] = &[
+    "sts",
+    "sso",
+    "sso-oidc",
+    "awsssoportal",
+    "cognito-identity",
+    "codeartifact",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
@@ -475,9 +492,137 @@ fn query_has(query: &str, name: &str) -> bool {
     })
 }
 
-fn s3_action(method: &str, path: &str, query: Option<&str>, host: &str) -> Option<String> {
-    let q = query.unwrap_or("");
-    let has = |name: &str| query_has(q, name);
+/// S3 subresources that select a configuration operation: `(name, object stem, bucket stem)`.
+/// The action is the method verb (`Get`/`Put`/`Delete`) followed by the stem.
+const S3_CONFIG_SUBRESOURCES: &[(&str, &str, &str)] = &[
+    ("acl", "ObjectAcl", "BucketAcl"),
+    ("tagging", "ObjectTagging", "BucketTagging"),
+    ("policy", "BucketPolicy", "BucketPolicy"),
+    ("policyStatus", "BucketPolicyStatus", "BucketPolicyStatus"),
+    ("retention", "ObjectRetention", "ObjectRetention"),
+    ("legal-hold", "ObjectLegalHold", "ObjectLegalHold"),
+    ("attributes", "ObjectAttributes", "ObjectAttributes"),
+    ("torrent", "ObjectTorrent", "ObjectTorrent"),
+    ("versioning", "BucketVersioning", "BucketVersioning"),
+    (
+        "lifecycle",
+        "LifecycleConfiguration",
+        "LifecycleConfiguration",
+    ),
+    ("cors", "BucketCORS", "BucketCORS"),
+    ("website", "BucketWebsite", "BucketWebsite"),
+    (
+        "replication",
+        "ReplicationConfiguration",
+        "ReplicationConfiguration",
+    ),
+    (
+        "encryption",
+        "EncryptionConfiguration",
+        "EncryptionConfiguration",
+    ),
+    ("location", "BucketLocation", "BucketLocation"),
+    ("logging", "BucketLogging", "BucketLogging"),
+    ("notification", "BucketNotification", "BucketNotification"),
+    (
+        "object-lock",
+        "BucketObjectLockConfiguration",
+        "BucketObjectLockConfiguration",
+    ),
+    (
+        "publicAccessBlock",
+        "BucketPublicAccessBlock",
+        "BucketPublicAccessBlock",
+    ),
+    (
+        "ownershipControls",
+        "BucketOwnershipControls",
+        "BucketOwnershipControls",
+    ),
+    (
+        "requestPayment",
+        "BucketRequestPayment",
+        "BucketRequestPayment",
+    ),
+    (
+        "accelerate",
+        "AccelerateConfiguration",
+        "AccelerateConfiguration",
+    ),
+    (
+        "analytics",
+        "AnalyticsConfiguration",
+        "AnalyticsConfiguration",
+    ),
+    (
+        "inventory",
+        "InventoryConfiguration",
+        "InventoryConfiguration",
+    ),
+    ("metrics", "MetricsConfiguration", "MetricsConfiguration"),
+    (
+        "intelligent-tiering",
+        "IntelligentTieringConfiguration",
+        "IntelligentTieringConfiguration",
+    ),
+    (
+        "metadataTable",
+        "BucketMetadataTableConfiguration",
+        "BucketMetadataTableConfiguration",
+    ),
+];
+
+/// Subresources with method-specific operations (handled in [`s3_action`]).
+const S3_OPERATION_SUBRESOURCES: &[&str] = &[
+    "session", "uploads", "uploadId", "versions", "delete", "restore", "select",
+];
+
+/// Ordinary S3 request parameters that do not select an operation.
+const S3_PLAIN_PARAMS: &[&str] = &[
+    "prefix",
+    "delimiter",
+    "marker",
+    "max-keys",
+    "list-type",
+    "continuation-token",
+    "start-after",
+    "encoding-type",
+    "fetch-owner",
+    "versionId",
+    "partNumber",
+    "key-marker",
+    "version-id-marker",
+    "upload-id-marker",
+    "max-uploads",
+    "max-parts",
+    "part-number-marker",
+    "id",
+    "x-id",
+    "select-type",
+    "optional-object-attributes",
+];
+
+fn s3_query_keys(q: &str) -> Result<Vec<String>, String> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let k = p.split_once('=').map_or(p, |(k, _)| k);
+            let d = percent_decode_strict(k, "query").map_err(|e| e.to_string())?;
+            String::from_utf8(d).map_err(|_| "non-UTF-8 S3 query parameter".to_owned())
+        })
+        .collect()
+}
+
+/// `(action, uncertain)` for an S3 REST request. Subresources are classified before the
+/// object/bucket defaults; an unrecognised query key marks the result uncertain.
+fn s3_action(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    host: &str,
+) -> Result<(Option<String>, bool), String> {
+    let keys = s3_query_keys(query.unwrap_or(""))?;
+    let has = |name: &str| keys.iter().any(|k| k == name);
     let h = normalize_host(host);
     // Virtual-hosted style (`bucket.s3...`) puts the bucket in the host; path style in the path.
     let virtual_hosted = h
@@ -490,24 +635,57 @@ fn s3_action(method: &str, path: &str, query: Option<&str>, host: &str) -> Optio
     } else {
         trimmed.split_once('/').is_some_and(|(_, k)| !k.is_empty())
     };
+
+    let config: Vec<&(&str, &str, &str)> = S3_CONFIG_SUBRESOURCES
+        .iter()
+        .filter(|(name, _, _)| has(name))
+        .collect();
+    let operation_subs = S3_OPERATION_SUBRESOURCES.iter().filter(|n| has(n)).count();
+    // `uploadId` legitimately accompanies `partNumber` only; any two selectors conflict.
+    if config.len() + operation_subs > 1 {
+        return Err("conflicting S3 subresources".to_owned());
+    }
+    let uncertain = keys.iter().any(|k| {
+        !(S3_CONFIG_SUBRESOURCES.iter().any(|(n, _, _)| n == k)
+            || S3_OPERATION_SUBRESOURCES.contains(&k.as_str())
+            || S3_PLAIN_PARAMS.contains(&k.as_str())
+            || k.starts_with("response-")
+            || k.to_ascii_lowercase().starts_with("x-amz-"))
+    });
+
+    if let Some((_, object_stem, bucket_stem)) = config.first() {
+        let verb = match method {
+            "GET" | "HEAD" => "Get",
+            "PUT" => "Put",
+            "DELETE" => "Delete",
+            _ => return Ok((None, uncertain)),
+        };
+        let stem = if has_key { object_stem } else { bucket_stem };
+        return Ok((Some(format!("{verb}{stem}")), uncertain));
+    }
     let action = match method {
         // S3 Express directory buckets: returns session credentials.
         "GET" if has("session") => "CreateSession",
-        "DELETE" if has("policy") => "DeleteBucketPolicy",
+        "GET" | "HEAD" if has("uploads") => "ListBucketMultipartUploads",
+        "GET" | "HEAD" if has("uploadId") => "ListMultipartUploadParts",
+        "GET" | "HEAD" if has("versions") => "ListBucketVersions",
         "DELETE" if has("uploadId") => "AbortMultipartUpload",
+        "POST" if has("delete") => "DeleteObjects",
+        "POST" if has("uploads") => "CreateMultipartUpload",
+        "POST" if has("uploadId") => "CompleteMultipartUpload",
+        "POST" if has("restore") => "RestoreObject",
+        "POST" if has("select") => "SelectObjectContent",
+        "PUT" if has("uploadId") => "UploadPart",
+        _ if operation_subs > 0 => return Ok((None, uncertain)),
         "DELETE" if has_key => "DeleteObject",
         "DELETE" => "DeleteBucket",
-        "POST" if has("delete") => "DeleteObjects",
-        "PUT" if has("policy") => "PutBucketPolicy",
-        "PUT" if has("acl") && has_key => "PutObjectAcl",
-        "PUT" if has("acl") => "PutBucketAcl",
         "PUT" if has_key => "PutObject",
         "PUT" => "CreateBucket",
         "GET" | "HEAD" if has_key => "GetObject",
         "GET" | "HEAD" => "ListBucket",
-        _ => return None,
+        _ => return Ok((None, uncertain)),
     };
-    Some(action.to_owned())
+    Ok((Some(action.to_owned()), uncertain))
 }
 
 fn rest_credential_action(service: &str, path: &str) -> Option<String> {
@@ -519,6 +697,7 @@ fn rest_credential_action(service: &str, path: &str) -> Option<String> {
         ("awsssoportal", "/assignment/roles") => "ListAccountRoles",
         ("awsssoportal", "/assignment/accounts") => "ListAccounts",
         ("awsssoportal", "/logout") => "Logout",
+        ("codeartifact", "/v1/authorization-token") => "GetAuthorizationToken",
         _ => return None,
     };
     Some(action.to_owned())
@@ -556,8 +735,13 @@ pub fn classify_aws_request(
                 .starts_with("application/x-www-form-urlencoded")
     });
 
+    let mut uncertain = false;
     let action = match protocol {
-        Protocol::S3 => s3_action(&method.to_ascii_uppercase(), path, query, host),
+        Protocol::S3 => {
+            let (action, u) = s3_action(&method.to_ascii_uppercase(), path, query, host)?;
+            uncertain = u;
+            action
+        }
         Protocol::RestCredential => rest_credential_action(service, path),
         Protocol::Query => {
             if !targets.is_empty() {
@@ -578,30 +762,37 @@ pub fn classify_aws_request(
                 _ => return Err("duplicate or conflicting Action parameters".to_owned()),
             }
         }
-        Protocol::Json => match targets.as_slice() {
-            [] => {
-                // Smithy RPCv2: `/service/<Name>/operation/<Op>`.
-                let segs: Vec<&str> = path.split('/').collect();
-                (segs.len() == 5
-                    && segs[1] == "service"
-                    && segs[3] == "operation"
-                    && valid_action_name(segs[4]))
-                .then(|| segs[4].to_owned())
-            }
-            [target] => {
-                let a = target.rsplit('.').next().map(str::trim).unwrap_or("");
-                if !valid_action_name(a) {
-                    return Err("malformed X-Amz-Target".to_owned());
+        Protocol::Json => {
+            // Smithy RPCv2: `/service/<Name>/operation/<Op>`.
+            let segs: Vec<&str> = path.split('/').collect();
+            let rpc = (segs.len() == 5
+                && segs[1] == "service"
+                && segs[3] == "operation"
+                && valid_action_name(segs[4]))
+            .then(|| segs[4].to_owned());
+            match targets.as_slice() {
+                [] => rpc,
+                [target] => {
+                    let a = target.rsplit('.').next().map(str::trim).unwrap_or("");
+                    if !valid_action_name(a) {
+                        return Err("malformed X-Amz-Target".to_owned());
+                    }
+                    if rpc.as_deref().is_some_and(|r| r != a) {
+                        return Err(
+                            "X-Amz-Target disagrees with the RPCv2 operation path".to_owned()
+                        );
+                    }
+                    Some(a.to_owned())
                 }
-                Some(a.to_owned())
+                _ => return Err("multiple X-Amz-Target headers".to_owned()),
             }
-            _ => return Err("multiple X-Amz-Target headers".to_owned()),
-        },
+        }
     };
     Ok(AwsOperation {
         service: service.to_owned(),
         host_service,
         action,
+        uncertain,
     })
 }
 
@@ -671,7 +862,10 @@ impl AwsConfig {
                 reason: format!("AWS service for {label} is not in [aws] allowed_services"),
             };
         }
-        if op.action.is_some() && any(self.allow.iter().map(String::as_str).collect()).is_some() {
+        if op.action.is_some()
+            && !op.uncertain
+            && any(self.allow.iter().map(String::as_str).collect()).is_some()
+        {
             return AwsVerdict::Defer;
         }
         if let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
@@ -800,6 +994,7 @@ mod tests {
             service: service.to_owned(),
             host_service: aws_service_from_host(host),
             action: action.map(ToOwned::to_owned),
+            uncertain: false,
         }
     }
 
@@ -1147,6 +1342,113 @@ mod tests {
             b"{}",
         );
         deny("sts", "sts.amazonaws.com", "POST", "/", None, &[], b"");
+    }
+
+    #[test]
+    fn s3_subresources_are_classified_before_allow_exemptions() {
+        let cfg = AwsConfig {
+            allow: vec!["s3:GetObject".to_owned(), "s3:ListBucket".to_owned()],
+            escalate: vec!["s3:GetObjectAcl".to_owned()],
+            ..AwsConfig::default()
+        };
+        let classify = |m: &str, q: &str| {
+            classify_aws_request("s3", "b.s3.amazonaws.com", m, "/k", Some(q), &[], b"")
+                .expect("classify")
+        };
+        let acl = classify("GET", "acl");
+        assert_eq!(acl.action.as_deref(), Some("GetObjectAcl"));
+        assert!(matches!(cfg.evaluate(&acl), AwsVerdict::Freeze { .. }));
+        assert_eq!(
+            classify("PUT", "tagging").action.as_deref(),
+            Some("PutObjectTagging")
+        );
+        assert_eq!(
+            classify("GET", "legal-hold&versionId=1").action.as_deref(),
+            Some("GetObjectLegalHold")
+        );
+        // Unknown subresource-like keys: allow never exempts, deny/escalate still apply.
+        let odd = classify("GET", "brand-new-subresource");
+        assert!(odd.uncertain);
+        assert_eq!(odd.action.as_deref(), Some("GetObject"));
+        let deny_cfg = AwsConfig {
+            deny: vec!["s3:GetObject".to_owned()],
+            ..cfg.clone()
+        };
+        assert!(matches!(deny_cfg.evaluate(&odd), AwsVerdict::Deny { .. }));
+        assert_eq!(cfg.evaluate(&odd), AwsVerdict::Defer);
+        let plain = classify("GET", "versionId=3&response-content-type=x");
+        assert!(!plain.uncertain);
+        // Two selectors in one request are a conflict.
+        assert!(
+            classify_aws_request(
+                "s3",
+                "b.s3.amazonaws.com",
+                "GET",
+                "/k",
+                Some("acl&tagging"),
+                &[],
+                b""
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn vpc_endpoint_hosts_use_the_service_label() {
+        let host = "vpce-0123456789abcdef0-abcd1234.ec2.us-east-1.vpce.amazonaws.com";
+        assert_eq!(aws_service_from_host(host).as_deref(), Some("ec2"));
+        let op = classify_aws_request(
+            "ec2",
+            host,
+            "GET",
+            "/",
+            Some("Action=DescribeInstances"),
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(op.action.as_deref(), Some("DescribeInstances"));
+    }
+
+    #[test]
+    fn json_target_must_agree_with_rpcv2_path() {
+        let call = |target: &str| {
+            classify_aws_request(
+                "logs",
+                "logs.us-east-1.amazonaws.com",
+                "POST",
+                "/service/Svc/operation/ListMetrics",
+                None,
+                &hv(&[("x-amz-target", target)]),
+                b"",
+            )
+        };
+        assert!(call("Svc.DeleteAlarms").is_err());
+        assert_eq!(
+            call("Svc.ListMetrics").expect("classify").action.as_deref(),
+            Some("ListMetrics")
+        );
+    }
+
+    #[test]
+    fn codeartifact_rest_token_is_denied_and_unknown_ops_too() {
+        let cfg = AwsConfig::default();
+        for path in ["/v1/authorization-token", "/v1/package/versions"] {
+            let op = classify_aws_request(
+                "codeartifact",
+                "codeartifact.us-east-1.amazonaws.com",
+                "POST",
+                path,
+                Some("domain=d&domain-owner=1"),
+                &[],
+                b"",
+            )
+            .expect("classify");
+            assert!(
+                matches!(cfg.evaluate(&op), AwsVerdict::Deny { .. }),
+                "{path}"
+            );
+        }
     }
 
     #[test]
