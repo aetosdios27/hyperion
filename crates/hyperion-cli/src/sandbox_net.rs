@@ -218,7 +218,8 @@ mod linux {
     }
 
     /// Moves the calling (single-threaded) process into a new user + network namespace,
-    /// keeps its uid/gid, and brings `lo` up. After this, only loopback is routable. Its
+    /// keeps its uid/gid, makes every mount private to a new mount namespace, and brings
+    /// `lo` up. After this, only loopback is routable. Its
     /// children are born into a new PID namespace (the first one becomes its init), and
     /// the caller can no longer create threads.
     pub fn isolate_network() -> Result<()> {
@@ -231,13 +232,27 @@ mod linux {
         }
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
-        unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWPID)
-            .map_err(|e| userns_error("unshare", e))?;
+        unshare(
+            CloneFlags::CLONE_NEWUSER
+                | CloneFlags::CLONE_NEWNET
+                | CloneFlags::CLONE_NEWPID
+                | CloneFlags::CLONE_NEWNS,
+        )
+        .map_err(|e| userns_error("unshare", e))?;
         std::fs::write("/proc/self/setgroups", "deny").map_err(|e| userns_error("setgroups", e))?;
         std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))
             .map_err(|e| userns_error("uid_map", e))?;
         std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))
             .map_err(|e| userns_error("gid_map", e))?;
+        // Private mount namespace: masks mounted later never propagate to the host.
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+        .map_err(|e| userns_error("private mounts", e))?;
         bring_loopback_up().map_err(|e| userns_error("loopback", e))
     }
 

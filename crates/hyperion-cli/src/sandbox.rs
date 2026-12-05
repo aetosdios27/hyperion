@@ -64,7 +64,7 @@ pub const MAX_DIR_ENTRIES: usize = 16_384;
 /// Upper bound on the total number of filesystem grants (kernel rule count).
 pub const MAX_FS_GRANTS: usize = 65_536;
 /// Upper bound on the encoded argument count of `__sandbox-exec` before `--`.
-const MAX_PLAN_ARGS: usize = 2 * (2 * MAX_ALLOWED_PORTS + MAX_PROTECTED_PATHS + 3);
+const MAX_PLAN_ARGS: usize = 2 * (2 * MAX_ALLOWED_PORTS + 2 * MAX_PROTECTED_PATHS + 3);
 
 const ARG_ALLOW_PORT: &str = "--allow-tcp-port";
 const ARG_HIDE: &str = "--hide";
@@ -73,6 +73,7 @@ const ARG_FORWARD_DIR: &str = "--forward-dir";
 const ARG_SUPERVISOR_PID: &str = "--supervisor-pid";
 const ARG_FORWARD: &str = "--forward";
 const ARG_AGENT_ENV: &str = "--agent-env";
+const ARG_MASK: &str = "--mask";
 
 /// What the sandboxed child may do with a protected path (and everything beneath it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,6 +98,9 @@ pub struct StrictPlan {
     pub forwards: BTreeSet<std::net::SocketAddr>,
     /// Private file carrying the agent's environment; applied only at the final exec.
     pub agent_env: Option<PathBuf>,
+    /// Files masked with a read-only `/dev/null` bind mount in the sandbox's private mount
+    /// namespace (loaded `.env` files): unreadable, while their directory stays usable.
+    pub masked: BTreeSet<PathBuf>,
 }
 
 impl StrictPlan {
@@ -149,6 +153,22 @@ impl StrictPlan {
         Ok(())
     }
 
+    /// Masks the file at `path` (absolute) inside the sandbox.
+    pub fn mask(&mut self, path: impl Into<PathBuf>) -> Result<()> {
+        let path = path.into();
+        if !path.is_absolute() || path.parent().is_none() {
+            bail!(
+                "strict sandbox: masked path {} must be absolute and not the root",
+                path.display()
+            );
+        }
+        self.masked.insert(path);
+        if self.masked.len() > MAX_PROTECTED_PATHS {
+            bail!("strict sandbox: more than {MAX_PROTECTED_PATHS} masked files");
+        }
+        Ok(())
+    }
+
     /// Encodes the plan as `__sandbox-exec` arguments (without the subcommand or `--`).
     /// Paths must be valid UTF-8 so the plan can travel through the PTY spawner's `&[String]`.
     pub fn to_args(&self) -> Result<Vec<String>> {
@@ -178,6 +198,13 @@ impl StrictPlan {
         for port in &self.allow_tcp_ports {
             out.push(ARG_ALLOW_PORT.to_owned());
             out.push(port.to_string());
+        }
+        for path in &self.masked {
+            let Some(s) = path.to_str() else {
+                bail!("strict sandbox: masked path is not valid UTF-8");
+            };
+            out.push(ARG_MASK.to_owned());
+            out.push(s.to_owned());
         }
         for (path, access) in &self.protected {
             let flag = match access {
@@ -271,7 +298,7 @@ pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
         plan.forward_dir = Some(dir);
     }
     for env_file in inputs.env_files {
-        plan.protect(absolutize(env_file)?, PathAccess::Hidden)?;
+        plan.mask(absolutize(env_file)?)?;
     }
     if let Some(env) = inputs.agent_env {
         plan.agent_env = Some(absolutize(env)?);
@@ -348,6 +375,7 @@ pub fn parse_sandbox_exec_args(args: &[OsString]) -> Result<(StrictPlan, Vec<OsS
                 }
                 plan.agent_env = Some(path);
             }
+            ARG_MASK => plan.mask(PathBuf::from(value))?,
             ARG_SUPERVISOR_PID => {
                 let pid = value
                     .to_str()
@@ -800,6 +828,13 @@ pub fn sandbox_inner_main(args: &[OsString]) -> ExitCode {
     ExitCode::from(SANDBOX_EXEC_FAILED_EXIT)
 }
 
+/// A fresh 0700 directory for the agent environment file on an in-memory filesystem
+/// (`$XDG_RUNTIME_DIR`, else `/dev/shm`): the environment may hold real secrets and must
+/// never reach a disk. `Err` (refuse) when neither is a verified private tmpfs/ramfs.
+pub fn private_runtime_dir() -> Result<tempfile::TempDir> {
+    imp::private_runtime_dir()
+}
+
 /// Upper bound on the agent environment file.
 pub const MAX_AGENT_ENV_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on agent environment entries.
@@ -1017,7 +1052,14 @@ mod imp {
         mark_inherited_fds_cloexec()?;
         let rules = super::canonicalize_rules(&plan.protected)?;
         check_no_hard_links(&rules)?;
-        check_stdio(&rules)?;
+        let mut stdio_rules = rules.clone();
+        for path in &plan.masked {
+            if let Ok(real) = std::fs::canonicalize(path) {
+                stdio_rules.insert(real, super::PathAccess::Hidden);
+            }
+            stdio_rules.insert(path.clone(), super::PathAccess::Hidden);
+        }
+        check_stdio(&stdio_rules)?;
         let grants = super::compute_fs_grants(&rules, &mut ProcResolver)?;
 
         let all = handled_fs(abi);
@@ -1263,6 +1305,143 @@ mod imp {
         Ok(())
     }
 
+    /// Binds `/dev/null` read-only over each masked file, in the private mount namespace
+    /// [`crate::sandbox_net::isolate_network`] created (mounts there never propagate back).
+    /// Any failure refuses the run.
+    fn apply_masks(masked: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
+        use nix::mount::{MsFlags, mount};
+        use nix::sys::statvfs::{FsFlags, statvfs};
+        use std::os::unix::fs::MetadataExt;
+        if masked.is_empty() {
+            return Ok(());
+        }
+        // A read-only remount must keep the flags locked on /dev's mount by the parent
+        // user namespace (nosuid, nodev, noexec, atime) or the kernel refuses it.
+        let dev_flags = statvfs("/dev/null")
+            .map_err(|e| anyhow!("strict sandbox: cannot inspect /dev/null: {e}"))?
+            .flags();
+        let mut remount = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY;
+        for (fs, ms) in [
+            (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
+            (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
+            (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
+            (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
+            (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+            (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+        ] {
+            if dev_flags.contains(fs) {
+                remount |= ms;
+            }
+        }
+        for path in masked {
+            let real = std::fs::canonicalize(path).map_err(|e| {
+                anyhow!(
+                    "strict sandbox: cannot resolve masked file {}: {e}",
+                    path.display()
+                )
+            })?;
+            let meta = std::fs::metadata(&real).map_err(|e| {
+                anyhow!(
+                    "strict sandbox: cannot inspect masked file {}: {e}",
+                    real.display()
+                )
+            })?;
+            if !meta.is_file() {
+                bail!(
+                    "strict sandbox: masked path {} is not a regular file",
+                    real.display()
+                );
+            }
+            if meta.nlink() > 1 {
+                bail!(
+                    "strict sandbox: protected file {} has {} hard links; a link elsewhere \
+                     would bypass the sandbox (remove the extra links)",
+                    real.display(),
+                    meta.nlink()
+                );
+            }
+            let fail = |e: nix::errno::Errno| {
+                anyhow!("strict sandbox: cannot mask {}: {e}", real.display())
+            };
+            mount(
+                Some("/dev/null"),
+                &real,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .map_err(fail)?;
+            mount(None::<&str>, &real, None::<&str>, remount, None::<&str>).map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    /// `true` on tmpfs or ramfs (never backed by a disk).
+    pub(super) fn is_in_memory(base: &Path) -> Result<bool> {
+        use nix::sys::statfs::{FsType, TMPFS_MAGIC, statfs};
+        const RAMFS_MAGIC: u32 = 0x8584_58f6; // include/uapi/linux/magic.h
+        let kind = statfs(base)
+            .map_err(|e| anyhow!("cannot statfs: {e}"))?
+            .filesystem_type();
+        Ok(kind == TMPFS_MAGIC || kind == FsType(RAMFS_MAGIC.into()))
+    }
+
+    pub(super) fn check_runtime_base(base: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if !base.is_absolute() {
+            bail!("not an absolute path");
+        }
+        let meta = std::fs::metadata(base).map_err(|e| anyhow!("{e}"))?;
+        if !meta.is_dir() {
+            bail!("not a directory");
+        }
+        if !is_in_memory(base)? {
+            bail!("not a tmpfs/ramfs");
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let mode = meta.mode() & 0o7777;
+        let private = meta.uid() == uid && mode & 0o777 == 0o700;
+        // /dev/shm: root-owned, world-writable but sticky; our 0700 subdir is the boundary.
+        let sticky_shared = meta.uid() == 0 && mode == 0o1777;
+        if !(private || sticky_shared) {
+            bail!("not owned by this user with mode 0700 (nor a sticky root-owned 1777 dir)");
+        }
+        Ok(())
+    }
+
+    pub(super) fn private_runtime_dir() -> Result<tempfile::TempDir> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut tried = Vec::new();
+        let candidates = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([PathBuf::from("/dev/shm")]);
+        for base in candidates {
+            if let Err(e) = check_runtime_base(&base) {
+                tried.push(format!("{}: {e:#}", base.display()));
+                continue;
+            }
+            let dir = tempfile::Builder::new()
+                .prefix("hyperion-strict-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(&base)
+                .map_err(|e| anyhow!("strict sandbox: cannot create a runtime dir: {e}"))?;
+            let meta = std::fs::symlink_metadata(dir.path())
+                .map_err(|e| anyhow!("strict sandbox: cannot inspect the runtime dir: {e}"))?;
+            if !meta.is_dir()
+                || meta.uid() != rustix::process::getuid().as_raw()
+                || meta.mode() & 0o777 != 0o700
+            {
+                bail!("strict sandbox: the runtime dir is not private");
+            }
+            return Ok(dir);
+        }
+        bail!(
+            "strict sandbox: no private in-memory directory for the agent environment ({})",
+            tried.join("; ")
+        )
+    }
+
     pub(super) fn exec(cmd: &[OsString], env: &[(OsString, OsString)]) -> std::io::Error {
         let Some((program, args)) = cmd.split_first() else {
             return std::io::Error::other("empty command");
@@ -1465,6 +1644,7 @@ mod imp {
         // Must run single-threaded (user namespaces); after CLONE_NEWPID this process may not
         // create threads at all, so everything below is a thread-free poll loop.
         crate::sandbox_net::isolate_network()?;
+        apply_masks(&plan.masked)?;
         let exe = std::env::current_exe()
             .map_err(|e| anyhow!("strict sandbox: cannot locate the hyperion binary: {e}"))?;
         let mut forwarder = spawn_forwarder(plan, &exe)?;
@@ -1548,6 +1728,11 @@ mod imp {
 
     pub(super) fn run_forwarder(_fwd: &super::ForwardArgs) -> Result<()> {
         super::probe_support().map(|_| ())
+    }
+
+    pub(super) fn private_runtime_dir() -> Result<tempfile::TempDir> {
+        super::probe_support()?;
+        bail!("--strict is unsupported on this platform")
     }
 
     pub(super) fn supervise(
@@ -1959,12 +2144,11 @@ mod tests {
         })
         .expect("plan");
         for env in ["/work/app/.env", "/srv/prod.env"] {
-            assert_eq!(
-                plan.protected.get(Path::new(env)),
-                Some(&PathAccess::Hidden),
-                "{env}"
-            );
+            // Masked by a bind mount, not Landlock: the project root stays fully usable.
+            assert!(plan.masked.contains(Path::new(env)), "{env}");
+            assert!(!plan.protected.contains_key(Path::new(env)), "{env}");
         }
+        assert!(StrictPlan::default().mask("relative/.env").is_err());
         assert_eq!(
             plan.agent_env.as_deref(),
             Some(Path::new("/home/u/.hyperion/fwd-x/agent.env"))
@@ -2079,6 +2263,27 @@ mod tests {
             strict.get(&libc::SYS_socket),
             with_unix.get(&libc::SYS_socket)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_env_dir_is_private_and_in_memory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let disk = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("disk dir");
+        std::fs::set_permissions(disk.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        // A private dir on a disk filesystem is refused (unless the tree lives on tmpfs).
+        if !imp::is_in_memory(disk.path()).expect("statfs") {
+            assert!(imp::check_runtime_base(disk.path()).is_err());
+        }
+        match private_runtime_dir() {
+            Ok(dir) => {
+                assert!(imp::is_in_memory(dir.path()).expect("statfs"));
+                let meta = std::fs::metadata(dir.path()).expect("meta");
+                assert_eq!(meta.mode() & 0o777, 0o700);
+            }
+            Err(err) => eprintln!("SKIP: no in-memory runtime dir here: {err:#}"),
+        }
     }
 
     #[test]

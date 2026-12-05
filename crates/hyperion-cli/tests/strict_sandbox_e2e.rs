@@ -200,6 +200,19 @@ fn zz_strict_probe_child() {
     if let Ok(path) = std::env::var("HYP_PROBE_WRITE_OK_FILE") {
         report("write_workdir", fs::write(path, "ok").is_ok());
     }
+    if let Ok(path) = std::env::var("HYP_PROBE_MASKED_FILE") {
+        let verdict = match fs::read(&path) {
+            Ok(bytes) if bytes.is_empty() => "empty",
+            Ok(_) => "leaked",
+            Err(_) => "denied",
+        };
+        println!("PROBE masked_read={verdict}");
+        // Writes (if the mask allows opening it) go to /dev/null, never into the real file.
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"TAMPERED=1\n"));
+    }
     if std::env::var("HYP_PROBE_SOCKETS").is_ok() {
         use rustix::net::{AddressFamily, SocketType, socket};
         const AF_VSOCK: u16 = 40;
@@ -1145,5 +1158,76 @@ fn background_processes_die_with_the_strict_run() {
         wait_until(|| processes_matching(&tag).is_empty()),
         "background process outlived the run: {:?}",
         processes_matching(&tag)
+    );
+}
+
+#[test]
+fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
+    if !strict_or_skip("strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable")
+    {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let dotenv = work.path().join(".env");
+    fs::write(&dotenv, "APP_MODE=dev-config-value\n").expect(".env");
+    let extra = work.path().join("prod.env");
+    fs::write(&extra, "OTHER_MODE=prod-config-value\n").expect("prod.env");
+
+    // Auto-loaded ./.env, then an explicit --env-file.
+    let runs: Vec<(Vec<String>, &Path)> = vec![
+        (vec![], &dotenv),
+        (
+            vec!["--env-file".into(), extra.to_string_lossy().into_owned()],
+            &extra,
+        ),
+    ];
+    for (flags, masked) in runs {
+        let out = cli_cmd(home.path(), work.path())
+            .env_remove(NO_ENV_FILE_ENV)
+            .args(["run", "--no-pty", "--strict"])
+            .args(&flags)
+            .arg("--")
+            .args(probe_argv())
+            .env(PROBE_ENV, "1")
+            .env("HYP_PROBE_LIST_DIR", work.path())
+            .env(
+                "HYP_PROBE_WRITE_OK_FILE",
+                work.path().join("new-top-level.txt"),
+            )
+            .env("HYP_PROBE_MASKED_FILE", masked)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run --strict");
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            probe_result(&out, "list_home"),
+            "ok",
+            "{flags:?}: ls of the project root"
+        );
+        assert_eq!(
+            probe_result(&out, "write_workdir"),
+            "ok",
+            "{flags:?}: top-level create"
+        );
+        let read = probe_result(&out, "masked_read");
+        assert!(
+            read == "empty" || read == "denied",
+            "{flags:?}: env file {read}"
+        );
+        // Nothing the agent wrote reached the file (asserted after the loop).
+    }
+    // The masks lived only in the sandbox's mount namespace.
+    assert_eq!(
+        fs::read_to_string(&dotenv).expect(".env"),
+        "APP_MODE=dev-config-value\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&extra).expect("prod.env"),
+        "OTHER_MODE=prod-config-value\n"
     );
 }

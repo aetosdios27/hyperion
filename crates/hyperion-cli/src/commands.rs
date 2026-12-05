@@ -1607,6 +1607,9 @@ struct StrictRun {
     /// Kept alive until the run ends; dropping it stops the relays.
     #[cfg(unix)]
     _relay: crate::sandbox_relay::StrictRelay,
+    /// In-memory (tmpfs) 0700 dir holding `env_file`; removed when the run ends.
+    #[cfg(unix)]
+    _env_dir: tempfile::TempDir,
 }
 
 /// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`),
@@ -1663,7 +1666,9 @@ fn strict_command(
     listener_addrs.extend(daemon.pg_proxies.iter().map(|(_, _, h)| h.local_addr));
     let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_addrs)?;
     let forward_dir = relay.dir();
-    let env_file = forward_dir.join("agent.env");
+    // The agent env may hold real secrets from the user's shell: tmpfs only, never disk.
+    let env_dir = crate::sandbox::private_runtime_dir()?;
+    let env_file = env_dir.path().join("agent.env");
     let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
         data_dir,
         listener_addrs: &listener_addrs,
@@ -1696,6 +1701,7 @@ fn strict_command(
         args: wrapped_args,
         env_file,
         _relay: relay,
+        _env_dir: env_dir,
     }))
 }
 
