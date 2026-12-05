@@ -1,0 +1,6 @@
+target/
+corpus/*/*
+!corpus/*/seed-*
+artifacts/
+coverage/
+artifacts-*.log

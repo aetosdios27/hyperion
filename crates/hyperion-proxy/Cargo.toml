@@ -40,6 +40,14 @@ tower.workspace = true
 tracing.workspace = true
 webpki-root-certs.workspace = true
 zeroize.workspace = true
+# Oracles for the SigV4 differential test only; never on by default.
+aws-sigv4 = { version = "1", optional = true }
+aws-credential-types = { version = "1", optional = true, features = ["hardcoded-credentials"] }
+aws-smithy-runtime-api = { version = "1", optional = true, features = ["client"] }
+
+[features]
+# `cargo test -p hyperion-proxy --features differential-sigv4 --test differential_sigv4 -- --ignored`
+differential-sigv4 = ["dep:aws-sigv4", "dep:aws-credential-types", "dep:aws-smithy-runtime-api"]
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
