@@ -173,6 +173,17 @@ pub trait HttpHandler: Clone + Send + Sync + 'static {
         async { true }
     }
 
+    /// Hyperion patch: whether a TLS connection should be closed outright, before either
+    /// interception or tunneling. Consulted before `should_intercept_tls`. Defaults to
+    /// `false` (upstream behavior).
+    fn should_reject_tls(
+        &mut self,
+        _ctx: &HttpContext,
+        _client_hello: &tokio_rustls::rustls::server::ClientHello<'_>,
+    ) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+
     /// Whether a TLS connection should be intercepted. Defaults to `true` for
     /// all connections.
     fn should_intercept_tls(

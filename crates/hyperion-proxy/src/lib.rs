@@ -7,6 +7,7 @@ pub mod escalate;
 pub mod gateway;
 pub mod lease;
 pub mod notify;
+pub mod pg_proxy;
 pub mod proxy;
 
 pub use ca::{
@@ -36,6 +37,7 @@ pub use notify::{
     MAX_CONCURRENT_NOTIFICATIONS, NOTIFIER_USER_AGENT, SIGNATURE_HEADER, TIMESTAMP_HEADER,
     build_slack_payload, build_webhook_payload, compute_webhook_signature, redact_url_for_log,
 };
+pub use pg_proxy::{PgProxyConfig, PgProxyHandle, start_pg_proxy};
 pub use proxy::{
     DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
     build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,

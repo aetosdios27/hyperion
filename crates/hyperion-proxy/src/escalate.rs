@@ -92,7 +92,13 @@ struct DeliveredDecision {
 #[derive(Debug)]
 struct PendingEntry {
     tx: oneshot::Sender<DeliveredDecision>,
+    /// Only HTTP escalations can be edited. Non-HTTP protocols (SQL) cannot forward an edited
+    /// payload, so an Edit decision is rejected before it consumes a token or touches the ledger.
+    editable: bool,
 }
+
+/// Header marking a non-HTTP escalation (e.g. `postgres`); such escalations are not editable.
+pub const PROTOCOL_HEADER: &str = "x-hyperion-protocol";
 
 /// Coordinates Freeze-and-Escalate requests, pending queues, capability tokens,
 /// persistent ledger updates, and live WebSocket broadcasts.
@@ -183,6 +189,7 @@ impl EscalationCoordinator {
     ) -> Result<FreezeOutcome, ProxyError> {
         let id = generate_id("esc");
         let created_at_ms = current_time_ms();
+        let editable = !req.headers.contains_key(PROTOCOL_HEADER);
         let timeout_ms = req.timeout_secs.saturating_mul(1_000);
         let expires_at_ms = created_at_ms.saturating_add(timeout_ms);
 
@@ -232,7 +239,7 @@ impl EscalationCoordinator {
                     max: self.max_pending,
                 });
             }
-            guard.insert(id.clone(), PendingEntry { tx });
+            guard.insert(id.clone(), PendingEntry { tx, editable });
         }
 
         if let Err(err) = self
@@ -345,6 +352,8 @@ impl EscalationCoordinator {
         req: DecisionRequest,
         now_ms: u64,
     ) -> Result<DecisionResponse, ProxyError> {
+        // Reject an unsupported Edit before consuming the single-use capability.
+        self.reject_unsupported_edit(id, &req)?;
         // Single-use HMAC verification and nonce consumption.
         self.token_service.verify_and_consume(token, id, now_ms)?;
         self.decide_verified(id, req, now_ms)
@@ -360,6 +369,27 @@ impl EscalationCoordinator {
         self.decide_verified(id, req, now_ms)
     }
 
+    fn reject_unsupported_edit(&self, id: &str, req: &DecisionRequest) -> Result<(), ProxyError> {
+        if req.action != DecisionAction::Edit {
+            return Ok(());
+        }
+        let editable = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(id).map(|entry| entry.editable))
+            // No live pending entry (timed out, cancelled, or unknown): there is nothing an
+            // edit could apply to, so refuse before the capability is consumed.
+            .unwrap_or(false);
+        if editable {
+            Ok(())
+        } else {
+            Err(ProxyError::InvalidDecision(
+                "this escalation cannot be edited; approve or deny it".to_owned(),
+            ))
+        }
+    }
+
     fn decide_verified(
         &self,
         id: &str,
@@ -368,6 +398,7 @@ impl EscalationCoordinator {
     ) -> Result<DecisionResponse, ProxyError> {
         // Validate decision payload bounds before mutating ledger state.
         validate_decision_request(&req, self.max_edit_body_bytes)?;
+        self.reject_unsupported_edit(id, &req)?;
 
         let (new_status, decision, remember_session) = match req.action {
             DecisionAction::Approve => (
@@ -722,5 +753,58 @@ mod tests {
             .expect("get")
             .expect("escalation exists");
         assert_eq!(stored.status, EscalationStatus::Approved);
+    }
+
+    #[test]
+    fn edit_without_a_live_pending_entry_is_refused_before_the_token_is_consumed() {
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("in-memory ledger"));
+        let tokens = Arc::new(CapabilityTokenService::generate());
+        let coord = EscalationCoordinator::new(Arc::clone(&ledger), Arc::clone(&tokens));
+        let id = "esc_timed_out_edit";
+        let now = current_time_ms();
+        let exp = now + 60_000;
+        // Ledger row exists, but no parked request (e.g. removed by timeout before its status
+        // was persisted).
+        ledger
+            .upsert_escalation(
+                &EscalationDetail {
+                    id: id.to_owned(),
+                    created_at_ms: now,
+                    expires_at_ms: exp,
+                    status: EscalationStatus::Pending,
+                    method: "POST".to_owned(),
+                    host: "api.example.com".to_owned(),
+                    path: "/v1/charges".to_owned(),
+                    rule_id: None,
+                    rule_description: None,
+                    ghost_placeholders: vec![],
+                    headers: BTreeMap::new(),
+                    body_preview: None,
+                    body_truncated: false,
+                    decided_at_ms: None,
+                    decision_reason: None,
+                },
+                None,
+            )
+            .expect("upsert");
+        let token = tokens.mint(id, exp).expect("mint");
+        let edit = DecisionRequest {
+            action: DecisionAction::Edit,
+            edited_headers: None,
+            edited_body: Some("{}".to_owned()),
+            reason: None,
+            remember_session: false,
+        };
+        assert!(matches!(
+            coord.decide(id, &token, edit, now + 10),
+            Err(ProxyError::InvalidDecision(_))
+        ));
+        assert_eq!(
+            ledger.get_escalation(id).expect("get").expect("row").status,
+            EscalationStatus::Pending,
+            "no EditedAndApproved is recorded"
+        );
+        // The capability was not consumed by the refused Edit.
+        assert!(tokens.verify_and_consume(&token, id, now + 20).is_ok());
     }
 }

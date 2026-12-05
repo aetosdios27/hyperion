@@ -28,8 +28,20 @@ breaks Hyperion's fail-closed rule.
    tunnel and defaults to `true` (upstream behavior). Hyperion returns `false` and
    records a denied `CONNECT` audit row.
 
-`should_intercept_connect` / `should_intercept_tls` returning `false` still tunnel as
-upstream does; Hyperion never returns `false` from either.
+4. **New `HttpHandler::should_reject_tls` hook.** It is consulted with the parsed
+   ClientHello before `should_intercept_tls` and defaults to `false`. When it returns
+   `true` the connection is closed: no MITM, no tunnel. Hyperion uses it to refuse a
+   ClientHello whose SNI disagrees with the CONNECT authority.
+5. **Leaf certificate TTL is 30 days** instead of 365.
+6. **Request URIs are logged with userinfo redacted** (`<redacted>@host`).
+7. **Upgraded tasks are tracked by graceful shutdown.** CONNECT tunnels and WebSocket
+   forwarders are spawned under the connection's `tokio_graceful` guard (`spawn_guarded`)
+   and cancelled on shutdown, so `Proxy::start` returns only after none of them can still
+   forward traffic. Upstream spawns them detached.
+
+`should_intercept_connect` returning `false` still tunnels as upstream does. Hyperion
+returns `false` from `should_intercept_tls` only for SNI-selective splicing, after
+`should_reject_tls` has confirmed the SNI matches the CONNECT authority.
 
 ## Upgrading
 

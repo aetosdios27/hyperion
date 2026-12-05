@@ -5,7 +5,7 @@
 //! cargo kani -p hyperion-core
 //! ```
 //!
-//! Scope of these 4 harnesses:
+//! Scope of these 6 harnesses:
 //! - `proof_escalation_terminal_status_partition`: exhaustive over all 6 `EscalationStatus` variants.
 //! - `proof_lease_status_precedence_and_boundary`: exhaustive over all 64-bit `created_at_ms`,
 //!   `expires_at_ms`, `now_ms`, and `Option<u64>` `revoked_at_ms`.
@@ -15,13 +15,17 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
+//! - `secret_expiry_fails_closed_for_all_i64`: exhaustive 64-bit fail-closed secret expiry
+//!   bounds (canonical destructive SQL samples are unit-tested in `pg_sql.rs`).
 //!
 //! String/byte-stream invariants (streaming redaction, `.env` parsing, host matching, relay path
-//! isolation, compressed-response fail-closed, and read-only scope write rejection) are tested via
-//! adversarial `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
+//! isolation, compressed-response fail-closed, read-only scope write rejection, fragmented TLS
+//! ClientHello SNI parsing, and Postgres wire/comment obfuscation) are tested via adversarial
+//! `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
 
 use std::collections::BTreeMap;
 
+use crate::bundle::is_secret_expired;
 use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
 use crate::policy::RequestMeta;
 use crate::protocol::EscalationStatus;
@@ -206,5 +210,19 @@ fn proof_lease_status_precedence_and_boundary() {
         assert_eq!(status, LeaseStatus::Expired);
     } else {
         assert_eq!(status, LeaseStatus::Active);
+    }
+}
+
+/// Theorem 6: `is_secret_expired` always fails closed (`true`) for every 64-bit
+/// `(expires_at_ms, now_ms)` pair where `expires_at_ms <= 0 || now_ms >= expires_at_ms`.
+#[kani::proof]
+fn secret_expiry_fails_closed_for_all_i64() {
+    let expires_at_ms: i64 = kani::any();
+    let now_ms: i64 = kani::any();
+    let expired = is_secret_expired(expires_at_ms, now_ms);
+    if expires_at_ms <= 0 || now_ms >= expires_at_ms {
+        assert!(expired);
+    } else {
+        assert!(!expired);
     }
 }

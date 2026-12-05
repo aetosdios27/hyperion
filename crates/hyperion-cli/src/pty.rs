@@ -173,6 +173,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         cmd.env(var, config.proxy_url);
     }
     cmd.env(NODE_USE_ENV_PROXY_ENV, "1");
+    cmd.env("HYPERION_ACTIVE", "1");
     for var in NO_PROXY_ENV_VARS {
         cmd.env(var, config.no_proxy);
     }

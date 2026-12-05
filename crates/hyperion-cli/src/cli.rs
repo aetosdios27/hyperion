@@ -78,6 +78,9 @@ pub enum Command {
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
     Completion(CompletionArgs),
 
+    /// Output a lightweight shell hook (zsh, bash, fish) that auto-routes ghosted directories.
+    Hook(HookArgs),
+
     /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -174,6 +177,9 @@ pub enum EnvCommand {
 
     /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.
     Status(EnvStatusArgs),
+
+    /// Hydrate missing HYP_GHOST_* secrets in .env into ~/.hyperion from an encrypted bundle, Doppler, or 1Password.
+    Hydrate(crate::hydrate_cmd::EnvHydrateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -625,6 +631,16 @@ pub enum LeaseCommand {
 
     /// Revoke a lease; the proxy denies it from the next request on.
     Revoke(LeaseRevokeArgs),
+
+    /// Encrypt selected vault secrets with a UTC TTL directly to a recipient's SSH public key.
+    Share(crate::hydrate_cmd::LeaseShareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// Target shell (zsh, bash, or fish).
+    #[arg(value_enum)]
+    pub shell: crate::hook_cmd::HookShell,
 }
 
 #[derive(Debug, Args)]

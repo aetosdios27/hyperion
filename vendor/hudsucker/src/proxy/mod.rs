@@ -161,6 +161,8 @@ where
                                     websocket_handler: websocket_handler.clone(),
                                     websocket_connector: websocket_connector.clone(),
                                     client_addr,
+                                    // Hyperion patch: upgraded tasks are tracked by shutdown.
+                                    shutdown_guard: Some(guard.clone()),
                                 }
                                 .proxy(req)
                             }),

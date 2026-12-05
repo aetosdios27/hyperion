@@ -331,6 +331,7 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
         vault,
         session_lease_id: Some(session_lease.id()),
         gateway: true,
+        pg_grants: std::collections::BTreeSet::new(),
     });
     let daemon = tokio::select! {
         res = daemon_fut => match res {

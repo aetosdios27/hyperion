@@ -9,10 +9,22 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  ]
  
  [dependencies.tokio-graceful]
+diff -ruN a/src/certificate_authority/mod.rs b/src/certificate_authority/mod.rs
+--- a/src/certificate_authority/mod.rs	2026-12-03 15:44:35.601788407 +0530
++++ b/src/certificate_authority/mod.rs	2026-12-03 16:48:37.714159966 +0530
+@@ -12,7 +12,7 @@
+ #[cfg(feature = "rcgen-ca")]
+ pub use rcgen_authority::*;
+ 
+-const TTL_SECS: i64 = 365 * 24 * 60 * 60;
++const TTL_SECS: i64 = 30 * 24 * 60 * 60;
+ const CACHE_TTL: u64 = TTL_SECS as u64 / 2;
+ const NOT_BEFORE_OFFSET: i64 = 60;
+ 
 diff -ruN a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -157,6 +157,22 @@
+--- a/src/lib.rs	2026-12-03 15:44:35.601912335 +0530
++++ b/src/lib.rs	2026-12-03 16:48:37.714214268 +0530
+@@ -157,6 +157,33 @@
          async { true }
      }
  
@@ -32,13 +44,24 @@ diff -ruN a/src/lib.rs b/src/lib.rs
 +        async { true }
 +    }
 +
++    /// Hyperion patch: whether a TLS connection should be closed outright, before either
++    /// interception or tunneling. Consulted before `should_intercept_tls`. Defaults to
++    /// `false` (upstream behavior).
++    fn should_reject_tls(
++        &mut self,
++        _ctx: &HttpContext,
++        _client_hello: &tokio_rustls::rustls::server::ClientHello<'_>,
++    ) -> impl Future<Output = bool> + Send {
++        async { false }
++    }
++
      /// Whether a TLS connection should be intercepted. Defaults to `true` for
      /// all connections.
      fn should_intercept_tls(
 diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
---- a/src/proxy/internal.rs
-+++ b/src/proxy/internal.rs
-@@ -37,6 +37,35 @@
+--- a/src/proxy/internal.rs	2026-12-03 15:44:35.601992252 +0530
++++ b/src/proxy/internal.rs	2026-12-03 16:48:37.714289896 +0530
+@@ -37,6 +37,56 @@
  };
  use tracing::{Instrument, Span, error, info_span, instrument, warn};
  
@@ -65,6 +88,27 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 +
 +/// Hyperion patch: whether a 4-byte tunnel prefix looks like the start of an HTTP/1
 +/// request line (an uppercase method token, optionally followed by a space).
++fn redact_uri_userinfo(uri: &Uri) -> String {
++    let Some(authority) = uri.authority() else {
++        return uri.to_string();
++    };
++    let auth_str = authority.as_str();
++    let Some((_, host_part)) = auth_str.rsplit_once('@') else {
++        return uri.to_string();
++    };
++    let mut out = String::new();
++    if let Some(scheme) = uri.scheme_str() {
++        out.push_str(scheme);
++        out.push_str("://");
++    }
++    out.push_str("<redacted>@");
++    out.push_str(host_part);
++    if let Some(pq) = uri.path_and_query() {
++        out.push_str(pq.as_str());
++    }
++    out
++}
++
 +fn looks_like_http_method(prefix: &[u8]) -> bool {
 +    prefix.len() == 4
 +        && prefix[..3].iter().all(u8::is_ascii_uppercase)
@@ -74,7 +118,74 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
  fn bad_request() -> Response<Body> {
      Response::builder()
          .status(StatusCode::BAD_REQUEST)
-@@ -175,7 +204,12 @@
+@@ -73,6 +123,32 @@
+     tokio::spawn(fut.instrument(span))
+ }
+ 
++/// Hyperion patch: spawns `fut` under `guard` (when present) so graceful shutdown cancels it
++/// and waits for it to finish.
++fn spawn_guarded(
++    guard: Option<&tokio_graceful::ShutdownGuard>,
++    fut: impl Future<Output = ()> + Send + 'static,
++    span: Span,
++) {
++    match guard {
++        Some(guard) => {
++            let cancel = guard.clone();
++            guard.spawn_task(
++                async move {
++                    tokio::select! {
++                        () = fut => {}
++                        () = cancel.cancelled() => {}
++                    }
++                }
++                .instrument(span),
++            );
++        }
++        None => {
++            spawn_with_trace(fut, span);
++        }
++    }
++}
++
+ pub(crate) struct InternalProxy<C, CA, H, W> {
+     pub ca: Arc<CA>,
+     pub client: Client<C, Body>,
+@@ -81,6 +157,10 @@
+     pub websocket_handler: W,
+     pub websocket_connector: Option<Connector>,
+     pub client_addr: SocketAddr,
++    /// Hyperion patch: guard of the connection that spawned this proxy. Tasks spawned for
++    /// upgraded connections (CONNECT tunnels, WebSockets) hold it and are cancelled on
++    /// shutdown, so graceful shutdown waits for them instead of leaving them detached.
++    pub shutdown_guard: Option<tokio_graceful::ShutdownGuard>,
+ }
+ 
+ impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
+@@ -98,6 +178,7 @@
+             websocket_handler: self.websocket_handler.clone(),
+             websocket_connector: self.websocket_connector.clone(),
+             client_addr: self.client_addr,
++            shutdown_guard: self.shutdown_guard.clone(),
+         }
+     }
+ }
+@@ -120,7 +201,7 @@
+         fields(
+             version = ?req.version(),
+             method = %req.method(),
+-            uri=%req.uri(),
++            uri = %redact_uri_userinfo(req.uri()),
+             client_addr = %self.client_addr,
+         )
+     )]
+@@ -170,12 +251,18 @@
+         match req.uri().authority().cloned() {
+             Some(authority) => {
+                 let span = info_span!("process_connect");
++                let shutdown_guard = self.shutdown_guard.clone();
+                 let fut = async move {
+                     match hyper::upgrade::on(&mut req).await {
                          Ok(upgraded) => {
                              let mut upgraded = TokioIo::new(upgraded);
                              let mut buffer = [0; 4];
@@ -88,7 +199,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                  Ok(bytes_read) => bytes_read,
                                  Err(e) => {
                                      error!(
-@@ -194,7 +228,11 @@
+@@ -194,7 +281,11 @@
                                  .should_intercept_connect(&self.context(), &req)
                                  .await
                              {
@@ -101,7 +212,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                      if let Err(e) = self
                                          .serve_stream(
                                              TokioIo::new(upgraded),
-@@ -203,11 +241,11 @@
+@@ -203,11 +294,11 @@
                                          )
                                          .await
                                      {
@@ -115,7 +226,24 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                      let upgraded = Tee::new(upgraded);
  
                                      let start = match LazyConfigAcceptor::new(
-@@ -304,6 +342,18 @@
+@@ -226,6 +317,16 @@
+                                         }
+                                     };
+ 
++                                    // Hyperion patch: close (neither MITM nor tunnel) when
++                                    // the handler rejects this ClientHello.
++                                    if self
++                                        .http_handler
++                                        .should_reject_tls(&self.context(), &start.client_hello())
++                                        .await
++                                    {
++                                        return;
++                                    }
++
+                                     if !self
+                                         .http_handler
+                                         .should_intercept_tls(&self.context(), start.client_hello())
+@@ -304,6 +405,18 @@
                                          "Unknown protocol, read '{:02X?}' from upgraded connection",
                                          &buffer[..bytes_read]
                                      );
@@ -134,3 +262,141 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                  }
                              }
  
+@@ -331,7 +444,7 @@
+                     };
+                 };
+ 
+-                spawn_with_trace(fut, span);
++                spawn_guarded(shutdown_guard.as_ref(), fut, span);
+                 Response::new(Body::empty())
+             }
+             None => bad_request(),
+@@ -366,6 +479,7 @@
+         match hyper_tungstenite::upgrade(&mut req, None) {
+             Ok((res, websocket)) => {
+                 let span = info_span!("websocket");
++                let shutdown_guard = self.shutdown_guard.clone();
+                 let fut = async move {
+                     match websocket.await {
+                         Ok(ws) => {
+@@ -382,7 +496,7 @@
+                     }
+                 };
+ 
+-                spawn_with_trace(fut, span);
++                spawn_guarded(shutdown_guard.as_ref(), fut, span);
+                 res.map(Body::from)
+             }
+             Err(_) => bad_request(),
+@@ -417,6 +531,7 @@
+         } = self;
+ 
+         spawn_message_forwarder(
++            self.shutdown_guard.as_ref(),
+             server_stream,
+             client_sink,
+             websocket_handler.clone(),
+@@ -427,6 +542,7 @@
+         );
+ 
+         spawn_message_forwarder(
++            self.shutdown_guard.as_ref(),
+             client_stream,
+             server_sink,
+             websocket_handler,
+@@ -449,22 +565,49 @@
+     where
+         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+     {
+-        let service = service_fn(|mut req| {
+-            if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
++        let service = service_fn(|mut req: Request<Incoming>| {
++            if req.method() == hyper::Method::CONNECT {
++                let res = Response::builder()
++                    .status(StatusCode::METHOD_NOT_ALLOWED)
++                    .body(Body::from("nested CONNECT is not allowed"))
++                    .unwrap_or_else(|_| Response::new(Body::empty()));
++                return Box::pin(async move { Ok::<_, Infallible>(res) })
++                    as std::pin::Pin<
++                        Box<
++                            dyn std::future::Future<Output = Result<Response<Body>, Infallible>>
++                                + Send,
++                        >,
++                    >;
++            }
++
++            // Always pin the inner request's scheme and authority to the CONNECT tunnel's
++            // target (including HTTP/2 prior-knowledge inside a tunnel), so a client cannot
++            // smuggle a different `:authority` or downgrade `:scheme` to cleartext `http`.
+             {
+                 let (mut parts, body) = req.into_parts();
+ 
+-                parts.uri = {
+-                    let mut parts = parts.uri.into_parts();
+-                    parts.scheme = Some(scheme.clone());
+-                    parts.authority = Some(authority.clone());
+-                    Uri::from_parts(parts).expect("Failed to build URI")
++                let rebuilt = {
++                    let mut uri_parts = parts.uri.into_parts();
++                    uri_parts.scheme = Some(scheme.clone());
++                    uri_parts.authority = Some(authority.clone());
++                    Uri::from_parts(uri_parts)
+                 };
++                match rebuilt {
++                    Ok(uri) => parts.uri = uri,
++                    Err(_) => {
++                        let res = Response::builder()
++                            .status(StatusCode::BAD_REQUEST)
++                            .body(Body::from("invalid request URI"))
++                            .unwrap_or_else(|_| Response::new(Body::empty()));
++                        return Box::pin(async move { Ok::<_, Infallible>(res) });
++                    }
++                }
+ 
+                 req = Request::from_parts(parts, body);
+-            };
++            }
+ 
+-            self.clone().proxy(req)
++            let this = self.clone();
++            Box::pin(async move { this.proxy(req).await })
+         });
+ 
+         self.server
+@@ -474,6 +617,7 @@
+ }
+ 
+ fn spawn_message_forwarder(
++    guard: Option<&tokio_graceful::ShutdownGuard>,
+     stream: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin + Send + 'static,
+     sink: impl Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
+     handler: impl WebSocketHandler,
+@@ -481,7 +625,7 @@
+ ) {
+     let span = info_span!("message_forwarder", context = ?ctx);
+     let fut = handler.handle_websocket(ctx, stream, sink);
+-    spawn_with_trace(fut, span);
++    spawn_guarded(guard, fut, span);
+ }
+ 
+ #[instrument(skip_all)]
+@@ -522,6 +666,7 @@
+             websocket_handler: crate::NoopHandler::new(),
+             websocket_connector: None,
+             client_addr: "127.0.0.1:8080".parse().unwrap(),
++            shutdown_guard: None,
+         }
+     }
+ 
+diff -ruN a/src/proxy/mod.rs b/src/proxy/mod.rs
+--- a/src/proxy/mod.rs	2026-12-03 15:44:35.602021513 +0530
++++ b/src/proxy/mod.rs	2026-12-03 16:48:37.714314405 +0530
+@@ -161,6 +161,8 @@
+                                     websocket_handler: websocket_handler.clone(),
+                                     websocket_connector: websocket_connector.clone(),
+                                     client_addr,
++                                    // Hyperion patch: upgraded tasks are tracked by shutdown.
++                                    shutdown_guard: Some(guard.clone()),
+                                 }
+                                 .proxy(req)
+                             }),

@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    EnvFileError, SecretValue, SecretVault, VaultError, env_key_to_ghost_placeholder,
-    is_valid_placeholder,
+    DEFAULT_PG_PROXY_PORT, EnvFileError, SecretValue, SecretVault, VaultError,
+    build_ghost_postgres_dsn, env_key_to_ghost_placeholder, extract_ghost_pg_placeholder,
+    is_ghost_postgres_dsn, is_valid_placeholder, parse_postgres_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -680,11 +681,14 @@ impl EnvKeyStatus {
 // ---------------------------------------------------------------------------------------
 
 /// Dispatches `hyperion env <subcommand>`.
-pub fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
+pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
     match args.command {
         EnvCommand::Ghost(ghost_args) => cmd_env_ghost(data_dir, ghost_args),
         EnvCommand::Unghost(unghost_args) => cmd_env_unghost(data_dir, unghost_args),
         EnvCommand::Status(status_args) => cmd_env_status(data_dir, status_args),
+        EnvCommand::Hydrate(hydrate_args) => {
+            crate::hydrate_cmd::run_env_hydrate(data_dir, hydrate_args).await
+        }
     }
 }
 
@@ -1058,6 +1062,14 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
                 return Ok(None);
             }
 
+            if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
+                actions.push(GhostLineAction::AlreadyGhosted {
+                    key: key.to_owned(),
+                    placeholder: pg_placeholder,
+                });
+                return Ok(None);
+            }
+
             if let Some(reason) = filter.skip_reason(key, value.expose()) {
                 actions.push(GhostLineAction::Skipped {
                     key: key.to_owned(),
@@ -1067,10 +1079,10 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
             }
 
             let placeholder = env_key_to_ghost_placeholder(key).with_context(|| {
-            format!(
-                "cannot map env key '{key}' at line {line_no} to a valid HYP_GHOST_* placeholder"
-            )
-        })?;
+                format!(
+                    "cannot map env key '{key}' at line {line_no} to a valid HYP_GHOST_* placeholder"
+                )
+            })?;
             // Reject conflicting plaintext values for the same placeholder within one file.
             if let Some((_, existing)) = secrets_to_store.iter().find(|(p, _)| p == &placeholder) {
                 if existing != value {
@@ -1081,11 +1093,18 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
             } else {
                 secrets_to_store.push((placeholder.clone(), value.clone()));
             }
+            let rewritten_val = if let Some(pg_dsn) = parse_postgres_dsn(value.expose())
+                && !is_ghost_postgres_dsn(value.expose())
+            {
+                build_ghost_postgres_dsn(&placeholder, DEFAULT_PG_PROXY_PORT, &pg_dsn.database)
+            } else {
+                placeholder.clone()
+            };
             actions.push(GhostLineAction::Ghosted {
                 key: key.to_owned(),
-                placeholder: placeholder.clone(),
+                placeholder,
             });
-            Ok(Some(SecretValue::new(placeholder)))
+            Ok(Some(SecretValue::new(rewritten_val)))
         },
     )?;
 
@@ -1125,16 +1144,18 @@ pub fn plan_unghost_dotenv(
             UnghostSelection::Keys { keys, .. } => Some(keys.contains(key)),
         };
 
-        if !is_valid_placeholder(value.expose()) {
+        let placeholder = if is_valid_placeholder(value.expose()) {
+            value.expose().to_owned()
+        } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
+            pg_placeholder
+        } else {
             if named == Some(true) {
                 actions.push(UnghostLineAction::AlreadyPlaintext {
                     key: key.to_owned(),
                 });
             }
             return Ok(None);
-        }
-
-        let placeholder = value.expose().to_owned();
+        };
         if named == Some(false) {
             actions.push(UnghostLineAction::Kept {
                 key: key.to_owned(),
@@ -1279,8 +1300,12 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
     let mut statuses: Vec<EnvKeyStatus> = Vec::new();
 
     rewrite_assignments(content, |Assignment { key, value, .. }| {
-        let status = if is_valid_placeholder(value.expose()) {
-            let placeholder = value.expose().to_owned();
+        let ghost_placeholder = if is_valid_placeholder(value.expose()) {
+            Some(value.expose().to_owned())
+        } else {
+            extract_ghost_pg_placeholder(value.expose())
+        };
+        let status = if let Some(placeholder) = ghost_placeholder {
             match vault.get(&placeholder) {
                 Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose()) {
                     Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
@@ -1293,10 +1318,12 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
                         placeholder,
                     },
                 },
-                Err(VaultError::NotFound { .. }) => EnvKeyStatus::GhostedMissing {
-                    key: key.to_owned(),
-                    placeholder,
-                },
+                Err(VaultError::NotFound { .. } | VaultError::Expired { .. }) => {
+                    EnvKeyStatus::GhostedMissing {
+                        key: key.to_owned(),
+                        placeholder,
+                    }
+                }
                 Err(err) => {
                     return Err(err)
                         .with_context(|| format!("failed to read {placeholder} from the vault"));
@@ -2441,7 +2468,7 @@ PORT=3000
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 NEXT_PUBLIC_FOO=HYP_GHOST_NEXT_PUBLIC_FOO
 NEXT_PUBLIC_APP_NAME=Hyperion
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable
 REDIS_URL=redis://localhost:6379
 "
         );
@@ -2503,7 +2530,7 @@ EMPTY=
             plan.rewritten.as_str(),
             "\
 PORT=HYP_GHOST_PORT
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/db?sslmode=disable
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 ALREADY=HYP_GHOST_ALREADY
@@ -2529,7 +2556,7 @@ EMPTY=
             plan.rewritten.as_str(),
             "\
 PORT=HYP_GHOST_PORT
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/db?sslmode=disable
 OPENAI_API_KEY=sk-proj-secret-123
 STRIPE_KEY=sk_live_stripe_999
 ALREADY=HYP_GHOST_ALREADY

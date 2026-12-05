@@ -78,9 +78,12 @@ Clear boundary between what works in the binary today and what is queued next:
 | **Cross-runtime CA bundle + `hyp doctor --deep` / `--fix`** | **Shipped (`v0.2`)** | Merged `ca-bundle.pem`, `NODE_USE_ENV_PROXY=1`, `ALL_PROXY` strip, live loopback probe across `curl`/`python3`/`node`/`bun`/`deno` |
 | **Revocable Capability Leases (`hyp lease`)** | **Shipped (`v0.2`)** | Time-bounded scoped leases (`github:read`, `stripe:write`, declarative `policy:<name>`) |
 | **Local / Docker Split-Plane Egress Gateway** | **Shipped (`v0.2`)** | `hyp gateway` + `hyp docker run` (zero-secret containers, strict Docker flag allowlist) |
-| **Remote Tailscale / WireGuard Split-Plane Egress** | **Roadmap (`v0.3–v1.0`)** | Remote multi-host gateway fleets & kernel-enforced egress over Tailscale/WireGuard |
-| **Live LLM Dollar / Token Spend Circuit Breakers** | **Roadmap (`v0.3–v1.0`)** | Real-time per-lease token & USD budget enforcement across inference providers |
-| **Host-Level OS Sandboxing (`hyp run --sandbox`)** | **Roadmap (`v0.3–v1.0`)** | macOS Seatbelt / Linux `bwrap`+Landlock wrapper preventing same-UID vault reads |
+| **SNI-Selective TLS Splicing & Shell Hook** | **Shipped (`v0.3`)** | TLS `ClientHello` SNI must match the CONNECT host (mismatches are closed and audited); opt-in `[defaults] splice_unmatched_tls = true` passes cert-pinned hosts that no rule or Ghost secret touches through at the TCP layer + `hyp hook <zsh\|bash\|fish>` |
+| **Team Repo Hydration & TTL Lease Bundles** | **Shipped (`v0.3`)** | `hyp lease share` (SSH-pubkey `age`-encrypted, ssh-ed25519-signed, host-scoped TTL bundles) + `hyp env hydrate` (bundle verified before decrypt, pin the sender with `--signer`; also Doppler, 1Password) |
+| **Native Postgres Ghost Loopback Proxy** | **Shipped (`v0.3`)** | Per-run loopback Postgres v3 proxy under `hyp run` (random per-run password, only the DSNs bound to that run; strict upstream TLS) + mid-flight destructive SQL freeze (SQLSTATE `42501`). Not yet available with `--lease-scope`. |
+| **Remote Tailscale / WireGuard Split-Plane Egress** | **Roadmap (`v0.4–v1.0`)** | Remote multi-host gateway fleets & kernel-enforced egress over Tailscale/WireGuard |
+| **Live LLM Dollar / Token Spend Circuit Breakers** | **Roadmap (`v0.4–v1.0`)** | Real-time per-lease token & USD budget enforcement across inference providers |
+| **Host-Level OS Sandboxing (`hyp run --sandbox`)** | **Roadmap (`v0.4–v1.0`)** | macOS Seatbelt / Linux `bwrap`+Landlock wrapper preventing same-UID vault reads |
 
 ---
 
@@ -110,8 +113,8 @@ Clear boundary between what works in the binary today and what is queued next:
 Hyperion is engineered fail-closed with deterministic wire guarantees—not probabilistic LLM guardrails:
 
 - **Formal verification (`cargo kani`) & property testing (`proptest`):**
-  - 4 **Kani (CBMC) bounded model-checking harnesses** run as a required CI gate on `hyperion-core`, mathematically proving Ghost host-scoping isolation, streaming response scrubbing across arbitrary chunk boundaries, and escalation terminal-state invariants.
-  - **`proptest` fuzz suites** exercise rolling-window chunk-boundary secret splitting, percent/Base64/JSON-escaped secret encodings, and URL/path normalization edge cases.
+  - 6 **Kani (CBMC) bounded model-checking harnesses** run as a required CI gate on `hyperion-core`, mathematically proving escalation terminal-state invariants, fail-closed capability lease evaluation and expiry boundaries, bounded TLS `ClientHello` SNI parsing & unmatched-host splicing, and zero-false-negative destructive SQL classification.
+  - **`proptest` fuzz suites** exercise rolling-window chunk-boundary secret splitting, percent/Base64/JSON-escaped secret encodings, URL/path normalization edge cases, fragmented TLS `ClientHello` SNI reassembly, and Postgres `'Q'`/`'P'` framing + SQL comment obfuscation.
 - **Memory & secret hygiene:** `#![forbid(unsafe_code)]` across all workspace crates; zero `.unwrap()`/`.expect()` in proxy request paths; secrets wrapped in `zeroize::Zeroizing` and compared in constant time (`subtle`); never logged to stdout, errors, or SQLite.
 - **Host-pinned substitution & LLM body protection:** Built-in provider host bindings (`api.github.com`, `api.stripe.com`, `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, etc.), Trust-On-First-Use (TOFU) host pinning for custom `.env` secrets, and hard blocking of secret substitution inside LLM inference request bodies.
 - **Streaming response scrubbing & bounded compression fallback:** Rolling-window `StreamScrubber` scrubs raw, percent-encoded, standard/URL-safe Base64, HTTP Basic Auth, and JSON-escaped secret forms across chunked/SSE responses. Forces `Accept-Encoding: identity` and falls back to bounded `gzip`/`deflate` decompression + scrubbing (16 MiB / 20× ratio cap) if an upstream ignores `Accept-Encoding`.
