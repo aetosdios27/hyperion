@@ -1063,6 +1063,26 @@ async fn redis_uncertain_multi_reply_closes_the_session() {
 }
 
 #[tokio::test]
+async fn redis_hello_after_approved_subscribe_closes_the_session() {
+    let fake = FakeRedis::start().await;
+    let h = start_harness(fake.addr, 10, None).await;
+    let mut client = connect_authed(&h).await;
+    let decider = spawn_decider(Arc::clone(&h.coordinator), DecisionAction::Approve);
+    client
+        .write_all(&encode(&["SUBSCRIBE", "ch"]))
+        .await
+        .expect("w");
+    decider.await.expect("decider");
+    let replies = read_replies(&mut client, 1).await;
+    assert!(replies[0].starts_with(b"*3\r\n$9\r\nsubscribe"));
+    client.write_all(&encode(&["HELLO", "3"])).await.expect("w");
+    assert_closed(&mut client).await;
+    let hellos = fake.names().iter().filter(|n| *n == "HELLO").count();
+    assert_eq!(hellos, 0, "a streaming-mode HELLO never reaches upstream");
+    h.proxy.shutdown().await;
+}
+
+#[tokio::test]
 async fn redis_multi_after_approved_subscribe_closes_the_session() {
     let fake = FakeRedis::start().await;
     let h = start_harness(fake.addr, 10, None).await;

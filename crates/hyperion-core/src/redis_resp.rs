@@ -303,6 +303,8 @@ pub enum RespError {
     CredentialInScalar,
     #[error("credential bytes survived masking")]
     CredentialSurvivedMask,
+    #[error("rewritten RESP reply exceeds size limit")]
+    ReplyTooLarge,
 }
 
 /// One client command, as an argument vector. Hyperion re-encodes every command it forwards
@@ -1447,6 +1449,19 @@ impl RespSecretScrubber {
         }
     }
 
+    /// A scrubber with the same patterns and a fresh stream state, for one standalone reply.
+    #[must_use]
+    pub fn fresh(&self) -> Self {
+        Self {
+            pairs: self.pairs.clone(),
+            max_pattern: self.max_pattern,
+            state: ScrubState::Line,
+            line: Vec::new(),
+            carry: Zeroizing::new(Vec::new()),
+            mask_tail: Zeroizing::new(Vec::new()),
+        }
+    }
+
     /// Index of the longest pattern matching at `i`; `status` also admits status-only ones.
     fn match_at(&self, data: &[u8], i: usize, status: bool) -> Option<usize> {
         self.pairs.iter().position(|(real, _, everywhere)| {
@@ -1740,12 +1755,18 @@ fn string_payload(buf: &[u8], start: usize, end: usize) -> Option<(u8, &[u8])> {
 /// Rewrites the connection-identity fields of one complete `HELLO` reply (RESP2 array or RESP3
 /// map of key/value pairs): the value of a `user` / `username` key has the real username
 /// replaced by the ghost user. Every other field is copied unchanged. Non-aggregate replies
-/// (errors) are returned as is.
+/// (errors) are returned as is. Run it on the raw reply, before credential scrubbing, so the
+/// key lookup sees the real key names. The output never exceeds `max_len`, and a rewritten
+/// simple string never exceeds the line limit.
 pub fn rewrite_hello_identity(
     frame: &[u8],
     real_user: &[u8],
     ghost_user: &[u8],
+    max_len: usize,
 ) -> Result<Vec<u8>, RespError> {
+    if frame.len() > max_len {
+        return Err(RespError::ReplyTooLarge);
+    }
     if real_user.is_empty() || !matches!(frame.first(), Some(b'*' | b'%')) {
         return Ok(frame.to_vec());
     }
@@ -1772,6 +1793,9 @@ pub fn rewrite_hello_identity(
     let mut i = 0;
     while i < spans.len() {
         let (ks, ke) = spans[i];
+        if out.len().saturating_add(ke - ks) > max_len {
+            return Err(RespError::ReplyTooLarge);
+        }
         out.extend_from_slice(&frame[ks..ke]);
         let identity_key = string_payload(frame, ks, ke).is_some_and(|(_, k)| {
             k.eq_ignore_ascii_case(b"user") || k.eq_ignore_ascii_case(b"username")
@@ -1792,15 +1816,32 @@ pub fn rewrite_hello_identity(
                         j += 1;
                     }
                 }
-                if kind == b'$' {
-                    out.extend_from_slice(format!("${}\r\n", rewritten.len()).as_bytes());
+                let header = if kind == b'$' {
+                    format!("${}\r\n", rewritten.len()).into_bytes()
                 } else {
-                    out.push(b'+');
+                    if rewritten.len().saturating_add(3) > MAX_RESP_LINE_BYTES {
+                        return Err(RespError::LineTooLong);
+                    }
+                    b"+".to_vec()
+                };
+                let grown = out
+                    .len()
+                    .saturating_add(header.len())
+                    .saturating_add(rewritten.len())
+                    .saturating_add(2);
+                if grown > max_len {
+                    return Err(RespError::ReplyTooLarge);
                 }
+                out.extend_from_slice(&header);
                 out.extend_from_slice(&rewritten);
                 out.extend_from_slice(b"\r\n");
             }
-            _ => out.extend_from_slice(&frame[vs..ve]),
+            _ => {
+                if out.len().saturating_add(ve - vs) > max_len {
+                    return Err(RespError::ReplyTooLarge);
+                }
+                out.extend_from_slice(&frame[vs..ve]);
+            }
         }
         i += 2;
     }
@@ -2298,22 +2339,32 @@ mod tests {
     #[test]
     fn hello_identity_rewrite_touches_only_user_fields() {
         let resp3 = b"%3\r\n+server\r\n+redis\r\n$4\r\nuser\r\n$3\r\napp\r\n+modules\r\n*1\r\n%1\r\n+name\r\n+app\r\n";
-        let out = rewrite_hello_identity(resp3, b"app", b"hyp_u").expect("ok");
+        let out = rewrite_hello_identity(resp3, b"app", b"hyp_u", 1 << 20).expect("ok");
         assert_eq!(
             out,
             b"%3\r\n+server\r\n+redis\r\n$4\r\nuser\r\n$5\r\nhyp_u\r\n+modules\r\n*1\r\n%1\r\n+name\r\n+app\r\n".to_vec()
         );
         let resp2 = b"*4\r\n$8\r\nusername\r\n+app\r\n$2\r\nid\r\n:7\r\n";
-        let out = rewrite_hello_identity(resp2, b"app", b"hyp_u").expect("ok");
+        let out = rewrite_hello_identity(resp2, b"app", b"hyp_u", 1 << 20).expect("ok");
         assert_eq!(
             out,
             b"*4\r\n$8\r\nusername\r\n+hyp_u\r\n$2\r\nid\r\n:7\r\n".to_vec()
         );
         assert_eq!(
-            rewrite_hello_identity(b"-ERR no\r\n", b"app", b"x").expect("ok"),
+            rewrite_hello_identity(b"-ERR no\r\n", b"app", b"x", 1 << 20).expect("ok"),
             b"-ERR no\r\n".to_vec()
         );
-        assert!(rewrite_hello_identity(b"%1\r\n+user\r\n", b"app", b"x").is_err());
+        assert!(rewrite_hello_identity(b"%1\r\n+user\r\n", b"app", b"x", 1 << 20).is_err());
+        // Growth past the output cap or the simple-string limit fails closed.
+        assert_eq!(
+            rewrite_hello_identity(resp3, b"app", b"hyp_u", resp3.len()),
+            Err(RespError::ReplyTooLarge)
+        );
+        let huge_ghost = vec![b'g'; MAX_RESP_LINE_BYTES];
+        assert_eq!(
+            rewrite_hello_identity(resp2, b"app", &huge_ghost, 1 << 20),
+            Err(RespError::LineTooLong)
+        );
     }
 
     #[test]

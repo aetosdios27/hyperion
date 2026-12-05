@@ -482,17 +482,27 @@ struct Authenticated {
     real_user: Option<Zeroizing<Vec<u8>>>,
 }
 
-/// Rewrites the real username in the identity fields of a (scrubbed) HELLO reply.
-fn hello_identity(
-    config: &RedisProxyConfig,
-    dsn: &RedisDsn,
-    reply: &[u8],
+/// Client bytes for one raw HELLO reply: identity fields are rewritten on the raw reply (so the
+/// key lookup sees real key names), then the result goes through the credential scrubber.
+fn hello_reply_for_client(
+    raw: &[u8],
+    real_user: Option<&[u8]>,
+    ghost_user: &[u8],
+    scrubber: &mut RespSecretScrubber,
 ) -> Result<Vec<u8>, String> {
-    match dsn.user.as_ref() {
-        Some(user) => rewrite_hello_identity(reply, user.as_bytes(), config.ghost_user.as_bytes())
-            .map_err(|err| format!("malformed upstream redis HELLO reply: {err}")),
-        None => Ok(reply.to_vec()),
+    let rewritten = Zeroizing::new(match real_user {
+        Some(user) => rewrite_hello_identity(raw, user, ghost_user, MAX_HELLO_REPLY_BYTES)
+            .map_err(|err| format!("malformed upstream redis HELLO reply: {err}"))?,
+        None => raw.to_vec(),
+    });
+    let mut out = Vec::with_capacity(rewritten.len());
+    scrubber
+        .feed(&rewritten, &mut out)
+        .map_err(|err| format!("unsafe upstream redis HELLO reply: {err}"))?;
+    if out.len() > MAX_HELLO_REPLY_BYTES {
+        return Err("upstream redis HELLO reply too large".to_owned());
     }
+    Ok(out)
 }
 
 async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(), String> {
@@ -644,14 +654,13 @@ async fn authenticate_client(
         // written as is (a real password of `OK` must not mangle it).
         let client_reply = match how {
             ClientAuth::Hello { .. } => {
-                let mut scrubbed = Vec::with_capacity(reply.len());
-                if scrubber_for(config, &dsn)
-                    .feed(&reply, &mut scrubbed)
-                    .is_err()
-                {
-                    return Err("unsafe upstream redis handshake reply".to_owned());
-                }
-                hello_identity(config, &dsn, &scrubbed)?
+                let real_user = dsn.user.as_ref().map(|u| u.as_bytes());
+                hello_reply_for_client(
+                    &reply,
+                    real_user,
+                    config.ghost_user.as_bytes(),
+                    &mut scrubber_for(config, &dsn),
+                )?
             }
             ClientAuth::Auth => build_redis_ok(),
         };
@@ -781,6 +790,9 @@ struct RawFrame {
     kind: u8,
     head: Vec<u8>,
     len: usize,
+    /// Whole raw frame, captured only while a later HELLO awaits its reply (`None` if larger
+    /// than [`MAX_HELLO_REPLY_BYTES`] or not captured).
+    bytes: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Frames the raw upstream bytes alongside the scrubbed stream. Scrubbing keeps top-level
@@ -791,6 +803,8 @@ struct RawFrames {
     current: RawFrame,
     in_frame: bool,
     done: VecDeque<RawFrame>,
+    /// Capture whole frames (a later HELLO is outstanding).
+    capture: bool,
 }
 
 impl RawFrames {
@@ -800,6 +814,11 @@ impl RawFrames {
             .head
             .extend_from_slice(&seg[..room.min(seg.len())]);
         self.current.len = self.current.len.saturating_add(seg.len());
+        if self.current.len > MAX_HELLO_REPLY_BYTES {
+            self.current.bytes = None;
+        } else if let Some(bytes) = self.current.bytes.as_mut() {
+            bytes.extend_from_slice(seg);
+        }
     }
 
     fn feed(&mut self, raw: &[u8]) -> Result<(), String> {
@@ -817,6 +836,7 @@ impl RawFrames {
                         kind,
                         head: Vec::with_capacity(FRAME_HEAD_BYTES),
                         len: 0,
+                        bytes: self.capture.then(|| Zeroizing::new(Vec::new())),
                     };
                 }
                 ReplyEvent::End { at } => {
@@ -946,8 +966,6 @@ struct Relay<C, U> {
     raw: RawFrames,
     /// Real username, rewritten in the identity fields of later HELLO replies.
     real_user: Option<Zeroizing<Vec<u8>>>,
-    /// The later HELLO reply being buffered.
-    hello_buf: Vec<u8>,
     streaming: bool,
     multi: MultiState,
     pending: Option<Pending>,
@@ -1065,13 +1083,8 @@ where
             Disposition::Forward | Disposition::ForwardAndPop => {
                 timed_io("client write", self.client_w.write_all(seg)).await
             }
-            Disposition::BufferAndPop => {
-                if self.hello_buf.len().saturating_add(seg.len()) > MAX_HELLO_REPLY_BYTES {
-                    return Err("upstream redis HELLO reply too large".to_owned());
-                }
-                self.hello_buf.extend_from_slice(seg);
-                Ok(())
-            }
+            // The client gets the HELLO reply rebuilt from the raw frame at its end.
+            Disposition::BufferAndPop => Ok(()),
             Disposition::SwallowAndPop => Ok(()),
             Disposition::Idle => Err("upstream bytes outside a reply frame".to_owned()),
         }
@@ -1101,7 +1114,10 @@ where
                     (true, true) => is_ok,
                     // EXEC: the results array, a null (WATCH abort), or EXECABORT.
                     (true, false) => {
-                        matches!(raw.kind, b'*' | b'_') || raw.head.starts_with(b"-EXECABORT")
+                        raw.kind == b'*'
+                            || (raw.len == 3 && raw.head == b"_\r\n")
+                            || raw.head.starts_with(b"-EXECABORT ")
+                            || raw.head.starts_with(b"-EXECABORT\r\n")
                     }
                     (false, _) => is_error,
                 };
@@ -1142,10 +1158,7 @@ where
                         Disposition::Forward
                     } else {
                         match self.slots.front() {
-                            Some(Slot::Forward(Track::Hello)) => {
-                                self.hello_buf.clear();
-                                Disposition::BufferAndPop
-                            }
+                            Some(Slot::Forward(Track::Hello)) => Disposition::BufferAndPop,
                             Some(Slot::Forward(_)) => Disposition::ForwardAndPop,
                             Some(Slot::Swallow) => Disposition::SwallowAndPop,
                             // Locals are flushed at every boundary, so an empty queue means the
@@ -1161,18 +1174,15 @@ where
                         return Err("upstream redis reply framing diverged".to_owned());
                     };
                     if self.disposition == Disposition::BufferAndPop {
-                        let reply = std::mem::take(&mut self.hello_buf);
-                        let reply = match self.real_user.as_ref() {
-                            Some(user) => rewrite_hello_identity(
-                                &reply,
-                                user,
-                                self.config.ghost_user.as_bytes(),
-                            )
-                            .map_err(|err| {
-                                format!("malformed upstream redis HELLO reply: {err}")
-                            })?,
-                            None => reply,
+                        let Some(raw_reply) = raw_frame.bytes.as_ref() else {
+                            return Err("upstream redis HELLO reply too large".to_owned());
                         };
+                        let reply = hello_reply_for_client(
+                            raw_reply,
+                            self.real_user.as_ref().map(|u| u.as_slice()),
+                            self.config.ghost_user.as_bytes(),
+                            &mut scrubber.fresh(),
+                        )?;
                         timed_io("client write", self.client_w.write_all(&reply)).await?;
                     }
                     if matches!(
@@ -1183,6 +1193,10 @@ where
                     ) {
                         let slot = self.slots.pop_front();
                         self.on_reply_complete(slot, &raw_frame)?;
+                        self.raw.capture = self
+                            .slots
+                            .iter()
+                            .any(|s| matches!(s, Slot::Forward(Track::Hello)));
                     }
                     self.disposition = Disposition::Idle;
                     self.flush_locals().await?;
@@ -1546,7 +1560,17 @@ where
         {
             return self.local(build_redis_error(WRONGPASS_MSG)).await;
         }
+        // Streaming mode has no reply tracking, so the identity rewrite cannot be applied:
+        // refused (local() closes the connection in streaming mode), as for MULTI.
+        if self.streaming {
+            return self
+                .local(build_redis_error(
+                    "ERR Hyperion does not allow HELLO after a streaming command",
+                ))
+                .await;
+        }
         let bytes = build_upstream_hello(hello.proto.as_deref(), None, hello.setname.as_deref());
+        self.raw.capture = true;
         self.forward(&bytes, Slot::Forward(Track::Hello)).await?;
         Ok(Flow::Continue)
     }
@@ -1591,7 +1615,6 @@ async fn handle_redis_connection(
         disposition: Disposition::Idle,
         raw: RawFrames::default(),
         real_user: auth.real_user,
-        hello_buf: Vec::new(),
         streaming: false,
         multi: MultiState::default(),
         pending: None,
@@ -1830,6 +1853,19 @@ mod tests {
             "{preview}"
         );
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn hello_identity_is_found_before_scrubbing_renames_the_key() {
+        // The real username `use` is a substring of the key `user`: detection must run on the
+        // raw reply, or the scrubbed key no longer matches and the real value leaks.
+        let raw = b"%1\r\n$4\r\nuser\r\n$3\r\nuse\r\n";
+        let mut scrubber = RespSecretScrubber::new(
+            vec![(Zeroizing::new(b"pw".to_vec()), b"tok".to_vec())],
+            vec![(Zeroizing::new(b"use".to_vec()), b"ghost".to_vec())],
+        );
+        let out = hello_reply_for_client(raw, Some(b"use"), b"ghost", &mut scrubber).expect("ok");
+        assert_eq!(out, b"%1\r\n$4\r\nuser\r\n$5\r\nghost\r\n".to_vec());
     }
 
     #[test]
