@@ -299,6 +299,8 @@ pub enum RespError {
     BadType,
     #[error("RESP reply nesting too deep")]
     TooDeep,
+    #[error("credential bytes in a scalar reply")]
+    CredentialInScalar,
 }
 
 /// One client command, as an argument vector. Hyperion re-encodes every command it forwards
@@ -1132,6 +1134,21 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         return RedisVerdict::Escalate(*kind);
     }
 
+    if name == "CLIENT" && sub(1) == "REPLY" {
+        // Approved reply suppression is tracked as streaming mode; anything Hyperion cannot
+        // classify exactly would stall the relay instead, so it is refused.
+        let exact = args.len() == 3
+            && args[1].eq_ignore_ascii_case(b"REPLY")
+            && [b"ON".as_slice(), b"OFF", b"SKIP"]
+                .iter()
+                .any(|m| args[2].eq_ignore_ascii_case(m));
+        return if exact {
+            RedisVerdict::Escalate(RedisRiskKind::ReplyMode)
+        } else {
+            RedisVerdict::Deny
+        };
+    }
+
     if matches!(name.as_str(), "CLIENT" | "OBJECT" | "MEMORY" | "XGROUP") && nul_in(1) {
         return RedisVerdict::Escalate(RedisRiskKind::Unknown);
     }
@@ -1378,8 +1395,9 @@ enum ScrubState {
 /// are rewritten to match. Operates on the raw stream, so top-level frame boundaries are
 /// preserved for the reply framer that runs on its output.
 pub struct RespSecretScrubber {
-    /// (real, ghost), longest real value first. Empty values are never added.
-    pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    /// (real, ghost, everywhere), longest real value first. Empty values are never added.
+    /// `everywhere == false` patterns are rewritten only in simple-string and error replies.
+    pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>, bool)>,
     max_pattern: usize,
     state: ScrubState,
     line: Vec<u8>,
@@ -1395,18 +1413,30 @@ impl fmt::Debug for RespSecretScrubber {
 }
 
 impl RespSecretScrubber {
-    /// `pairs` are `(real, ghost)`; ghosts must not contain CR or LF (callers pass the ghost
-    /// user and per-run token, which never do). Empty real values are ignored.
+    /// `everywhere` pairs `(real, ghost)` are rewritten in every string reply (the password);
+    /// `status_only` pairs only in simple-string and error replies (the username, which is too
+    /// likely to occur inside ordinary values and key names). Ghosts must not contain CR or LF
+    /// (callers pass the ghost user and per-run token, which never do). Empty values are ignored.
     #[must_use]
-    pub fn new(pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>) -> Self {
-        let mut pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = pairs
+    pub fn new(
+        everywhere: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+        status_only: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    ) -> Self {
+        let mut pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>, bool)> = everywhere
             .into_iter()
-            .filter(|(real, ghost)| {
+            .map(|(r, g)| (r, g, true))
+            .chain(status_only.into_iter().map(|(r, g)| (r, g, false)))
+            .filter(|(real, ghost, _)| {
                 !real.is_empty() && !ghost.iter().any(|b| *b == b'\r' || *b == b'\n')
             })
             .collect();
-        pairs.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
-        let max_pattern = pairs.iter().map(|(r, _)| r.len()).max().unwrap_or(0);
+        pairs.sort_by_key(|(real, _, _)| std::cmp::Reverse(real.len()));
+        let max_pattern = pairs
+            .iter()
+            .filter(|(_, _, everywhere)| *everywhere)
+            .map(|(r, _, _)| r.len())
+            .max()
+            .unwrap_or(0);
         Self {
             pairs,
             max_pattern,
@@ -1416,20 +1446,44 @@ impl RespSecretScrubber {
         }
     }
 
-    fn match_at(&self, data: &[u8], i: usize) -> Option<usize> {
-        self.pairs
-            .iter()
-            .position(|(real, _)| data.get(i..i + real.len()) == Some(real.as_slice()))
+    /// Index of the longest pattern matching at `i`; `status` also admits status-only ones.
+    fn match_at(&self, data: &[u8], i: usize, status: bool) -> Option<usize> {
+        self.pairs.iter().position(|(real, _, everywhere)| {
+            (*everywhere || status) && data.get(i..i + real.len()) == Some(real.as_slice())
+        })
     }
 
-    fn replace_all(&self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
+    /// Rewrites matches with ghost values. If the rewrite would exceed `cap` (a short real value
+    /// repeated with a longer ghost), it computes that before allocating and falls back to
+    /// same-length `*` masking instead.
+    fn replace_bounded(&self, data: &[u8], status: bool, cap: usize) -> Vec<u8> {
+        let mut new_len = 0usize;
         let mut i = 0;
         while i < data.len() {
-            match self.match_at(data, i) {
+            match self.match_at(data, i, status) {
                 Some(p) => {
-                    out.extend_from_slice(&self.pairs[p].1);
+                    new_len = new_len.saturating_add(self.pairs[p].1.len());
                     i += self.pairs[p].0.len();
+                }
+                None => {
+                    new_len = new_len.saturating_add(1);
+                    i += 1;
+                }
+            }
+        }
+        let mask = new_len > cap.max(data.len());
+        let mut out = Vec::with_capacity(if mask { data.len() } else { new_len });
+        let mut i = 0;
+        while i < data.len() {
+            match self.match_at(data, i, status) {
+                Some(p) => {
+                    let (real, ghost, _) = &self.pairs[p];
+                    if mask {
+                        out.extend(std::iter::repeat_n(b'*', real.len()));
+                    } else {
+                        out.extend_from_slice(ghost);
+                    }
+                    i += real.len();
                 }
                 None => {
                     out.push(data[i]);
@@ -1440,11 +1494,15 @@ impl RespSecretScrubber {
         out
     }
 
+    fn contains_any(&self, data: &[u8]) -> bool {
+        (0..data.len()).any(|i| self.match_at(data, i, true).is_some())
+    }
+
     /// Masks matches that start before `limit` (and fit in `data`) with same-length `*`.
     fn mask_prefix(&self, data: &[u8], limit: usize, out: &mut Vec<u8>) -> usize {
         let mut i = 0;
         while i < limit {
-            match self.match_at(data, i) {
+            match self.match_at(data, i, false) {
                 Some(p) => {
                     let len = self.pairs[p].0.len();
                     out.extend(std::iter::repeat_n(b'*', len));
@@ -1490,7 +1548,11 @@ impl RespSecretScrubber {
                         let Some(payload) = buf.strip_suffix(b"\r\n") else {
                             return Err(RespError::BadBulkTerminator);
                         };
-                        let rewritten = Zeroizing::new(self.replace_all(payload));
+                        let rewritten = Zeroizing::new(self.replace_bounded(
+                            payload,
+                            false,
+                            MAX_SCRUB_BUFFERED_BULK,
+                        ));
                         out.push(kind);
                         out.extend_from_slice(rewritten.len().to_string().as_bytes());
                         out.extend_from_slice(b"\r\n");
@@ -1553,8 +1615,12 @@ impl RespSecretScrubber {
         match kind {
             b'+' | b'-' => {
                 out.push(kind);
-                out.extend_from_slice(&self.replace_all(rest));
+                out.extend_from_slice(&self.replace_bounded(rest, true, MAX_RESP_LINE_BYTES));
                 out.extend_from_slice(b"\r\n");
+            }
+            // A scalar cannot be rewritten without changing its type or value: fail closed.
+            b':' | b',' | b'(' | b'#' | b'_' if self.contains_any(rest) => {
+                return Err(RespError::CredentialInScalar);
             }
             b'$' | b'=' | b'!' => {
                 let len = parse_decimal(rest)?;
@@ -1843,6 +1909,20 @@ mod tests {
             classify_redis_command(&raw(&[b"CLIENT", b"list\0", b"x"])),
             RedisVerdict::Deny
         );
+        // CLIENT REPLY is classified exactly or refused: never "unknown" (approval would stall).
+        assert_eq!(
+            classify_redis_command(&raw(&[b"CLIENT", b"reply", b"off"])),
+            RedisVerdict::Escalate(RedisRiskKind::ReplyMode)
+        );
+        for bad in [
+            raw(&[b"CLIENT", b"REPLY\0x", b"OFF"]),
+            raw(&[b"CLIENT", b"REPLY", b"OFF\0"]),
+            raw(&[b"CLIENT", b"REPLY", b"MAYBE"]),
+            raw(&[b"CLIENT", b"REPLY"]),
+            raw(&[b"CLIENT", b"REPLY", b"OFF", b"x"]),
+        ] {
+            assert_eq!(classify_redis_command(&bad), RedisVerdict::Deny, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1924,13 +2004,29 @@ mod tests {
         assert_eq!(frame_all(&long, 4096), Err(RespError::LineTooLong));
     }
 
+    fn pairs_of(pairs: &[(&str, &str)]) -> Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+        pairs
+            .iter()
+            .map(|(r, g)| (Zeroizing::new(r.as_bytes().to_vec()), g.as_bytes().to_vec()))
+            .collect()
+    }
+
+    fn scrub_with(
+        everywhere: &[(&str, &str)],
+        status: &[(&str, &str)],
+        data: &[u8],
+        chunk: usize,
+    ) -> Result<Vec<u8>, RespError> {
+        let mut scrubber = RespSecretScrubber::new(pairs_of(everywhere), pairs_of(status));
+        let mut out = Vec::new();
+        for piece in data.chunks(chunk.max(1)) {
+            scrubber.feed(piece, &mut out)?;
+        }
+        Ok(out)
+    }
+
     fn scrub_all(pairs: &[(&str, &str)], data: &[u8], chunk: usize) -> Result<Vec<u8>, RespError> {
-        let mut scrubber = RespSecretScrubber::new(
-            pairs
-                .iter()
-                .map(|(r, g)| (Zeroizing::new(r.as_bytes().to_vec()), g.as_bytes().to_vec()))
-                .collect(),
-        );
+        let mut scrubber = RespSecretScrubber::new(pairs_of(pairs), Vec::new());
         let mut out = Vec::new();
         for piece in data.chunks(chunk.max(1)) {
             scrubber.feed(piece, &mut out)?;
@@ -1950,6 +2046,50 @@ mod tests {
                 "chunk {chunk}"
             );
         }
+    }
+
+    #[test]
+    fn scrubber_rewrites_username_only_in_status_and_error_replies() {
+        let data = b"$5\r\napple\r\n+app ok\r\n-ERR user app\r\n$6\r\nrealpw\r\n";
+        let out = scrub_with(&[("realpw", "GHOST")], &[("app", "hyp_u")], data, 3).expect("ok");
+        assert_eq!(
+            out,
+            b"$5\r\napple\r\n+hyp_u ok\r\n-ERR user hyp_u\r\n$5\r\nGHOST\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn scrubber_growth_is_bounded_and_falls_back_to_masking() {
+        // A one-byte password repeated through a large payload with a long ghost value.
+        let payload = vec![b'x'; MAX_SCRUB_BUFFERED_BULK];
+        let mut data = format!("${}\r\n", payload.len()).into_bytes();
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(b"\r\n");
+        let ghost = "G".repeat(64);
+        let out = scrub_all(&[("x", &ghost)], &data, 65_536).expect("scrub");
+        assert_eq!(out.len(), data.len(), "masked in place, never grown");
+        assert!(!out.contains(&b'x'));
+        // Within the cap, the ghost value is still substituted.
+        let out = scrub_all(&[("x", &ghost)], b"$2\r\nax\r\n", 4).expect("scrub");
+        assert_eq!(out, format!("$65\r\na{ghost}\r\n").into_bytes());
+    }
+
+    #[test]
+    fn scrubber_fails_closed_on_credentials_in_scalars() {
+        for data in [&b":123456\r\n"[..], b",123456.5\r\n", b"(9123456\r\n"] {
+            assert_eq!(
+                scrub_with(&[("123456", "GHOST")], &[], data, 2),
+                Err(RespError::CredentialInScalar)
+            );
+        }
+        assert_eq!(
+            scrub_with(&[], &[("42", "u")], b":42\r\n", 8),
+            Err(RespError::CredentialInScalar)
+        );
+        assert_eq!(
+            scrub_with(&[("123456", "GHOST")], &[], b":7\r\n", 8).expect("ok"),
+            b":7\r\n".to_vec()
+        );
     }
 
     #[test]
