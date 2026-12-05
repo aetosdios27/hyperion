@@ -195,6 +195,8 @@ pub async fn start_ssh_agent_proxy(
 enum FrameError {
     Io,
     BadLength,
+    /// A zero-length frame: no message type at all.
+    Empty,
     Timeout,
 }
 
@@ -203,6 +205,7 @@ impl std::fmt::Display for FrameError {
         f.write_str(match self {
             Self::Io => "agent socket I/O error",
             Self::BadLength => "agent frame length out of bounds",
+            Self::Empty => "empty agent frame",
             Self::Timeout => "agent socket timed out",
         })
     }
@@ -226,8 +229,11 @@ async fn read_frame<S: AsyncRead + Unpin>(
             .read_exact(&mut len_buf[1..])
             .await
             .map_err(|_| FrameError::Io)?;
-        let len =
-            check_frame_len(u32::from_be_bytes(len_buf)).map_err(|_| FrameError::BadLength)?;
+        let declared = u32::from_be_bytes(len_buf);
+        if declared == 0 {
+            return Err(FrameError::Empty);
+        }
+        let len = check_frame_len(declared).map_err(|_| FrameError::BadLength)?;
         Ok::<usize, FrameError>(len)
     })
     .await
@@ -273,6 +279,7 @@ const REASON_BIND_CONFLICT: &str = "session-bind-conflict";
 const REASON_BIND_AFTER_AUTH: &str = "session-bind-after-auth";
 const REASON_BIND_LIMIT: &str = "session-bind-limit";
 const REASON_BIND_UPSTREAM_REFUSED: &str = "session-bind-upstream-refused";
+const REASON_BIND_UPSTREAM_UNEXPECTED: &str = "session-bind-upstream-unexpected";
 
 /// Serves one client connection. `connect` opens the matching connection to the real agent
 /// (lazily, so a client that only sends refused messages never reaches it).
@@ -293,6 +300,10 @@ where
         let (msg_type, payload) = match read_frame(&mut client, CLIENT_IDLE_TIMEOUT).await {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
+            Err(FrameError::Empty) => {
+                audit_refused(cfg, REASON_MALFORMED);
+                return Err(FrameError::Empty);
+            }
             Err(FrameError::BadLength) => {
                 audit_refused(cfg, REASON_OVERSIZED);
                 return Err(FrameError::BadLength);
@@ -453,7 +464,10 @@ where
             refuse(REASON_BIND_UPSTREAM_REFUSED)
         }
         // Any other reply means the real agent's state is unknown.
-        _ => Err(UpstreamLost),
+        _ => {
+            audit_refused(cfg, REASON_BIND_UPSTREAM_UNEXPECTED);
+            Err(UpstreamLost)
+        }
     }
 }
 

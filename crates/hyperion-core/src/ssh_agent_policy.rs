@@ -182,7 +182,7 @@ fn parse_known_hosts_line(line: &str) -> Option<KnownHostEntry> {
     // A negated pattern (`host,!host`) makes the line's meaning depend on match order and
     // negation semantics; such a line never maps a key to a name. A revoked line still
     // revokes the key.
-    let has_negation = first.split(',').any(|raw| raw.starts_with('!'));
+    let has_negation = first.contains('!');
     let mut names = Vec::new();
     for raw in first.split(',').filter(|_| !has_negation) {
         if let Some(hashed) = raw.strip_prefix("|1|") {
@@ -479,6 +479,7 @@ mod tests {
             ..SshAgentConfig::default()
         };
         for names in [
+            "github.com,git!hub.com",
             "github.com,!github.com",
             "!github.com,github.com",
             "github.com,!evil.example",

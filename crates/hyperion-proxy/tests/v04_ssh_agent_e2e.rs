@@ -45,6 +45,7 @@ type Seen = Arc<Mutex<Vec<u8>>>;
 #[derive(Clone, Default)]
 struct UpstreamMode {
     refuse_bind: Arc<AtomicBool>,
+    garbage_bind_reply: Arc<AtomicBool>,
     hangup_on_sign: Arc<AtomicBool>,
 }
 
@@ -89,6 +90,9 @@ async fn fake_upstream(
                         }
                         SSH_AGENTC_SIGN_REQUEST if mode.hangup_on_sign.load(Ordering::SeqCst) => {
                             return;
+                        }
+                        SSH_AGENTC_EXTENSION if mode.garbage_bind_reply.load(Ordering::SeqCst) => {
+                            encode_agent_frame(SSH_AGENT_IDENTITIES_ANSWER, &[0, 0, 0, 0])
                         }
                         SSH_AGENTC_EXTENSION if mode.refuse_bind.load(Ordering::SeqCst) => {
                             encode_agent_frame(SSH_AGENT_FAILURE, &[])
@@ -618,4 +622,36 @@ async fn unreachable_upstream_fails_closed_at_start() {
     })
     .await;
     assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn zero_length_frame_is_audited_as_malformed() {
+    let h = harness(github_cfg(), "", 5).await;
+    let mut c = connect(&h).await;
+    c.write_all(&[0, 0, 0, 0]).await.expect("write");
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(&mut buf).await.unwrap_or(0), 0, "connection closed");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let events = h.ledger.list_audit_events(10).expect("audit");
+    assert!(events.iter().any(|e| e.path == "/malformed-request"));
+    assert!(!events.iter().any(|e| e.path == "/oversized-frame"));
+}
+
+#[tokio::test]
+async fn unexpected_upstream_bind_reply_is_audited_then_closes() {
+    let host = Host::new();
+    let h = harness(github_cfg(), "", 5).await;
+    h.mode.garbage_bind_reply.store(true, Ordering::SeqCst);
+    let mut c = connect(&h).await;
+    let frame =
+        encode_agent_frame(SSH_AGENTC_EXTENSION, &host.bind(&[1; 32], false)).expect("encode");
+    c.write_all(&frame).await.expect("write");
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(&mut buf).await.unwrap_or(0), 0, "connection closed");
+    let events = h.ledger.list_audit_events(10).expect("audit");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.path == "/session-bind-upstream-unexpected")
+    );
 }

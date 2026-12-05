@@ -349,6 +349,9 @@ pub fn parse_userauth_sign_data<'a>(
         return None;
     }
     let user = r.string().ok()?;
+    if user.contains(&0) {
+        return None;
+    }
     let service = r.string().ok()?;
     if service != USERAUTH_SERVICE {
         return None;
@@ -366,7 +369,10 @@ pub fn parse_userauth_sign_data<'a>(
     }
     let pk_algorithm = r.string().ok()?;
     let pk_blob = r.string().ok()?;
-    if pk_blob != signing_key || !sig_alg_matches_key(pk_algorithm, pk_blob) {
+    if pk_blob != signing_key
+        || !is_well_formed_public_key(pk_blob)
+        || !sig_alg_matches_key(pk_algorithm, pk_blob)
+    {
         return None;
     }
     let hostbound_key = if hostbound {
@@ -386,6 +392,37 @@ pub fn parse_userauth_sign_data<'a>(
         pk_blob,
         hostbound_key,
     })
+}
+
+/// Fully parses a plain public key blob (ed25519, ECDSA, RSA and their FIDO `sk-` forms),
+/// rejecting trailing bytes. Certificates and other types are not accepted.
+fn is_well_formed_public_key(blob: &[u8]) -> bool {
+    let mut r = SshReader::new(blob);
+    let Ok(key_type) = r.string() else {
+        return false;
+    };
+    let ec_point = |r: &mut SshReader<'_>, curve: &[u8], len: usize| {
+        r.string().ok() == Some(curve)
+            && r.string()
+                .is_ok_and(|q| q.len() == len && q.first() == Some(&4))
+    };
+    let ok = match key_type {
+        b"ssh-ed25519" => r.string().is_ok_and(|pk| pk.len() == 32),
+        b"sk-ssh-ed25519@openssh.com" => {
+            r.string().is_ok_and(|pk| pk.len() == 32) && r.string().is_ok()
+        }
+        b"ecdsa-sha2-nistp256" => ec_point(&mut r, b"nistp256", 65),
+        b"ecdsa-sha2-nistp384" => ec_point(&mut r, b"nistp384", 97),
+        b"ecdsa-sha2-nistp521" => ec_point(&mut r, b"nistp521", 133),
+        b"sk-ecdsa-sha2-nistp256@openssh.com" => {
+            ec_point(&mut r, b"nistp256", 65) && r.string().is_ok()
+        }
+        b"ssh-rsa" => {
+            r.string().is_ok_and(|e| !e.is_empty()) && r.string().is_ok_and(|n| !n.is_empty())
+        }
+        _ => false,
+    };
+    ok && r.finish().is_ok()
 }
 
 /// The userauth signature algorithm must belong to the embedded key's type (RSA keys may use
@@ -685,6 +722,41 @@ mod tests {
         assert!(parse_userauth_sign_data(&userauth(&[], None), &key).is_none());
         // Signing with a different key than the one embedded.
         assert!(parse_userauth_sign_data(&plain, &ed25519_blob(&[8u8; 32])).is_none());
+    }
+
+    #[test]
+    fn userauth_rejects_nul_users_and_malformed_embedded_keys() {
+        let key = ed25519_blob(&[7u8; 32]);
+        let sid = [1u8; 32];
+        let pk = USERAUTH_METHOD_PUBLICKEY;
+        let good = ua(
+            &sid,
+            50,
+            b"ssh-connection",
+            pk,
+            1,
+            b"ssh-ed25519",
+            &key,
+            None,
+        );
+        assert!(parse_userauth_sign_data(&good, &key).is_some());
+        // Interior NUL in the user name.
+        let mut nul_user = string(&sid);
+        nul_user.push(50);
+        nul_user.extend(string(b"g\0it"));
+        nul_user.extend_from_slice(&good[sid.len() + 4 + 1 + 4 + 3..]);
+        assert!(parse_userauth_sign_data(&nul_user, &key).is_none());
+        // Embedded key with trailing bytes, a short ed25519 key, and an unsupported type.
+        let mut trailing = key.clone();
+        trailing.push(0);
+        let short = ed25519_blob(&[7u8; 31]);
+        let mut dss = string(b"ssh-dss");
+        dss.extend(string(b"p"));
+        for bad in [trailing, short, dss] {
+            let alg = ssh_key_type(&bad).unwrap_or("x").as_bytes().to_vec();
+            let data = ua(&sid, 50, b"ssh-connection", pk, 1, &alg, &bad, None);
+            assert!(parse_userauth_sign_data(&data, &bad).is_none());
+        }
     }
 
     #[test]
