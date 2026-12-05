@@ -2310,6 +2310,7 @@ mod tests {
         assert_eq!(cmd, vec![OsString::from("agent")]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn agent_env_roundtrips_and_helpers_get_only_a_fixed_env() {
         let env = vec![
