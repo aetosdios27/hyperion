@@ -301,6 +301,8 @@ pub enum RespError {
     TooDeep,
     #[error("credential bytes in a scalar reply")]
     CredentialInScalar,
+    #[error("credential bytes survived masking")]
+    CredentialSurvivedMask,
 }
 
 /// One client command, as an argument vector. Hyperion re-encodes every command it forwards
@@ -1384,7 +1386,7 @@ pub const MAX_SCRUB_BUFFERED_BULK: usize = 1024 * 1024;
 enum ScrubState {
     Line,
     Buffered { kind: u8, need: usize, buf: Vec<u8> },
-    Streamed { remaining: u64 },
+    Streamed { remaining: u64, status: bool },
     Crlf(u8),
 }
 
@@ -1402,6 +1404,9 @@ pub struct RespSecretScrubber {
     state: ScrubState,
     line: Vec<u8>,
     carry: Zeroizing<Vec<u8>>,
+    /// Last emitted bytes of a streamed (masked) payload, to detect a credential that masking
+    /// itself re-creates across emitted segments.
+    mask_tail: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for RespSecretScrubber {
@@ -1431,18 +1436,14 @@ impl RespSecretScrubber {
             })
             .collect();
         pairs.sort_by_key(|(real, _, _)| std::cmp::Reverse(real.len()));
-        let max_pattern = pairs
-            .iter()
-            .filter(|(_, _, everywhere)| *everywhere)
-            .map(|(r, _, _)| r.len())
-            .max()
-            .unwrap_or(0);
+        let max_pattern = pairs.iter().map(|(r, _, _)| r.len()).max().unwrap_or(0);
         Self {
             pairs,
             max_pattern,
             state: ScrubState::Line,
             line: Vec::new(),
             carry: Zeroizing::new(Vec::new()),
+            mask_tail: Zeroizing::new(Vec::new()),
         }
     }
 
@@ -1456,7 +1457,7 @@ impl RespSecretScrubber {
     /// Rewrites matches with ghost values. If the rewrite would exceed `cap` (a short real value
     /// repeated with a longer ghost), it computes that before allocating and falls back to
     /// same-length `*` masking instead.
-    fn replace_bounded(&self, data: &[u8], status: bool, cap: usize) -> Vec<u8> {
+    fn replace_bounded(&self, data: &[u8], status: bool, cap: usize) -> Result<Vec<u8>, RespError> {
         let mut new_len = 0usize;
         let mut i = 0;
         while i < data.len() {
@@ -1491,18 +1492,26 @@ impl RespSecretScrubber {
                 }
             }
         }
-        out
+        // A credential made only of `*` (or completed by neighbouring `*`) survives masking.
+        if mask && self.contains_scoped(&out, status) {
+            return Err(RespError::CredentialSurvivedMask);
+        }
+        Ok(out)
     }
 
     fn contains_any(&self, data: &[u8]) -> bool {
-        (0..data.len()).any(|i| self.match_at(data, i, true).is_some())
+        self.contains_scoped(data, true)
+    }
+
+    fn contains_scoped(&self, data: &[u8], status: bool) -> bool {
+        (0..data.len()).any(|i| self.match_at(data, i, status).is_some())
     }
 
     /// Masks matches that start before `limit` (and fit in `data`) with same-length `*`.
-    fn mask_prefix(&self, data: &[u8], limit: usize, out: &mut Vec<u8>) -> usize {
+    fn mask_prefix(&self, data: &[u8], limit: usize, status: bool, out: &mut Vec<u8>) -> usize {
         let mut i = 0;
         while i < limit {
-            match self.match_at(data, i, false) {
+            match self.match_at(data, i, status) {
                 Some(p) => {
                     let len = self.pairs[p].0.len();
                     out.extend(std::iter::repeat_n(b'*', len));
@@ -1548,11 +1557,12 @@ impl RespSecretScrubber {
                         let Some(payload) = buf.strip_suffix(b"\r\n") else {
                             return Err(RespError::BadBulkTerminator);
                         };
+                        // Blob errors are error replies: the username is rewritten there too.
                         let rewritten = Zeroizing::new(self.replace_bounded(
                             payload,
-                            false,
+                            kind == b'!',
                             MAX_SCRUB_BUFFERED_BULK,
-                        ));
+                        )?);
                         out.push(kind);
                         out.extend_from_slice(rewritten.len().to_string().as_bytes());
                         out.extend_from_slice(b"\r\n");
@@ -1561,7 +1571,8 @@ impl RespSecretScrubber {
                         self.state = ScrubState::Line;
                     }
                 }
-                ScrubState::Streamed { remaining } => {
+                ScrubState::Streamed { remaining, status } => {
+                    let status = *status;
                     let avail = (data.len() - i) as u64;
                     let take_u64 = (*remaining).min(avail);
                     let take = usize::try_from(take_u64).unwrap_or(data.len() - i);
@@ -1577,7 +1588,16 @@ impl RespSecretScrubber {
                             .len()
                             .saturating_sub(self.max_pattern.saturating_sub(1))
                     };
-                    let consumed = self.mask_prefix(&window, limit, out);
+                    let start = out.len();
+                    let consumed = self.mask_prefix(&window, limit, status, out);
+                    let mut emitted = Zeroizing::new(std::mem::take(&mut *self.mask_tail));
+                    emitted.extend_from_slice(&out[start..]);
+                    if self.contains_scoped(&emitted, status) {
+                        return Err(RespError::CredentialSurvivedMask);
+                    }
+                    let keep = self.max_pattern.saturating_sub(1).min(emitted.len());
+                    self.mask_tail
+                        .extend_from_slice(&emitted[emitted.len() - keep..]);
                     if done {
                         self.state = ScrubState::Crlf(2);
                     } else {
@@ -1615,7 +1635,12 @@ impl RespSecretScrubber {
         match kind {
             b'+' | b'-' => {
                 out.push(kind);
-                out.extend_from_slice(&self.replace_bounded(rest, true, MAX_RESP_LINE_BYTES));
+                // The framer counts the type byte and CRLF against its line limit.
+                out.extend_from_slice(&self.replace_bounded(
+                    rest,
+                    true,
+                    MAX_RESP_LINE_BYTES - 3,
+                )?);
                 out.extend_from_slice(b"\r\n");
             }
             // A scalar cannot be rewritten without changing its type or value: fail closed.
@@ -1642,7 +1667,11 @@ impl RespSecretScrubber {
                     }
                     _ => {
                         out.extend_from_slice(line);
-                        self.state = ScrubState::Streamed { remaining: len };
+                        self.mask_tail.clear();
+                        self.state = ScrubState::Streamed {
+                            remaining: len,
+                            status: kind == b'!',
+                        };
                     }
                 }
             }
@@ -1650,6 +1679,132 @@ impl RespSecretScrubber {
         }
         Ok(())
     }
+}
+
+/// End of the RESP value starting at `pos` in a complete, already-framed reply.
+fn value_end(buf: &[u8], pos: usize, depth: usize) -> Result<usize, RespError> {
+    if depth > MAX_RESP_DEPTH {
+        return Err(RespError::TooDeep);
+    }
+    let Some((line, next)) = find_line(buf, pos, MAX_RESP_LINE_BYTES)? else {
+        return Err(RespError::BadLineEnding);
+    };
+    let Some((&kind, rest)) = line.split_first() else {
+        return Err(RespError::BadType);
+    };
+    match kind {
+        b'+' | b'-' | b':' | b'_' | b',' | b'#' | b'(' => Ok(next),
+        b'$' | b'=' | b'!' => {
+            let len = parse_decimal(rest)?;
+            if len < 0 {
+                return Ok(next);
+            }
+            let len = usize::try_from(len).map_err(|_| RespError::BadBulkLength)?;
+            let end = next.saturating_add(len).saturating_add(2);
+            if end > buf.len() {
+                return Err(RespError::BadBulkLength);
+            }
+            Ok(end)
+        }
+        b'*' | b'~' | b'>' | b'%' => {
+            let n = parse_decimal(rest)?;
+            if n < 0 {
+                return Ok(next);
+            }
+            let n = usize::try_from(n).map_err(|_| RespError::BadArrayLength)?;
+            let n = if kind == b'%' { n.saturating_mul(2) } else { n };
+            let mut at = next;
+            for _ in 0..n {
+                at = value_end(buf, at, depth + 1)?;
+            }
+            Ok(at)
+        }
+        _ => Err(RespError::BadType),
+    }
+}
+
+/// String payload of a simple or bulk string value spanning `buf[start..end]`.
+fn string_payload(buf: &[u8], start: usize, end: usize) -> Option<(u8, &[u8])> {
+    let value = buf.get(start..end)?;
+    let kind = *value.first()?;
+    match kind {
+        b'+' => Some((kind, value.get(1..value.len().checked_sub(2)?)?)),
+        b'$' => {
+            let nl = value.iter().position(|&b| b == b'\n')?;
+            Some((kind, value.get(nl + 1..value.len().checked_sub(2)?)?))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites the connection-identity fields of one complete `HELLO` reply (RESP2 array or RESP3
+/// map of key/value pairs): the value of a `user` / `username` key has the real username
+/// replaced by the ghost user. Every other field is copied unchanged. Non-aggregate replies
+/// (errors) are returned as is.
+pub fn rewrite_hello_identity(
+    frame: &[u8],
+    real_user: &[u8],
+    ghost_user: &[u8],
+) -> Result<Vec<u8>, RespError> {
+    if real_user.is_empty() || !matches!(frame.first(), Some(b'*' | b'%')) {
+        return Ok(frame.to_vec());
+    }
+    let Some((header, mut at)) = find_line(frame, 0, 32)? else {
+        return Err(RespError::BadLineEnding);
+    };
+    let n = parse_decimal(header.get(1..).unwrap_or_default())?;
+    let n = usize::try_from(n).map_err(|_| RespError::BadArrayLength)?;
+    let elements = if frame[0] == b'%' {
+        n.saturating_mul(2)
+    } else {
+        n
+    };
+    let mut spans = Vec::with_capacity(elements.min(256));
+    for _ in 0..elements {
+        let end = value_end(frame, at, 1)?;
+        spans.push((at, end));
+        at = end;
+    }
+    if at != frame.len() {
+        return Err(RespError::BadArrayLength);
+    }
+    let mut out = frame[..spans.first().map_or(frame.len(), |s| s.0)].to_vec();
+    let mut i = 0;
+    while i < spans.len() {
+        let (ks, ke) = spans[i];
+        out.extend_from_slice(&frame[ks..ke]);
+        let identity_key = string_payload(frame, ks, ke).is_some_and(|(_, k)| {
+            k.eq_ignore_ascii_case(b"user") || k.eq_ignore_ascii_case(b"username")
+        });
+        let Some(&(vs, ve)) = spans.get(i + 1) else {
+            break;
+        };
+        match string_payload(frame, vs, ve) {
+            Some((kind, value)) if identity_key => {
+                let mut rewritten = Vec::with_capacity(value.len());
+                let mut j = 0;
+                while j < value.len() {
+                    if value[j..].starts_with(real_user) {
+                        rewritten.extend_from_slice(ghost_user);
+                        j += real_user.len();
+                    } else {
+                        rewritten.push(value[j]);
+                        j += 1;
+                    }
+                }
+                if kind == b'$' {
+                    out.extend_from_slice(format!("${}\r\n", rewritten.len()).as_bytes());
+                } else {
+                    out.push(b'+');
+                }
+                out.extend_from_slice(&rewritten);
+                out.extend_from_slice(b"\r\n");
+            }
+            _ => out.extend_from_slice(&frame[vs..ve]),
+        }
+        i += 2;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,6 +2245,75 @@ mod tests {
             scrub_with(&[("123456", "GHOST")], &[], b":7\r\n", 8).expect("ok"),
             b":7\r\n".to_vec()
         );
+    }
+
+    #[test]
+    fn scrubber_rewrites_username_in_blob_errors() {
+        let data = b"!12\r\nERR user app\r\n$3\r\napp\r\n";
+        let out = scrub_with(&[], &[("app", "hyp_u")], data, 4).expect("ok");
+        assert_eq!(out, b"!14\r\nERR user hyp_u\r\n$3\r\napp\r\n".to_vec());
+    }
+
+    #[test]
+    fn scrubber_status_rewrite_at_the_cap_stays_within_the_framer_limit() {
+        // Grows a status line to exactly the framer's limit: must mask, not overflow.
+        let body_len = MAX_RESP_LINE_BYTES - 3;
+        let mut line = vec![b'a'; body_len - 1];
+        line.push(b'x');
+        let mut data = vec![b'+'];
+        data.extend_from_slice(&line);
+        data.extend_from_slice(b"\r\n");
+        let out = scrub_all(&[("x", "yy")], &data, 4096).expect("scrub");
+        assert_eq!(
+            out.len(),
+            data.len(),
+            "masked rather than grown past the limit"
+        );
+        assert!(frame_all(&out, 4096).is_ok());
+        let ok = scrub_all(&[("x", "yy")], b"+ax\r\n", 4).expect("scrub");
+        assert_eq!(ok, b"+ayy\r\n".to_vec());
+    }
+
+    #[test]
+    fn scrubber_errors_when_masking_cannot_hide_the_credential() {
+        let payload = vec![b'*'; 8];
+        let mut data = b"$8\r\n".to_vec();
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(b"\r\n");
+        // Growth forces the mask path, and an all-`*` password masks to itself.
+        let long_ghost = "G".repeat(MAX_SCRUB_BUFFERED_BULK);
+        assert_eq!(
+            scrub_all(&[("***", &long_ghost)], &data, 64),
+            Err(RespError::CredentialSurvivedMask)
+        );
+        let mut big = format!("${}\r\n", MAX_SCRUB_BUFFERED_BULK + 8).into_bytes();
+        big.extend(std::iter::repeat_n(b'*', MAX_SCRUB_BUFFERED_BULK + 8));
+        big.extend_from_slice(b"\r\n");
+        assert_eq!(
+            scrub_all(&[("***", "G")], &big, 65_536),
+            Err(RespError::CredentialSurvivedMask)
+        );
+    }
+
+    #[test]
+    fn hello_identity_rewrite_touches_only_user_fields() {
+        let resp3 = b"%3\r\n+server\r\n+redis\r\n$4\r\nuser\r\n$3\r\napp\r\n+modules\r\n*1\r\n%1\r\n+name\r\n+app\r\n";
+        let out = rewrite_hello_identity(resp3, b"app", b"hyp_u").expect("ok");
+        assert_eq!(
+            out,
+            b"%3\r\n+server\r\n+redis\r\n$4\r\nuser\r\n$5\r\nhyp_u\r\n+modules\r\n*1\r\n%1\r\n+name\r\n+app\r\n".to_vec()
+        );
+        let resp2 = b"*4\r\n$8\r\nusername\r\n+app\r\n$2\r\nid\r\n:7\r\n";
+        let out = rewrite_hello_identity(resp2, b"app", b"hyp_u").expect("ok");
+        assert_eq!(
+            out,
+            b"*4\r\n$8\r\nusername\r\n+hyp_u\r\n$2\r\nid\r\n:7\r\n".to_vec()
+        );
+        assert_eq!(
+            rewrite_hello_identity(b"-ERR no\r\n", b"app", b"x").expect("ok"),
+            b"-ERR no\r\n".to_vec()
+        );
+        assert!(rewrite_hello_identity(b"%1\r\n+user\r\n", b"app", b"x").is_err());
     }
 
     #[test]
