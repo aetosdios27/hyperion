@@ -1430,7 +1430,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
 
-    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support) {
+    let env_files = loaded_env_files(&args.env_files, auto_env_loaded);
+    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support, &env_files) {
         Ok(run) => run,
         Err(err) => {
             let _ = daemon.shutdown().await;
@@ -1456,13 +1457,14 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             coordinator: Arc::clone(&daemon.coordinator),
+            strict_env_file: strict_run.as_ref().map(|run| run.env_file.as_path()),
         })
         .await
         {
             Ok(codes) => codes,
             Err(err) => {
                 let _ = daemon.shutdown().await;
-                return Err(err);
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         }
     } else {
@@ -1520,7 +1522,14 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             command.env(var, &daemon.ca_cert_path);
         }
 
-        let mut child = match command.spawn() {
+        // --strict: the agent environment travels in a private file and is applied only at
+        // the final exec; the sandbox helpers start from a cleared, fixed environment.
+        let strict_env = match &strict_run {
+            Some(run) => strict_isolate_env(&mut command, &run.env_file),
+            None => Ok(()),
+        };
+        let spawned = strict_env.and_then(|()| command.spawn().map_err(anyhow::Error::from));
+        let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 let _ = daemon.shutdown().await;
@@ -1529,7 +1538,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 } else {
                     args.cmd[0].as_str()
                 };
-                return Err(err).with_context(|| format!("failed to spawn command '{program}'"));
+                let err = err.context(format!("failed to spawn command '{program}'"));
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         };
 
@@ -1588,39 +1598,80 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
 }
 
 /// v0.4 `--strict`: how the agent is spawned, plus the relays it reaches Hyperion through.
+#[cfg_attr(not(unix), allow(dead_code))] // never constructed off unix: --strict refuses
 struct StrictRun {
     program: String,
     args: Vec<String>,
+    /// Private file the agent environment is written to (read and deleted by the sandbox).
+    env_file: PathBuf,
     /// Kept alive until the run ends; dropping it stops the relays.
+    #[cfg(unix)]
     _relay: crate::sandbox_relay::StrictRelay,
+}
+
+/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`),
+/// absolute: they hold real secrets, so `--strict` hides them from the agent.
+fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: bool) -> Vec<PathBuf> {
+    let mut files = explicit.to_vec();
+    if auto_loaded_dotenv {
+        files.push(PathBuf::from(crate::storage::DEFAULT_DOTENV_FILENAME));
+    }
+    files
+}
+
+/// A failure to start the `--strict` sandbox is a setup failure (exit 125), never a plain
+/// command error the caller could mistake for the agent's own exit status.
+fn strict_spawn_error(err: anyhow::Error, strict: bool) -> anyhow::Error {
+    if strict {
+        err.context(crate::sandbox::StrictSetupError)
+    } else {
+        err
+    }
+}
+
+/// Moves the (fully assembled) child environment into the private agent env file and
+/// leaves the sandbox helper with only its trusted environment.
+fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()> {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (key, value) in command.as_std().get_envs() {
+        match value {
+            Some(value) => env.insert(key.to_owned(), value.to_owned()),
+            None => env.remove(key),
+        };
+    }
+    crate::sandbox::write_agent_env(env_file, env)?;
+    command.env_clear();
+    command.envs(crate::sandbox::helper_env());
+    Ok(())
 }
 
 /// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
 /// around the agent command, or `None` when strict mode is off.
+#[cfg(unix)]
 fn strict_command(
     daemon: &RunningDaemon,
     data_dir: &Path,
     args: &RunArgs,
     support: Option<crate::sandbox::StrictSupport>,
+    env_files: &[PathBuf],
 ) -> Result<Option<StrictRun>> {
     let Some(support) = support else {
         return Ok(None);
     };
-    let mut listener_ports = vec![daemon.proxy_addr.port()];
-    listener_ports.extend(
-        daemon
-            .pg_proxies
-            .iter()
-            .map(|(_, _, h)| h.local_addr.port()),
-    );
-    let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_ports)?;
+    let mut listener_addrs = vec![daemon.proxy_addr];
+    listener_addrs.extend(daemon.pg_proxies.iter().map(|(_, _, h)| h.local_addr));
+    let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_addrs)?;
     let forward_dir = relay.dir();
+    let env_file = forward_dir.join("agent.env");
     let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
         data_dir,
-        listener_ports: &listener_ports,
+        listener_addrs: &listener_addrs,
         ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
         policy_path: daemon.policy.path.as_deref(),
         forward_dir: Some(&forward_dir),
+        env_files,
+        agent_env: Some(&env_file),
     })?;
     let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
         ("sandbox-agent", &args.cmd)
@@ -1637,21 +1688,29 @@ fn strict_command(
             format!("{} · private network namespace", support.describe())
         )
     );
-    for gap in support.open_gaps() {
-        anstream::eprintln!(
-            "  {} {}",
-            paint(WARN, "!"),
-            paint(
-                BOLD,
-                format!("--strict on this kernel does not block {gap}")
-            )
-        );
+    for limit in support.limitations() {
+        anstream::eprintln!("  {} {}", paint(WARN, "!"), paint(DIM, limit));
     }
     Ok(Some(StrictRun {
         program: wrapped_program,
         args: wrapped_args,
+        env_file,
         _relay: relay,
     }))
+}
+
+#[cfg(not(unix))]
+fn strict_command(
+    _daemon: &RunningDaemon,
+    _data_dir: &Path,
+    _args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    _env_files: &[PathBuf],
+) -> Result<Option<StrictRun>> {
+    match support {
+        None => Ok(None),
+        Some(_) => anyhow::bail!("--strict is unsupported on this platform"),
+    }
 }
 
 fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
@@ -2021,6 +2080,26 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[test]
+    fn strict_spawn_failures_map_to_setup_error_only_in_strict_mode() {
+        let err = || anyhow::anyhow!("failed to spawn command 'agent'");
+        assert!(crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), true)
+        ));
+        assert!(!crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), false)
+        ));
+    }
+
+    #[test]
+    fn strict_hides_explicit_and_auto_loaded_env_files() {
+        let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
+        assert_eq!(super::loaded_env_files(&explicit, false), explicit);
+        let auto = super::loaded_env_files(&[], true);
+        assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
+        assert!(super::loaded_env_files(&[], false).is_empty());
+    }
 
     #[test]
     fn merge_no_proxy_none_returns_loopback_defaults() {

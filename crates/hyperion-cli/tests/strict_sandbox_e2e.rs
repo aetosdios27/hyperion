@@ -15,7 +15,9 @@ use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::sandbox::{
     SANDBOX_EXEC_SUBCOMMAND, SANDBOX_SETUP_FAILED_EXIT, SIMULATE_UNSUPPORTED_ENV, probe_support,
 };
-use hyperion_cli::sandbox_net::{PROBE_NETNS_SUBCOMMAND, SIMULATE_NO_USERNS_ENV};
+use hyperion_cli::sandbox_net::{
+    PROBE_NETNS_SUBCOMMAND, SIMULATE_NO_USERNS_ENV, forward_socket_path,
+};
 use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
 use tempfile::tempdir;
 
@@ -108,16 +110,24 @@ fn zz_strict_probe_child() {
     let report =
         |name: &str, ok: bool| println!("PROBE {name}={}", if ok { "ok" } else { "denied" });
 
-    // The proxy port: explicit, or taken from the HTTPS_PROXY Hyperion injected.
-    let proxy_port = std::env::var("HYP_PROBE_ALLOW_PORT").ok().or_else(|| {
-        std::env::var("HTTPS_PROXY").ok().and_then(|u| {
-            u.rsplit(':')
-                .next()
-                .map(|p| p.trim_end_matches('/').to_owned())
-        })
-    });
-    if let Some(port) = proxy_port.and_then(|p| p.parse::<u16>().ok()) {
-        report("connect_allowed", try_connect(port));
+    // The proxy: an explicit port, or the exact address in the HTTPS_PROXY Hyperion injected.
+    let proxy_addr: Option<std::net::SocketAddr> = std::env::var("HYP_PROBE_ALLOW_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .map(|port| ([127, 0, 0, 1], port).into())
+        .or_else(|| {
+            std::env::var("HTTPS_PROXY").ok().and_then(|u| {
+                u.trim_start_matches("http://")
+                    .trim_end_matches('/')
+                    .parse()
+                    .ok()
+            })
+        });
+    if let Some(addr) = proxy_addr {
+        report(
+            "connect_allowed",
+            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
+        );
     }
     if let Some(port) = std::env::var("HYP_PROBE_DENY_PORT")
         .ok()
@@ -190,6 +200,46 @@ fn zz_strict_probe_child() {
     if let Ok(path) = std::env::var("HYP_PROBE_WRITE_OK_FILE") {
         report("write_workdir", fs::write(path, "ok").is_ok());
     }
+    if std::env::var("HYP_PROBE_SOCKETS").is_ok() {
+        use rustix::net::{AddressFamily, SocketType, socket};
+        const AF_VSOCK: u16 = 40;
+        report(
+            "vsock",
+            socket(AddressFamily::from_raw(AF_VSOCK), SocketType::STREAM, None).is_ok(),
+        );
+        report(
+            "packet",
+            socket(AddressFamily::PACKET, SocketType::DGRAM, None).is_ok(),
+        );
+        report("socketpair", std::os::unix::net::UnixStream::pair().is_ok());
+    }
+    if let Ok(path) = std::env::var("HYP_PROBE_UNIX_PATH") {
+        report(
+            "connect_host_unix",
+            std::os::unix::net::UnixStream::connect(path).is_ok(),
+        );
+    }
+    if let Ok(var) = std::env::var("HYP_PROBE_ENV_VAR") {
+        report("agent_env", std::env::var_os(var).is_some());
+    }
+    if let Ok(tag) = std::env::var("HYP_PROBE_ORPHAN_TAG") {
+        // A detached background process the agent leaves behind.
+        let spawned = Command::new("sh")
+            .args(["-c", "sleep 300; :", &tag])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        report("orphan_spawned", spawned);
+    }
+    if let Ok(path) = std::env::var("HYP_PROBE_WAIT_FILE") {
+        // Stay alive (bounded) until the test has inspected the running sandbox.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !Path::new(&path).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// The host's primary non-loopback IPv4 address, if any (no packet is sent).
@@ -200,10 +250,13 @@ fn host_ip() -> Option<std::net::IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
-/// Serves `<dir>/<port>.sock` like `hyperion run` does: relays to `127.0.0.1:<port>`.
+/// Serves the forward socket for `127.0.0.1:<port>` like `hyperion run` does.
 fn serve_forward_socket(dir: &Path, port: u16) {
-    let listener =
-        std::os::unix::net::UnixListener::bind(dir.join(format!("{port}.sock"))).expect("uds");
+    let listener = std::os::unix::net::UnixListener::bind(forward_socket_path(
+        dir,
+        ([127, 0, 0, 1], port).into(),
+    ))
+    .expect("uds");
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut unix) = conn else { return };
@@ -237,15 +290,17 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
     let denied_port = denied.local_addr().expect("addr").port();
     serve_forward_socket(fwd.path(), allowed_port);
 
+    let env_file = fresh_agent_env_path();
     let mut cmd = Command::new(hyperion_bin());
     cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
         .args(["--forward-dir", fwd.path().to_str().expect("utf-8")])
-        .args(["--allow-tcp-port", &allowed_port.to_string()])
+        .args(["--forward", &format!("127.0.0.1:{allowed_port}")])
         .args(["--hide", home.path().to_str().expect("utf-8")])
         .args([
             "--read-only",
             home.path().join("ca.pem").to_str().expect("utf-8"),
         ])
+        .args(["--agent-env", env_file.to_str().expect("utf-8")])
         .arg("--")
         .args(probe_argv())
         .env(PROBE_ENV, "1")
@@ -261,7 +316,7 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
     if let Some(addr) = external {
         cmd.env("HYP_PROBE_EXTERNAL_ADDR", addr.to_string());
     }
-    let out = cmd.output().expect("run sandbox-exec");
+    let out = output_with_agent_env(&mut cmd, &env_file);
     assert!(
         out.status.success(),
         "sandboxed probe failed: {}",
@@ -479,11 +534,36 @@ fn probe_cmd() -> Command {
     cmd
 }
 
-fn sandbox_exec_probe(home: &Path) -> Command {
+/// A fresh path for a hand-run `__sandbox-exec`'s private agent env file.
+fn fresh_agent_env_path() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir().join(format!("hyp-strict-e2e-env-{}-{n}", std::process::id()))
+}
+
+/// Runs a hand-built `__sandbox-exec` (with `--agent-env env_file`) the way `hyperion run`
+/// does: the command's full environment moves to the agent env file first.
+fn output_with_agent_env(cmd: &mut Command, env_file: &Path) -> Output {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => env.insert(key.to_owned(), value.to_owned()),
+            None => env.remove(key),
+        };
+    }
+    hyperion_cli::sandbox::write_agent_env(env_file, env).expect("agent env");
+    let out = cmd.output().expect("run sandbox-exec");
+    let _ = fs::remove_file(env_file);
+    out
+}
+
+fn sandbox_exec_probe(home: &Path, env_file: &Path) -> Command {
     let mut cmd = Command::new(hyperion_bin());
     cmd.env_remove(SIMULATE_NO_USERNS_ENV);
     cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
         .args(["--hide", home.to_str().expect("utf-8")])
+        .args(["--agent-env", env_file.to_str().expect("utf-8")])
         .arg("--")
         .args(probe_argv())
         .env(PROBE_ENV, "1")
@@ -515,10 +595,11 @@ fn strict_child_cannot_use_kernel_keyrings() {
         .env("HYP_PROBE_KEY_DESC", &desc)
         .output()
         .expect("probe");
-    let strict = sandbox_exec_probe(home.path())
-        .env("HYP_PROBE_KEY_DESC", &desc)
-        .output()
-        .expect("sandboxed probe");
+    let env_file = fresh_agent_env_path();
+    let strict = output_with_agent_env(
+        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_KEY_DESC", &desc),
+        &env_file,
+    );
     let _ = key.invalidate();
 
     assert_eq!(probe_result(&open, "read_keyring"), "ok");
@@ -553,10 +634,11 @@ fn strict_child_does_not_inherit_open_descriptors() {
         .env("HYP_PROBE_INHERITED_FD", &fd)
         .output()
         .expect("probe");
-    let strict = sandbox_exec_probe(home.path())
-        .env("HYP_PROBE_INHERITED_FD", &fd)
-        .output()
-        .expect("sandboxed probe");
+    let env_file = fresh_agent_env_path();
+    let strict = output_with_agent_env(
+        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_INHERITED_FD", &fd),
+        &env_file,
+    );
     drop(file);
 
     assert_eq!(probe_result(&open, "inherited_fd"), "ok");
@@ -725,4 +807,343 @@ fn sandbox_processes_for(home: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+/// Every live process whose command line contains `needle`.
+fn processes_matching(needle: &str) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if cmdline.contains(needle) && pid != std::process::id() {
+            found.push((pid, cmdline));
+        }
+    }
+    found
+}
+
+/// Polls (bounded) until `cond` holds.
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A strict `run` of the probe that stays alive until `wait` exists; the extra libtest
+/// filter `tag` (matches no test) makes the agent's command line unique.
+fn spawn_waiting_run(home: &Path, work: &Path, wait: &Path, tag: &str) -> std::process::Child {
+    cli_cmd(home, work)
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .arg(tag)
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_WAIT_FILE", wait)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn run --strict")
+}
+
+#[test]
+fn strict_allowlists_socket_families_and_blocks_host_unix_sockets() {
+    if !strict_or_skip("strict_allowlists_socket_families_and_blocks_host_unix_sockets") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    // A host pathname socket in a fully granted directory (ssh-agent, docker.sock, ...).
+    let sock = work.path().join("host.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind host socket");
+    let open = probe_cmd()
+        .env("HYP_PROBE_UNIX_PATH", &sock)
+        .output()
+        .expect("probe");
+    assert_eq!(probe_result(&open, "connect_host_unix"), "ok");
+
+    let env_file = fresh_agent_env_path();
+    let out = output_with_agent_env(
+        sandbox_exec_probe(home.path(), &env_file)
+            .env("HYP_PROBE_SOCKETS", "1")
+            .env("HYP_PROBE_UNIX_PATH", &sock),
+        &env_file,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(probe_result(&out, "vsock"), "denied");
+    assert_eq!(probe_result(&out, "packet"), "denied");
+    assert_eq!(probe_result(&out, "socketpair"), "ok");
+    assert_eq!(probe_result(&out, "connect_host_unix"), "denied");
+}
+
+#[test]
+fn strict_helpers_run_with_a_clean_env_and_only_the_agent_gets_its_env() {
+    if !strict_or_skip("strict_helpers_run_with_a_clean_env_and_only_the_agent_gets_its_env") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let wait = work.path().join("go");
+    let child = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("LD_PRELOAD", "")
+        .env("GLIBC_TUNABLES", "")
+        .env("HYP_PROBE_MARKER", "agent-only-marker")
+        .env("HYP_PROBE_ENV_VAR", "HYP_PROBE_MARKER")
+        .env("HYP_PROBE_WAIT_FILE", &wait)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let needle = home.path().to_string_lossy().into_owned();
+    let helpers = |p: &(u32, String)| p.1.contains("__sandbox-") && p.1.contains(&needle);
+    assert!(
+        wait_until(|| processes_matching("__sandbox-")
+            .iter()
+            .filter(|p| helpers(p))
+            .count()
+            >= 2),
+        "sandbox helpers never appeared"
+    );
+    let mut inspected = 0;
+    for (pid, cmdline) in processes_matching("__sandbox-")
+        .iter()
+        .filter(|p| helpers(p))
+    {
+        let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
+            continue;
+        };
+        inspected += 1;
+        let environ = String::from_utf8_lossy(&raw).into_owned();
+        for var in environ.split('\0').filter(|v| !v.is_empty()) {
+            let key = var.split('=').next().unwrap_or_default();
+            assert!(
+                key == "PATH" || key.starts_with("HYPERION_STRICT_SIMULATE_"),
+                "helper {cmdline} inherited {key}"
+            );
+        }
+    }
+    fs::write(&wait, "").expect("release");
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(inspected >= 2, "could not inspect the helper environments");
+    assert_eq!(probe_result(&out, "agent_env"), "ok");
+    // The private env file is gone once the agent started.
+    let leftovers: Vec<_> = fs::read_dir(home.path())
+        .expect("home")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("fwd-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "forward dir left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn run_strict_refuses_sockets_and_protected_files_as_stdio() {
+    use std::os::fd::OwnedFd;
+    if !strict_or_skip("run_strict_refuses_sockets_and_protected_files_as_stdio") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let marker = work.path().join("child-ran");
+    let inside = fs::File::create(home.path().join("captured.log")).expect("file in home");
+    let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let cases: Vec<(&str, std::process::Stdio)> = vec![
+        ("protected file", inside.into()),
+        ("socket", OwnedFd::from(sock).into()),
+    ];
+    for (what, stdout) in cases {
+        let out = cli_cmd(home.path(), work.path())
+            .args(["run", "--no-pty", "--strict", "--", "touch"])
+            .arg(&marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("run --strict");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("stdout is"),
+            "{what}"
+        );
+        assert!(!marker.exists(), "{what}: the agent ran");
+    }
+    // A plain file outside protected paths is fine.
+    let ok = fs::File::create(work.path().join("out.log")).expect("file");
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null())
+        .stdout(ok)
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(marker.exists());
+}
+
+#[test]
+fn run_strict_dials_the_exact_proxy_address() {
+    if !strict_or_skip("run_strict_dials_the_exact_proxy_address") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    if TcpListener::bind("[::1]:0").is_ok() {
+        let out = cli_cmd(home.path(), work.path())
+            .args([
+                "run",
+                "--no-pty",
+                "--strict",
+                "--proxy-addr",
+                "[::1]:0",
+                "--",
+            ])
+            .args(probe_argv())
+            .env(PROBE_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run --strict");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(probe_result(&out, "connect_allowed"), "ok");
+    } else {
+        eprintln!("SKIP IPv6 proxy check: no ::1 here");
+    }
+    // A listener on a non-loopback address cannot be re-exposed faithfully: refuse.
+    let marker = work.path().join("child-ran");
+    let addr = host_ip().map_or_else(|| "192.0.2.1:0".to_owned(), |ip| format!("{ip}:0"));
+    let out = cli_cmd(home.path(), work.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--strict",
+            "--proxy-addr",
+            &addr,
+            "--",
+            "touch",
+        ])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if host_ip().is_some() {
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!marker.exists());
+}
+
+#[test]
+fn killing_the_forwarder_stops_the_agent_and_fails_the_run() {
+    if !strict_or_skip("killing_the_forwarder_stops_the_agent_and_fails_the_run") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let tag = format!("zz-agent-tag-{}", std::process::id());
+    let child = spawn_waiting_run(home.path(), work.path(), &work.path().join("never"), &tag);
+    let needle = home.path().to_string_lossy().into_owned();
+    let forwarder = || {
+        processes_matching("__sandbox-forward")
+            .into_iter()
+            .find(|p| p.1.contains(&needle))
+    };
+    assert!(wait_until(
+        || forwarder().is_some() && !processes_matching(&tag).is_empty()
+    ));
+    let (pid, _) = forwarder().expect("forwarder");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill forwarder");
+    let out = child.wait_with_output().expect("wait");
+    assert_ne!(out.status.code(), Some(0), "the run must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("forwarder exited unexpectedly"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        wait_until(|| processes_matching(&tag).is_empty()),
+        "the agent survived"
+    );
+}
+
+#[test]
+fn background_processes_die_with_the_strict_run() {
+    if !strict_or_skip("background_processes_die_with_the_strict_run") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let tag = format!("zz-orphan-{}", std::process::id());
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_ORPHAN_TAG", &tag)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(probe_result(&out, "orphan_spawned"), "ok");
+    assert!(
+        wait_until(|| processes_matching(&tag).is_empty()),
+        "background process outlived the run: {:?}",
+        processes_matching(&tag)
+    );
 }

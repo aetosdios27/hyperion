@@ -40,6 +40,9 @@ pub struct PtyRunConfig<'a> {
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
     pub secret_env_bindings: &'a [(String, String)],
     pub coordinator: Arc<EscalationCoordinator>,
+    /// v0.4 `--strict`: the private file the assembled agent environment moves to; the
+    /// spawned sandbox helper itself then gets only its fixed, trusted environment.
+    pub strict_env_file: Option<&'a Path>,
 }
 
 /// Coordinates pausing raw stdin/stdout forwarding while the alternate-screen permission card
@@ -182,6 +185,18 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     }
     for var in ADDITIVE_CA_CERT_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
+    }
+
+    if let Some(env_file) = config.strict_env_file {
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
+            .iter_full_env_as_str()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        crate::sandbox::write_agent_env(env_file, env)?;
+        cmd.env_clear();
+        for (key, value) in crate::sandbox::helper_env() {
+            cmd.env(key, value);
+        }
     }
 
     let mut child = pair

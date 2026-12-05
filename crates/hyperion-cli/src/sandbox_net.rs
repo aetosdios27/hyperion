@@ -1,13 +1,15 @@
-//! `--strict` network isolation (v0.4): the agent runs in a fresh user + network namespace
-//! whose only interface is `lo`, so no external address is routable at all. Hyperion's own
-//! listeners are re-exposed inside the namespace on `127.0.0.1:<same port>` by a forwarder
-//! that relays each connection to a per-run UNIX socket served by the parent `hyperion run`.
+//! `--strict` network isolation (v0.4): the agent runs in a fresh user + network + PID
+//! namespace whose only interface is `lo`, so no external address is routable at all.
+//! Hyperion's own listeners are re-exposed inside the namespace on their exact address by a
+//! forwarder (the namespace's PID 1) that relays each connection to a per-run UNIX socket
+//! served by the parent `hyperion run`.
 //!
 //! Landlock's TCP rule (port-only, address-agnostic) stays on as defence in depth.
 //!
 //! Everything here is safe Rust: `unshare` via `nix`, uid/gid maps via `/proc/self/*_map`,
 //! `lo` up via a hand-built `RTM_NEWLINK` netlink request over a `rustix` socket.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -22,9 +24,64 @@ pub const MAX_FORWARD_CONNECTIONS: usize = 256;
 /// `sun_path` is 108 bytes including the NUL terminator.
 pub const MAX_UNIX_SOCKET_PATH: usize = 107;
 
-/// The per-port UNIX socket path inside a run's forward directory.
-pub fn forward_socket_path(dir: &Path, port: u16) -> PathBuf {
-    dir.join(format!("{port}.sock"))
+/// The per-listener UNIX socket path inside a run's forward directory, e.g.
+/// `127.0.0.1_8080.sock` or `___1__8080.sock` for `[::1]:8080`.
+pub fn forward_socket_path(dir: &Path, addr: SocketAddr) -> PathBuf {
+    let name: String = addr
+        .to_string()
+        .chars()
+        .map(|c| if matches!(c, ':' | '[' | ']') { '_' } else { c })
+        .collect();
+    dir.join(format!("{name}.sock"))
+}
+
+/// The address the parent relay dials for a forwarded listener: the listener itself, or
+/// the loopback of the same family when it listens on the unspecified address.
+pub fn dial_addr(addr: SocketAddr) -> SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), addr.port())
+        }
+        _ => addr,
+    }
+}
+
+/// Validates a netlink ACK for request `seq`: it must come from the kernel (`sender_pid`
+/// 0), be an `NLMSG_ERROR` carrying our sequence number, and report success.
+pub fn parse_netlink_ack(reply: &[u8], seq: u32, sender_pid: u32) -> Result<()> {
+    const NLMSG_ERROR: u16 = 2;
+    if sender_pid != 0 {
+        bail!("netlink reply not from the kernel");
+    }
+    let field = |range: std::ops::Range<usize>| {
+        reply
+            .get(range)
+            .ok_or_else(|| anyhow::anyhow!("short netlink reply"))
+    };
+    let len = field(0..4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))?;
+    let ty = field(4..6).map(|b| u16::from_ne_bytes([b[0], b[1]]))?;
+    let got_seq = field(8..12).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))?;
+    let code = field(16..20).map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))?;
+    if usize::try_from(len).map_or(true, |l| l < 20 || l > reply.len()) {
+        bail!("malformed netlink reply");
+    }
+    if ty != NLMSG_ERROR {
+        bail!("unexpected netlink reply type {ty}");
+    }
+    if got_seq != seq {
+        bail!("netlink reply for another request (seq {got_seq})");
+    }
+    if code != 0 {
+        bail!(
+            "RTM_NEWLINK failed: {}",
+            std::io::Error::from_raw_os_error(code.saturating_neg())
+        );
+    }
+    Ok(())
 }
 
 /// Validates that a forward socket path fits in `sun_path` (fail closed otherwise).
@@ -137,15 +194,15 @@ mod linux {
     use anyhow::{Result, anyhow, bail};
 
     use super::{
-        MAX_FORWARD_CONNECTIONS, check_socket_path, forward_socket_path, simulated_unavailable,
-        userns_diagnosis,
+        MAX_FORWARD_CONNECTIONS, check_socket_path, forward_socket_path, parse_netlink_ack,
+        simulated_unavailable, userns_diagnosis,
     };
 
     const RTM_NEWLINK: u16 = 16;
     const NLM_F_REQUEST: u16 = 0x1;
     const NLM_F_ACK: u16 = 0x4;
-    const NLMSG_ERROR: u16 = 2;
     const IFF_UP: u32 = 0x1;
+    const NETLINK_SEQ: u32 = 1;
 
     fn userns_error(step: &str, err: impl std::fmt::Display) -> anyhow::Error {
         match userns_diagnosis() {
@@ -161,7 +218,9 @@ mod linux {
     }
 
     /// Moves the calling (single-threaded) process into a new user + network namespace,
-    /// keeps its uid/gid, and brings `lo` up. After this, only loopback is routable.
+    /// keeps its uid/gid, and brings `lo` up. After this, only loopback is routable. Its
+    /// children are born into a new PID namespace (the first one becomes its init), and
+    /// the caller can no longer create threads.
     pub fn isolate_network() -> Result<()> {
         use nix::sched::{CloneFlags, unshare};
         if simulated_unavailable() {
@@ -172,7 +231,7 @@ mod linux {
         }
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
-        unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET)
+        unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWPID)
             .map_err(|e| userns_error("unshare", e))?;
         std::fs::write("/proc/self/setgroups", "deny").map_err(|e| userns_error("setgroups", e))?;
         std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))
@@ -184,7 +243,10 @@ mod linux {
 
     fn bring_loopback_up() -> Result<()> {
         use rustix::net::netlink::SocketAddrNetlink;
-        use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, recv, sendto, socket};
+        use rustix::net::sockopt::{Timeout, set_socket_timeout};
+        use rustix::net::{
+            AddressFamily, RecvFlags, SendFlags, SocketType, recvfrom, sendto, socket,
+        };
 
         let inet = socket(AddressFamily::INET, SocketType::DGRAM, None)?;
         let index = rustix::net::netdevice::name_to_index(&inet, "lo")?;
@@ -195,7 +257,7 @@ mod linux {
         msg.extend_from_slice(&32u32.to_ne_bytes()); // nlmsg_len
         msg.extend_from_slice(&RTM_NEWLINK.to_ne_bytes()); // nlmsg_type
         msg.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes()); // nlmsg_flags
-        msg.extend_from_slice(&1u32.to_ne_bytes()); // nlmsg_seq
+        msg.extend_from_slice(&NETLINK_SEQ.to_ne_bytes()); // nlmsg_seq
         msg.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid
         msg.push(0); // ifi_family = AF_UNSPEC
         msg.push(0); // pad
@@ -205,51 +267,38 @@ mod linux {
         msg.extend_from_slice(&IFF_UP.to_ne_bytes()); // ifi_change
         sendto(&nl, &msg, SendFlags::empty(), &SocketAddrNetlink::new(0, 0))?;
 
+        set_socket_timeout(&nl, Timeout::Recv, Some(std::time::Duration::from_secs(5)))?;
         let mut buf = [0u8; 512];
-        let (n, _) = recv(&nl, &mut buf, RecvFlags::empty())?;
+        let (n, _, from) = recvfrom(&nl, &mut buf, RecvFlags::empty())?;
+        let sender = from
+            .and_then(|a| SocketAddrNetlink::try_from(a).ok())
+            .map(|a| a.pid())
+            .ok_or_else(|| anyhow!("netlink reply without a kernel sender"))?;
         let reply = buf.get(..n).ok_or_else(|| anyhow!("short netlink reply"))?;
-        let ty = reply
-            .get(4..6)
-            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
-            .ok_or_else(|| anyhow!("short netlink reply"))?;
-        let code = reply
-            .get(16..20)
-            .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or_else(|| anyhow!("short netlink reply"))?;
-        if ty != NLMSG_ERROR {
-            bail!("unexpected netlink reply type {ty}");
-        }
-        if code != 0 {
-            bail!(
-                "RTM_NEWLINK failed: {}",
-                std::io::Error::from_raw_os_error(code.saturating_neg())
-            );
-        }
-        Ok(())
+        parse_netlink_ack(reply, NETLINK_SEQ, sender)
     }
 
-    /// Binds `127.0.0.1:<port>` for every port (in the current, isolated namespace) and
-    /// relays each accepted connection to `<dir>/<port>.sock`. Threads end with the process.
+    /// Binds every listener address (in the current, isolated namespace) and relays each
+    /// accepted connection to its socket in `dir`. Threads end with the process.
     pub fn start_forwarders(
         dir: Option<&Path>,
-        ports: &std::collections::BTreeSet<u16>,
+        addrs: &std::collections::BTreeSet<std::net::SocketAddr>,
     ) -> Result<()> {
-        if ports.is_empty() {
+        if addrs.is_empty() {
             return Ok(());
         }
         let Some(dir) = dir else {
-            bail!("strict sandbox: allowed ports require a forward directory");
+            bail!("strict sandbox: forwarded listeners require a forward directory");
         };
         let active = Arc::new(AtomicUsize::new(0));
-        for port in ports {
-            let sock = forward_socket_path(dir, *port);
+        for addr in addrs {
+            let sock = forward_socket_path(dir, *addr);
             check_socket_path(&sock)?;
-            let listener = TcpListener::bind(("127.0.0.1", *port)).map_err(|e| {
-                anyhow!("strict sandbox: cannot bind forwarder on port {port}: {e}")
-            })?;
+            let listener = TcpListener::bind(addr)
+                .map_err(|e| anyhow!("strict sandbox: cannot bind forwarder on {addr}: {e}"))?;
             let active = Arc::clone(&active);
             std::thread::Builder::new()
-                .name(format!("hyperion-fwd-{port}"))
+                .name(format!("hyperion-fwd-{}", addr.port()))
                 .spawn(move || accept_loop(&listener, &sock, &active))
                 .map_err(|e| anyhow!("strict sandbox: cannot start forwarder: {e}"))?;
         }

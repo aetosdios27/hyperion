@@ -64,13 +64,15 @@ pub const MAX_DIR_ENTRIES: usize = 16_384;
 /// Upper bound on the total number of filesystem grants (kernel rule count).
 pub const MAX_FS_GRANTS: usize = 65_536;
 /// Upper bound on the encoded argument count of `__sandbox-exec` before `--`.
-const MAX_PLAN_ARGS: usize = 2 * (MAX_ALLOWED_PORTS + MAX_PROTECTED_PATHS);
+const MAX_PLAN_ARGS: usize = 2 * (2 * MAX_ALLOWED_PORTS + MAX_PROTECTED_PATHS + 3);
 
 const ARG_ALLOW_PORT: &str = "--allow-tcp-port";
 const ARG_HIDE: &str = "--hide";
 const ARG_READ_ONLY: &str = "--read-only";
 const ARG_FORWARD_DIR: &str = "--forward-dir";
 const ARG_SUPERVISOR_PID: &str = "--supervisor-pid";
+const ARG_FORWARD: &str = "--forward";
+const ARG_AGENT_ENV: &str = "--agent-env";
 
 /// What the sandboxed child may do with a protected path (and everything beneath it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,8 +91,12 @@ pub struct StrictPlan {
     pub protected: BTreeMap<PathBuf, PathAccess>,
     /// Directory holding `<port>.sock` UNIX sockets that reach the real listeners.
     pub forward_dir: Option<PathBuf>,
-    /// Pid of the outer supervisor (inner process only); the agent dies with it.
+    /// Pid of the outer supervisor (inner process only).
     pub supervisor_pid: Option<u32>,
+    /// Exact listener addresses re-exposed inside the namespace (each also allows its port).
+    pub forwards: BTreeSet<std::net::SocketAddr>,
+    /// Private file carrying the agent's environment; applied only at the final exec.
+    pub agent_env: Option<PathBuf>,
 }
 
 impl StrictPlan {
@@ -102,6 +108,23 @@ impl StrictPlan {
         self.allow_tcp_ports.insert(port);
         if self.allow_tcp_ports.len() > MAX_ALLOWED_PORTS {
             bail!("strict sandbox: more than {MAX_ALLOWED_PORTS} allowed TCP ports");
+        }
+        Ok(())
+    }
+
+    /// Re-exposes the listener at `addr` inside the namespace. Only loopback or unspecified
+    /// addresses can be represented there (the namespace has nothing but `lo`).
+    pub fn add_forward(&mut self, addr: std::net::SocketAddr) -> Result<()> {
+        if !(addr.ip().is_loopback() || addr.ip().is_unspecified()) {
+            bail!(
+                "strict sandbox: listener {addr} is neither loopback nor unspecified and cannot \
+                 be re-exposed inside the sandbox"
+            );
+        }
+        self.allow_port(addr.port())?;
+        self.forwards.insert(addr);
+        if self.forwards.len() > MAX_ALLOWED_PORTS {
+            bail!("strict sandbox: more than {MAX_ALLOWED_PORTS} forwarded listeners");
         }
         Ok(())
     }
@@ -140,6 +163,17 @@ impl StrictPlan {
         if let Some(pid) = self.supervisor_pid {
             out.push(ARG_SUPERVISOR_PID.to_owned());
             out.push(pid.to_string());
+        }
+        if let Some(env) = &self.agent_env {
+            let Some(s) = env.to_str() else {
+                bail!("strict sandbox: agent env path is not valid UTF-8");
+            };
+            out.push(ARG_AGENT_ENV.to_owned());
+            out.push(s.to_owned());
+        }
+        for addr in &self.forwards {
+            out.push(ARG_FORWARD.to_owned());
+            out.push(addr.to_string());
         }
         for port in &self.allow_tcp_ports {
             out.push(ARG_ALLOW_PORT.to_owned());
@@ -200,14 +234,18 @@ pub fn is_strict_setup_error(err: &anyhow::Error) -> bool {
 /// Inputs for the plan of one `hyperion run --strict` session.
 pub struct RunPlanInputs<'a> {
     pub data_dir: &'a Path,
-    /// The MITM proxy port and every Ghost listener port of this run.
-    pub listener_ports: &'a [u16],
+    /// The MITM proxy and every Ghost listener address of this run, exactly as bound.
+    pub listener_addrs: &'a [std::net::SocketAddr],
     /// CA files the child needs (read-only) for TLS through the proxy.
     pub ca_paths: &'a [&'a Path],
     /// The policy file actually loaded for this run, if any.
     pub policy_path: Option<&'a Path>,
     /// Per-run directory of `<port>.sock` relays (under the hidden data dir).
     pub forward_dir: Option<&'a Path>,
+    /// `.env` / `--env-file` files loaded for this run (hold real secrets): hidden.
+    pub env_files: &'a [PathBuf],
+    /// Private file carrying the agent environment (inside the forward dir).
+    pub agent_env: Option<&'a Path>,
 }
 
 /// Builds the strict plan for a run: hide the data dir (except the CA certs and the loaded
@@ -215,8 +253,8 @@ pub struct RunPlanInputs<'a> {
 /// TCP connect only to this run's listeners.
 pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
     let mut plan = StrictPlan::default();
-    for port in inputs.listener_ports {
-        plan.allow_port(*port)?;
+    for addr in inputs.listener_addrs {
+        plan.add_forward(*addr)?;
     }
     let data_dir = absolutize(inputs.data_dir)?;
     plan.protect(data_dir, PathAccess::Hidden)?;
@@ -231,6 +269,12 @@ pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
         // Normally already inside the hidden data dir; hide it explicitly regardless.
         plan.protect(dir.clone(), PathAccess::Hidden)?;
         plan.forward_dir = Some(dir);
+    }
+    for env_file in inputs.env_files {
+        plan.protect(absolutize(env_file)?, PathAccess::Hidden)?;
+    }
+    if let Some(env) = inputs.agent_env {
+        plan.agent_env = Some(absolutize(env)?);
     }
     Ok(plan)
 }
@@ -289,6 +333,20 @@ pub fn parse_sandbox_exec_args(args: &[OsString]) -> Result<(StrictPlan, Vec<OsS
                     bail!("strict sandbox: invalid or repeated forward dir");
                 }
                 plan.forward_dir = Some(dir);
+            }
+            ARG_FORWARD => {
+                let addr = value
+                    .to_str()
+                    .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+                    .context("strict sandbox: invalid forward address")?;
+                plan.add_forward(addr)?;
+            }
+            ARG_AGENT_ENV => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || plan.agent_env.is_some() {
+                    bail!("strict sandbox: invalid or repeated agent env path");
+                }
+                plan.agent_env = Some(path);
             }
             ARG_SUPERVISOR_PID => {
                 let pid = value
@@ -531,36 +589,63 @@ impl StrictSupport {
         self.abi >= 10
     }
 
-    /// Residual escape routes on this kernel, for an honest warning.
-    pub fn open_gaps(&self) -> Vec<&'static str> {
-        let mut gaps = Vec::new();
-        if !self.scopes() {
-            gaps.push("abstract UNIX sockets and signals (needs Landlock ABI 6)");
-        }
+    /// What `--strict` cannot offer on this kernel. These are usability limits, not escape
+    /// routes: the private network/PID namespaces and the seccomp socket-family allowlist
+    /// close what older Landlock ABIs leave open.
+    pub fn limitations(&self) -> Vec<&'static str> {
+        let mut limits = Vec::new();
         if !self.unix_sockets() {
-            gaps.push("path UNIX sockets such as D-Bus or docker.sock (needs ABI 9)");
+            limits.push(
+                "Unix-domain sockets are blocked (Landlock ABI 9 is needed to allow them \
+                 safely), so ssh-agent, the docker CLI and the like do not work inside",
+            );
         }
-        if !self.udp() {
-            gaps.push("UDP egress such as DNS or QUIC (needs ABI 10)");
-        }
-        gaps
+        limits
     }
 
     /// One-line human summary.
     pub fn describe(&self) -> String {
-        let gaps = self.open_gaps();
-        if gaps.is_empty() {
-            format!(
-                "strict sandbox supported (Landlock ABI {}: TCP, filesystem, UNIX sockets, UDP, scopes)",
-                self.abi
-            )
+        let unix = if self.unix_sockets() {
+            "Unix sockets mediated"
         } else {
-            format!(
-                "strict sandbox supported (Landlock ABI {}) but cannot block: {}",
-                self.abi,
-                gaps.join("; ")
-            )
-        }
+            "Unix sockets blocked"
+        };
+        format!(
+            "strict sandbox supported (Landlock ABI {}: filesystem, TCP, {unix}; seccomp: \
+             keyrings, socket families, io_uring)",
+            self.abi
+        )
+    }
+}
+
+/// What an inherited stdin/stdout/stderr descriptor refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdioKind {
+    Socket,
+    File,
+    Directory,
+    /// Pipes, ttys, character devices such as /dev/null.
+    Other,
+}
+
+/// Why a stdio descriptor must not reach the agent, if it must not: sockets (an open
+/// channel out of the namespaces) and files/dirs inside protected paths (Landlock does
+/// not revoke open descriptors).
+pub fn stdio_refusal(
+    kind: StdioKind,
+    path: Option<&Path>,
+    rules: &BTreeMap<PathBuf, PathAccess>,
+) -> Option<&'static str> {
+    match kind {
+        StdioKind::Socket => Some("a socket"),
+        StdioKind::Other => None,
+        StdioKind::File | StdioKind::Directory => match path {
+            None => Some("a file that cannot be identified"),
+            Some(p) if rules.keys().any(|r| p.starts_with(r)) => {
+                Some("a file inside a protected path")
+            }
+            Some(_) => None,
+        },
     }
 }
 
@@ -617,34 +702,33 @@ pub fn sandbox_exec_main(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Arguments of `__sandbox-forward`: the socket dir, the supervisor pid and the ports.
-#[derive(Debug, PartialEq, Eq)]
+/// Arguments of `__sandbox-forward`, which runs as PID 1 of the sandbox PID namespace: the
+/// socket dir and the exact listener addresses to re-expose (possibly none).
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ForwardArgs {
-    pub dir: PathBuf,
-    pub supervisor_pid: u32,
-    pub ports: BTreeSet<u16>,
+    pub dir: Option<PathBuf>,
+    pub forwards: BTreeSet<std::net::SocketAddr>,
 }
 
 impl ForwardArgs {
     pub fn to_args(&self) -> Result<Vec<String>> {
-        let Some(dir) = self.dir.to_str() else {
-            bail!("strict sandbox: forward dir is not valid UTF-8");
-        };
-        let mut out = vec![
-            ARG_FORWARD_DIR.to_owned(),
-            dir.to_owned(),
-            ARG_SUPERVISOR_PID.to_owned(),
-            self.supervisor_pid.to_string(),
-        ];
-        for port in &self.ports {
-            out.push(ARG_ALLOW_PORT.to_owned());
-            out.push(port.to_string());
+        let mut out = Vec::new();
+        if let Some(dir) = &self.dir {
+            let Some(dir) = dir.to_str() else {
+                bail!("strict sandbox: forward dir is not valid UTF-8");
+            };
+            out.push(ARG_FORWARD_DIR.to_owned());
+            out.push(dir.to_owned());
+        }
+        for addr in &self.forwards {
+            out.push(ARG_FORWARD.to_owned());
+            out.push(addr.to_string());
         }
         Ok(out)
     }
 }
 
-/// Strict parser for `__sandbox-forward` arguments (all three are required).
+/// Strict parser for `__sandbox-forward` arguments.
 pub fn parse_forward_args(args: &[OsString]) -> Result<ForwardArgs> {
     if args.iter().any(|a| a == "--") {
         bail!("strict sandbox: the forwarder takes no command");
@@ -653,49 +737,38 @@ pub fn parse_forward_args(args: &[OsString]) -> Result<ForwardArgs> {
     tail.push("--".into());
     tail.push("forward".into());
     let (plan, _) = parse_sandbox_exec_args(&tail)?;
-    if !plan.protected.is_empty() {
-        bail!("strict sandbox: the forwarder takes no path rules");
+    if !plan.protected.is_empty() || plan.supervisor_pid.is_some() || plan.agent_env.is_some() {
+        bail!("strict sandbox: the forwarder takes only --forward-dir and --forward");
     }
-    let dir = plan
-        .forward_dir
-        .context("strict sandbox: the forwarder needs --forward-dir")?;
-    let supervisor_pid = plan
-        .supervisor_pid
-        .context("strict sandbox: the forwarder needs --supervisor-pid")?;
-    if plan.allow_tcp_ports.is_empty() {
-        bail!("strict sandbox: the forwarder needs at least one port");
+    let forwarded_ports: BTreeSet<u16> = plan.forwards.iter().map(|a| a.port()).collect();
+    if forwarded_ports != plan.allow_tcp_ports {
+        bail!("strict sandbox: the forwarder takes no bare ports");
+    }
+    if !plan.forwards.is_empty() && plan.forward_dir.is_none() {
+        bail!("strict sandbox: forwarding needs --forward-dir");
     }
     Ok(ForwardArgs {
-        dir,
-        supervisor_pid,
-        ports: plan.allow_tcp_ports,
+        dir: plan.forward_dir,
+        forwards: plan.forwards,
     })
 }
 
-/// Entry point of `__sandbox-forward`: dies with its supervisor, binds every port, prints
-/// `ready` once listening, then relays until killed.
+/// Entry point of `__sandbox-forward` (PID 1 of the sandbox PID namespace): binds every
+/// forwarded address, reaps orphans, prints `ready`, and exits when its supervisor closes
+/// stdin. Its exit makes the kernel kill everything left in the namespace.
 pub fn sandbox_forward_main(args: &[OsString]) -> ExitCode {
-    use std::io::Write;
-    let result = parse_forward_args(args).and_then(|fwd| {
-        imp::bind_to_supervisor(Some(fwd.supervisor_pid))?;
-        imp::start_forwarders(&fwd)?;
-        Ok(())
-    });
-    if let Err(err) = result {
-        eprintln!("hyperion: {err:#}");
-        return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
-    }
-    let mut out = std::io::stdout();
-    if writeln!(out, "ready").and_then(|()| out.flush()).is_err() {
-        return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
-    }
-    loop {
-        std::thread::park();
+    match parse_forward_args(args).and_then(|fwd| imp::run_forwarder(&fwd)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("hyperion: {err:#}");
+            ExitCode::from(SANDBOX_SETUP_FAILED_EXIT)
+        }
     }
 }
 
-/// Entry point of `__sandbox-exec-inner`: applies Landlock + seccomp to itself and execs
-/// the command. Never returns on success (the process image is replaced).
+/// Entry point of `__sandbox-exec-inner`: loads the agent environment from its private
+/// file, applies Landlock + seccomp to itself and execs the command with that environment.
+/// Never returns on success (the process image is replaced).
 pub fn sandbox_inner_main(args: &[OsString]) -> ExitCode {
     let (plan, cmd) = match parse_sandbox_exec_args(args) {
         Ok(parsed) => parsed,
@@ -704,15 +777,20 @@ pub fn sandbox_inner_main(args: &[OsString]) -> ExitCode {
             return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
         }
     };
-    if let Err(err) = imp::bind_to_supervisor(plan.supervisor_pid) {
-        eprintln!("hyperion: refusing to run the command unsandboxed: {err:#}");
-        return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
-    }
+    let env = imp::check_inside_sandbox_namespaces(plan.supervisor_pid)
+        .and_then(|()| take_agent_env(plan.agent_env.as_deref()));
+    let env = match env {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("hyperion: refusing to run the command unsandboxed: {err:#}");
+            return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
+        }
+    };
     if let Err(err) = imp::apply(&plan) {
         eprintln!("hyperion: refusing to run the command unsandboxed: {err:#}");
         return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
     }
-    let err = imp::exec(&cmd);
+    let err = imp::exec(&cmd, &env);
     eprintln!(
         "hyperion: failed to execute {:?} inside the strict sandbox: {err}",
         cmd.first()
@@ -720,6 +798,134 @@ pub fn sandbox_inner_main(args: &[OsString]) -> ExitCode {
             .unwrap_or_default()
     );
     ExitCode::from(SANDBOX_EXEC_FAILED_EXIT)
+}
+
+/// Upper bound on the agent environment file.
+pub const MAX_AGENT_ENV_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on agent environment entries.
+pub const MAX_AGENT_ENV_VARS: usize = 16_384;
+/// The fixed `PATH` every strict helper runs with.
+pub const HELPER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The complete, trusted environment of every strict helper (supervisor, forwarder, inner):
+/// a fixed `PATH` plus the (refuse-only) test hooks. Nothing from the agent environment —
+/// no `LD_*`, `GLIBC_TUNABLES`, … — ever reaches a helper.
+pub fn helper_env() -> Vec<(OsString, OsString)> {
+    let mut env = vec![(OsString::from("PATH"), OsString::from(HELPER_PATH))];
+    for hook in [
+        SIMULATE_UNSUPPORTED_ENV,
+        crate::sandbox_net::SIMULATE_NO_USERNS_ENV,
+    ] {
+        if let Some(v) = std::env::var_os(hook) {
+            env.push((OsString::from(hook), v));
+        }
+    }
+    env
+}
+
+/// Encodes an environment as `key\0value\0…` (bounded).
+#[cfg(unix)]
+pub fn encode_agent_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for (n, (k, v)) in vars.into_iter().enumerate() {
+        let (k, v) = (k.as_bytes(), v.as_bytes());
+        if n >= MAX_AGENT_ENV_VARS {
+            bail!("strict sandbox: more than {MAX_AGENT_ENV_VARS} environment variables");
+        }
+        if k.is_empty() || k.contains(&b'=') || k.contains(&0) || v.contains(&0) {
+            bail!("strict sandbox: invalid environment variable name or value");
+        }
+        out.extend_from_slice(k);
+        out.push(0);
+        out.extend_from_slice(v);
+        out.push(0);
+        if out.len() > MAX_AGENT_ENV_BYTES {
+            bail!("strict sandbox: environment larger than {MAX_AGENT_ENV_BYTES} bytes");
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes [`encode_agent_env`] output, rejecting anything malformed.
+#[cfg(unix)]
+pub fn decode_agent_env(raw: &[u8]) -> Result<Vec<(OsString, OsString)>> {
+    use std::os::unix::ffi::OsStrExt;
+    if raw.len() > MAX_AGENT_ENV_BYTES {
+        bail!("strict sandbox: agent environment too large");
+    }
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = raw.strip_suffix(&[0]) else {
+        bail!("strict sandbox: malformed agent environment");
+    };
+    let fields: Vec<&[u8]> = body.split(|b| *b == 0).collect();
+    if !fields.len().is_multiple_of(2) || fields.len() / 2 > MAX_AGENT_ENV_VARS {
+        bail!("strict sandbox: malformed agent environment");
+    }
+    let mut out = Vec::with_capacity(fields.len() / 2);
+    for pair in fields.chunks(2) {
+        let (k, v) = (pair[0], pair[1]);
+        if k.is_empty() || k.contains(&b'=') {
+            bail!("strict sandbox: malformed agent environment");
+        }
+        out.push((
+            std::ffi::OsStr::from_bytes(k).to_owned(),
+            std::ffi::OsStr::from_bytes(v).to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Writes the agent environment to a new 0600 file (never overwriting).
+#[cfg(unix)]
+pub fn write_agent_env(
+    path: &Path,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let data = encode_agent_env(vars)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("strict sandbox: cannot create {}", path.display()))?;
+    file.write_all(&data)
+        .with_context(|| format!("strict sandbox: cannot write {}", path.display()))?;
+    Ok(())
+}
+
+/// Reads and deletes the agent environment file (inner sandbox, before Landlock).
+#[cfg(unix)]
+fn take_agent_env(path: Option<&Path>) -> Result<Vec<(OsString, OsString)>> {
+    let Some(path) = path else {
+        bail!("strict sandbox: the inner sandbox needs --agent-env");
+    };
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("strict sandbox: cannot read {}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_AGENT_ENV_BYTES as u64 {
+        bail!("strict sandbox: invalid agent environment file");
+    }
+    let raw = std::fs::read(path)
+        .with_context(|| format!("strict sandbox: cannot read {}", path.display()))?;
+    let _ = std::fs::remove_file(path);
+    decode_agent_env(&raw)
+}
+
+#[cfg(not(unix))]
+pub fn write_agent_env(
+    _path: &Path,
+    _vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<()> {
+    bail!("--strict is unsupported on this platform")
+}
+
+#[cfg(not(unix))]
+fn take_agent_env(_path: Option<&Path>) -> Result<Vec<(OsString, OsString)>> {
+    bail!("--strict is unsupported on this platform")
 }
 
 #[cfg(target_os = "linux")]
@@ -811,6 +1017,7 @@ mod imp {
         mark_inherited_fds_cloexec()?;
         let rules = super::canonicalize_rules(&plan.protected)?;
         check_no_hard_links(&rules)?;
+        check_stdio(&rules)?;
         let grants = super::compute_fs_grants(&rules, &mut ProcResolver)?;
 
         let all = handled_fs(abi);
@@ -849,35 +1056,98 @@ mod imp {
         if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
             bail!("strict sandbox: Landlock ruleset only partially enforced");
         }
-        // The vault's OS keyring backend is the kernel keyring (keyutils): Landlock does not
-        // mediate keyctl on any ABI, so the keyring syscalls are denied with seccomp.
-        install_keyring_seccomp()
+        // Landlock mediates neither keyrings, socket families nor io_uring: seccomp does.
+        install_seccomp(support.unix_sockets())
     }
 
     /// Syscalls that reach kernel keyrings (session, user, persistent).
     pub(super) fn keyring_syscalls() -> Vec<i64> {
-        let mut nrs = vec![libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key];
-        #[cfg(target_arch = "x86_64")]
-        {
-            // x32 shares AUDIT_ARCH_X86_64; its numbers carry __X32_SYSCALL_BIT.
-            const X32: i64 = 0x4000_0000;
-            nrs.extend([250 | X32, 248 | X32, 249 | X32]);
-        }
-        nrs
+        with_x32(&[libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key])
     }
 
-    fn install_keyring_seccomp() -> Result<()> {
+    /// x32 shares AUDIT_ARCH_X86_64; its syscall numbers carry __X32_SYSCALL_BIT.
+    #[cfg(target_arch = "x86_64")]
+    fn with_x32(nrs: &[i64]) -> Vec<i64> {
+        const X32: i64 = 0x4000_0000;
+        nrs.iter()
+            .copied()
+            .chain(nrs.iter().map(|nr| nr | X32))
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn with_x32(nrs: &[i64]) -> Vec<i64> {
+        nrs.to_vec()
+    }
+
+    /// io_uring bypasses both seccomp and (for sockets) the family allowlist: always denied.
+    pub(super) fn io_uring_syscalls() -> Vec<i64> {
+        with_x32(&[
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ])
+    }
+
+    /// The seccomp filter of the strict sandbox, EPERM on match:
+    /// - kernel keyrings (the vault's OS keyring backend is keyutils);
+    /// - io_uring;
+    /// - `socket()` outside AF_INET, AF_INET6, AF_NETLINK/NETLINK_ROUTE and — only when
+    ///   Landlock ABI 9 mediates pathname sockets — AF_UNIX (no AF_VSOCK, AF_PACKET, …);
+    /// - `socketpair()` outside AF_UNIX.
+    pub(super) fn seccomp_rules(
+        allow_unix_sockets: bool,
+    ) -> Result<std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>>> {
+        use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+        let cond = |arg: u8, op: SeccompCmpOp, value: i32| {
+            SeccompCondition::new(
+                arg,
+                SeccompCmpArgLen::Dword,
+                op,
+                u64::from(value.unsigned_abs()),
+            )
+            .map_err(|e| anyhow!("strict sandbox: invalid seccomp condition: {e}"))
+        };
+        let rule = |conds: Vec<SeccompCondition>| {
+            SeccompRule::new(conds)
+                .map_err(|e| anyhow!("strict sandbox: invalid seccomp rule: {e}"))
+        };
+        let mut rules = std::collections::BTreeMap::new();
+        for nr in keyring_syscalls().into_iter().chain(io_uring_syscalls()) {
+            rules.insert(nr, Vec::new());
+        }
+        let mut allowed = vec![libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
+        if allow_unix_sockets {
+            allowed.push(libc::AF_UNIX);
+        }
+        let other_family = rule(
+            allowed
+                .iter()
+                .map(|family| cond(0, SeccompCmpOp::Ne, *family))
+                .collect::<Result<_>>()?,
+        )?;
+        let other_netlink = rule(vec![
+            cond(0, SeccompCmpOp::Eq, libc::AF_NETLINK)?,
+            cond(2, SeccompCmpOp::Ne, libc::NETLINK_ROUTE)?,
+        ])?;
+        for nr in with_x32(&[libc::SYS_socket]) {
+            rules.insert(nr, vec![other_family.clone(), other_netlink.clone()]);
+        }
+        let pair_not_unix = rule(vec![cond(0, SeccompCmpOp::Ne, libc::AF_UNIX)?])?;
+        for nr in with_x32(&[libc::SYS_socketpair]) {
+            rules.insert(nr, vec![pair_not_unix.clone()]);
+        }
+        Ok(rules)
+    }
+
+    fn install_seccomp(allow_unix_sockets: bool) -> Result<()> {
         use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
         let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| {
             anyhow!("strict sandbox: seccomp is unsupported on this architecture: {e}")
         })?;
-        let rules = keyring_syscalls()
-            .into_iter()
-            .map(|nr| (nr, Vec::new()))
-            .collect();
         let errno = u32::try_from(libc::EPERM).map_err(|_| anyhow!("invalid errno"))?;
         let filter = SeccompFilter::new(
-            rules,
+            seccomp_rules(allow_unix_sockets)?,
             SeccompAction::Allow,
             SeccompAction::Errno(errno),
             arch,
@@ -887,6 +1157,35 @@ mod imp {
             .map_err(|e| anyhow!("strict sandbox: cannot compile seccomp filter: {e}"))?;
         seccompiler::apply_filter(&program)
             .map_err(|e| anyhow!("strict sandbox: cannot install seccomp filter: {e}"))
+    }
+
+    /// Refuses to hand the agent a socket, or a file/dir inside a protected path, as
+    /// stdin/stdout/stderr: Landlock never revokes access through an already-open descriptor.
+    fn check_stdio(rules: &std::collections::BTreeMap<PathBuf, super::PathAccess>) -> Result<()> {
+        use rustix::fs::FileType;
+        use std::os::fd::AsFd;
+        let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+        for (n, fd) in [(0, stdin.as_fd()), (1, stdout.as_fd()), (2, stderr.as_fd())] {
+            let st = match rustix::fs::fstat(fd) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::BADF) => continue, // closed: nothing is inherited
+                Err(e) => bail!("strict sandbox: cannot inspect descriptor {n}: {e}"),
+            };
+            let kind = match FileType::from_raw_mode(st.st_mode) {
+                FileType::Socket => super::StdioKind::Socket,
+                FileType::RegularFile => super::StdioKind::File,
+                FileType::Directory => super::StdioKind::Directory,
+                _ => super::StdioKind::Other,
+            };
+            let path = std::fs::read_link(format!("/proc/self/fd/{n}")).ok();
+            if let Some(why) = super::stdio_refusal(kind, path.as_deref(), rules) {
+                bail!(
+                    "strict sandbox: {} is {why}; the agent could bypass the sandbox through it",
+                    ["stdin", "stdout", "stderr"][n]
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Marks every descriptor above stderr close-on-exec (fail closed if `/proc` is missing).
@@ -964,101 +1263,214 @@ mod imp {
         Ok(())
     }
 
-    pub(super) fn exec(cmd: &[OsString]) -> std::io::Error {
+    pub(super) fn exec(cmd: &[OsString], env: &[(OsString, OsString)]) -> std::io::Error {
         let Some((program, args)) = cmd.split_first() else {
             return std::io::Error::other("empty command");
         };
-        std::process::Command::new(program).args(args).exec()
+        // The agent environment applies only to the final exec: no helper ever ran with it.
+        std::process::Command::new(program)
+            .args(args)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .exec()
     }
 
-    /// Inner side: die with the supervisor (and refuse if it is already gone).
-    pub(super) fn bind_to_supervisor(supervisor: Option<u32>) -> Result<()> {
-        use rustix::process::{Signal, getppid, set_parent_process_death_signal};
-        let Some(expected) = supervisor else {
+    /// Inner side: the supervisor lives outside the private PID namespace, so a visible
+    /// parent (or being PID 1) means we were not started by it — or it already exited and
+    /// we were re-parented to the namespace init.
+    pub(super) fn check_inside_sandbox_namespaces(supervisor: Option<u32>) -> Result<()> {
+        use rustix::process::{getpid, getppid};
+        if supervisor.is_none() {
             bail!("strict sandbox: the inner sandbox must be started by its supervisor");
-        };
-        set_parent_process_death_signal(Some(Signal::KILL))
-            .map_err(|e| anyhow!("strict sandbox: cannot set parent-death signal: {e}"))?;
-        let parent = getppid().map(|p| p.as_raw_nonzero().get());
-        if parent.and_then(|p| u32::try_from(p).ok()) != Some(expected) {
-            bail!("strict sandbox: supervisor exited before the sandbox started");
+        }
+        if getppid().is_some() || getpid().as_raw_nonzero().get() == 1 {
+            bail!(
+                "strict sandbox: the inner sandbox must run in the private PID namespace of a \
+                 live supervisor"
+            );
         }
         Ok(())
     }
 
-    pub(super) fn start_forwarders(fwd: &super::ForwardArgs) -> Result<()> {
-        crate::sandbox_net::start_forwarders(Some(&fwd.dir), &fwd.ports)
+    /// `__sandbox-forward`: PID 1 (init) of the sandbox PID namespace. Binds the forwarded
+    /// addresses, reaps orphans, and exits once the supervisor closes its stdin — at which
+    /// point the kernel kills every process left in the namespace.
+    pub(super) fn run_forwarder(fwd: &super::ForwardArgs) -> Result<()> {
+        use std::io::{Read, Write};
+        if rustix::process::getpid().as_raw_nonzero().get() != 1 {
+            bail!("strict sandbox: the forwarder must be PID 1 of the sandbox namespace");
+        }
+        crate::sandbox_net::start_forwarders(fwd.dir.as_deref(), &fwd.forwards)?;
+        std::thread::spawn(|| {
+            loop {
+                if rustix::process::wait(rustix::process::WaitOptions::empty()).is_err() {
+                    // ECHILD: nothing to reap yet.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        });
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "ready")
+            .and_then(|()| out.flush())
+            .map_err(|e| anyhow!("strict sandbox: forwarder cannot report readiness: {e}"))?;
+        drop(out);
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Ok(()),
+            }
+        }
     }
 
-    /// The `__sandbox-forward` child; killed and reaped when dropped (no orphan).
-    struct Forwarder(std::process::Child);
+    /// The `__sandbox-forward` child (namespace init). Killed when dropped; the wait is
+    /// bounded because init only finishes exiting once every namespace member is reaped.
+    struct Forwarder {
+        child: std::process::Child,
+        stdin: Option<std::process::ChildStdin>,
+    }
+
+    impl Forwarder {
+        /// Closes its stdin (orderly shutdown) and waits, bounded. `true` when it exited
+        /// cleanly, i.e. it had not died or failed on its own before.
+        fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+            self.stdin = None;
+            match wait_bounded(&mut self.child, timeout) {
+                Some(status) => status.success(),
+                None => {
+                    // Still serving: stop it ourselves; that is not a failure of the agent.
+                    let _ = self.child.kill();
+                    let _ = wait_bounded(&mut self.child, timeout);
+                    true
+                }
+            }
+        }
+    }
 
     impl Drop for Forwarder {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            self.stdin = None;
+            let _ = self.child.kill();
+            let _ = wait_bounded(&mut self.child, std::time::Duration::from_secs(2));
         }
     }
 
-    /// Starts `__sandbox-forward` inside the (already isolated) namespace and waits, bounded,
-    /// until every port is bound. `None` when there is nothing to forward.
-    fn spawn_forwarder(plan: &StrictPlan) -> Result<Option<Forwarder>> {
-        use std::io::BufRead;
-        use std::process::Stdio;
-        if plan.allow_tcp_ports.is_empty() {
-            return Ok(None);
+    fn wait_bounded(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => return None,
+            }
         }
-        let Some(dir) = plan.forward_dir.clone() else {
-            bail!("strict sandbox: allowed ports require a forward directory");
-        };
+    }
+
+    /// Reads the forwarder's `ready` line without threads (the supervisor may not create
+    /// any after `CLONE_NEWPID`), bounded by `timeout`.
+    fn wait_for_ready(
+        stdout: &mut std::process::ChildStdout,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::io::Read;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut line = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                bail!("strict sandbox: the forwarder did not become ready in time");
+            }
+            let ts = Timespec {
+                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(left.subsec_nanos()),
+            };
+            let mut fds = [PollFd::new(&*stdout, PollFlags::IN)];
+            match poll(&mut fds, Some(&ts)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => bail!("strict sandbox: cannot wait for the forwarder: {e}"),
+            }
+            let mut buf = [0u8; 16];
+            let n = stdout
+                .read(&mut buf)
+                .map_err(|e| anyhow!("strict sandbox: cannot read from the forwarder: {e}"))?;
+            if n == 0 {
+                bail!("strict sandbox: the forwarder failed to start");
+            }
+            line.extend_from_slice(&buf[..n]);
+            if line.contains(&b'\n') {
+                return if line == b"ready\n" {
+                    Ok(())
+                } else {
+                    bail!("strict sandbox: the forwarder failed to start")
+                };
+            }
+            if line.len() > 64 {
+                bail!("strict sandbox: unexpected output from the forwarder");
+            }
+        }
+    }
+
+    fn helper_command(exe: &Path, sub: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(sub).env_clear().envs(super::helper_env());
+        cmd
+    }
+
+    /// Starts `__sandbox-forward` as the first process of the new PID namespace (its init),
+    /// in its own process group, and waits (bounded) until every address is bound.
+    fn spawn_forwarder(plan: &StrictPlan, exe: &Path) -> Result<Forwarder> {
+        use std::process::Stdio;
         let args = super::ForwardArgs {
-            dir,
-            supervisor_pid: std::process::id(),
-            ports: plan.allow_tcp_ports.clone(),
+            dir: plan.forward_dir.clone(),
+            forwards: plan.forwards.clone(),
         };
-        let exe = std::env::current_exe()
-            .map_err(|e| anyhow!("strict sandbox: cannot locate the hyperion binary: {e}"))?;
-        let mut child = std::process::Command::new(exe)
-            .arg(super::SANDBOX_FORWARD_SUBCOMMAND)
+        let mut child = helper_command(exe, super::SANDBOX_FORWARD_SUBCOMMAND)
             .args(args.to_args()?)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Its own group: terminal signals aimed at the agent never reach it.
+            .process_group(0)
             .spawn()
             .map_err(|e| anyhow!("strict sandbox: cannot start the forwarder: {e}"))?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
-        let forwarder = Forwarder(child);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            if let Some(out) = stdout {
-                let _ = std::io::BufReader::new(out).read_line(&mut line);
-            }
-            let _ = tx.send(line);
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(line) if line.trim() == "ready" => Ok(Some(forwarder)),
-            Ok(_) => bail!("strict sandbox: the forwarder failed to start"),
-            Err(_) => bail!("strict sandbox: the forwarder did not become ready in time"),
-        }
+        let forwarder = Forwarder { child, stdin };
+        let Some(mut stdout) = stdout else {
+            bail!("strict sandbox: the forwarder has no output pipe");
+        };
+        wait_for_ready(&mut stdout, std::time::Duration::from_secs(10))?;
+        Ok(forwarder)
     }
 
-    /// Outer side: isolate the network, start forwarders, run the inner sandbox, mirror its
-    /// exit status. Terminal signals (INT/QUIT) reach the agent's process group directly and
-    /// are ignored here; TERM/HUP are forwarded to the agent.
+    /// Outer side: move into private user + network + PID namespaces, start the forwarder
+    /// (namespace init), run the inner sandbox and mirror its exit status. Terminal signals
+    /// (INT/QUIT) reach the agent's process group directly and are ignored here; TERM/HUP
+    /// are forwarded. If the forwarder dies the namespace (agent included) dies with it and
+    /// this fails (exit 125).
     pub(super) fn supervise(plan: &StrictPlan, cmd: &[OsString]) -> Result<std::process::ExitCode> {
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitCode;
 
         super::probe_support()?;
-        // Must run while single-threaded (user namespaces), i.e. before any thread below.
+        // Must run single-threaded (user namespaces); after CLONE_NEWPID this process may not
+        // create threads at all, so everything below is a thread-free poll loop.
         crate::sandbox_net::isolate_network()?;
-        let _forwarder = spawn_forwarder(plan)?;
+        let exe = std::env::current_exe()
+            .map_err(|e| anyhow!("strict sandbox: cannot locate the hyperion binary: {e}"))?;
+        let mut forwarder = spawn_forwarder(plan, &exe)?;
 
         let mut inner = plan.clone();
         inner.supervisor_pid = Some(std::process::id());
-        let exe = std::env::current_exe()
-            .map_err(|e| anyhow!("strict sandbox: cannot locate the hyperion binary: {e}"))?;
-
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGQUIT,
@@ -1067,8 +1479,7 @@ mod imp {
         ])
         .map_err(|e| anyhow!("strict sandbox: cannot install signal handlers: {e}"))?;
 
-        let mut child = std::process::Command::new(exe)
-            .arg(super::SANDBOX_INNER_SUBCOMMAND)
+        let mut child = helper_command(&exe, super::SANDBOX_INNER_SUBCOMMAND)
             .args(inner.to_args()?)
             .arg("--")
             .args(cmd)
@@ -1077,19 +1488,31 @@ mod imp {
         let child_pid = i32::try_from(child.id())
             .map(nix::unistd::Pid::from_raw)
             .map_err(|_| anyhow!("strict sandbox: invalid child pid"))?;
-        std::thread::spawn(move || {
-            for sig in signals.forever() {
+
+        let mut forwarder_lost = false;
+        let status = loop {
+            for sig in signals.pending() {
                 if (sig == signal_hook::consts::SIGTERM || sig == signal_hook::consts::SIGHUP)
                     && let Ok(sig) = nix::sys::signal::Signal::try_from(sig)
                 {
                     let _ = nix::sys::signal::kill(child_pid, sig);
                 }
             }
-        });
-
-        let status = child
-            .wait()
-            .map_err(|e| anyhow!("strict sandbox: failed waiting for the agent: {e}"))?;
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => bail!("strict sandbox: failed waiting for the agent: {e}"),
+            }
+            if !forwarder_lost && !matches!(forwarder.child.try_wait(), Ok(None)) {
+                forwarder_lost = true;
+                let _ = nix::sys::signal::kill(child_pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let clean = forwarder.shutdown(std::time::Duration::from_secs(5));
+        if forwarder_lost || !clean {
+            bail!("the sandbox forwarder exited unexpectedly; the agent was stopped");
+        }
         let code = match (status.code(), status.signal()) {
             (Some(code), _) => code,
             (None, Some(sig)) => 128 + sig,
@@ -1115,15 +1538,15 @@ mod imp {
         super::probe_support().map(|_| ())
     }
 
-    pub(super) fn exec(_cmd: &[OsString]) -> std::io::Error {
+    pub(super) fn exec(_cmd: &[OsString], _env: &[(OsString, OsString)]) -> std::io::Error {
         std::io::Error::other("--strict is unsupported on this platform")
     }
 
-    pub(super) fn bind_to_supervisor(_supervisor: Option<u32>) -> Result<()> {
+    pub(super) fn check_inside_sandbox_namespaces(_supervisor: Option<u32>) -> Result<()> {
         super::probe_support().map(|_| ())
     }
 
-    pub(super) fn start_forwarders(_fwd: &super::ForwardArgs) -> Result<()> {
+    pub(super) fn run_forwarder(_fwd: &super::ForwardArgs) -> Result<()> {
         super::probe_support().map(|_| ())
     }
 
@@ -1254,13 +1677,18 @@ mod tests {
     fn run_plan_hides_data_dir_and_allows_only_listener_ports() {
         let plan = build_run_plan(&RunPlanInputs {
             data_dir: Path::new("/home/u/.hyperion"),
-            listener_ports: &[40001, 40002],
+            listener_addrs: &[
+                "127.0.0.1:40001".parse().expect("addr"),
+                "[::1]:40002".parse().expect("addr"),
+            ],
             ca_paths: &[
                 Path::new("/home/u/.hyperion/ca.pem"),
                 Path::new("/home/u/.hyperion/ca-bundle.pem"),
             ],
             policy_path: Some(Path::new("/home/u/.hyperion/hyperion.toml")),
             forward_dir: None,
+            env_files: &[],
+            agent_env: None,
         })
         .expect("plan");
         assert_eq!(
@@ -1435,9 +1863,11 @@ mod tests {
     #[test]
     fn forward_args_roundtrip_and_reject_malformed() {
         let fwd = ForwardArgs {
-            dir: PathBuf::from("/home/u/.hyperion/fwd-x"),
-            supervisor_pid: 4242,
-            ports: [40001u16, 40002].into_iter().collect(),
+            dir: Some(PathBuf::from("/home/u/.hyperion/fwd-x")),
+            forwards: ["127.0.0.1:40001", "[::1]:40002"]
+                .into_iter()
+                .map(|a| a.parse().expect("addr"))
+                .collect(),
         };
         let args: Vec<OsString> = fwd
             .to_args()
@@ -1446,30 +1876,25 @@ mod tests {
             .map(OsString::from)
             .collect();
         assert_eq!(parse_forward_args(&args).expect("parse"), fwd);
+        // Nothing to forward is valid (the forwarder is still the namespace init).
+        assert_eq!(
+            parse_forward_args(&[]).expect("empty"),
+            ForwardArgs::default()
+        );
         for bad in [
-            &["--forward-dir", "/d", "--supervisor-pid", "42"][..],
-            &["--supervisor-pid", "42", "--allow-tcp-port", "1"],
+            &["--forward", "127.0.0.1:1"][..],
             &["--forward-dir", "/d", "--allow-tcp-port", "1"],
+            &["--forward-dir", "/d", "--supervisor-pid", "42"],
+            &["--forward-dir", "/d", "--forward", "10.0.0.1:1"],
             &[
                 "--forward-dir",
                 "/d",
-                "--supervisor-pid",
-                "42",
-                "--allow-tcp-port",
-                "1",
+                "--forward",
+                "127.0.0.1:1",
                 "--hide",
                 "/x",
             ],
-            &[
-                "--forward-dir",
-                "/d",
-                "--supervisor-pid",
-                "42",
-                "--allow-tcp-port",
-                "1",
-                "--",
-                "x",
-            ],
+            &["--forward-dir", "/d", "--forward", "127.0.0.1:1", "--", "x"],
         ] {
             assert!(parse_forward_args(&os(bad)).is_err(), "{bad:?}");
         }
@@ -1478,21 +1903,225 @@ mod tests {
     #[test]
     fn forward_socket_paths_are_bounded() {
         use crate::sandbox_net::{check_socket_path, forward_socket_path};
-        let short = forward_socket_path(Path::new("/home/u/.hyperion/fwd-x"), 40001);
-        assert_eq!(short, PathBuf::from("/home/u/.hyperion/fwd-x/40001.sock"));
+        let dir = Path::new("/home/u/.hyperion/fwd-x");
+        let short = forward_socket_path(dir, "127.0.0.1:40001".parse().expect("addr"));
+        assert_eq!(short, dir.join("127.0.0.1_40001.sock"));
         assert!(check_socket_path(&short).is_ok());
-        let long = forward_socket_path(&PathBuf::from(format!("/{}", "d".repeat(120))), 1);
+        let v6 = forward_socket_path(dir, "[::1]:40001".parse().expect("addr"));
+        assert_eq!(v6, dir.join("___1__40001.sock"));
+        let long = forward_socket_path(
+            &PathBuf::from(format!("/{}", "d".repeat(120))),
+            "127.0.0.1:1".parse().expect("addr"),
+        );
         assert!(check_socket_path(&long).is_err());
+    }
+
+    #[test]
+    fn forwards_must_be_loopback_and_are_dialled_exactly() {
+        use crate::sandbox_net::dial_addr;
+        let mut plan = StrictPlan::default();
+        for ok in ["127.0.0.1:1", "[::1]:2", "0.0.0.0:3", "[::]:4"] {
+            plan.add_forward(ok.parse().expect("addr")).expect(ok);
+        }
+        for bad in ["10.0.0.1:1", "192.168.1.2:2", "[2001:db8::1]:3"] {
+            assert!(
+                plan.add_forward(bad.parse().expect("addr")).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            dial_addr("[::1]:2".parse().expect("a")),
+            "[::1]:2".parse().expect("a")
+        );
+        assert_eq!(
+            dial_addr("[::]:4".parse().expect("a")),
+            "[::1]:4".parse().expect("a")
+        );
+        assert_eq!(
+            dial_addr("0.0.0.0:3".parse().expect("a")),
+            "127.0.0.1:3".parse().expect("a")
+        );
+    }
+
+    #[test]
+    fn run_plan_hides_loaded_env_files() {
+        let plan = build_run_plan(&RunPlanInputs {
+            data_dir: Path::new("/home/u/.hyperion"),
+            listener_addrs: &[],
+            ca_paths: &[],
+            policy_path: None,
+            forward_dir: None,
+            env_files: &[
+                PathBuf::from("/work/app/.env"),
+                PathBuf::from("/srv/prod.env"),
+            ],
+            agent_env: Some(Path::new("/home/u/.hyperion/fwd-x/agent.env")),
+        })
+        .expect("plan");
+        for env in ["/work/app/.env", "/srv/prod.env"] {
+            assert_eq!(
+                plan.protected.get(Path::new(env)),
+                Some(&PathAccess::Hidden),
+                "{env}"
+            );
+        }
+        assert_eq!(
+            plan.agent_env.as_deref(),
+            Some(Path::new("/home/u/.hyperion/fwd-x/agent.env"))
+        );
+        let (args, cmd) = parse_sandbox_exec_args(
+            &plan
+                .to_args()
+                .expect("args")
+                .into_iter()
+                .map(OsString::from)
+                .chain(["--".into(), "agent".into()])
+                .collect::<Vec<_>>(),
+        )
+        .expect("roundtrip");
+        assert_eq!(args, plan);
+        assert_eq!(cmd, vec![OsString::from("agent")]);
+    }
+
+    #[test]
+    fn agent_env_roundtrips_and_helpers_get_only_a_fixed_env() {
+        let env = vec![
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+            (OsString::from("EMPTY"), OsString::new()),
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://127.0.0.1:1"),
+            ),
+        ];
+        let raw = encode_agent_env(env.clone()).expect("encode");
+        assert_eq!(decode_agent_env(&raw).expect("decode"), env);
+        assert_eq!(decode_agent_env(b"").expect("empty"), Vec::new());
+        for bad in [&b"K\0V"[..], b"K\0", b"\0V\0", b"A=B\0V\0", b"K\0V\0X\0"] {
+            assert!(decode_agent_env(bad).is_err(), "{bad:?}");
+        }
+        for bad in [("A=B", "v"), ("", "v")] {
+            assert!(encode_agent_env([(bad.0.into(), bad.1.into())]).is_err());
+        }
+
+        let helper = helper_env();
+        assert_eq!(
+            helper[0],
+            (OsString::from("PATH"), OsString::from(HELPER_PATH))
+        );
+        assert!(
+            helper.iter().all(|(k, _)| k == "PATH"
+                || k.to_string_lossy().starts_with("HYPERION_STRICT_SIMULATE_"))
+        );
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("agent.env");
+        write_agent_env(&path, env.clone()).expect("write");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(
+            write_agent_env(&path, env.clone()).is_err(),
+            "never overwrites"
+        );
+        assert_eq!(take_agent_env(Some(&path)).expect("take"), env);
+        assert!(!path.exists(), "deleted once read");
+        assert!(take_agent_env(Some(&path)).is_err());
+        assert!(take_agent_env(None).is_err());
+    }
+
+    #[test]
+    fn stdio_refuses_sockets_and_protected_files() {
+        let mut rules = BTreeMap::new();
+        rules.insert(PathBuf::from("/home/u/.hyperion"), PathAccess::Hidden);
+        let inside = Some(Path::new("/home/u/.hyperion/vault.db"));
+        let outside = Some(Path::new("/tmp/out.log"));
+        assert!(stdio_refusal(StdioKind::Socket, None, &rules).is_some());
+        assert!(stdio_refusal(StdioKind::File, inside, &rules).is_some());
+        assert!(
+            stdio_refusal(
+                StdioKind::Directory,
+                Some(Path::new("/home/u/.hyperion")),
+                &rules
+            )
+            .is_some()
+        );
+        assert!(stdio_refusal(StdioKind::File, None, &rules).is_some());
+        assert!(stdio_refusal(StdioKind::File, outside, &rules).is_none());
+        assert!(stdio_refusal(StdioKind::Other, inside, &rules).is_none());
+        assert!(
+            stdio_refusal(
+                StdioKind::File,
+                Some(Path::new("/home/u/.hyperion2/x")),
+                &rules
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_allowlists_socket_families_and_denies_io_uring() {
+        let strict = imp::seccomp_rules(false).expect("rules");
+        let with_unix = imp::seccomp_rules(true).expect("rules");
+        for nr in imp::io_uring_syscalls() {
+            assert_eq!(
+                strict.get(&nr).map(Vec::len),
+                Some(0),
+                "io_uring {nr} unconditional"
+            );
+        }
+        // socket(): "other family" + "non-route netlink" rules.
+        assert_eq!(strict.get(&libc::SYS_socket).map(Vec::len), Some(2));
+        assert_eq!(strict.get(&libc::SYS_socketpair).map(Vec::len), Some(1));
+        assert_ne!(
+            strict.get(&libc::SYS_socket),
+            with_unix.get(&libc::SYS_socket)
+        );
+    }
+
+    #[test]
+    fn netlink_acks_are_checked() {
+        use crate::sandbox_net::parse_netlink_ack;
+        let ack = |code: i32, seq: u32, ty: u16| {
+            let mut m = Vec::new();
+            m.extend_from_slice(&36u32.to_ne_bytes());
+            m.extend_from_slice(&ty.to_ne_bytes());
+            m.extend_from_slice(&0u16.to_ne_bytes());
+            m.extend_from_slice(&seq.to_ne_bytes());
+            m.extend_from_slice(&0u32.to_ne_bytes());
+            m.extend_from_slice(&code.to_ne_bytes());
+            m.extend_from_slice(&[0u8; 16]);
+            m
+        };
+        assert!(parse_netlink_ack(&ack(0, 1, 2), 1, 0).is_ok());
+        assert!(
+            parse_netlink_ack(&ack(0, 1, 2), 1, 4242).is_err(),
+            "not from the kernel"
+        );
+        assert!(parse_netlink_ack(&ack(0, 7, 2), 1, 0).is_err(), "wrong seq");
+        assert!(
+            parse_netlink_ack(&ack(0, 1, 16), 1, 0).is_err(),
+            "not an ACK"
+        );
+        assert!(parse_netlink_ack(&ack(-1, 1, 2), 1, 0).is_err(), "EPERM");
+        assert!(
+            parse_netlink_ack(&ack(0, 1, 2)[..12], 1, 0).is_err(),
+            "short"
+        );
     }
 
     #[test]
     fn run_plan_hides_the_forward_dir() {
         let plan = build_run_plan(&RunPlanInputs {
             data_dir: Path::new("/home/u/.hyperion"),
-            listener_ports: &[40001],
+            listener_addrs: &["127.0.0.1:40001".parse().expect("addr")],
             ca_paths: &[],
             policy_path: None,
             forward_dir: Some(Path::new("/home/u/.hyperion/fwd-x")),
+            env_files: &[],
+            agent_env: None,
         })
         .expect("plan");
         assert_eq!(
@@ -1508,12 +2137,11 @@ mod tests {
     #[test]
     fn support_reports_gaps_honestly() {
         let v4 = StrictSupport { abi: 4 };
-        assert_eq!(v4.open_gaps().len(), 3);
-        assert!(v4.describe().contains("cannot block"));
+        assert_eq!(v4.limitations().len(), 1);
+        assert!(v4.describe().contains("Unix sockets blocked"));
         let v9 = StrictSupport { abi: 9 };
-        assert_eq!(v9.open_gaps().len(), 1);
-        let v10 = StrictSupport { abi: 10 };
-        assert!(v10.open_gaps().is_empty());
+        assert!(v9.limitations().is_empty());
+        assert!(v9.describe().contains("Unix sockets mediated"));
     }
 
     #[test]

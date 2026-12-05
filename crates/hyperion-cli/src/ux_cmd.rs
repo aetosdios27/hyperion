@@ -1316,7 +1316,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         Ok(support) => match crate::sandbox_net::probe_network_isolation() {
             Ok(()) => DoctorCheck {
                 id: "strict".to_owned(),
-                status: if support.open_gaps().is_empty() {
+                status: if support.limitations().is_empty() {
                     CheckStatus::Ok
                 } else {
                     CheckStatus::Warn
