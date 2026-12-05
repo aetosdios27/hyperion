@@ -597,7 +597,7 @@ NODE_ENV=development
 NEXT_PUBLIC_APP_NAME=Hyperion
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 NEXT_PUBLIC_FOO=HYP_GHOST_NEXT_PUBLIC_FOO
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable
 REDIS_URL=redis://localhost:6379/0
 "
     );
@@ -701,7 +701,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
         after,
         "\
 PORT=HYP_GHOST_PORT
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/db?sslmode=disable
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 "
@@ -718,7 +718,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
         after,
         "\
 PORT=3000
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/db?sslmode=disable
 OPENAI_API_KEY=sk-proj-flag-secret-123
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 "
@@ -845,7 +845,7 @@ STRIPE_KEY={stripe_secret}
 # app
 PORT=HYP_GHOST_PORT
 NODE_ENV=\"HYP_GHOST_NODE_ENV\" # env
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 ";
@@ -935,7 +935,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 # app
 PORT=3000
 NODE_ENV=\"development\" # env
-DATABASE_URL=HYP_GHOST_DATABASE_URL
+DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable
 OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 ";
@@ -1280,4 +1280,91 @@ HOST={random_token}
         "3000|HYP_GHOST_OPENAI_API_KEY|HYP_GHOST_HOST"
     );
     assert_no_leak(&out, &never_seen, "hyperion run --env-file");
+}
+
+#[test]
+fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_password() {
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+    fs::write(
+        project_dir.path().join(".env"),
+        "DATABASE_URL=postgres://appuser:db-e2e-password@db.internal:5432/app\n\
+         ANALYTICS_DATABASE_URL=postgres://reader:db-e2e-password@analytics.internal:5432/app\n",
+    )
+    .expect("write .env");
+    let ghosted = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "ghost"])
+        .output()
+        .expect("run env ghost");
+    assert!(
+        ghosted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ghosted.stderr)
+    );
+
+    let out = cli_cmd(home_dir.path(), project_dir.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\\n%s' \"$DATABASE_URL\" \"$ANALYTICS_DATABASE_URL\"",
+        ])
+        .output()
+        .expect("run hyperion run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (child_dsn, analytics_dsn) = stdout.split_once('\n').expect("two DSNs");
+    let child_dsn = child_dsn.to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // Same database name, different upstreams: each DSN gets its own listener and ghost user.
+    let user_port = |dsn: &str| -> (String, String) {
+        let rest = dsn.strip_prefix("postgres://").expect("scheme");
+        let (user, rest) = rest.split_once(':').expect("user");
+        let port = rest.split_once("@127.0.0.1:").expect("host").1;
+        (
+            user.to_owned(),
+            port.split_once('/').expect("port").0.to_owned(),
+        )
+    };
+    let (user_a, port_a) = user_port(&child_dsn);
+    let (user_b, port_b) = user_port(analytics_dsn);
+    assert!(user_a.starts_with("hyp_ghost_") && user_b.starts_with("hyp_ghost_"));
+    assert_ne!(user_a, user_b, "{stdout}");
+    assert_ne!(port_a, port_b, "{stdout}");
+
+    let rest = child_dsn
+        .strip_prefix(format!("postgres://{user_a}:").as_str())
+        .unwrap_or_else(|| panic!("child DSN is not a ghost loopback DSN: {child_dsn}"));
+    let (password, rest) = rest.split_once("@127.0.0.1:").expect("loopback host");
+    let (port, rest) = rest.split_once('/').expect("port");
+    assert!(port.parse::<u16>().is_ok_and(|p| p != 0), "{child_dsn}");
+    assert_eq!(rest, "app?sslmode=disable");
+    // A per-run random password: not the public placeholder name, not the real password.
+    assert_eq!(password.len(), 64, "{child_dsn}");
+    assert!(
+        password.chars().all(|c| c.is_ascii_hexdigit()),
+        "{child_dsn}"
+    );
+    assert!(!child_dsn.contains("HYP_GHOST_"), "{child_dsn}");
+    for leak in [
+        "db-e2e-password",
+        "db.internal",
+        "appuser",
+        "analytics.internal",
+        "reader",
+    ] {
+        assert!(!stdout.contains(leak), "child DSN leaked {leak}");
+        assert!(!stderr.contains(leak), "stderr leaked {leak}");
+    }
+    assert!(
+        !stderr.contains(password),
+        "per-run password must not be printed"
+    );
 }

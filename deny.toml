@@ -11,6 +11,13 @@ ignore = [
     # rusqlite 0.41; exposure needs an attacker-written db + -wal pair, and
     # Hyperion only opens its own state files. Remove once rusqlite is bumped.
     { id = "RUSTSEC-2026-0459", reason = "tracked: bump rusqlite to >= 0.41" },
+    # rsa 0.9 Marvin timing side channel (via age 0.11 ssh recipients, which pins
+    # ^0.9; no fixed 0.9). Needs remote timing of many decryptions; Hyperion only
+    # decrypts local bundles, and only for RSA ssh keys. Remove when age moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "no fix in rsa 0.9; local-only decryption" },
+    # curve25519-dalek 4.1.x AVX-512 bug: only reachable on nightly builds with the
+    # runtime AVX-512 backend. Hyperion builds on stable. Remove on the next dalek bump.
+    { id = "RUSTSEC-2026-0620", reason = "stable toolchain never enables the AVX-512 backend" },
 ]
 
 [licenses]

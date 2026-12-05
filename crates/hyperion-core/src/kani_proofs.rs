@@ -5,7 +5,7 @@
 //! cargo kani -p hyperion-core
 //! ```
 //!
-//! Scope of these 4 harnesses:
+//! Scope of these 6 harnesses:
 //! - `proof_escalation_terminal_status_partition`: exhaustive over all 6 `EscalationStatus` variants.
 //! - `proof_lease_status_precedence_and_boundary`: exhaustive over all 64-bit `created_at_ms`,
 //!   `expires_at_ms`, `now_ms`, and `Option<u64>` `revoked_at_ms`.
@@ -15,13 +15,17 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
+//! - `secret_expiry_fails_closed_for_all_i64`: exhaustive 64-bit fail-closed secret expiry
+//!   bounds (canonical destructive SQL samples are unit-tested in `pg_sql.rs`).
 //!
 //! String/byte-stream invariants (streaming redaction, `.env` parsing, host matching, relay path
-//! isolation, compressed-response fail-closed, and read-only scope write rejection) are tested via
-//! adversarial `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
+//! isolation, compressed-response fail-closed, read-only scope write rejection, fragmented TLS
+//! ClientHello SNI parsing, and Postgres wire/comment obfuscation) are tested via adversarial
+//! `proptest` suites in `crates/hyperion-core/tests/formal_properties.rs`.
 
 use std::collections::BTreeMap;
 
+use crate::bundle::is_secret_expired;
 use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
 use crate::policy::RequestMeta;
 use crate::protocol::EscalationStatus;
@@ -206,5 +210,47 @@ fn proof_lease_status_precedence_and_boundary() {
         assert_eq!(status, LeaseStatus::Expired);
     } else {
         assert_eq!(status, LeaseStatus::Active);
+    }
+}
+
+/// Theorem 6: `is_secret_expired` always fails closed (`true`) for every 64-bit
+/// `(expires_at_ms, now_ms)` pair where `expires_at_ms <= 0 || now_ms >= expires_at_ms`.
+#[kani::proof]
+fn secret_expiry_fails_closed_for_all_i64() {
+    let expires_at_ms: i64 = kani::any();
+    let now_ms: i64 = kani::any();
+    let expired = is_secret_expired(expires_at_ms, now_ms);
+    if expires_at_ms <= 0 || now_ms >= expires_at_ms {
+        assert!(expired);
+    } else {
+        assert!(!expired);
+    }
+}
+
+/// v0.4 anti-tamper: for ALL 32-byte digests, a repo policy is trusted only when the user pin
+/// equals its digest, and any lock agrees. A modified file (digest != pin) is never accepted.
+#[kani::proof]
+#[kani::unwind(34)]
+fn proof_policy_trust_never_accepts_a_mismatched_digest() {
+    use crate::policy_trust::{LockState, is_policy_trusted};
+    let actual: [u8; 32] = kani::any();
+    let pin: [u8; 32] = kani::any();
+    let locked: [u8; 32] = kani::any();
+    let has_pin: bool = kani::any();
+    let lock = match kani::any::<u8>() % 3 {
+        0 => LockState::Absent,
+        1 => LockState::Pinned(locked),
+        _ => LockState::Malformed,
+    };
+    let trusted = is_policy_trusted(&actual, has_pin.then_some(&pin), lock);
+    if trusted {
+        assert!(has_pin && pin == actual);
+        assert!(!matches!(lock, LockState::Malformed));
+        if let LockState::Pinned(l) = lock {
+            assert!(l == actual);
+        }
+    }
+    if has_pin && pin != actual {
+        assert!(!trusted);
     }
 }

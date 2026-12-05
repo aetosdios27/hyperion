@@ -1,13 +1,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    CompositeVault, DefaultsConfig, EncryptedFileVault, FallbackVault, GHOST_PLACEHOLDER_PREFIX,
-    HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine, PolicyPreset, SecretValue,
-    SecretVault, env_key_to_ghost_placeholder, is_valid_placeholder, parse_config_toml,
-    parse_dotenv,
+    CompositeVault, DefaultsConfig, EncryptedFileVault, ExpiryCheckingVault, FallbackVault,
+    GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine,
+    PolicyPreset, SecretExpiryStore, SecretValue, SecretVault, env_key_to_ghost_placeholder,
+    extract_ghost_pg_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -177,6 +178,23 @@ fn lock_with_timeout(
 /// Registers a daemon as live for this data dir (shared liveness lock; hold for its lifetime).
 pub fn acquire_daemon_liveness_lock(dir: &Path, timeout: std::time::Duration) -> Result<fs::File> {
     lock_with_timeout(dir, DAEMON_LIVENESS_LOCK_FILENAME, true, timeout)
+}
+
+/// Excludes daemons of this data dir (exclusive liveness lock) for as long as the returned file
+/// is held. Fails immediately if one is running, rather than waiting for it to exit.
+pub fn acquire_daemon_exclusion_lock(dir: &Path) -> Result<fs::File> {
+    lock_with_timeout(
+        dir,
+        DAEMON_LIVENESS_LOCK_FILENAME,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "a Hyperion session is running from {}; end it (`hyp down` / exit `hyp run`) before hydrating a lease bundle, so its host scopes apply",
+            dir.display()
+        )
+    })
 }
 
 /// Whether any daemon of this data dir is live or starting. Indeterminate results count as
@@ -404,16 +422,20 @@ pub fn open_vault(dir: &Path) -> Result<Box<dyn SecretVault>> {
     ensure_data_dir(dir)?;
     let key = load_or_create_vault_key(&dir.join(VAULT_KEY_FILENAME))?;
     let file_vault = EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key);
+    let expiries = SecretExpiryStore::new(dir.join("secret-expiries.json"));
 
     if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
-        return Ok(Box::new(file_vault));
+        return Ok(Box::new(ExpiryCheckingVault::new(file_vault, expiries)));
     }
 
+    // Leased secrets stay in this data dir's file vault: the keyring is shared by every
+    // HYPERION_HOME, but lease expiry is recorded per data dir.
+    let file_vault = Arc::new(file_vault);
     let keyring_vault = KeyringVault::new(KEYRING_SERVICE_NAME);
-    Ok(Box::new(FallbackVault::new(
-        Box::new(keyring_vault),
-        Box::new(file_vault),
-    )))
+    let fallback = FallbackVault::new(Box::new(keyring_vault), Box::new(Arc::clone(&file_vault)));
+    Ok(Box::new(
+        ExpiryCheckingVault::new(fallback, expiries).with_leased_store(Box::new(file_vault)),
+    ))
 }
 
 /// Opens the configured secret vault in read-only mode without creating `dir`, creating
@@ -427,16 +449,18 @@ pub fn open_vault_readonly(dir: &Path) -> Result<Box<dyn SecretVault>> {
         Some(key) => Box::new(EncryptedFileVault::new(dir.join(VAULT_FILE_FILENAME), *key)),
         None => Box::new(InMemoryVault::new()),
     };
+    let expiries = SecretExpiryStore::new(dir.join("secret-expiries.json"));
 
     if std::env::var_os(DISABLE_KEYRING_ENV).is_some() {
-        return Ok(fallback);
+        return Ok(Box::new(ExpiryCheckingVault::new(fallback, expiries)));
     }
 
+    let fallback: Arc<dyn SecretVault> = Arc::from(fallback);
     let keyring_vault = KeyringVault::new(KEYRING_SERVICE_NAME);
-    Ok(Box::new(FallbackVault::new(
-        Box::new(keyring_vault),
-        fallback,
-    )))
+    let combined = FallbackVault::new(Box::new(keyring_vault), Box::new(Arc::clone(&fallback)));
+    Ok(Box::new(
+        ExpiryCheckingVault::new(combined, expiries).with_leased_store(Box::new(fallback)),
+    ))
 }
 
 /// Loads an existing 32-byte encryption key without creating any file or mutating permissions.
@@ -705,6 +729,8 @@ fn stage_env_files(
             }
             let entry = if is_valid_placeholder(secret.expose()) {
                 StagedEntry::Ghost(secret.expose().to_owned())
+            } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(secret.expose()) {
+                StagedEntry::Ghost(pg_placeholder)
             } else if classify(&env_key, secret.expose()).is_positive_config() {
                 // Only pass values through as plaintext config when we have positive evidence
                 // (known non-secret setting or safe public prefix without credential signals).
@@ -844,9 +870,10 @@ pub fn load_policy_engine_with_options(
             .with_context(|| format!("failed to parse policy config {}", path.display()))?;
         (cfg, Some(path.to_path_buf()))
     } else if PathBuf::from(CONFIG_FILENAME).is_file() {
+        // Repo-local policy: an agent with workspace write access could weaken it, so it loads
+        // only when its exact bytes are pinned by the user (`hyp policy trust`). Fail closed.
         let cwd_config = PathBuf::from(CONFIG_FILENAME);
-        let raw = fs::read_to_string(&cwd_config)
-            .with_context(|| format!("failed to read policy config {}", cwd_config.display()))?;
+        let raw = crate::policy_cmd::read_trusted_repo_policy(&cwd_config, data_dir)?;
         let cfg = parse_config_toml(&raw)
             .with_context(|| format!("failed to parse policy config {}", cwd_config.display()))?;
         (cfg, Some(cwd_config))
@@ -866,10 +893,16 @@ pub fn load_policy_engine_with_options(
                 secrets: std::collections::BTreeMap::new(),
                 leases: hyperion_core::LeasesConfig::default(),
                 notifications: None,
+                ssh_agent: hyperion_core::SshAgentConfig::default(),
+                git_guard: hyperion_core::GitGuardConfig::default(),
+                aws: Default::default(),
             },
             None,
         )
     };
+
+    let mut base_config = base_config;
+    merge_lease_host_scopes(&mut base_config, data_dir)?;
 
     let default_preset_auto_applied = explicit_config.is_none()
         && presets.is_empty()
@@ -889,9 +922,142 @@ pub fn load_policy_engine_with_options(
     })
 }
 
+/// True when every host matched by `inner` is also matched by `outer` (exact names and `*.suffix`
+/// wildcards, as [`hyperion_core::host_matches_pattern`] understands them).
+fn host_pattern_subset(inner: &str, outer: &str) -> bool {
+    let norm = |p: &str| p.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (inner, outer) = (norm(inner), norm(outer));
+    match (inner.strip_prefix("*."), outer.strip_prefix("*.")) {
+        (None, _) => hyperion_core::host_matches_pattern(&inner, &outer),
+        (Some(a), Some(b)) => !b.is_empty() && (a == b || a.ends_with(&format!(".{b}"))),
+        (Some(_), None) => false,
+    }
+}
+
+/// Hosts allowed by both pattern lists (exactly, for exact and `*.suffix` patterns).
+fn intersect_host_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            let keep = if host_pattern_subset(x, y) {
+                Some(x)
+            } else if host_pattern_subset(y, x) {
+                Some(y)
+            } else {
+                None
+            };
+            if let Some(pattern) = keep
+                && !out.contains(pattern)
+            {
+                out.push(pattern.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Applies host scopes restored from signed lease bundles (`<dir>/secret-scopes.json`) as
+/// `[secrets.<NAME>] hosts`. The signed scope is an upper bound: when the local policy scopes
+/// the same secret, only hosts allowed by both remain (possibly none). A corrupted scope store
+/// fails closed.
+fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Result<()> {
+    let scopes =
+        hyperion_core::LeaseScopeStore::new(data_dir.join(hyperion_core::LEASE_SCOPES_FILENAME))
+            .load()
+            .context("failed to read leased secret host scopes")?;
+    for (placeholder, hosts) in scopes {
+        if hosts.is_empty() {
+            continue;
+        }
+        let explicit = config
+            .secrets
+            .iter_mut()
+            .find(|(name, _)| hyperion_core::normalize_secret_scope_key(name) == placeholder);
+        match explicit {
+            Some((_, scope)) => scope.hosts = intersect_host_patterns(&hosts, &scope.hosts),
+            None => {
+                config.secrets.insert(
+                    placeholder,
+                    hyperion_core::SecretScopeConfig {
+                        hosts,
+                        allow_body: None,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_hydration_is_excluded_while_a_daemon_is_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = acquire_daemon_liveness_lock(dir.path(), std::time::Duration::ZERO)
+            .expect("daemon lock");
+        assert!(acquire_daemon_exclusion_lock(dir.path()).is_err());
+        drop(daemon);
+        let hydrating = acquire_daemon_exclusion_lock(dir.path()).expect("no daemon");
+        assert!(
+            acquire_daemon_liveness_lock(dir.path(), std::time::Duration::ZERO).is_err(),
+            "a daemon cannot start mid-hydration"
+        );
+        drop(hydrating);
+    }
+
+    #[test]
+    fn restored_lease_scopes_bound_any_local_scope_for_the_same_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("explicit.toml");
+        fs::write(
+            &config,
+            "version = 1\n[secrets.MINE]\nhosts = [\"mine.example\"]\n",
+        )
+        .expect("write policy");
+        let store = hyperion_core::LeaseScopeStore::new(
+            dir.path().join(hyperion_core::LEASE_SCOPES_FILENAME),
+        );
+        store
+            .set_hosts("HYP_GHOST_LEASED", &["api.leased.example".to_owned()])
+            .expect("leased scope");
+        store
+            .set_hosts("HYP_GHOST_MINE", &["other.example".to_owned()])
+            .expect("disjoint scope");
+
+        let (engine, _) = load_policy_engine(Some(&config), dir.path()).expect("policy");
+        assert_eq!(
+            engine.secret_scopes()["HYP_GHOST_LEASED"].hosts,
+            vec!["api.leased.example".to_owned()]
+        );
+        assert!(
+            engine.secret_scopes()["HYP_GHOST_MINE"].hosts.is_empty(),
+            "a local scope can never widen the signed one: disjoint scopes allow no host"
+        );
+        assert_eq!(
+            intersect_host_patterns(
+                &["*.stripe.com".to_owned()],
+                &[
+                    "api.stripe.com".to_owned(),
+                    "evil.com".to_owned(),
+                    "*.x.stripe.com".to_owned()
+                ]
+            ),
+            vec!["api.stripe.com".to_owned(), "*.x.stripe.com".to_owned()]
+        );
+
+        fs::write(
+            dir.path().join(hyperion_core::LEASE_SCOPES_FILENAME),
+            "{not json",
+        )
+        .expect("corrupt");
+        assert!(
+            load_policy_engine(Some(&config), dir.path()).is_err(),
+            "a corrupted scope store fails closed"
+        );
+    }
 
     #[test]
     fn policy_config_errors_report_position_without_echoing_source() {

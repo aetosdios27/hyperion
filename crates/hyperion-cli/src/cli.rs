@@ -78,6 +78,12 @@ pub enum Command {
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
     Completion(CompletionArgs),
 
+    /// Output a lightweight shell hook (zsh, bash, fish) that auto-routes ghosted directories.
+    Hook(HookArgs),
+
+    /// Trust, lock, or inspect a repo-local `hyperion.toml` (anti-tamper pinning).
+    Policy(PolicyArgs),
+
     /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -174,6 +180,9 @@ pub enum EnvCommand {
 
     /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.
     Status(EnvStatusArgs),
+
+    /// Hydrate missing HYP_GHOST_* secrets in .env into ~/.hyperion from an encrypted bundle, Doppler, or 1Password.
+    Hydrate(crate::hydrate_cmd::EnvHydrateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -561,6 +570,12 @@ pub struct RunArgs {
     #[arg(long = "no-pty")]
     pub no_pty: bool,
 
+    /// Enable the AWS credential broker for this run (v0.4): the child gets ghost AWS
+    /// credentials and Hyperion re-signs requests with the real ones from the vault
+    /// (`[aws] credentials`, default HYP_GHOST_AWS). Same as `[aws] enabled = true`.
+    #[arg(long = "aws")]
+    pub aws: bool,
+
     /// Bind an ephemeral Capability Lease to this session: every outbound request must fit
     /// one of these scopes (repeatable). The lease is revoked when the command exits.
     #[arg(long = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
@@ -592,6 +607,16 @@ pub struct RunArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub no_popup: bool,
+
+    /// Give the command a per-run ssh-agent socket that gates signatures by destination host
+    /// (also enabled by `[ssh_agent] enabled = true`). Fails closed without SSH_AUTH_SOCK.
+    #[arg(long = "ssh-agent")]
+    pub ssh_agent: bool,
+    /// Kernel-enforced sandbox (Linux Landlock ABI 4+): the command may only open TCP
+    /// connections to this run's Hyperion listeners and cannot read the Hyperion data dir or
+    /// write the policy. Refuses to start where it cannot be enforced.
+    #[arg(long)]
+    pub strict: bool,
 
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -625,6 +650,41 @@ pub enum LeaseCommand {
 
     /// Revoke a lease; the proxy denies it from the next request on.
     Revoke(LeaseRevokeArgs),
+
+    /// Encrypt selected vault secrets with a UTC TTL directly to a recipient's SSH public key.
+    Share(crate::hydrate_cmd::LeaseShareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Show the policy digest and whether it is trusted, untrusted, or tampered.
+    Status {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
+    /// Pin the policy's current SHA-256 in ~/.hyperion/trusted-policies.json (interactive).
+    Trust {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
+    /// Trust the policy and also write a repo-committable `hyperion.lock` next to it.
+    Lock {
+        /// Policy file (default: ./hyperion.toml).
+        path: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// Target shell (zsh, bash, or fish).
+    #[arg(value_enum)]
+    pub shell: crate::hook_cmd::HookShell,
 }
 
 #[derive(Debug, Args)]

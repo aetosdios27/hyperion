@@ -17,9 +17,10 @@ use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
 use hyperion_core::{
     AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
-    NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault,
-    StreamScrubber, is_hop_by_hop_header, is_llm_api_host, is_unscoped_custom_placeholder,
-    normalize_host, validate_response_encoding,
+    NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault, SniDecision,
+    StreamScrubber, default_allowed_hosts_for_placeholder, host_matches_pattern,
+    is_hop_by_hop_header, is_llm_api_host, is_unscoped_custom_placeholder, normalize_host,
+    validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -60,6 +61,7 @@ pub struct ProxyShared {
     gateway: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
+    aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
 }
 
 impl ProxyShared {
@@ -81,7 +83,19 @@ impl ProxyShared {
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
+            aws_broker: None,
         }
+    }
+
+    /// v0.4: enables the AWS credential broker (ghost SigV4 verification + real re-signing).
+    pub fn with_aws_broker(mut self, broker: Arc<crate::aws_broker::AwsBroker>) -> Self {
+        self.aws_broker = Some(broker);
+        self
+    }
+
+    /// The AWS credential broker, when enabled.
+    pub fn aws_broker(&self) -> Option<&Arc<crate::aws_broker::AwsBroker>> {
+        self.aws_broker.as_ref()
     }
 
     /// Binds a Capability Lease to this proxy session: every outbound request, with or without
@@ -190,6 +204,8 @@ struct InFlightRequest {
     escalation_status: Option<EscalationStatus>,
     lease_id: Option<String>,
     injected: Vec<InjectedSecret>,
+    /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
+    aws_brokered: bool,
 }
 
 /// Hudsucker MITM HTTP handler implementing policy evaluation, Freeze-and-Escalate,
@@ -206,6 +222,9 @@ pub struct HyperionProxyHandler {
     /// Gateway mode: the lease that authenticated the `CONNECT` this handler's tunnel was
     /// opened with. Every inner request is authorized live against it.
     tunnel_lease_id: Option<Arc<str>>,
+    /// Normalized host extracted from the `CONNECT` request authority so `should_intercept_tls`
+    /// can verify that the TLS ClientHello SNI agrees with the CONNECT target before splicing.
+    connect_authority_host: Option<String>,
 }
 
 /// Why gateway ingress refused a request before it reached lease scopes or policy.
@@ -226,6 +245,7 @@ impl HyperionProxyHandler {
             shared,
             in_flight: None,
             tunnel_lease_id: None,
+            connect_authority_host: None,
         }
     }
 
@@ -362,6 +382,109 @@ impl HyperionProxyHandler {
         }
         self.shared.coordinator.publish_audit_event(event);
     }
+
+    fn record_connect_authority(&mut self, req: &Request<Body>) {
+        self.connect_authority_host = req
+            .uri()
+            .authority()
+            .map(|a| normalize_host(a.host()))
+            .filter(|host| !host.is_empty());
+    }
+
+    /// True when a policy rule, a secret scope or a built-in Ghost secret host is bound to
+    /// `host`. A vault listing error counts as bound (fail closed).
+    fn host_is_policy_bound(&self, host: &str) -> bool {
+        if self.shared.policy.matches_any_rule_host(host) {
+            return true;
+        }
+        if self
+            .shared
+            .policy
+            .secret_scopes()
+            .values()
+            .any(|scope| scope.hosts.iter().any(|p| host_matches_pattern(host, p)))
+        {
+            return true;
+        }
+        let Ok(placeholders) = self.shared.vault.list() else {
+            return true;
+        };
+        placeholders.iter().any(|placeholder| {
+            default_allowed_hosts_for_placeholder(placeholder)
+                .is_some_and(|hosts| hosts.iter().any(|p| host_matches_pattern(host, p)))
+        })
+    }
+
+    /// Decides whether a TLS `CONNECT` stream with the given SNI is rejected, MITM-inspected,
+    /// or spliced raw (bypassing TLS termination for cert-pinned hosts that match no Ghost
+    /// secret and no policy rule).
+    ///
+    /// The SNI must equal the CONNECT authority before either MITM or splice: the proxy dials
+    /// the authority, so a disagreeing SNI would let a client reach one host while every
+    /// host-based check looked at another. A missing SNI is rejected when the authority is
+    /// policy-bound, and otherwise MITM-inspected.
+    fn decide_tls_sni(&self, sni: Option<&str>, has_active_lease: bool) -> SniDecision {
+        let Some(authority_host) = self
+            .connect_authority_host
+            .as_deref()
+            .filter(|host| !host.is_empty())
+        else {
+            return SniDecision::Reject;
+        };
+        let normalized_sni = sni.map(normalize_host).unwrap_or_default();
+        if normalized_sni.is_empty() {
+            if self.host_is_policy_bound(authority_host) {
+                return SniDecision::Reject;
+            }
+            return SniDecision::Mitm;
+        }
+        if normalized_sni != authority_host {
+            return SniDecision::Reject;
+        }
+        // v0.4: every AWS / `[aws] extra_hosts` endpoint is MITM-inspected while the AWS broker
+        // runs, so ghost-signed traffic can never be spliced past it.
+        if self
+            .shared
+            .aws_broker()
+            .is_some_and(|broker| broker.must_intercept(&normalized_sni))
+        {
+            return SniDecision::Mitm;
+        }
+        if has_active_lease || !self.shared.policy.defaults().splice_unmatched_tls {
+            return SniDecision::Mitm;
+        }
+        // Any host may serve git pushes; a spliced tunnel would bypass the force-push guard.
+        // Only an explicit `[git_guard] enabled = true` overrides splicing; the default-on
+        // guard leaves `splice_unmatched_tls` behaviour unchanged.
+        if self.shared.policy.git_guard().is_explicitly_enabled() {
+            return SniDecision::Mitm;
+        }
+        if self.shared.policy.defaults().unmatched_action != PolicyAction::Allow {
+            return SniDecision::Mitm;
+        }
+        if self.host_is_policy_bound(&normalized_sni) {
+            return SniDecision::Mitm;
+        }
+        let Ok(placeholders) = self.shared.vault.list() else {
+            return SniDecision::Mitm;
+        };
+        let secret_scopes = self.shared.policy.secret_scopes();
+        if self.shared.policy.defaults().tofu_pin_unscoped_secrets
+            && placeholders.iter().any(|placeholder| {
+                placeholder != NOTIFY_SIGNING_SECRET_KEY
+                    && is_unscoped_custom_placeholder(placeholder, secret_scopes)
+            })
+        {
+            return SniDecision::Mitm;
+        }
+        SniDecision::Splice
+    }
+
+    fn has_active_lease(&self) -> bool {
+        self.shared.is_gateway()
+            || self.shared.session_lease_id().is_some()
+            || self.tunnel_lease_id.is_some()
+    }
 }
 
 impl HttpHandler for HyperionProxyHandler {
@@ -375,6 +498,63 @@ impl HttpHandler for HyperionProxyHandler {
 
     async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
         self.process_response(res).await
+    }
+
+    async fn should_intercept_connect(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
+        self.record_connect_authority(req);
+        true
+    }
+
+    /// Closes a TLS tunnel whose SNI disagrees with the CONNECT authority (or is missing for a
+    /// policy-bound host), and records it as a denied CONNECT.
+    async fn should_reject_tls(
+        &mut self,
+        _ctx: &HttpContext,
+        client_hello: &hudsucker::rustls::server::ClientHello<'_>,
+    ) -> bool {
+        let sni = client_hello.server_name();
+        if self.decide_tls_sni(sni, self.has_active_lease()) != SniDecision::Reject {
+            return false;
+        }
+        let authority = self.connect_authority_host.clone().unwrap_or_default();
+        let msg = format!(
+            "TLS SNI {} does not match CONNECT host; closed",
+            sanitize_host_for_audit(sni.unwrap_or("<none>"))
+        );
+        warn!(host = %sanitize_host_for_audit(&authority), "{msg}");
+        self.record_and_publish(AuditEvent {
+            id: generate_id("req"),
+            ts_ms: current_time_ms(),
+            method: http::Method::CONNECT.as_str().to_owned(),
+            host: sanitize_host_for_audit(&authority),
+            path: String::new(),
+            action: PolicyAction::Deny,
+            rule_id: Some(SNI_MISMATCH_RULE_ID.to_owned()),
+            ghost_placeholders: Vec::new(),
+            status_code: None,
+            escalation_id: None,
+            escalation_status: None,
+            latency_ms: None,
+            error: Some(msg),
+            lease_id: self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
+        });
+        true
+    }
+
+    async fn should_intercept_tls(
+        &mut self,
+        _ctx: &HttpContext,
+        client_hello: hudsucker::rustls::server::ClientHello<'_>,
+    ) -> bool {
+        let sni = client_hello.server_name();
+        let decision = self.decide_tls_sni(sni, self.has_active_lease());
+        tracing::debug!(
+            sni = sni.unwrap_or("<none>"),
+            decision = ?decision,
+            "SNI-selective TLS routing"
+        );
+        // `Reject` was already handled by `should_reject_tls`; never splice it.
+        decision != SniDecision::Splice
     }
 
     /// Fail closed: a CONNECT tunnel that is neither TLS nor HTTP/1 cannot be inspected
@@ -678,7 +858,57 @@ impl HyperionProxyHandler {
         let mut effective_rule_id = policy_match.rule_id;
         let mut effective_rule_description = policy_match.rule_description;
 
+        // v0.4 AWS credential broker: verify ghost SigV4, apply `[aws]` policy. Runs BEFORE the
+        // session-allow check, which never applies to brokered AWS requests.
+        let mut aws_brokered: Option<Box<crate::aws_broker::BrokeredAwsRequest>> = None;
+        if let Some(broker) = self.shared.aws_broker() {
+            use crate::aws_broker::AwsInspection;
+            match broker.inspect(
+                &method,
+                &host,
+                &parts.uri,
+                &parts.headers,
+                &body_bytes,
+                &placeholders,
+            ) {
+                AwsInspection::NotBrokered => {}
+                AwsInspection::Reject { rule_id, message } => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(rule_id),
+                        ghost_placeholders: vec![broker.placeholder().to_owned()],
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id: None,
+                        escalation_status: None,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(message.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &message).into();
+                }
+                AwsInspection::Brokered(brokered) => {
+                    if let hyperion_core::AwsVerdict::Freeze {
+                        rule_id,
+                        description,
+                    } = &brokered.verdict
+                        && effective_action != PolicyAction::Deny
+                    {
+                        effective_action = PolicyAction::Freeze;
+                        effective_rule_id = Some(rule_id.clone());
+                        effective_rule_description = Some(description.clone());
+                    }
+                    aws_brokered = Some(brokered);
+                }
+            }
+        }
+
         if effective_action == PolicyAction::Freeze
+            && aws_brokered.is_none()
             && self.shared.is_session_allowed(&method, &host, &path)
         {
             effective_action = PolicyAction::Allow;
@@ -703,6 +933,23 @@ impl HyperionProxyHandler {
                     "First time sending unscoped secret to {normalized_host}"
                 ));
             }
+        }
+
+        // v0.4 force-push guard: runs after session-allow, so a remembered approval for the
+        // endpoint never waives review of a destructive push to a protected ref.
+        if effective_action == PolicyAction::Allow
+            && let Some(hit) = crate::git_guard::assess_push(
+                self.shared.policy.git_guard(),
+                &method,
+                &path,
+                &headers_vec,
+                &body_bytes,
+            )
+            .await
+        {
+            effective_action = PolicyAction::Freeze;
+            effective_rule_id = Some(hit.rule_id);
+            effective_rule_description = Some(hit.description);
         }
 
         let mut escalation_id: Option<String> = None;
@@ -732,7 +979,7 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
-                let freeze_req = FreezeRequest {
+                let mut freeze_req = FreezeRequest {
                     method: method.clone(),
                     host: host.clone(),
                     path: path.clone(),
@@ -743,6 +990,14 @@ impl HyperionProxyHandler {
                     body: body_bytes.clone(),
                     timeout_secs: policy_match.timeout_secs,
                 };
+                if aws_brokered.is_some() {
+                    // A verified, classified AWS request must be forwarded exactly as
+                    // inspected: Edit is refused like other non-HTTP-editable escalations.
+                    freeze_req.headers.insert(
+                        crate::escalate::PROTOCOL_HEADER.to_owned(),
+                        "aws-sigv4".to_owned(),
+                    );
+                }
 
                 // If the agent disconnects while parked, this future is dropped mid-await and
                 // nothing below runs; the hook still writes the audit row for the escalation.
@@ -811,6 +1066,27 @@ impl HyperionProxyHandler {
                     FreezeResolution::Approve => {
                         pending_session_allow = outcome.remember_session;
                         pending_tofu_pin = true;
+                    }
+                    FreezeResolution::Edit { .. } if aws_brokered.is_some() => {
+                        let msg =
+                            "AWS broker failed closed: brokered AWS requests cannot be edited";
+                        self.record_and_publish(AuditEvent {
+                            id: request_id,
+                            ts_ms,
+                            method,
+                            host,
+                            path,
+                            action: PolicyAction::Deny,
+                            rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                            ghost_placeholders: placeholders,
+                            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                            escalation_id,
+                            escalation_status,
+                            latency_ms: Some(elapsed_ms(started_at)),
+                            error: Some(msg.to_owned()),
+                            lease_id: active_lease_id,
+                        });
+                        return plain_error_response(StatusCode::FORBIDDEN, msg).into();
                     }
                     FreezeResolution::Edit {
                         headers: edited_headers,
@@ -925,6 +1201,11 @@ impl HyperionProxyHandler {
             }
         }
         drop(presented_lease);
+        if aws_brokered.is_some() {
+            // Session approvals are keyed by method/host/path, which for AWS query APIs is
+            // `POST /` for every action: never remember them for brokered requests.
+            pending_session_allow = false;
+        }
 
         // Apply remembered session approvals and TOFU pins ONLY after final lease authorization
         // succeeds, so a lease-vetoed escalation cannot mutate session state.
@@ -938,6 +1219,31 @@ impl HyperionProxyHandler {
                     self.shared.record_tofu_pin(ph, &host);
                 }
             }
+        }
+
+        // The AWS broker's vault entry is reserved: generic substitution never expands it, on
+        // any request (placeholders are recomputed after an approver's edit).
+        if let Some(broker) = self.shared.aws_broker()
+            && placeholders.iter().any(|p| p == broker.placeholder())
+        {
+            let msg = "AWS broker failed closed: the AWS credential placeholder may not be sent";
+            self.record_and_publish(AuditEvent {
+                id: request_id,
+                ts_ms,
+                method,
+                host,
+                path,
+                action: PolicyAction::Deny,
+                rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                ghost_placeholders: placeholders,
+                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                escalation_id,
+                escalation_status,
+                latency_ms: Some(elapsed_ms(started_at)),
+                error: Some(msg.to_owned()),
+                lease_id: active_lease_id,
+            });
+            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
         }
 
         let substituted = match self.shared.ghost.substitute_request_for_host(
@@ -1110,10 +1416,75 @@ impl HyperionProxyHandler {
             }
         }
 
+        if let (Some(brokered), Some(broker)) = (aws_brokered.as_deref(), self.shared.aws_broker())
+        {
+            // Ghost substitution must not have rewritten a ghost-signed AWS request; the
+            // broker owns its credentials end to end.
+            let placeholder = broker.placeholder();
+            let final_mentions_placeholder = placeholders.iter().any(|p| p == placeholder)
+                || substituted
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.contains(placeholder) || v.contains(placeholder))
+                || parts
+                    .uri
+                    .path_and_query()
+                    .is_some_and(|pq| pq.as_str().contains(placeholder))
+                || substituted
+                    .body
+                    .windows(placeholder.len().max(1))
+                    .any(|w| w == placeholder.as_bytes());
+            let resigned = if final_mentions_placeholder {
+                Err(
+                    "AWS broker failed closed: the AWS credential placeholder may not be sent"
+                        .to_owned(),
+                )
+            } else if all_injected.is_empty() {
+                broker
+                    .resign(
+                        brokered,
+                        self.shared.vault.as_ref(),
+                        &method,
+                        &mut parts.uri,
+                        &mut new_headers,
+                        &substituted.body,
+                    )
+                    .map_err(|err| format!("AWS broker failed closed: {err}"))
+            } else {
+                Err(
+                    "AWS broker failed closed: Ghost placeholders inside a SigV4 request"
+                        .to_owned(),
+                )
+            };
+            match resigned {
+                Ok(real) => all_injected.extend(real),
+                Err(msg) => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                        ghost_placeholders: placeholders,
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(msg.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                }
+            }
+        }
+
         let mut injected_placeholders: Vec<String> =
             all_injected.iter().map(|i| i.placeholder.clone()).collect();
         injected_placeholders.sort();
         injected_placeholders.dedup();
+        let aws_was_brokered = aws_brokered.is_some();
 
         self.set_in_flight(InFlightRequest {
             request_id,
@@ -1129,6 +1500,7 @@ impl HyperionProxyHandler {
             escalation_status,
             lease_id: active_lease_id,
             injected: all_injected,
+            aws_brokered: aws_was_brokered,
         });
 
         parts.headers = new_headers;
@@ -1141,6 +1513,17 @@ impl HyperionProxyHandler {
     pub async fn process_response(&mut self, res: Response<Body>) -> Response<Body> {
         let Some(in_flight) = self.take_in_flight() else {
             return res;
+        };
+        let res = if in_flight.aws_brokered && !res.status().is_success() {
+            let max = self.shared.policy.defaults().max_response_body_bytes;
+            let secrets: Vec<&str> = in_flight
+                .injected
+                .iter()
+                .map(|i| i.secret.expose())
+                .collect();
+            crate::aws_broker::sanitize_aws_error_response(res, max, &secrets).await
+        } else {
+            res
         };
 
         let status_code = res.status().as_u16();
@@ -1294,7 +1677,9 @@ impl HyperionProxyHandler {
                 return Response::from_parts(parts, Body::from(Bytes::from(redacted.body)));
             }
 
-            let msg = err.to_string();
+            // Fixed message: never echo the upstream Content-Encoding value anywhere.
+            drop(err);
+            let msg = "upstream response used an unsupported Content-Encoding; blocked".to_owned();
             warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
             self.record_and_publish(AuditEvent {
                 id: in_flight.request_id,
@@ -1963,6 +2348,9 @@ fn sanitize_host_for_audit(raw_host: &str) -> String {
 
 /// Builds the audit row for a CONNECT tunnel (opened or refused). Only the target
 /// authority (with any userinfo redacted) is recorded; tunnel payload bytes are never logged.
+/// Audit rule id for TLS tunnels closed because the SNI disagreed with the CONNECT host.
+pub const SNI_MISMATCH_RULE_ID: &str = "tls-sni-mismatch";
+
 fn connect_audit_event(
     req: &Request<Body>,
     action: PolicyAction,
@@ -2477,5 +2865,238 @@ mod tests {
         assert!(err.contains("safety cap"), "{err}");
         let bomb = zlib(&vec![0u8; 4 * 1024 * 1024]);
         assert!(decompress_bounded(&bomb, FallbackCompression::Deflate).is_err());
+    }
+
+    struct FailingListVault;
+
+    impl SecretVault for FailingListVault {
+        fn get(
+            &self,
+            placeholder: &str,
+        ) -> Result<hyperion_core::SecretValue, hyperion_core::VaultError> {
+            Err(hyperion_core::VaultError::NotFound(placeholder.to_owned()))
+        }
+
+        fn set(
+            &self,
+            _placeholder: &str,
+            _value: hyperion_core::SecretValue,
+        ) -> Result<(), hyperion_core::VaultError> {
+            Ok(())
+        }
+
+        fn remove(&self, _placeholder: &str) -> Result<bool, hyperion_core::VaultError> {
+            Ok(false)
+        }
+
+        fn list(&self) -> Result<Vec<String>, hyperion_core::VaultError> {
+            Err(hyperion_core::VaultError::BackendUnavailable(
+                "simulated vault outage".to_owned(),
+            ))
+        }
+    }
+
+    fn make_sni_test_handler(
+        toml_policy: &str,
+        vault: Arc<dyn SecretVault>,
+    ) -> HyperionProxyHandler {
+        let policy = Arc::new(PolicyEngine::from_toml(toml_policy).expect("valid policy"));
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("in-memory ledger"));
+        let tokens = Arc::new(hyperion_core::CapabilityTokenService::generate());
+        let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
+        let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
+        HyperionProxyHandler::new(shared)
+    }
+
+    #[test]
+    fn only_an_explicit_git_guard_overrides_tls_splicing() {
+        let base =
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\nsplice_unmatched_tls = true\n";
+        for (extra, expected) in [
+            ("", SniDecision::Splice),
+            ("[git_guard]\nenabled = false\n", SniDecision::Splice),
+            ("[git_guard]\nenabled = true\n", SniDecision::Mitm),
+        ] {
+            let vault = Arc::new(hyperion_core::InMemoryVault::new());
+            let mut handler = make_sni_test_handler(&format!("{base}{extra}"), vault);
+            handler.connect_authority_host = Some("crates.io".to_owned());
+            assert_eq!(
+                handler.decide_tls_sni(Some("crates.io"), false),
+                expected,
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_tls_sni_fails_closed_on_missing_or_mismatched_authority_and_sni() {
+        let vault = Arc::new(hyperion_core::InMemoryVault::new());
+        let mut handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            "#,
+            vault,
+        );
+
+        // Missing connect_authority_host -> Reject
+        assert_eq!(
+            handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Reject
+        );
+
+        // Missing SNI for a host nothing is bound to -> Mitm (never splice)
+        handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(handler.decide_tls_sni(None, false), SniDecision::Mitm);
+        assert_eq!(handler.decide_tls_sni(Some(""), false), SniDecision::Mitm);
+
+        // SNI disagrees with CONNECT authority -> Reject, with or without a lease
+        handler.connect_authority_host = Some("api.openai.com".to_owned());
+        assert_eq!(
+            handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Reject
+        );
+        assert_eq!(
+            handler.decide_tls_sni(Some("crates.io"), true),
+            SniDecision::Reject
+        );
+
+        // Matching authority and SNI (case-insensitive) -> Splice
+        handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            handler.decide_tls_sni(Some("CRATES.IO"), false),
+            SniDecision::Splice
+        );
+
+        // Splicing is opt-in: without `splice_unmatched_tls` the same host is inspected.
+        let mut default_handler = make_sni_test_handler(
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\n",
+            Arc::new(hyperion_core::InMemoryVault::new()),
+        );
+        default_handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            default_handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Mitm
+        );
+    }
+
+    #[test]
+    fn decide_tls_sni_rejects_missing_sni_for_a_policy_bound_host() {
+        let vault = Arc::new(hyperion_core::InMemoryVault::new());
+        vault
+            .set(
+                "HYP_GHOST_OPENAI_API_KEY",
+                hyperion_core::SecretValue::new("sk-test"),
+            )
+            .expect("set openai key");
+        let mut handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            "#,
+            vault,
+        );
+        handler.connect_authority_host = Some("api.openai.com".to_owned());
+        assert_eq!(handler.decide_tls_sni(None, false), SniDecision::Reject);
+        assert_eq!(
+            handler.decide_tls_sni(Some("API.OPENAI.COM."), false),
+            SniDecision::Mitm
+        );
+    }
+
+    #[test]
+    fn decide_tls_sni_fails_closed_on_vault_list_error() {
+        let mut handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            "#,
+            Arc::new(FailingListVault),
+        );
+        handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Mitm
+        );
+    }
+
+    #[test]
+    fn decide_tls_sni_handles_unscoped_custom_secret_tofu_including_postgres_dsns() {
+        let pg_vault = Arc::new(hyperion_core::InMemoryVault::new());
+        pg_vault
+            .set(
+                "HYP_GHOST_CUSTOM_DB",
+                hyperion_core::SecretValue::new("postgres://alice:secret@db.internal:5432/app"),
+            )
+            .expect("set pg dsn");
+        let mut pg_handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            tofu_pin_unscoped_secrets = true
+            "#,
+            pg_vault,
+        );
+        pg_handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            pg_handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Mitm,
+            "a Postgres DSN is still an unscoped custom secret; never splice past it"
+        );
+
+        let http_vault = Arc::new(hyperion_core::InMemoryVault::new());
+        http_vault
+            .set(
+                "HYP_GHOST_CUSTOM_API",
+                hyperion_core::SecretValue::new("super-secret-api-token"),
+            )
+            .expect("set custom http secret");
+        let mut http_handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            tofu_pin_unscoped_secrets = true
+            "#,
+            http_vault,
+        );
+        http_handler.connect_authority_host = Some("crates.io".to_owned());
+        assert_eq!(
+            http_handler.decide_tls_sni(Some("crates.io"), false),
+            SniDecision::Mitm
+        );
+    }
+
+    #[test]
+    fn record_connect_authority_normalizes_host() {
+        let vault = Arc::new(hyperion_core::InMemoryVault::new());
+        let mut handler = make_sni_test_handler(
+            r#"
+            version = 1
+            [defaults]
+            unmatched_action = "allow"
+            splice_unmatched_tls = true
+            "#,
+            vault,
+        );
+        let req = Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("API.Example.COM.:443")
+            .body(Body::empty())
+            .expect("connect request");
+        handler.record_connect_authority(&req);
+        assert_eq!(
+            handler.connect_authority_host.as_deref(),
+            Some("api.example.com")
+        );
     }
 }

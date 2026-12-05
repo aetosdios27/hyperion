@@ -108,11 +108,14 @@ pub fn parse_scope_arg(raw: &str) -> Result<CapabilityScope, String> {
 }
 
 /// Dispatches `hyperion lease <subcommand>`.
-pub fn cmd_lease(data_dir: &Path, args: LeaseArgs) -> Result<ExitCode> {
+pub async fn cmd_lease(data_dir: &Path, args: LeaseArgs) -> Result<ExitCode> {
     match args.command {
         LeaseCommand::Mint(mint) => cmd_lease_mint(data_dir, mint).map(|()| ExitCode::SUCCESS),
         LeaseCommand::List(list) => cmd_lease_list(data_dir, list).map(|()| ExitCode::SUCCESS),
         LeaseCommand::Revoke(revoke) => cmd_lease_revoke(data_dir, revoke),
+        LeaseCommand::Share(share) => crate::hydrate_cmd::run_lease_share(data_dir, share)
+            .await
+            .map(|()| ExitCode::SUCCESS),
     }
 }
 

@@ -39,7 +39,14 @@ pub struct PtyRunConfig<'a> {
     pub config_env: &'a [(String, SecretValue)],
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
     pub secret_env_bindings: &'a [(String, String)],
+    /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
+    pub env_remove: &'a [&'a str],
     pub coordinator: Arc<EscalationCoordinator>,
+    /// v0.4: per-run ssh-agent proxy socket, when enabled.
+    pub ssh_auth_sock: Option<&'a Path>,
+    /// v0.4 `--strict`: the private file the assembled agent environment moves to; the
+    /// spawned sandbox helper itself then gets only its fixed, trusted environment.
+    pub strict_env_file: Option<&'a Path>,
 }
 
 /// Coordinates pausing raw stdin/stdout forwarding while the alternate-screen permission card
@@ -169,10 +176,14 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     for var in STRIPPED_CHILD_ENV_VARS {
         cmd.env_remove(var);
     }
+    for var in config.env_remove {
+        cmd.env_remove(var);
+    }
     for var in PROXY_ENV_VARS {
         cmd.env(var, config.proxy_url);
     }
     cmd.env(NODE_USE_ENV_PROXY_ENV, "1");
+    cmd.env("HYPERION_ACTIVE", "1");
     for var in NO_PROXY_ENV_VARS {
         cmd.env(var, config.no_proxy);
     }
@@ -181,6 +192,21 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     }
     for var in ADDITIVE_CA_CERT_ENV_VARS {
         cmd.env(var, config.ca_cert_path);
+    }
+    if let Some(sock) = config.ssh_auth_sock {
+        cmd.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+    }
+
+    if let Some(env_file) = config.strict_env_file {
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
+            .iter_full_env_as_str()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        crate::sandbox::write_agent_env(env_file, env)?;
+        cmd.env_clear();
+        for (key, value) in crate::sandbox::helper_env() {
+            cmd.env(key, value);
+        }
     }
 
     let mut child = pair

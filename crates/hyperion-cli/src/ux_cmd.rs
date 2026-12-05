@@ -771,6 +771,9 @@ fn sanitize_policy_error(err: &PolicyError) -> String {
         PolicyError::InvalidNotificationTimeout { .. } => {
             "invalid notifications.timeout_secs".to_owned()
         }
+        PolicyError::InvalidSshAgent(_) => "invalid [ssh_agent] configuration".to_owned(),
+        PolicyError::InvalidGitGuard(_) => "invalid [git_guard] configuration".to_owned(),
+        PolicyError::InvalidAws(_) => "invalid [aws] configuration".to_owned(),
     }
 }
 
@@ -1310,6 +1313,41 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
             remediation: None,
         });
     }
+
+    // 12. v0.4: kernel support for `hyperion run --strict` (optional, opt-in)
+    checks.push(match crate::sandbox::probe_support() {
+        Ok(support) => match crate::sandbox_net::probe_network_isolation() {
+            Ok(()) => DoctorCheck {
+                id: "strict".to_owned(),
+                status: if support.limitations().is_empty() {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                message: format!(
+                    "{}; network isolated via unprivileged user namespaces",
+                    support.describe()
+                ),
+                remediation: None,
+            },
+            Err(err) => DoctorCheck {
+                id: "strict".to_owned(),
+                status: CheckStatus::Warn,
+                message: format!(
+                    "--strict unavailable (optional; it refuses to start): Landlock ABI {} ok \
+                     but user namespaces are not: {err:#}",
+                    support.abi
+                ),
+                remediation: None,
+            },
+        },
+        Err(err) => DoctorCheck {
+            id: "strict".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!("--strict unavailable (optional; it refuses to start): {err:#}"),
+            remediation: None,
+        },
+    });
 
     summarize_doctor_report(checks, Vec::new())
 }
