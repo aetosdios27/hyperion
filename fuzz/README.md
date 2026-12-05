@@ -19,6 +19,7 @@ python3 scripts/gen_seeds.py                # regenerate the checked-in seed-* c
 | Target | Parser | Invariants beyond "never panics" |
 | --- | --- | --- |
 | `sni` | TLS ClientHello SNI peek | A strict prefix of a complete hello is `NeedMoreData`. A found host is lowercase ASCII of at most 253 bytes. |
+| `sni_structured` | The same parser, on well-formed ClientHellos split across up to 32 records | Returns exactly the lowercased host when it is valid and `Malformed` when it is not. Every strict prefix is `NeedMoreData`. Replaces the bounded Kani proof that was dropped. |
 | `pg_sql` | SQL risk classifier | A destructive statement is never `Safe`. The COPY-in gate is on whenever `COPY` appears or the SQL is indeterminate. |
 | `pg_wire` | Startup packets and frontend frames | Frames are self-delimiting and prefix-consistent. |
 | `redis_command` | RESP and inline command framer, classifier | Frames are prefix-consistent. Re-encoding gives back the same arguments. The verdict ignores the case of the command name. |

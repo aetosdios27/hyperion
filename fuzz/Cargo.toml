@@ -96,3 +96,10 @@ path = "fuzz_targets/policy.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sni_structured"
+path = "fuzz_targets/sni_structured.rs"
+test = false
+doc = false
+bench = false

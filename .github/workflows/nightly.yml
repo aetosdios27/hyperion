@@ -45,6 +45,7 @@ jobs:
           - redis_reply
           - redis_scrubber
           - sni
+          - sni_structured
           - ssh_agent_wire
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '600' }}
