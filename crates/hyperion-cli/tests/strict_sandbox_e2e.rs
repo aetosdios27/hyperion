@@ -79,6 +79,80 @@ fn strict_or_skip(test: &str) -> bool {
     true
 }
 
+#[test]
+fn run_strict_reaches_ghost_redis_through_the_forwarder() {
+    if !strict_or_skip("run_strict_reaches_ghost_redis_through_the_forwarder") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let set = cli_cmd(home.path(), work.path())
+        .args([
+            "secret",
+            "set",
+            "REDIS_URL",
+            "--value",
+            "redis://app:real-password@127.0.0.1:1/0",
+        ])
+        .output()
+        .expect("secret set");
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let out = cli_cmd(home.path(), work.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--strict",
+            "-s",
+            "REDIS_URL=REDIS_URL",
+            "--",
+        ])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_REDIS_ENV", "REDIS_URL")
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(probe_result(&out, "ghost_redis"), "ok");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("real-password"));
+}
+
+#[test]
+fn run_strict_refuses_the_ssh_agent_proxy_before_spawning() {
+    use std::os::unix::net::UnixListener;
+    if !strict_or_skip("run_strict_refuses_the_ssh_agent_proxy_before_spawning") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    // A bound socket is enough: the run must refuse before any agent traffic.
+    let real = work.path().join("real-agent.sock");
+    let _agent = UnixListener::bind(&real).expect("bind fake agent");
+    let marker = work.path().join("spawned");
+
+    let out = cli_cmd(home.path(), work.path())
+        .env("SSH_AUTH_SOCK", &real)
+        .args(["run", "--no-pty", "--strict", "--ssh-agent", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .expect("run --strict --ssh-agent");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--strict cannot be combined with the ssh-agent proxy"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the agent must never be spawned");
+}
+
 fn probe_result(out: &Output, name: &str) -> String {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let prefix = format!("PROBE {name}=");
@@ -174,6 +248,28 @@ fn zz_strict_probe_child() {
                 && reply[0] == b'N'
         });
         report("ghost_pg", ok);
+    }
+    if let Ok(var) = std::env::var("HYP_PROBE_REDIS_ENV") {
+        // The Ghost Redis DSN's loopback port; an unauthenticated PING gets `-NOAUTH` from
+        // Hyperion's own listener, proving the relay reached it.
+        let port = std::env::var(var).ok().and_then(|dsn| {
+            let rest = dsn.split("@127.0.0.1:").nth(1)?;
+            rest.split('/').next()?.parse::<u16>().ok()
+        });
+        let ok = port.is_some_and(|port| {
+            use std::io::{Read, Write};
+            let Ok(mut s) =
+                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))
+            else {
+                return false;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reply = [0u8; 7];
+            s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok()
+                && s.read_exact(&mut reply).is_ok()
+                && &reply == b"-NOAUTH"
+        });
+        report("ghost_redis", ok);
     }
     if let Ok(path) = std::env::var("HYP_PROBE_LIST_DIR") {
         report("list_home", fs::read_dir(path).is_ok());
