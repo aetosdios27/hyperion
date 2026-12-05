@@ -771,6 +771,8 @@ fn sanitize_policy_error(err: &PolicyError) -> String {
         PolicyError::InvalidNotificationTimeout { .. } => {
             "invalid notifications.timeout_secs".to_owned()
         }
+        PolicyError::InvalidSshAgent(_) => "invalid [ssh_agent] configuration".to_owned(),
+        PolicyError::InvalidGitGuard(_) => "invalid [git_guard] configuration".to_owned(),
     }
 }
 

@@ -602,6 +602,11 @@ pub struct RunArgs {
     )]
     pub no_popup: bool,
 
+    /// Give the command a per-run ssh-agent socket that gates signatures by destination host
+    /// (also enabled by `[ssh_agent] enabled = true`). Fails closed without SSH_AUTH_SOCK.
+    #[arg(long = "ssh-agent")]
+    pub ssh_agent: bool,
+
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub cmd: Vec<String>,

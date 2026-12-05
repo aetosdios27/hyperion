@@ -3,6 +3,7 @@
 pub mod bundle;
 pub mod envfile;
 pub mod ghost;
+pub mod git_push;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lease;
@@ -14,6 +15,8 @@ pub mod presets;
 pub mod protocol;
 pub mod redis_resp;
 pub mod sni;
+pub mod ssh_agent_policy;
+pub mod ssh_agent_wire;
 pub mod token;
 pub mod untrusted;
 pub mod vault;
@@ -33,6 +36,10 @@ pub use ghost::{
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_hop_by_hop_header,
     is_llm_api_host, is_placeholder_allowed_for_host, is_unscoped_custom_placeholder,
     is_valid_placeholder, validate_response_encoding,
+};
+pub use git_push::{
+    GIT_FORCE_PUSH_RULE_ID, GitGuardConfig, GitPushError, PushEndpoint, RefUpdate,
+    classify_push_endpoint, is_receive_pack_request, parse_receive_pack_commands,
 };
 pub use lease::{
     CapabilityScope, CustomLeaseScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision,
@@ -79,6 +86,7 @@ pub use sni::{
     MAX_TLS_CLIENT_HELLO_BYTES, MAX_TLS_RECORDS_PER_HELLO, SniDecision, SniParseStatus,
     decide_sni_action, parse_client_hello_sni,
 };
+pub use ssh_agent_policy::{KnownHosts, SignDecision, SignVerdict, SshAgentConfig, SshAgentPolicy};
 pub use token::{CapabilityTokenService, TokenError, VerifiedToken};
 pub use untrusted::{
     MAX_AGENT_CONTEXT_CHARS, UNTRUSTED_AGENT_CONTEXT_LABEL, escape_for_display,

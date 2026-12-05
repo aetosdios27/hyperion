@@ -5,11 +5,13 @@ pub mod control;
 pub mod error;
 pub mod escalate;
 pub mod gateway;
+pub mod git_guard;
 pub mod lease;
 pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 pub mod redis_proxy;
+pub mod ssh_agent;
 
 pub use ca::{
     CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
@@ -45,3 +47,7 @@ pub use proxy::{
     start_proxy_with_connector, start_proxy_with_tls_config,
 };
 pub use redis_proxy::{RedisProxyConfig, RedisProxyHandle, start_redis_proxy};
+pub use ssh_agent::{
+    SSH_AGENT_DENIED_RULE_ID, SSH_AGENT_SIGN_RULE_ID, SSH_SIGN_METHOD, SshAgentProxyConfig,
+    SshAgentProxyHandle, start_ssh_agent_proxy,
+};
