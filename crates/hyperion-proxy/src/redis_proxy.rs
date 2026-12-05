@@ -62,6 +62,8 @@ const MAX_HANDSHAKE_REPLY_BYTES: usize = 1024 * 1024;
 /// Previews collected for one transaction's escalation.
 const MAX_MULTI_PREVIEWS: usize = 16;
 const RETAINED_CLIENT_BUF_BYTES: usize = 64 * 1024;
+/// Bytes of each reply kept to confirm transaction state (`+OK`, `-EXECABORT`).
+const FRAME_HEAD_BYTES: usize = 16;
 /// Deadline for every client / upstream write and flush.
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Commands one transaction may queue before the session is closed.
@@ -482,22 +484,34 @@ async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
     timed_io("redis flush", w.flush()).await
 }
 
-/// Real credential bytes mapped to their ghost counterparts, for reply scrubbing.
-fn scrubber_for(config: &RedisProxyConfig, dsn: &RedisDsn) -> RespSecretScrubber {
-    let mut pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
+/// Real credential bytes mapped to their ghost counterparts, for reply scrubbing. The password
+/// is rewritten everywhere. The username is rewritten only in status and error replies, unless
+/// `user_everywhere` (the HELLO reply, whose fields describe the connection's identity).
+fn scrubber_for(
+    config: &RedisProxyConfig,
+    dsn: &RedisDsn,
+    user_everywhere: bool,
+) -> RespSecretScrubber {
+    let mut everywhere: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
+    let mut status_only: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
     if let Some(pass) = dsn.password.as_ref() {
-        pairs.push((
+        everywhere.push((
             Zeroizing::new(pass.as_bytes().to_vec()),
             config.session_token.as_bytes().to_vec(),
         ));
     }
     if let Some(user) = dsn.user.as_ref() {
-        pairs.push((
+        let pair = (
             Zeroizing::new(user.as_bytes().to_vec()),
             config.ghost_user.as_bytes().to_vec(),
-        ));
+        );
+        if user_everywhere {
+            everywhere.push(pair);
+        } else {
+            status_only.push(pair);
+        }
     }
-    RespSecretScrubber::new(pairs)
+    RespSecretScrubber::new(everywhere, status_only)
 }
 
 /// Runs the pre-auth phase. `Ok(None)` means the client quit or disconnected.
@@ -618,14 +632,23 @@ async fn authenticate_client(
                 return Err(err);
             }
         };
-        let mut scrubber = scrubber_for(config, &dsn);
-        let mut scrubbed = Vec::with_capacity(reply.len());
-        if scrubber.feed(&reply, &mut scrubbed).is_err() {
-            return Err("malformed upstream redis handshake reply".to_owned());
-        }
-        // A fresh scrubber for the session: the handshake reply was a complete frame.
-        let scrubber = scrubber_for(config, &dsn);
-        write_flush(client, &scrubbed).await?;
+        // Only an upstream HELLO reply is scrubbed; the AUTH `+OK` is Hyperion's own and is
+        // written as is (a real password of `OK` must not mangle it).
+        let client_reply = match how {
+            ClientAuth::Hello { .. } => {
+                let mut scrubbed = Vec::with_capacity(reply.len());
+                if scrubber_for(config, &dsn, true)
+                    .feed(&reply, &mut scrubbed)
+                    .is_err()
+                {
+                    return Err("unsafe upstream redis handshake reply".to_owned());
+                }
+                scrubbed
+            }
+            ClientAuth::Auth => build_redis_ok(),
+        };
+        let scrubber = scrubber_for(config, &dsn, false);
+        write_flush(client, &client_reply).await?;
         return Ok(Some(Authenticated {
             upstream,
             scrubber,
@@ -705,9 +728,18 @@ enum Track {
     None,
     /// `MULTI`: the transaction is active only once upstream replies `+OK`.
     Multi,
-    /// `EXEC` / `DISCARD`: nothing is routed until upstream has answered.
-    EndTxn,
+    /// `EXEC` / `DISCARD`: nothing is routed until upstream has answered. `in_txn` is whether
+    /// Hyperion believed a transaction was open; a reply contradicting that closes the session.
+    EndTxn {
+        in_txn: bool,
+        discard: bool,
+    },
 }
+
+const END_EXEC: Track = Track::EndTxn {
+    in_txn: true,
+    discard: false,
+};
 
 /// Who owns the next upstream reply.
 #[derive(Debug)]
@@ -834,6 +866,9 @@ struct Relay<C, U> {
     disposition: Disposition,
     /// RESP type byte of the reply currently being routed.
     frame_kind: u8,
+    /// First bytes and total length of the reply currently being routed.
+    frame_head: Vec<u8>,
+    frame_len: usize,
     streaming: bool,
     multi: MultiState,
     pending: Option<Pending>,
@@ -885,7 +920,7 @@ where
         if self.streaming {
             return Ok(());
         }
-        if matches!(slot, Slot::Forward(Track::Multi | Track::EndTxn)) {
+        if matches!(slot, Slot::Forward(Track::Multi | Track::EndTxn { .. })) {
             self.awaiting_txn = true;
         }
         self.slots.push_back(slot);
@@ -947,6 +982,10 @@ where
         if seg.is_empty() {
             return Ok(());
         }
+        let room = FRAME_HEAD_BYTES.saturating_sub(self.frame_head.len());
+        self.frame_head
+            .extend_from_slice(&seg[..room.min(seg.len())]);
+        self.frame_len = self.frame_len.saturating_add(seg.len());
         match self.disposition {
             Disposition::Forward | Disposition::ForwardAndPop => {
                 timed_io("client write", self.client_w.write_all(seg)).await
@@ -956,21 +995,39 @@ where
         }
     }
 
-    /// A reply finished: apply the transaction state it confirms.
-    fn on_reply_complete(&mut self, slot: Option<Slot>) {
+    /// A reply finished: apply the transaction state it confirms. Any reply that leaves the
+    /// transaction state uncertain ends the session.
+    fn on_reply_complete(&mut self, slot: Option<Slot>) -> Result<(), String> {
         let is_error = matches!(self.frame_kind, b'-' | b'!');
-        if let Some(Slot::Forward(track)) = slot {
-            match track {
-                Track::None => {}
-                Track::Multi => {
-                    if !is_error && !self.multi.active {
+        let is_ok = self.frame_len == 5 && self.frame_head == b"+OK\r\n";
+        let uncertain = || Err("redis transaction state uncertain; closing".to_owned());
+        match slot {
+            Some(Slot::Forward(Track::Multi)) => {
+                self.awaiting_txn = false;
+                if is_ok {
+                    if !self.multi.active {
                         self.multi = MultiState::active();
                     }
-                    self.awaiting_txn = false;
+                } else if !is_error {
+                    return uncertain();
                 }
-                Track::EndTxn => self.awaiting_txn = false,
             }
+            Some(Slot::Forward(Track::EndTxn { in_txn, discard })) => {
+                self.awaiting_txn = false;
+                let consistent = match (in_txn, discard) {
+                    (true, true) => is_ok,
+                    (true, false) => !is_error || self.frame_head.starts_with(b"-EXECABORT"),
+                    (false, _) => is_error,
+                };
+                if !consistent {
+                    return uncertain();
+                }
+            }
+            // Hyperion's own DISCARD for a denied or poisoned EXEC must succeed.
+            Some(Slot::Swallow) if !is_ok => return uncertain(),
+            _ => {}
         }
+        Ok(())
     }
 
     /// Scrubs and routes one chunk of upstream bytes to reply slots.
@@ -995,6 +1052,8 @@ where
                     self.write_client_segment(&data[cursor..at]).await?;
                     cursor = at;
                     self.frame_kind = kind;
+                    self.frame_head.clear();
+                    self.frame_len = 0;
                     self.disposition = if self.streaming || kind == b'>' {
                         Disposition::Forward
                     } else {
@@ -1015,7 +1074,7 @@ where
                         Disposition::ForwardAndPop | Disposition::SwallowAndPop
                     ) {
                         let slot = self.slots.pop_front();
-                        self.on_reply_complete(slot);
+                        self.on_reply_complete(slot)?;
                     }
                     self.disposition = Disposition::Idle;
                     self.flush_locals().await?;
@@ -1063,11 +1122,11 @@ where
                 } else if streaming {
                     self.held = Some(Held {
                         bytes,
-                        track: Track::EndTxn,
+                        track: END_EXEC,
                     });
                     Flow::Continue
                 } else {
-                    self.forward(&bytes, Slot::Forward(Track::EndTxn)).await?;
+                    self.forward(&bytes, Slot::Forward(END_EXEC)).await?;
                     Flow::Continue
                 }
             }
@@ -1112,8 +1171,26 @@ where
             let flow = self.route(cmd).await?;
             // A command parked for approval keeps its reservation until it is dispatched or
             // discarded; everything else has been forwarded or answered.
-            if self.pending.is_some() {
-                self.inflight_reserved = consumed;
+            if let Some(pending) = &self.pending {
+                // Keep the larger of the wire bytes and the retained encoded copy (an inline
+                // command grows when re-encoded as RESP).
+                let retained = match &pending.then {
+                    AfterDecision::Forward { bytes, .. } | AfterDecision::Exec { bytes, .. } => {
+                        bytes.len()
+                    }
+                };
+                let extra = retained.saturating_sub(consumed);
+                if extra > 0 && !self.budget.reserve(extra) {
+                    self.pending = None;
+                    self.budget.release(consumed);
+                    let _ = self
+                        .local(build_redis_error(
+                            "ERR Hyperion redis buffer limit exceeded",
+                        ))
+                        .await;
+                    return Err("redis buffer budget exhausted for a parked command".to_owned());
+                }
+                self.inflight_reserved = consumed + extra;
             } else {
                 self.budget.release(consumed);
             }
@@ -1256,21 +1333,42 @@ where
                 Ok(Flow::Continue)
             }
             RedisControl::Multi => {
+                // Streaming mode has no reply accounting, so a transaction could not be gated or
+                // bounded: refused (local() closes the connection in streaming mode).
+                if self.streaming {
+                    return self
+                        .local(build_redis_error(
+                            "ERR Hyperion does not allow MULTI after a streaming command",
+                        ))
+                        .await;
+                }
                 // Active only once upstream confirms; routing pauses until it answers.
                 self.forward(&cmd.encode(), Slot::Forward(Track::Multi))
                     .await?;
                 Ok(Flow::Continue)
             }
             RedisControl::Discard => {
-                self.multi = MultiState::default();
-                self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
-                    .await?;
+                let in_txn = std::mem::take(&mut self.multi).active;
+                self.forward(
+                    &cmd.encode(),
+                    Slot::Forward(Track::EndTxn {
+                        in_txn,
+                        discard: true,
+                    }),
+                )
+                .await?;
                 Ok(Flow::Continue)
             }
             RedisControl::Exec => {
                 if !self.multi.active {
-                    self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
-                        .await?;
+                    self.forward(
+                        &cmd.encode(),
+                        Slot::Forward(Track::EndTxn {
+                            in_txn: false,
+                            discard: false,
+                        }),
+                    )
+                    .await?;
                     return Ok(Flow::Continue);
                 }
                 let multi = std::mem::take(&mut self.multi);
@@ -1279,8 +1377,7 @@ where
                 }
                 match multi.worst {
                     None => {
-                        self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
-                            .await?;
+                        self.forward(&cmd.encode(), Slot::Forward(END_EXEC)).await?;
                         Ok(Flow::Continue)
                     }
                     Some(kind) => {
@@ -1385,6 +1482,8 @@ async fn handle_redis_connection(
         slots: VecDeque::new(),
         disposition: Disposition::Idle,
         frame_kind: 0,
+        frame_head: Vec::with_capacity(FRAME_HEAD_BYTES),
+        frame_len: 0,
         streaming: false,
         multi: MultiState::default(),
         pending: None,
@@ -1461,9 +1560,9 @@ async fn handle_redis_connection(
     }
     .await;
 
-    let _ = relay.client_w.flush().await;
-    let _ = relay.client_w.shutdown().await;
-    let _ = relay.upstream_w.shutdown().await;
+    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.client_w.flush()).await;
+    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.client_w.shutdown()).await;
+    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.upstream_w.shutdown()).await;
     result
 }
 
