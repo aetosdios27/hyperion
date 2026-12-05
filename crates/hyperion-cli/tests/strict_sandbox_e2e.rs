@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 //! v0.4 `hyperion run --strict` end-to-end tests.
 //!
@@ -647,9 +648,12 @@ fn doctor_reports_strict_support() {
         .find(|c| c["id"] == "strict")
         .expect("strict check present");
     let msg = check["message"].as_str().expect("message");
-    match probe_support() {
-        Ok(_) => assert!(msg.contains("supported"), "{msg}"),
-        Err(_) => assert!(msg.contains("unavailable"), "{msg}"),
+    // Doctor needs both Landlock and unprivileged user namespaces (CI runners often lack the
+    // latter under AppArmor), exactly like `strict_or_skip`.
+    if strict_or_skip("doctor_reports_strict_support") {
+        assert!(msg.contains("supported"), "{msg}");
+    } else {
+        assert!(msg.contains("unavailable"), "{msg}");
     }
 }
 
