@@ -76,6 +76,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
         gateway: true,
         pg_grants: std::collections::BTreeSet::new(),
         redis_grants: std::collections::BTreeSet::new(),
+        aws: None,
     })
     .await?;
 

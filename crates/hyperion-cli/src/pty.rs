@@ -39,6 +39,8 @@ pub struct PtyRunConfig<'a> {
     pub config_env: &'a [(String, SecretValue)],
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
     pub secret_env_bindings: &'a [(String, String)],
+    /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
+    pub env_remove: &'a [&'a str],
     pub coordinator: Arc<EscalationCoordinator>,
     /// v0.4: per-run ssh-agent proxy socket, when enabled.
     pub ssh_auth_sock: Option<&'a Path>,
@@ -169,6 +171,9 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         }
     }
     for var in STRIPPED_CHILD_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for var in config.env_remove {
         cmd.env_remove(var);
     }
     for var in PROXY_ENV_VARS {

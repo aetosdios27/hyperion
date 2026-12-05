@@ -122,6 +122,8 @@ pub enum PolicyError {
 
     #[error("invalid [git_guard]: {0}")]
     InvalidGitGuard(String),
+    #[error("invalid [aws] table: {0}")]
+    InvalidAws(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +214,9 @@ pub struct HyperionConfig {
     /// v0.4: force-push guard for git smart-HTTP pushes (opt-in).
     #[serde(default)]
     pub git_guard: GitGuardConfig,
+    /// v0.4 AWS credential broker (`[aws]`).
+    #[serde(default)]
+    pub aws: crate::aws::AwsConfig,
 }
 
 impl HyperionConfig {
@@ -355,6 +360,7 @@ pub struct PolicyEngine {
     notifications: Option<NotificationsConfig>,
     ssh_agent: SshAgentConfig,
     git_guard: GitGuardConfig,
+    aws: crate::aws::AwsConfig,
 }
 
 /// Parses a `hyperion.toml` string into [`HyperionConfig`] without echoing raw TOML source
@@ -402,6 +408,7 @@ impl PolicyEngine {
             notifications: None,
             ssh_agent: SshAgentConfig::default(),
             git_guard: GitGuardConfig::default(),
+            aws: crate::aws::AwsConfig::default(),
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -635,6 +642,7 @@ impl PolicyEngine {
 
         validate_ssh_agent_config(&config.ssh_agent).map_err(PolicyError::InvalidSshAgent)?;
         validate_git_guard_config(&config.git_guard).map_err(PolicyError::InvalidGitGuard)?;
+        config.aws.validate().map_err(PolicyError::InvalidAws)?;
 
         Ok(Self {
             defaults: config.defaults,
@@ -644,6 +652,7 @@ impl PolicyEngine {
             notifications,
             ssh_agent: config.ssh_agent,
             git_guard: config.git_guard,
+            aws: config.aws,
         })
     }
 
@@ -674,6 +683,11 @@ impl PolicyEngine {
     /// `[git_guard]` settings (v0.4).
     pub fn git_guard(&self) -> &GitGuardConfig {
         &self.git_guard
+    }
+
+    /// `[aws]` credential broker settings (v0.4).
+    pub fn aws(&self) -> &crate::aws::AwsConfig {
+        &self.aws
     }
 
     /// Number of configured rules.

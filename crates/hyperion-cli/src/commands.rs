@@ -224,6 +224,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 sandbox_agent: false,
                 no_pty: false,
                 ssh_agent: false,
+                aws: false,
                 lease_scopes: Vec::new(),
                 lease_ttl: None,
                 surface: std::env::var("HYPERION_SURFACE")
@@ -573,6 +574,8 @@ fn load_notify_signing_secret(vault: &dyn SecretVault) -> Result<SecretValue> {
 }
 
 pub(crate) struct RunningDaemon {
+    /// Ghost AWS credentials for the child when the AWS broker runs.
+    pub(crate) aws_ghost: Option<hyperion_proxy::AwsGhostCredentials>,
     pub(crate) proxy_addr: SocketAddr,
     pub(crate) control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
@@ -849,6 +852,9 @@ pub(crate) struct DaemonStartParams<'a> {
     /// Ghost Redis placeholders this run's child was granted (env bindings resolving to a
     /// `redis://` / `rediss://` DSN). Non-empty starts one loopback listener per DSN.
     pub(crate) redis_grants: BTreeSet<String>,
+    /// v0.4 AWS credential broker. `None`: not offered (no child env to inject). `Some(force)`:
+    /// start it when `force` (`hyp run --aws`) or `[aws] enabled = true`.
+    pub(crate) aws: Option<bool>,
 }
 
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
@@ -929,6 +935,24 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         token_service,
     ));
 
+    // v0.4 AWS credential broker: fails closed (aborts the run) when the real credentials are
+    // missing or malformed rather than running the child unprotected.
+    let aws_broker = match params.aws {
+        Some(force) if !params.gateway && (force || policy.aws().enabled) => {
+            let mut cfg = policy.aws().clone();
+            cfg.enabled = true;
+            let broker = hyperion_proxy::AwsBroker::new(cfg, params.vault.as_ref())
+                .map_err(anyhow::Error::new)
+                .context(Hint::new(
+                    "the AWS credential broker could not start",
+                    "store the real credentials: hyperion secret set AWS (value AKID:SECRET[:TOKEN])",
+                ))?;
+            Some(Arc::new(broker))
+        }
+        _ => None,
+    };
+    let aws_ghost = aws_broker.as_ref().map(|b| b.ghost_credentials());
+
     let mut shared = ProxyShared::new(
         Arc::new(policy),
         params.vault,
@@ -940,6 +964,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     }
     if params.gateway {
         shared = shared.with_gateway_mode();
+    }
+    if let Some(broker) = aws_broker {
+        shared = shared.with_aws_broker(broker);
     }
     let shared = Arc::new(shared);
 
@@ -1202,6 +1229,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     });
 
     Ok(RunningDaemon {
+        aws_ghost,
         proxy_addr: bound_proxy_addr,
         control_addr: bound_control_addr,
         relay_addr: bound_relay_addr,
@@ -1268,6 +1296,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         gateway: false,
         pg_grants: BTreeSet::new(),
         redis_grants: BTreeSet::new(),
+        aws: None,
     })
     .await?;
 
@@ -1435,6 +1464,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         gateway: false,
         pg_grants,
         redis_grants,
+        aws: Some(args.aws),
     })
     .await?;
 
@@ -1492,6 +1522,44 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
 
+    // v0.4 AWS credential broker: ghost credentials only, empty per-run AWS files, and no
+    // other credential source. Lives until the child exits (the temp dir is removed on drop).
+    let mut secret_env_bindings = secret_env_bindings;
+    let aws_child_env = match daemon.aws_ghost.as_ref() {
+        Some(ghost) => match crate::aws_env::prepare_aws_child_env(ghost) {
+            Ok(env) => Some(env),
+            Err(err) => {
+                let _ = daemon.shutdown().await;
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+    let aws_env_remove: &[&str] = if let Some(env) = &aws_child_env {
+        secret_env_bindings.retain(|(k, _)| !crate::aws_env::is_broker_managed_aws_var(k));
+        config_env.retain(|(k, _)| !crate::aws_env::is_broker_managed_aws_var(k));
+        config_env.extend(
+            env.vars
+                .iter()
+                .map(|(k, v)| (k.clone(), SecretValue::new(v.expose()))),
+        );
+        anstream::eprintln!(
+            "  {} aws broker {} child holds ghost key {}",
+            paint(ACCENT, "▸"),
+            paint(DIM, "·"),
+            paint(
+                GHOST,
+                daemon
+                    .aws_ghost
+                    .as_ref()
+                    .map_or("", |g| g.access_key_id.as_str())
+            )
+        );
+        &crate::aws_env::AWS_REMOVED_ENV_VARS
+    } else {
+        &[]
+    };
+
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
         let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
             ("sandbox-agent", &args.cmd)
@@ -1507,6 +1575,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             ca_bundle_path: &daemon.ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
+            env_remove: aws_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
         })
@@ -1552,6 +1621,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             }
         }
         for var in STRIPPED_CHILD_ENV_VARS {
+            command.env_remove(var);
+        }
+        for var in aws_env_remove {
             command.env_remove(var);
         }
         for var in PROXY_ENV_VARS {

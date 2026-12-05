@@ -240,6 +240,7 @@ fn tls_client_hello_sni_parser_bounded_and_unmatched_splices() {
         notifications: None,
         ssh_agent: crate::SshAgentConfig::default(),
         git_guard: crate::GitGuardConfig::default(),
+        aws: Default::default(),
     };
     let placeholders = vec![String::from("HYP_GHOST_STRIPE_API_KEY")];
 

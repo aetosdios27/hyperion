@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod aws;
+pub mod aws_sigv4;
 pub mod bundle;
 pub mod envfile;
 pub mod ghost;
@@ -21,6 +23,12 @@ pub mod token;
 pub mod untrusted;
 pub mod vault;
 
+pub use aws::{
+    AwsConfig, AwsCredentials, AwsOperation, AwsVerdict, CREDENTIAL_RETURNING_ACTIONS,
+    DEFAULT_AWS_PLACEHOLDER, classify_aws_request, generate_ghost_secret_access_key,
+    ghost_access_key_id_for, is_aws_host, is_aws_service_endpoint, parse_aws_credentials,
+};
+pub use aws_sigv4::AwsSigError;
 pub use bundle::{
     BundleError, LEASE_BUNDLE_VERSION, LEASE_SCOPES_FILENAME, LeaseBundlePayload, LeaseScopeStore,
     LeasedSecretEntry, MAX_LEASE_BUNDLE_BYTES, MAX_SIGNED_LEASE_BUNDLE_BYTES, SecretExpiryStore,

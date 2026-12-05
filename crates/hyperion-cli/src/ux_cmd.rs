@@ -773,6 +773,7 @@ fn sanitize_policy_error(err: &PolicyError) -> String {
         }
         PolicyError::InvalidSshAgent(_) => "invalid [ssh_agent] configuration".to_owned(),
         PolicyError::InvalidGitGuard(_) => "invalid [git_guard] configuration".to_owned(),
+        PolicyError::InvalidAws(_) => "invalid [aws] configuration".to_owned(),
     }
 }
 

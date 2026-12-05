@@ -895,6 +895,7 @@ pub fn load_policy_engine_with_options(
                 notifications: None,
                 ssh_agent: hyperion_core::SshAgentConfig::default(),
                 git_guard: hyperion_core::GitGuardConfig::default(),
+                aws: Default::default(),
             },
             None,
         )
