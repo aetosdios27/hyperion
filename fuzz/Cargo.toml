@@ -1,0 +1,98 @@
+[package]
+name = "hyperion-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not a member of the Hyperion workspace (see the root Cargo.toml `exclude`).
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+hyperion-core = { path = "../crates/hyperion-core" }
+zeroize = "1.8"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "sni"
+path = "fuzz_targets/sni.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_sql"
+path = "fuzz_targets/pg_sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_wire"
+path = "fuzz_targets/pg_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redis_command"
+path = "fuzz_targets/redis_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redis_reply"
+path = "fuzz_targets/redis_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redis_scrubber"
+path = "fuzz_targets/redis_scrubber.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_push"
+path = "fuzz_targets/git_push.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_agent_wire"
+path = "fuzz_targets/ssh_agent_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aws_classify"
+path = "fuzz_targets/aws_classify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aws_sigv4"
+path = "fuzz_targets/aws_sigv4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
