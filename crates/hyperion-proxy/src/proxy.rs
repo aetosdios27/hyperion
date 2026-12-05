@@ -61,6 +61,7 @@ pub struct ProxyShared {
     gateway: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
+    aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
 }
 
 impl ProxyShared {
@@ -82,7 +83,19 @@ impl ProxyShared {
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
+            aws_broker: None,
         }
+    }
+
+    /// v0.4: enables the AWS credential broker (ghost SigV4 verification + real re-signing).
+    pub fn with_aws_broker(mut self, broker: Arc<crate::aws_broker::AwsBroker>) -> Self {
+        self.aws_broker = Some(broker);
+        self
+    }
+
+    /// The AWS credential broker, when enabled.
+    pub fn aws_broker(&self) -> Option<&Arc<crate::aws_broker::AwsBroker>> {
+        self.aws_broker.as_ref()
     }
 
     /// Binds a Capability Lease to this proxy session: every outbound request, with or without
@@ -191,6 +204,8 @@ struct InFlightRequest {
     escalation_status: Option<EscalationStatus>,
     lease_id: Option<String>,
     injected: Vec<InjectedSecret>,
+    /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
+    aws_brokered: bool,
 }
 
 /// Hudsucker MITM HTTP handler implementing policy evaluation, Freeze-and-Escalate,
@@ -426,7 +441,22 @@ impl HyperionProxyHandler {
         if normalized_sni != authority_host {
             return SniDecision::Reject;
         }
+        // v0.4: every AWS / `[aws] extra_hosts` endpoint is MITM-inspected while the AWS broker
+        // runs, so ghost-signed traffic can never be spliced past it.
+        if self
+            .shared
+            .aws_broker()
+            .is_some_and(|broker| broker.must_intercept(&normalized_sni))
+        {
+            return SniDecision::Mitm;
+        }
         if has_active_lease || !self.shared.policy.defaults().splice_unmatched_tls {
+            return SniDecision::Mitm;
+        }
+        // Any host may serve git pushes; a spliced tunnel would bypass the force-push guard.
+        // Only an explicit `[git_guard] enabled = true` overrides splicing; the default-on
+        // guard leaves `splice_unmatched_tls` behaviour unchanged.
+        if self.shared.policy.git_guard().is_explicitly_enabled() {
             return SniDecision::Mitm;
         }
         if self.shared.policy.defaults().unmatched_action != PolicyAction::Allow {
@@ -828,7 +858,57 @@ impl HyperionProxyHandler {
         let mut effective_rule_id = policy_match.rule_id;
         let mut effective_rule_description = policy_match.rule_description;
 
+        // v0.4 AWS credential broker: verify ghost SigV4, apply `[aws]` policy. Runs BEFORE the
+        // session-allow check, which never applies to brokered AWS requests.
+        let mut aws_brokered: Option<Box<crate::aws_broker::BrokeredAwsRequest>> = None;
+        if let Some(broker) = self.shared.aws_broker() {
+            use crate::aws_broker::AwsInspection;
+            match broker.inspect(
+                &method,
+                &host,
+                &parts.uri,
+                &parts.headers,
+                &body_bytes,
+                &placeholders,
+            ) {
+                AwsInspection::NotBrokered => {}
+                AwsInspection::Reject { rule_id, message } => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(rule_id),
+                        ghost_placeholders: vec![broker.placeholder().to_owned()],
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id: None,
+                        escalation_status: None,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(message.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &message).into();
+                }
+                AwsInspection::Brokered(brokered) => {
+                    if let hyperion_core::AwsVerdict::Freeze {
+                        rule_id,
+                        description,
+                    } = &brokered.verdict
+                        && effective_action != PolicyAction::Deny
+                    {
+                        effective_action = PolicyAction::Freeze;
+                        effective_rule_id = Some(rule_id.clone());
+                        effective_rule_description = Some(description.clone());
+                    }
+                    aws_brokered = Some(brokered);
+                }
+            }
+        }
+
         if effective_action == PolicyAction::Freeze
+            && aws_brokered.is_none()
             && self.shared.is_session_allowed(&method, &host, &path)
         {
             effective_action = PolicyAction::Allow;
@@ -853,6 +933,23 @@ impl HyperionProxyHandler {
                     "First time sending unscoped secret to {normalized_host}"
                 ));
             }
+        }
+
+        // v0.4 force-push guard: runs after session-allow, so a remembered approval for the
+        // endpoint never waives review of a destructive push to a protected ref.
+        if effective_action == PolicyAction::Allow
+            && let Some(hit) = crate::git_guard::assess_push(
+                self.shared.policy.git_guard(),
+                &method,
+                &path,
+                &headers_vec,
+                &body_bytes,
+            )
+            .await
+        {
+            effective_action = PolicyAction::Freeze;
+            effective_rule_id = Some(hit.rule_id);
+            effective_rule_description = Some(hit.description);
         }
 
         let mut escalation_id: Option<String> = None;
@@ -882,7 +979,7 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
-                let freeze_req = FreezeRequest {
+                let mut freeze_req = FreezeRequest {
                     method: method.clone(),
                     host: host.clone(),
                     path: path.clone(),
@@ -893,6 +990,14 @@ impl HyperionProxyHandler {
                     body: body_bytes.clone(),
                     timeout_secs: policy_match.timeout_secs,
                 };
+                if aws_brokered.is_some() {
+                    // A verified, classified AWS request must be forwarded exactly as
+                    // inspected: Edit is refused like other non-HTTP-editable escalations.
+                    freeze_req.headers.insert(
+                        crate::escalate::PROTOCOL_HEADER.to_owned(),
+                        "aws-sigv4".to_owned(),
+                    );
+                }
 
                 // If the agent disconnects while parked, this future is dropped mid-await and
                 // nothing below runs; the hook still writes the audit row for the escalation.
@@ -961,6 +1066,27 @@ impl HyperionProxyHandler {
                     FreezeResolution::Approve => {
                         pending_session_allow = outcome.remember_session;
                         pending_tofu_pin = true;
+                    }
+                    FreezeResolution::Edit { .. } if aws_brokered.is_some() => {
+                        let msg =
+                            "AWS broker failed closed: brokered AWS requests cannot be edited";
+                        self.record_and_publish(AuditEvent {
+                            id: request_id,
+                            ts_ms,
+                            method,
+                            host,
+                            path,
+                            action: PolicyAction::Deny,
+                            rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                            ghost_placeholders: placeholders,
+                            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                            escalation_id,
+                            escalation_status,
+                            latency_ms: Some(elapsed_ms(started_at)),
+                            error: Some(msg.to_owned()),
+                            lease_id: active_lease_id,
+                        });
+                        return plain_error_response(StatusCode::FORBIDDEN, msg).into();
                     }
                     FreezeResolution::Edit {
                         headers: edited_headers,
@@ -1075,6 +1201,11 @@ impl HyperionProxyHandler {
             }
         }
         drop(presented_lease);
+        if aws_brokered.is_some() {
+            // Session approvals are keyed by method/host/path, which for AWS query APIs is
+            // `POST /` for every action: never remember them for brokered requests.
+            pending_session_allow = false;
+        }
 
         // Apply remembered session approvals and TOFU pins ONLY after final lease authorization
         // succeeds, so a lease-vetoed escalation cannot mutate session state.
@@ -1088,6 +1219,31 @@ impl HyperionProxyHandler {
                     self.shared.record_tofu_pin(ph, &host);
                 }
             }
+        }
+
+        // The AWS broker's vault entry is reserved: generic substitution never expands it, on
+        // any request (placeholders are recomputed after an approver's edit).
+        if let Some(broker) = self.shared.aws_broker()
+            && placeholders.iter().any(|p| p == broker.placeholder())
+        {
+            let msg = "AWS broker failed closed: the AWS credential placeholder may not be sent";
+            self.record_and_publish(AuditEvent {
+                id: request_id,
+                ts_ms,
+                method,
+                host,
+                path,
+                action: PolicyAction::Deny,
+                rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                ghost_placeholders: placeholders,
+                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                escalation_id,
+                escalation_status,
+                latency_ms: Some(elapsed_ms(started_at)),
+                error: Some(msg.to_owned()),
+                lease_id: active_lease_id,
+            });
+            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
         }
 
         let substituted = match self.shared.ghost.substitute_request_for_host(
@@ -1260,10 +1416,75 @@ impl HyperionProxyHandler {
             }
         }
 
+        if let (Some(brokered), Some(broker)) = (aws_brokered.as_deref(), self.shared.aws_broker())
+        {
+            // Ghost substitution must not have rewritten a ghost-signed AWS request; the
+            // broker owns its credentials end to end.
+            let placeholder = broker.placeholder();
+            let final_mentions_placeholder = placeholders.iter().any(|p| p == placeholder)
+                || substituted
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.contains(placeholder) || v.contains(placeholder))
+                || parts
+                    .uri
+                    .path_and_query()
+                    .is_some_and(|pq| pq.as_str().contains(placeholder))
+                || substituted
+                    .body
+                    .windows(placeholder.len().max(1))
+                    .any(|w| w == placeholder.as_bytes());
+            let resigned = if final_mentions_placeholder {
+                Err(
+                    "AWS broker failed closed: the AWS credential placeholder may not be sent"
+                        .to_owned(),
+                )
+            } else if all_injected.is_empty() {
+                broker
+                    .resign(
+                        brokered,
+                        self.shared.vault.as_ref(),
+                        &method,
+                        &mut parts.uri,
+                        &mut new_headers,
+                        &substituted.body,
+                    )
+                    .map_err(|err| format!("AWS broker failed closed: {err}"))
+            } else {
+                Err(
+                    "AWS broker failed closed: Ghost placeholders inside a SigV4 request"
+                        .to_owned(),
+                )
+            };
+            match resigned {
+                Ok(real) => all_injected.extend(real),
+                Err(msg) => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host,
+                        path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                        ghost_placeholders: placeholders,
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(msg.clone()),
+                        lease_id: active_lease_id,
+                    });
+                    return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
+                }
+            }
+        }
+
         let mut injected_placeholders: Vec<String> =
             all_injected.iter().map(|i| i.placeholder.clone()).collect();
         injected_placeholders.sort();
         injected_placeholders.dedup();
+        let aws_was_brokered = aws_brokered.is_some();
 
         self.set_in_flight(InFlightRequest {
             request_id,
@@ -1279,6 +1500,7 @@ impl HyperionProxyHandler {
             escalation_status,
             lease_id: active_lease_id,
             injected: all_injected,
+            aws_brokered: aws_was_brokered,
         });
 
         parts.headers = new_headers;
@@ -1291,6 +1513,17 @@ impl HyperionProxyHandler {
     pub async fn process_response(&mut self, res: Response<Body>) -> Response<Body> {
         let Some(in_flight) = self.take_in_flight() else {
             return res;
+        };
+        let res = if in_flight.aws_brokered && !res.status().is_success() {
+            let max = self.shared.policy.defaults().max_response_body_bytes;
+            let secrets: Vec<&str> = in_flight
+                .injected
+                .iter()
+                .map(|i| i.secret.expose())
+                .collect();
+            crate::aws_broker::sanitize_aws_error_response(res, max, &secrets).await
+        } else {
+            res
         };
 
         let status_code = res.status().as_u16();
@@ -1444,7 +1677,9 @@ impl HyperionProxyHandler {
                 return Response::from_parts(parts, Body::from(Bytes::from(redacted.body)));
             }
 
-            let msg = err.to_string();
+            // Fixed message: never echo the upstream Content-Encoding value anywhere.
+            drop(err);
+            let msg = "upstream response used an unsupported Content-Encoding; blocked".to_owned();
             warn!(host = %in_flight.host, path = %in_flight.path, "{msg}");
             self.record_and_publish(AuditEvent {
                 id: in_flight.request_id,
@@ -2671,6 +2906,26 @@ mod tests {
         let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
         let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
         HyperionProxyHandler::new(shared)
+    }
+
+    #[test]
+    fn only_an_explicit_git_guard_overrides_tls_splicing() {
+        let base =
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\nsplice_unmatched_tls = true\n";
+        for (extra, expected) in [
+            ("", SniDecision::Splice),
+            ("[git_guard]\nenabled = false\n", SniDecision::Splice),
+            ("[git_guard]\nenabled = true\n", SniDecision::Mitm),
+        ] {
+            let vault = Arc::new(hyperion_core::InMemoryVault::new());
+            let mut handler = make_sni_test_handler(&format!("{base}{extra}"), vault);
+            handler.connect_authority_host = Some("crates.io".to_owned());
+            assert_eq!(
+                handler.decide_tls_sni(Some("crates.io"), false),
+                expected,
+                "{extra}"
+            );
+        }
     }
 
     #[test]

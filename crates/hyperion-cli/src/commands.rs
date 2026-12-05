@@ -157,6 +157,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Lease(args) => cmd_lease(&data_dir, args).await,
+        Command::Policy(args) => {
+            crate::policy_cmd::cmd_policy(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Gateway(args) => {
             crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -219,6 +223,8 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 tunnel: false,
                 sandbox_agent: false,
                 no_pty: false,
+                ssh_agent: false,
+                aws: false,
                 lease_scopes: Vec::new(),
                 lease_ttl: None,
                 surface: std::env::var("HYPERION_SURFACE")
@@ -234,6 +240,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             "1" | "true" | "yes" | "on"
                         )
                     }),
+                strict: false,
                 cmd,
             };
             cmd_run(&data_dir, args).await
@@ -568,6 +575,8 @@ fn load_notify_signing_secret(vault: &dyn SecretVault) -> Result<SecretValue> {
 }
 
 pub(crate) struct RunningDaemon {
+    /// Ghost AWS credentials for the child when the AWS broker runs.
+    pub(crate) aws_ghost: Option<hyperion_proxy::AwsGhostCredentials>,
     pub(crate) proxy_addr: SocketAddr,
     pub(crate) control_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
@@ -584,7 +593,11 @@ pub(crate) struct RunningDaemon {
     proxy_task: JoinHandle<Result<()>>,
     /// One Ghost Postgres listener per granted DSN: (placeholder, ghost user, handle).
     pg_proxies: Vec<(String, String, PgProxyHandle)>,
+    /// v0.4: policy snapshot used to start the per-run ssh-agent proxy.
+    pub(crate) policy_engine: Arc<hyperion_core::PolicyEngine>,
     session_pg_token: Option<Zeroizing<String>>,
+    /// Ghost Redis listeners (v0.4), one per granted DSN.
+    redis_ghosts: crate::redis_ghost::RedisGhosts,
     notifier_task: Option<JoinHandle<()>>,
     feed: term::Feed,
     policy: PolicyInfo,
@@ -653,6 +666,7 @@ impl RunningDaemon {
         for (_, _, pg_proxy) in self.pg_proxies {
             pg_proxy.shutdown().await;
         }
+        self.redis_ghosts.shutdown().await;
         self.coordinator.cancel_all_pending();
         let _ = self.shutdown_watch_tx.send(true);
         let _ = self.shutdown_tx.send(());
@@ -836,6 +850,12 @@ pub(crate) struct DaemonStartParams<'a> {
     /// Ghost Postgres placeholders this run's child was granted (env bindings that resolve to a
     /// Postgres DSN). Non-empty starts a per-run loopback listener scoped to exactly these.
     pub(crate) pg_grants: BTreeSet<String>,
+    /// Ghost Redis placeholders this run's child was granted (env bindings resolving to a
+    /// `redis://` / `rediss://` DSN). Non-empty starts one loopback listener per DSN.
+    pub(crate) redis_grants: BTreeSet<String>,
+    /// v0.4 AWS credential broker. `None`: not offered (no child env to inject). `Some(force)`:
+    /// start it when `force` (`hyp run --aws`) or `[aws] enabled = true`.
+    pub(crate) aws: Option<bool>,
 }
 
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
@@ -876,6 +896,8 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         default_preset_auto_applied: loaded_policy.default_preset_auto_applied,
     };
     let policy = loaded_policy.engine;
+    // v0.4 force-push guard: pin `git` to an absolute path before any child can run.
+    let _ = hyperion_proxy::git_guard::pin_git_binary();
     let notifications_cfg = policy
         .notifications()
         .filter(|cfg| cfg.has_any_sink())
@@ -914,6 +936,24 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         token_service,
     ));
 
+    // v0.4 AWS credential broker: fails closed (aborts the run) when the real credentials are
+    // missing or malformed rather than running the child unprotected.
+    let aws_broker = match params.aws {
+        Some(force) if !params.gateway && (force || policy.aws().enabled) => {
+            let mut cfg = policy.aws().clone();
+            cfg.enabled = true;
+            let broker = hyperion_proxy::AwsBroker::new(cfg, params.vault.as_ref())
+                .map_err(anyhow::Error::new)
+                .context(Hint::new(
+                    "the AWS credential broker could not start",
+                    "store the real credentials: hyperion secret set AWS (value AKID:SECRET[:TOKEN])",
+                ))?;
+            Some(Arc::new(broker))
+        }
+        _ => None,
+    };
+    let aws_ghost = aws_broker.as_ref().map(|b| b.ghost_credentials());
+
     let mut shared = ProxyShared::new(
         Arc::new(policy),
         params.vault,
@@ -925,6 +965,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     }
     if params.gateway {
         shared = shared.with_gateway_mode();
+    }
+    if let Some(broker) = aws_broker {
+        shared = shared.with_aws_broker(broker);
     }
     let shared = Arc::new(shared);
 
@@ -1127,10 +1170,50 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         (listeners, Some(token))
     };
 
+    // Per-run Ghost Redis listeners, with the same gating as Ghost Postgres.
+    let redis_ghosts = if params.redis_grants.is_empty() || params.gateway {
+        crate::redis_ghost::RedisGhosts::default()
+    } else if params.session_lease_id.is_some() {
+        anstream::eprintln!(
+            "  {} Ghost Redis is disabled for --lease-scope runs; Redis URLs will not connect",
+            paint(WARN, "!")
+        );
+        crate::redis_ghost::RedisGhosts::default()
+    } else {
+        let host_scopes = params
+            .redis_grants
+            .iter()
+            .filter_map(|ph| {
+                let scope = shared.policy.secret_scopes().get(ph)?;
+                Some((ph.clone(), scope.hosts.clone()))
+            })
+            .collect();
+        let started =
+            crate::redis_ghost::start_redis_ghosts(crate::redis_ghost::RedisGhostParams {
+                grants: &params.redis_grants,
+                vault: Arc::clone(&shared.vault),
+                coordinator: Arc::clone(&coordinator),
+                ledger: Arc::clone(&shared.ledger),
+                escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
+                host_scopes,
+            })
+            .await;
+        match started {
+            Ok(ghosts) => ghosts,
+            Err(err) => {
+                for (_, _, handle) in pg_proxies {
+                    handle.shutdown().await;
+                }
+                return Err(err);
+            }
+        }
+    };
+
     // Serve the MITM proxy (also the gateway data plane) only once the approval base URL is
     // known and the notifier and feed are subscribed, so no escalation is raised before they
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
     let mut proxy_rx = shutdown_tx.subscribe();
+    let policy_engine = Arc::clone(&shared.policy);
     let handler = HyperionProxyHandler::new(shared);
     let proxy_task = tokio::spawn(async move {
         start_proxy(
@@ -1147,6 +1230,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     });
 
     Ok(RunningDaemon {
+        aws_ghost,
         proxy_addr: bound_proxy_addr,
         control_addr: bound_control_addr,
         relay_addr: bound_relay_addr,
@@ -1159,7 +1243,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         server_task,
         proxy_task,
         pg_proxies,
+        policy_engine,
         session_pg_token,
+        redis_ghosts,
         notifier_task,
         feed,
         policy: policy_info,
@@ -1210,6 +1296,8 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
         session_lease_id: None,
         gateway: false,
         pg_grants: BTreeSet::new(),
+        redis_grants: BTreeSet::new(),
+        aws: None,
     })
     .await?;
 
@@ -1287,6 +1375,34 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .into());
     }
 
+    // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
+    let strict_support = if args.strict {
+        let support = crate::sandbox::probe_support().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot be enforced here: {err:#}"),
+                "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        crate::sandbox::check_unprivileged().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("{err:#}"),
+                "run hyperion as your normal user (not via sudo)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        crate::sandbox_net::probe_network_isolation().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot isolate the network here: {err:#}"),
+                "enable unprivileged user namespaces, or run without --strict (see `hyp doctor`)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        Some(support)
+    } else {
+        None
+    };
+
     ensure_initialized(data_dir, false)?;
 
     let base_vault = open_vault(data_dir)?;
@@ -1356,6 +1472,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+    let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
+    let redis_grants: BTreeSet<String> =
+        redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
 
     let daemon = start_daemon(DaemonStartParams {
         data_dir,
@@ -1373,6 +1492,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         session_lease_id: session_lease.as_ref().map(SessionLease::id),
         gateway: false,
         pg_grants,
+        redis_grants,
+        aws: Some(args.aws),
     })
     .await?;
 
@@ -1395,6 +1516,22 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let proxy_url = format!("http://{}", daemon.proxy_addr);
     let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
 
+    // v0.4: opt-in per-run ssh-agent proxy; the child never sees the real agent socket.
+    let ssh_agent = match crate::ssh_agent_cmd::start_for_run(
+        args.ssh_agent,
+        &daemon.policy_engine,
+        &daemon.coordinator,
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err);
+        }
+    };
+    let ssh_auth_sock = ssh_agent.as_ref().map(|h| h.socket_path().to_path_buf());
+
     // Swap granted Postgres placeholders for this run's loopback DSN (after the banner, which
     // shows only placeholder names). Without a listener the bare placeholder stays.
     let secret_env_bindings: Vec<(String, String)> = secret_env_bindings
@@ -1403,13 +1540,76 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             let child_dsn = pg_bindings
                 .iter()
                 .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database));
+                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database))
+                .or_else(|| {
+                    redis_bindings
+                        .iter()
+                        .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
+                        .and_then(|(_, ph, db)| daemon.redis_ghosts.child_dsn(ph, *db))
+                });
             (env_var, child_dsn.unwrap_or(placeholder))
         })
         .collect();
 
+    // v0.4 AWS credential broker: ghost credentials only, empty per-run AWS files, and no
+    // other credential source. Lives until the child exits (the temp dir is removed on drop).
+    let mut secret_env_bindings = secret_env_bindings;
+    let aws_child_env = match daemon.aws_ghost.as_ref() {
+        Some(ghost) => match crate::aws_env::prepare_aws_child_env(ghost) {
+            Ok(env) => Some(env),
+            Err(err) => {
+                let _ = daemon.shutdown().await;
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+    let aws_env_remove: &[&str] = if let Some(env) = &aws_child_env {
+        secret_env_bindings.retain(|(k, _)| !crate::aws_env::is_broker_managed_aws_var(k));
+        config_env.retain(|(k, _)| !crate::aws_env::is_broker_managed_aws_var(k));
+        config_env.extend(
+            env.vars
+                .iter()
+                .map(|(k, v)| (k.clone(), SecretValue::new(v.expose()))),
+        );
+        anstream::eprintln!(
+            "  {} aws broker {} child holds ghost key {}",
+            paint(ACCENT, "▸"),
+            paint(DIM, "·"),
+            paint(
+                GHOST,
+                daemon
+                    .aws_ghost
+                    .as_ref()
+                    .map_or("", |g| g.access_key_id.as_str())
+            )
+        );
+        &crate::aws_env::AWS_REMOVED_ENV_VARS
+    } else {
+        &[]
+    };
+    let env_files = loaded_env_files(&args.env_files, auto_env_loaded);
+    if args.strict && ssh_auth_sock.is_some() {
+        // The per-run agent socket lives outside the sandbox's network namespace and Unix
+        // sockets are filtered inside it, so the combination cannot work: refuse clearly.
+        let _ = daemon.shutdown().await;
+        return Err(anyhow::anyhow!(
+            "--strict cannot be combined with the ssh-agent proxy yet (--ssh-agent or [ssh_agent] enabled)"
+        )
+        .context(crate::sandbox::StrictSetupError));
+    }
+    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support, &env_files) {
+        Ok(run) => run,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err.context(crate::sandbox::StrictSetupError));
+        }
+    };
+
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
-        let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        let (program, child_args): (&str, &[String]) = if let Some(run) = &strict_run {
+            (run.program.as_str(), run.args.as_slice())
+        } else if args.sandbox_agent {
             ("sandbox-agent", &args.cmd)
         } else {
             (args.cmd[0].as_str(), &args.cmd[1..])
@@ -1423,18 +1623,25 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             ca_bundle_path: &daemon.ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
+            env_remove: aws_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
+            ssh_auth_sock: ssh_auth_sock.as_deref(),
+            strict_env_file: strict_run.as_ref().map(|run| run.env_file.as_path()),
         })
         .await
         {
             Ok(codes) => codes,
             Err(err) => {
                 let _ = daemon.shutdown().await;
-                return Err(err);
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         }
     } else {
-        let mut command = if args.sandbox_agent {
+        let mut command = if let Some(run) = &strict_run {
+            let mut cmd = TokioCommand::new(&run.program);
+            cmd.args(&run.args);
+            cmd
+        } else if args.sandbox_agent {
             let mut cmd = TokioCommand::new("sandbox-agent");
             cmd.args(&args.cmd);
             cmd
@@ -1469,6 +1676,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in STRIPPED_CHILD_ENV_VARS {
             command.env_remove(var);
         }
+        for var in aws_env_remove {
+            command.env_remove(var);
+        }
         for var in PROXY_ENV_VARS {
             command.env(var, &proxy_url);
         }
@@ -1483,8 +1693,18 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in ADDITIVE_CA_CERT_ENV_VARS {
             command.env(var, &daemon.ca_cert_path);
         }
+        if let Some(sock) = &ssh_auth_sock {
+            command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+        }
 
-        let mut child = match command.spawn() {
+        // --strict: the agent environment travels in a private file and is applied only at
+        // the final exec; the sandbox helpers start from a cleared, fixed environment.
+        let strict_env = match &strict_run {
+            Some(run) => strict_isolate_env(&mut command, &run.env_file),
+            None => Ok(()),
+        };
+        let spawned = strict_env.and_then(|()| command.spawn().map_err(anyhow::Error::from));
+        let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 let _ = daemon.shutdown().await;
@@ -1493,7 +1713,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 } else {
                     args.cmd[0].as_str()
                 };
-                return Err(err).with_context(|| format!("failed to spawn command '{program}'"));
+                let err = err.context(format!("failed to spawn command '{program}'"));
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         };
 
@@ -1517,6 +1738,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         (id, lease.revoke())
     });
 
+    if let Some(handle) = ssh_agent {
+        handle.shutdown().await;
+    }
     let stats = daemon.shutdown().await?;
     anstream::eprint!(
         "{}",
@@ -1549,6 +1773,129 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         None => {}
     }
     Ok(exit_code)
+}
+
+/// v0.4 `--strict`: how the agent is spawned, plus the relays it reaches Hyperion through.
+#[cfg_attr(not(unix), allow(dead_code))] // never constructed off unix: --strict refuses
+struct StrictRun {
+    program: String,
+    args: Vec<String>,
+    /// Private file the agent environment is written to (read and deleted by the sandbox).
+    env_file: PathBuf,
+    /// Kept alive until the run ends; dropping it stops the relays.
+    #[cfg(unix)]
+    _relay: crate::sandbox_relay::StrictRelay,
+    /// In-memory (tmpfs) 0700 dir holding `env_file`; removed when the run ends.
+    #[cfg(unix)]
+    _env_dir: tempfile::TempDir,
+}
+
+/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`),
+/// absolute: they hold real secrets, so `--strict` hides them from the agent.
+fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: bool) -> Vec<PathBuf> {
+    let mut files = explicit.to_vec();
+    if auto_loaded_dotenv {
+        files.push(PathBuf::from(crate::storage::DEFAULT_DOTENV_FILENAME));
+    }
+    files
+}
+
+/// A failure to start the `--strict` sandbox is a setup failure (exit 125), never a plain
+/// command error the caller could mistake for the agent's own exit status.
+fn strict_spawn_error(err: anyhow::Error, strict: bool) -> anyhow::Error {
+    if strict {
+        err.context(crate::sandbox::StrictSetupError)
+    } else {
+        err
+    }
+}
+
+/// Moves the (fully assembled) child environment into the private agent env file and
+/// leaves the sandbox helper with only its trusted environment.
+fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()> {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (key, value) in command.as_std().get_envs() {
+        match value {
+            Some(value) => env.insert(key.to_owned(), value.to_owned()),
+            None => env.remove(key),
+        };
+    }
+    crate::sandbox::write_agent_env(env_file, env)?;
+    command.env_clear();
+    command.envs(crate::sandbox::helper_env());
+    Ok(())
+}
+
+/// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
+/// around the agent command, or `None` when strict mode is off.
+#[cfg(unix)]
+fn strict_command(
+    daemon: &RunningDaemon,
+    data_dir: &Path,
+    args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    env_files: &[PathBuf],
+) -> Result<Option<StrictRun>> {
+    let Some(support) = support else {
+        return Ok(None);
+    };
+    let mut listener_addrs = vec![daemon.proxy_addr];
+    listener_addrs.extend(daemon.pg_proxies.iter().map(|(_, _, h)| h.local_addr));
+    listener_addrs.extend(daemon.redis_ghosts.listener_addrs());
+    let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_addrs)?;
+    let forward_dir = relay.dir();
+    // The agent env may hold real secrets from the user's shell: tmpfs only, never disk.
+    let env_dir = crate::sandbox::private_runtime_dir()?;
+    let env_file = env_dir.path().join("agent.env");
+    let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
+        data_dir,
+        listener_addrs: &listener_addrs,
+        ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
+        policy_path: daemon.policy.path.as_deref(),
+        forward_dir: Some(&forward_dir),
+        env_files,
+        agent_env: Some(&env_file),
+    })?;
+    let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        ("sandbox-agent", &args.cmd)
+    } else {
+        (args.cmd[0].as_str(), &args.cmd[1..])
+    };
+    let exe = std::env::current_exe().context("--strict: cannot locate the hyperion binary")?;
+    let (wrapped_program, wrapped_args) = plan.wrap_command(&exe, program, child_args)?;
+    anstream::eprintln!(
+        "  {} {}",
+        paint(ACCENT, "▣"),
+        paint(
+            DIM,
+            format!("{} · private network namespace", support.describe())
+        )
+    );
+    for limit in support.limitations() {
+        anstream::eprintln!("  {} {}", paint(WARN, "!"), paint(DIM, limit));
+    }
+    Ok(Some(StrictRun {
+        program: wrapped_program,
+        args: wrapped_args,
+        env_file,
+        _relay: relay,
+        _env_dir: env_dir,
+    }))
+}
+
+#[cfg(not(unix))]
+fn strict_command(
+    _daemon: &RunningDaemon,
+    _data_dir: &Path,
+    _args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    _env_files: &[PathBuf],
+) -> Result<Option<StrictRun>> {
+    match support {
+        None => Ok(None),
+        Some(_) => anyhow::bail!("--strict is unsupported on this platform"),
+    }
 }
 
 fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
@@ -1918,6 +2265,26 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[test]
+    fn strict_spawn_failures_map_to_setup_error_only_in_strict_mode() {
+        let err = || anyhow::anyhow!("failed to spawn command 'agent'");
+        assert!(crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), true)
+        ));
+        assert!(!crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), false)
+        ));
+    }
+
+    #[test]
+    fn strict_hides_explicit_and_auto_loaded_env_files() {
+        let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
+        assert_eq!(super::loaded_env_files(&explicit, false), explicit);
+        let auto = super::loaded_env_files(&[], true);
+        assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
+        assert!(super::loaded_env_files(&[], false).is_empty());
+    }
 
     #[test]
     fn merge_no_proxy_none_returns_loopback_defaults() {

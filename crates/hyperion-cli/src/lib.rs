@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod aws_env;
 pub mod cli;
 pub mod commands;
 pub mod docker_cmd;
@@ -11,9 +12,16 @@ pub mod hook_cmd;
 pub mod hydrate_cmd;
 pub mod lease_cmd;
 pub mod mcp;
+pub mod policy_cmd;
 pub mod popup;
 pub mod prompt;
 pub mod pty;
+pub mod redis_ghost;
+pub mod sandbox;
+pub mod sandbox_net;
+#[cfg(unix)]
+pub mod sandbox_relay;
+pub mod ssh_agent_cmd;
 pub mod storage;
 pub mod term;
 pub mod tunnel;
@@ -40,6 +48,13 @@ pub fn run_main() -> std::process::ExitCode {
         .init();
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // `--strict` re-exec: apply the sandbox and exec the agent before anything else runs.
+    if let Some(code) = raw_args
+        .get(1)
+        .and_then(|sub| sandbox::internal_main(sub, raw_args.get(2..).unwrap_or_default()))
+    {
+        return code;
+    }
     if raw_args.len() <= 1
         || (raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-h" | "--help")))
     {
@@ -63,6 +78,9 @@ pub fn run_main() -> std::process::ExitCode {
         Ok(code) => code,
         Err(err) => {
             term::print_error(&err);
+            if sandbox::is_strict_setup_error(&err) {
+                return ExitCode::from(sandbox::SANDBOX_SETUP_FAILED_EXIT);
+            }
             ExitCode::FAILURE
         }
     }

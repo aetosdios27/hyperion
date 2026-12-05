@@ -5,12 +5,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ghost::{GHOST_PLACEHOLDER_PREFIX, is_valid_placeholder};
+use crate::git_push::{GitGuardConfig, validate_git_guard_config};
 use crate::lease::{CustomLeaseScope, LeasesConfig, validate_policy_scope_name};
 use crate::presets::PolicyPreset;
 use crate::protocol::{
     DEFAULT_ESCALATION_TIMEOUT_SECS, MAX_ESCALATION_TIMEOUT_SECS, MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BODY_BYTES, PolicyAction,
 };
+use crate::ssh_agent_policy::{SshAgentConfig, validate_ssh_agent_config};
 
 pub const SUPPORTED_POLICY_VERSION: u32 = 1;
 
@@ -114,6 +116,14 @@ pub enum PolicyError {
 
     #[error("invalid notifications.timeout_secs {value}; must be in 1..={max}")]
     InvalidNotificationTimeout { value: u64, max: u64 },
+
+    #[error("invalid [ssh_agent]: {0}")]
+    InvalidSshAgent(String),
+
+    #[error("invalid [git_guard]: {0}")]
+    InvalidGitGuard(String),
+    #[error("invalid [aws] table: {0}")]
+    InvalidAws(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +208,15 @@ pub struct HyperionConfig {
     pub leases: LeasesConfig,
     #[serde(default)]
     pub notifications: Option<NotificationsConfig>,
+    /// v0.4: per-run ssh-agent proxy (opt-in).
+    #[serde(default)]
+    pub ssh_agent: SshAgentConfig,
+    /// v0.4: force-push guard for git smart-HTTP pushes (opt-in).
+    #[serde(default)]
+    pub git_guard: GitGuardConfig,
+    /// v0.4 AWS credential broker (`[aws]`).
+    #[serde(default)]
+    pub aws: crate::aws::AwsConfig,
 }
 
 impl HyperionConfig {
@@ -339,6 +358,9 @@ pub struct PolicyEngine {
     secrets: BTreeMap<String, SecretScopeConfig>,
     lease_scopes: BTreeMap<String, CustomLeaseScope>,
     notifications: Option<NotificationsConfig>,
+    ssh_agent: SshAgentConfig,
+    git_guard: GitGuardConfig,
+    aws: crate::aws::AwsConfig,
 }
 
 /// Parses a `hyperion.toml` string into [`HyperionConfig`] without echoing raw TOML source
@@ -384,6 +406,9 @@ impl PolicyEngine {
             secrets: BTreeMap::new(),
             leases: LeasesConfig::default(),
             notifications: None,
+            ssh_agent: SshAgentConfig::default(),
+            git_guard: GitGuardConfig::default(),
+            aws: crate::aws::AwsConfig::default(),
         };
         Self::from_config_with_presets(config, presets)
     }
@@ -615,12 +640,19 @@ impl PolicyEngine {
             None => None,
         };
 
+        validate_ssh_agent_config(&config.ssh_agent).map_err(PolicyError::InvalidSshAgent)?;
+        validate_git_guard_config(&config.git_guard).map_err(PolicyError::InvalidGitGuard)?;
+        config.aws.validate().map_err(PolicyError::InvalidAws)?;
+
         Ok(Self {
             defaults: config.defaults,
             rules: compiled_rules,
             secrets: compiled_secrets,
             lease_scopes: compiled_lease_scopes,
             notifications,
+            ssh_agent: config.ssh_agent,
+            git_guard: config.git_guard,
+            aws: config.aws,
         })
     }
 
@@ -641,6 +673,21 @@ impl PolicyEngine {
     /// Optional outbound escalation notification sinks (`[notifications]` in `hyperion.toml`).
     pub fn notifications(&self) -> Option<&NotificationsConfig> {
         self.notifications.as_ref()
+    }
+
+    /// `[ssh_agent]` settings (v0.4).
+    pub fn ssh_agent(&self) -> &SshAgentConfig {
+        &self.ssh_agent
+    }
+
+    /// `[git_guard]` settings (v0.4).
+    pub fn git_guard(&self) -> &GitGuardConfig {
+        &self.git_guard
+    }
+
+    /// `[aws]` credential broker settings (v0.4).
+    pub fn aws(&self) -> &crate::aws::AwsConfig {
+        &self.aws
     }
 
     /// Number of configured rules.
