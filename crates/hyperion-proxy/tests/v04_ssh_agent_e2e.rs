@@ -46,6 +46,7 @@ type Seen = Arc<Mutex<Vec<u8>>>;
 struct UpstreamMode {
     refuse_bind: Arc<AtomicBool>,
     garbage_bind_reply: Arc<AtomicBool>,
+    empty_frame_bind_reply: Arc<AtomicBool>,
     hangup_on_sign: Arc<AtomicBool>,
 }
 
@@ -79,6 +80,12 @@ async fn fake_upstream(
                         return;
                     }
                     seen.lock().expect("lock").push(body[0]);
+                    if body[0] == SSH_AGENTC_EXTENSION
+                        && mode.empty_frame_bind_reply.load(Ordering::SeqCst)
+                    {
+                        let _ = s.write_all(&[0, 0, 0, 0]).await;
+                        continue;
+                    }
                     let reply = match body[0] {
                         SSH_AGENTC_REQUEST_IDENTITIES => {
                             let mut p = (ids.len() as u32).to_be_bytes().to_vec();
@@ -304,6 +311,12 @@ async fn connect(h: &Harness) -> UnixStream {
         .expect("connect")
 }
 
+/// Like ssh: list identities first, so the signing key is one the real agent offered.
+async fn list_ids(c: &mut UnixStream) {
+    let (t, _) = roundtrip(c, SSH_AGENTC_REQUEST_IDENTITIES, &[]).await;
+    assert_eq!(t, SSH_AGENT_IDENTITIES_ANSWER);
+}
+
 #[tokio::test]
 async fn hostbound_userauth_alone_never_auto_signs() {
     // The client writes the hostbound key itself, so it can name any host: without a verified
@@ -327,6 +340,7 @@ async fn verified_binding_auto_signs_for_allowlisted_host_and_is_audited() {
     let sid = [7u8; 32];
     let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
     let mut c = connect(&h).await;
+    list_ids(&mut c).await;
     let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&sid, false)).await;
     assert_eq!(t, SSH_AGENT_SUCCESS);
     // Plain publickey and a consistent hostbound request both auto-sign.
@@ -416,6 +430,7 @@ async fn binding_rules_follow_openssh() {
 
     // A forwarding binding never qualifies a sign for auto-approval.
     let mut c = connect(&h).await;
+    list_ids(&mut c).await;
     let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&[1; 32], true)).await;
     assert_eq!(t, SSH_AGENT_SUCCESS);
     let (t, _) = roundtrip(
@@ -470,6 +485,7 @@ async fn losing_the_real_agent_closes_the_client_connection() {
     let sid = [7u8; 32];
     let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
     let mut c = connect(&h).await;
+    list_ids(&mut c).await;
     let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&sid, false)).await;
     assert_eq!(t, SSH_AGENT_SUCCESS);
     h.mode.hangup_on_sign.store(true, Ordering::SeqCst);
@@ -654,4 +670,38 @@ async fn unexpected_upstream_bind_reply_is_audited_then_closes() {
             .iter()
             .any(|e| e.path == "/session-bind-upstream-unexpected")
     );
+}
+
+#[tokio::test]
+async fn keys_the_real_agent_never_listed_do_not_auto_sign() {
+    let host = Host::new();
+    let sid = [7u8; 32];
+    let h = harness(github_cfg(), &known_hosts_line("github.com", &host.blob), 1).await;
+    let mut c = connect(&h).await;
+    let (t, _) = roundtrip(&mut c, SSH_AGENTC_EXTENSION, &host.bind(&sid, false)).await;
+    assert_eq!(t, SSH_AGENT_SUCCESS);
+    // Verified binding, allow-listed host, but no identities listing on this connection.
+    let (t, _) = roundtrip(
+        &mut c,
+        SSH_AGENTC_SIGN_REQUEST,
+        &sign_payload(&CLIENT_KEY_A, &sid, None),
+    )
+    .await;
+    assert_eq!(t, SSH_AGENT_FAILURE);
+    assert!(!upstream_seen(&h).contains(&SSH_AGENTC_SIGN_REQUEST));
+}
+
+#[tokio::test]
+async fn malformed_upstream_frame_is_audited_then_closes() {
+    let host = Host::new();
+    let h = harness(github_cfg(), "", 5).await;
+    h.mode.empty_frame_bind_reply.store(true, Ordering::SeqCst);
+    let mut c = connect(&h).await;
+    let frame =
+        encode_agent_frame(SSH_AGENTC_EXTENSION, &host.bind(&[1; 32], false)).expect("encode");
+    c.write_all(&frame).await.expect("write");
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(&mut buf).await.unwrap_or(0), 0, "connection closed");
+    let events = h.ledger.list_audit_events(10).expect("audit");
+    assert!(events.iter().any(|e| e.path == "/upstream-malformed-frame"));
 }

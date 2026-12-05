@@ -406,16 +406,18 @@ fn is_well_formed_public_key(blob: &[u8]) -> bool {
             && r.string()
                 .is_ok_and(|q| q.len() == len && q.first() == Some(&4))
     };
+    // FIDO application strings are C strings to OpenSSH: an interior NUL is ambiguous.
+    let sk_application = |r: &mut SshReader<'_>| r.string().is_ok_and(|app| !app.contains(&0));
     let ok = match key_type {
         b"ssh-ed25519" => r.string().is_ok_and(|pk| pk.len() == 32),
         b"sk-ssh-ed25519@openssh.com" => {
-            r.string().is_ok_and(|pk| pk.len() == 32) && r.string().is_ok()
+            r.string().is_ok_and(|pk| pk.len() == 32) && sk_application(&mut r)
         }
         b"ecdsa-sha2-nistp256" => ec_point(&mut r, b"nistp256", 65),
         b"ecdsa-sha2-nistp384" => ec_point(&mut r, b"nistp384", 97),
         b"ecdsa-sha2-nistp521" => ec_point(&mut r, b"nistp521", 133),
         b"sk-ecdsa-sha2-nistp256@openssh.com" => {
-            ec_point(&mut r, b"nistp256", 65) && r.string().is_ok()
+            ec_point(&mut r, b"nistp256", 65) && sk_application(&mut r)
         }
         b"ssh-rsa" => {
             r.string().is_ok_and(|e| !e.is_empty()) && r.string().is_ok_and(|n| !n.is_empty())
@@ -752,7 +754,14 @@ mod tests {
         let short = ed25519_blob(&[7u8; 31]);
         let mut dss = string(b"ssh-dss");
         dss.extend(string(b"p"));
-        for bad in [trailing, short, dss] {
+        let mut sk_nul = string(b"sk-ssh-ed25519@openssh.com");
+        sk_nul.extend(string(&[7u8; 32]));
+        sk_nul.extend(string(b"ssh:\0evil"));
+        let mut sk_ok = string(b"sk-ssh-ed25519@openssh.com");
+        sk_ok.extend(string(&[7u8; 32]));
+        sk_ok.extend(string(b"ssh:"));
+        assert!(is_well_formed_public_key(&sk_ok));
+        for bad in [trailing, short, dss, sk_nul] {
             let alg = ssh_key_type(&bad).unwrap_or("x").as_bytes().to_vec();
             let data = ua(&sid, 50, b"ssh-connection", pk, 1, &alg, &bad, None);
             assert!(parse_userauth_sign_data(&data, &bad).is_none());

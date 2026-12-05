@@ -9,7 +9,7 @@
 //! (denied on timeout), or denied outright. Every sign decision is audited with the key
 //! fingerprint and the host, never with signature bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -266,9 +266,23 @@ struct Binding {
     forwarding: bool,
 }
 
-/// The real agent went away or desynchronised. Its session bindings are gone with it, so the
-/// client connection is closed rather than continued against a fresh, unbound upstream.
-struct UpstreamLost;
+/// The real agent went away, desynchronised, or sent a frame that breaks the protocol. Its
+/// session bindings are gone with it, so the client connection is closed rather than
+/// continued against a fresh, unbound upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamError {
+    Lost,
+    /// A zero-length or out-of-bounds frame from the real agent: audited before closing.
+    Malformed,
+}
+
+/// Audits a malformed upstream frame, then yields the error that closes the client.
+fn upstream_failed(cfg: &SshAgentProxyConfig, err: UpstreamError) -> FrameError {
+    if err == UpstreamError::Malformed {
+        audit_refused(cfg, REASON_UPSTREAM_MALFORMED);
+    }
+    FrameError::Io
+}
 
 /// Fixed audit reason codes for refusals that carry no sign decision. Payloads, host keys and
 /// signatures are never recorded.
@@ -280,6 +294,7 @@ const REASON_BIND_AFTER_AUTH: &str = "session-bind-after-auth";
 const REASON_BIND_LIMIT: &str = "session-bind-limit";
 const REASON_BIND_UPSTREAM_REFUSED: &str = "session-bind-upstream-refused";
 const REASON_BIND_UPSTREAM_UNEXPECTED: &str = "session-bind-upstream-unexpected";
+const REASON_UPSTREAM_MALFORMED: &str = "upstream-malformed-frame";
 
 /// Serves one client connection. `connect` opens the matching connection to the real agent
 /// (lazily, so a client that only sends refused messages never reaches it).
@@ -296,6 +311,8 @@ where
 {
     let mut upstream: Option<U> = None;
     let mut bindings: Vec<Binding> = Vec::new();
+    // Key blobs the real agent last listed on this connection (bounded by the parser).
+    let mut listed: HashSet<Vec<u8>> = HashSet::new();
     loop {
         let (msg_type, payload) = match read_frame(&mut client, CLIENT_IDLE_TIMEOUT).await {
             Ok(Some(frame)) => frame,
@@ -321,9 +338,13 @@ where
             }
             Ok(AgentRequest::RequestIdentities) => {
                 match relay(&mut upstream, &connect, msg_type, &payload).await {
-                    Ok((SSH_AGENT_IDENTITIES_ANSWER, body)) => filter_identities(cfg, &body),
+                    Ok((SSH_AGENT_IDENTITIES_ANSWER, body)) => {
+                        let (reply, blobs) = filter_identities(cfg, &body);
+                        listed = blobs;
+                        reply
+                    }
                     Ok(_) => failure_frame().to_vec(),
-                    Err(UpstreamLost) => return Err(FrameError::Io),
+                    Err(err) => return Err(upstream_failed(cfg, err)),
                 }
             }
             Ok(AgentRequest::SessionBind(bind)) => {
@@ -338,11 +359,12 @@ where
                 .await
                 {
                     Ok(reply) => reply,
-                    Err(UpstreamLost) => return Err(FrameError::Io),
+                    Err(err) => return Err(upstream_failed(cfg, err)),
                 }
             }
             Ok(AgentRequest::Sign(sign)) => {
-                let (host_key, user) = destination_for(sign.key_blob, sign.data, &bindings);
+                let (host_key, user) =
+                    destination_for(sign.key_blob, sign.data, &bindings, &listed);
                 let decision = cfg.policy.decide(sign.key_blob, host_key.as_deref());
                 let started = Instant::now();
                 let (allowed, escalation) = match decision.verdict {
@@ -369,8 +391,8 @@ where
                     escalation,
                     started,
                 );
-                if matches!(relayed, Some(Err(UpstreamLost))) {
-                    return Err(FrameError::Io);
+                if let Some(Err(err)) = relayed {
+                    return Err(upstream_failed(cfg, err));
                 }
                 reply.unwrap_or_else(|| failure_frame().to_vec())
             }
@@ -386,7 +408,7 @@ async fn relay<U, F, Fut>(
     connect: &F,
     msg_type: u8,
     payload: &[u8],
-) -> Result<(u8, Vec<u8>), UpstreamLost>
+) -> Result<(u8, Vec<u8>), UpstreamError>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     F: Fn() -> Fut,
@@ -395,21 +417,27 @@ where
     if upstream.is_none() {
         *upstream = connect().await;
     }
-    let stream = upstream.as_mut().ok_or(UpstreamLost)?;
-    let frame = encode_agent_frame(msg_type, payload).map_err(|_| UpstreamLost)?;
-    write_all(stream, &frame).await.map_err(|_| UpstreamLost)?;
+    let stream = upstream.as_mut().ok_or(UpstreamError::Lost)?;
+    let frame = encode_agent_frame(msg_type, payload).map_err(|_| UpstreamError::Lost)?;
+    write_all(stream, &frame)
+        .await
+        .map_err(|_| UpstreamError::Lost)?;
     match read_frame(stream, UPSTREAM_REPLY_TIMEOUT).await {
         Ok(Some(reply)) => Ok(reply),
-        _ => Err(UpstreamLost),
+        Err(FrameError::Empty | FrameError::BadLength) => Err(UpstreamError::Malformed),
+        Ok(None) | Err(FrameError::Io | FrameError::Timeout) => Err(UpstreamError::Lost),
     }
 }
 
-fn filter_identities(cfg: &SshAgentProxyConfig, body: &[u8]) -> Vec<u8> {
+/// The filtered answer for the client, plus every key blob the real agent listed.
+fn filter_identities(cfg: &SshAgentProxyConfig, body: &[u8]) -> (Vec<u8>, HashSet<Vec<u8>>) {
     let Ok(mut ids) = parse_identities_answer(body) else {
-        return failure_frame().to_vec();
+        return (failure_frame().to_vec(), HashSet::new());
     };
+    let listed = ids.iter().map(|id| id.key_blob.clone()).collect();
     ids.retain(|id| cfg.policy.identity_allowed(&id.key_blob));
-    encode_identities_answer(&ids).unwrap_or_else(|_| failure_frame().to_vec())
+    let reply = encode_identities_answer(&ids).unwrap_or_else(|_| failure_frame().to_vec());
+    (reply, listed)
 }
 
 /// Records a `session-bind` with OpenSSH's semantics (`process_ext_session_bind`): the host
@@ -424,7 +452,7 @@ async fn handle_session_bind<U, F, Fut>(
     bindings: &mut Vec<Binding>,
     bind: &SessionBind<'_>,
     payload: &[u8],
-) -> Result<Vec<u8>, UpstreamLost>
+) -> Result<Vec<u8>, UpstreamError>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     F: Fn() -> Fut,
@@ -466,7 +494,7 @@ where
         // Any other reply means the real agent's state is unknown.
         _ => {
             audit_refused(cfg, REASON_BIND_UPSTREAM_UNEXPECTED);
-            Err(UpstreamLost)
+            Err(UpstreamError::Lost)
         }
     }
 }
@@ -476,16 +504,22 @@ where
 /// A destination is proven only by the most recent Hyperion-verified, upstream-accepted,
 /// non-forwarding `session-bind` whose session id equals the one in the (fully validated)
 /// userauth data. A hostbound request's host key is only a consistency check and must equal
-/// the bound key. Anything else yields `None`, which escalates.
+/// the bound key. The signing key (byte-identical to the key embedded in the userauth data)
+/// must be one the real agent listed on this connection. Anything else yields `None`, which
+/// escalates.
 fn destination_for(
     key_blob: &[u8],
     data: &[u8],
     bindings: &[Binding],
+    listed: &HashSet<Vec<u8>>,
 ) -> (Option<Vec<u8>>, Option<String>) {
     let Some(auth) = parse_userauth_sign_data(data, key_blob) else {
         return (None, None);
     };
     let user = Some(display_safe(auth.user));
+    if !listed.contains(key_blob) {
+        return (None, user);
+    }
     let Some(bound) = bindings
         .last()
         .filter(|b| b.session_id == auth.session_id && !b.forwarding)
