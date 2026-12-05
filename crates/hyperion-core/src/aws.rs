@@ -616,10 +616,12 @@ fn s3_action(
     let has = |name: &str| keys.iter().any(|k| k == name);
     let h = normalize_host(host);
     // Virtual-hosted style (`bucket.s3...`) puts the bucket in the host; path style in the path.
-    let virtual_hosted = h
-        .split('.')
-        .next()
-        .is_some_and(|first| !is_s3_endpoint_label(first) && !first.starts_with("vpce-"));
+    let first_label = h.split('.').next().unwrap_or("");
+    // S3 PrivateLink: `bucket.vpce-<id>.s3.<region>.vpce...` is always path-style; any other
+    // vpce form (`accesspoint.`, `control.`, ...) is not modelled here and is uncertain.
+    let vpce = aws_host_labels(host).is_some_and(|l| l.last().is_some_and(|x| x == "vpce"));
+    let vpce_uncertain = vpce && first_label != "bucket";
+    let virtual_hosted = !vpce && !first_label.is_empty() && !is_s3_endpoint_label(first_label);
     let trimmed = path.trim_start_matches('/');
     let has_key = if virtual_hosted {
         !trimmed.is_empty()
@@ -636,13 +638,14 @@ fn s3_action(
     if config.len() + operation_subs > 1 {
         return Err("conflicting S3 subresources".to_owned());
     }
-    let uncertain = keys.iter().any(|k| {
-        !(S3_CONFIG_SUBRESOURCES.iter().any(|(n, _, _)| n == k)
-            || S3_OPERATION_SUBRESOURCES.contains(&k.as_str())
-            || S3_PLAIN_PARAMS.contains(&k.as_str())
-            || k.starts_with("response-")
-            || k.to_ascii_lowercase().starts_with("x-amz-"))
-    });
+    let uncertain = vpce_uncertain
+        || keys.iter().any(|k| {
+            !(S3_CONFIG_SUBRESOURCES.iter().any(|(n, _, _)| n == k)
+                || S3_OPERATION_SUBRESOURCES.contains(&k.as_str())
+                || S3_PLAIN_PARAMS.contains(&k.as_str())
+                || k.starts_with("response-")
+                || k.to_ascii_lowercase().starts_with("x-amz-"))
+        });
 
     if let Some((_, object_stem, bucket_stem)) = config.first() {
         let verb = match method {
@@ -872,8 +875,9 @@ impl AwsConfig {
                 description: format!("AWS {label} requires approval (matched {p})"),
             };
         }
-        // An operation the classifier is unsure of never reaches the default-allow path.
-        if op.uncertain {
+        // Only a confidently classified action may defer to the regular policy (and its
+        // default allow): an unidentified or uncertain operation always escalates.
+        if op.action.is_none() || op.uncertain {
             return AwsVerdict::Freeze {
                 rule_id: format!("aws:{label}"),
                 description: format!(
@@ -1432,6 +1436,51 @@ mod tests {
     }
 
     #[test]
+    fn unclassified_operations_always_escalate() {
+        let op = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "DELETE",
+            "/2015-03-31/functions/foo",
+            None,
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(op.action, None);
+        assert!(matches!(
+            AwsConfig::default().evaluate(&op),
+            AwsVerdict::Freeze { .. }
+        ));
+    }
+
+    #[test]
+    fn s3_privatelink_hosts_are_path_style() {
+        let classify = |host: &str, path: &str| {
+            classify_aws_request("s3", host, "DELETE", path, None, &[], b"").expect("classify")
+        };
+        let host = "bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com";
+        let op = classify(host, "/mybucket");
+        assert_eq!(op.action.as_deref(), Some("DeleteBucket"));
+        assert!(!op.uncertain);
+        assert_eq!(
+            classify(host, "/mybucket/key").action.as_deref(),
+            Some("DeleteObject")
+        );
+        for other in [
+            "accesspoint.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com",
+            "control.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com",
+        ] {
+            let op = classify(other, "/x");
+            assert!(op.uncertain, "{other}");
+            assert!(matches!(
+                AwsConfig::default().evaluate(&op),
+                AwsVerdict::Freeze { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn uncertain_s3_operations_always_escalate() {
         // An unknown subresource is labelled with the default action but never defers to
         // the regular policy's default allow.
@@ -1604,10 +1653,10 @@ mod tests {
             cfg.evaluate(&op("s3", "b.s3.amazonaws.com", Some("GetObject"))),
             AwsVerdict::Defer
         );
-        assert_eq!(
+        assert!(matches!(
             cfg.evaluate(&op("lambda", "lambda.us-east-1.amazonaws.com", None)),
-            AwsVerdict::Defer
-        );
+            AwsVerdict::Freeze { .. }
+        ));
         // A lying scope service cannot dodge the host-derived classification.
         assert!(matches!(
             cfg.evaluate(&op("s3", "iam.amazonaws.com", Some("ListUsers"))),
