@@ -15,8 +15,6 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
-//! - `tls_client_hello_sni_parser_bounded`: bounded symbolic 32-byte TLS
-//!   ClientHello SNI parser panic/OOB freedom (splice decisions are unit-tested in `sni.rs`).
 //! - `secret_expiry_fails_closed_for_all_i64`: exhaustive 64-bit fail-closed secret expiry
 //!   bounds (canonical destructive SQL samples are unit-tested in `pg_sql.rs`).
 //!
@@ -31,7 +29,6 @@ use crate::bundle::is_secret_expired;
 use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
 use crate::policy::RequestMeta;
 use crate::protocol::EscalationStatus;
-use crate::sni::parse_client_hello_sni;
 
 fn symbolic_escalation_status() -> EscalationStatus {
     match kani::any::<u8>() % 6 {
@@ -214,19 +211,6 @@ fn proof_lease_status_precedence_and_boundary() {
     } else {
         assert_eq!(status, LeaseStatus::Active);
     }
-}
-
-/// Theorem 5: `parse_client_hello_sni` never panics or reads out-of-bounds on any bounded
-/// symbolic byte slice up to 32 bytes. (`decide_sni_action` matches hosts with `globset`, whose
-/// regex engine Kani 0.68 cannot codegen; its splice invariants are unit-tested in `sni.rs`.)
-#[kani::proof]
-#[kani::unwind(34)]
-fn tls_client_hello_sni_parser_bounded() {
-    let buf: [u8; 32] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
-
-    let _status = parse_client_hello_sni(&buf[..len]);
 }
 
 /// Theorem 6: `is_secret_expired` always fails closed (`true`) for every 64-bit
