@@ -463,6 +463,36 @@ fn has_receive_pack_shape(path: &str) -> bool {
     lower.contains("git-receive-pack") || lower.split(['/', '\\']).any(|seg| seg == "receive-pack")
 }
 
+/// Parents from a verified commit body, read the way Git does: the first line must be
+/// `tree <oid>`, and parents are only the contiguous `parent <oid>` lines right after it
+/// (parsing stops at the first other line). Object ids must be lowercase hex of the repo's
+/// width (40 for SHA-1, 64 for SHA-256).
+pub fn parse_commit_parents(body: &[u8], oid_len: usize) -> Option<Vec<String>> {
+    let is_oid = |b: &[u8]| {
+        b.len() == oid_len
+            && b.iter()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    };
+    // Like Git's parse_commit_buffer: every accepted line is `<name> <oid>\n` and is followed
+    // by more bytes; a header cut short is unproven rather than guessed at.
+    let entry = |rest: &[u8], name: &[u8]| -> Option<usize> {
+        let end = name.len() + oid_len;
+        let oid = rest.get(name.len()..end)?;
+        (rest.len() > end + 1 && rest.get(end) == Some(&b'\n') && is_oid(oid)).then_some(end)
+    };
+    if !body.starts_with(b"tree ") {
+        return None;
+    }
+    let mut rest = body.get(entry(body, b"tree ")? + 1..)?;
+    let mut parents = Vec::new();
+    while rest.starts_with(b"parent ") {
+        let end = entry(rest, b"parent ")?;
+        parents.push(String::from_utf8(rest.get(7..end)?.to_vec()).ok()?);
+        rest = rest.get(end + 1..)?;
+    }
+    Some(parents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

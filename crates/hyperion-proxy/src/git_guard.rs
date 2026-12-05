@@ -21,7 +21,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use hyperion_core::git_push::{
-    PushEndpoint, RefUpdate, classify_push_endpoint, parse_receive_pack_commands,
+    PushEndpoint, RefUpdate, classify_push_endpoint, parse_commit_parents,
+    parse_receive_pack_commands,
 };
 use hyperion_core::{GIT_FORCE_PUSH_RULE_ID, GitGuardConfig};
 use sha1::Sha1;
@@ -446,7 +447,7 @@ where
     if object_id(oid.len(), &body)? != oid {
         return None;
     }
-    commit_parents(&body, oid.len())
+    parse_commit_parents(&body, oid.len())
 }
 
 /// Recomputes a commit's object id: hash of `commit <len>\0<body>`.
@@ -468,36 +469,6 @@ fn object_id(oid_len: usize, body: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Parents from a verified commit body, read the way Git does: the first line must be
-/// `tree <oid>`, and parents are only the contiguous `parent <oid>` lines right after it
-/// (parsing stops at the first other line). Object ids must be lowercase hex of the repo's
-/// width (40 for SHA-1, 64 for SHA-256).
-fn commit_parents(body: &[u8], oid_len: usize) -> Option<Vec<String>> {
-    let is_oid = |b: &[u8]| {
-        b.len() == oid_len
-            && b.iter()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-    };
-    // Like Git's parse_commit_buffer: every accepted line is `<name> <oid>\n` and is followed
-    // by more bytes; a header cut short is unproven rather than guessed at.
-    let entry = |rest: &[u8], name: &[u8]| -> Option<usize> {
-        let end = name.len() + oid_len;
-        let oid = rest.get(name.len()..end)?;
-        (rest.len() > end + 1 && rest.get(end) == Some(&b'\n') && is_oid(oid)).then_some(end)
-    };
-    if !body.starts_with(b"tree ") {
-        return None;
-    }
-    let mut rest = body.get(entry(body, b"tree ")? + 1..)?;
-    let mut parents = Vec::new();
-    while rest.starts_with(b"parent ") {
-        let end = entry(rest, b"parent ")?;
-        parents.push(String::from_utf8(rest.get(7..end)?.to_vec()).ok()?);
-        rest = rest.get(end + 1..)?;
-    }
-    Some(parents)
 }
 
 #[cfg(test)]
@@ -819,18 +790,18 @@ mod tests {
         let p2 = "c".repeat(40);
         let ok = format!("tree {t}\nparent {p1}\nparent {p2}\nauthor x\n\nmsg\n");
         assert_eq!(
-            commit_parents(ok.as_bytes(), 40),
+            parse_commit_parents(ok.as_bytes(), 40),
             Some(vec![p1.clone(), p2.clone()])
         );
         // A `parent` line after another header is not a parent to Git.
         let late = format!("tree {t}\nauthor x\nparent {p1}\n\nmsg\n");
-        assert_eq!(commit_parents(late.as_bytes(), 40), Some(vec![]));
+        assert_eq!(parse_commit_parents(late.as_bytes(), 40), Some(vec![]));
         // `tree` must come first, with an oid of the repository's width.
         let no_tree = format!("parent {p1}\ntree {t}\n\n");
-        assert_eq!(commit_parents(no_tree.as_bytes(), 40), None);
-        assert_eq!(commit_parents(ok.as_bytes(), 64), None);
+        assert_eq!(parse_commit_parents(no_tree.as_bytes(), 40), None);
+        assert_eq!(parse_commit_parents(ok.as_bytes(), 64), None);
         let short = format!("tree {t}\nparent {}\n\n", "b".repeat(39));
-        assert_eq!(commit_parents(short.as_bytes(), 40), None);
+        assert_eq!(parse_commit_parents(short.as_bytes(), 40), None);
     }
 
     #[test]
@@ -890,10 +861,10 @@ mod tests {
             format!("tree {t}"),
             format!("tree {t}\n"),
         ] {
-            assert_eq!(commit_parents(cut.as_bytes(), 40), None, "{cut:?}");
+            assert_eq!(parse_commit_parents(cut.as_bytes(), 40), None, "{cut:?}");
         }
         let ok = format!("tree {t}\nparent {p}\n\n");
-        assert_eq!(commit_parents(ok.as_bytes(), 40), Some(vec![p]));
+        assert_eq!(parse_commit_parents(ok.as_bytes(), 40), Some(vec![p]));
     }
 
     #[cfg(unix)]

@@ -13,7 +13,7 @@ use hyperion_core::pg_sql::{
     MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES, PgDsn, PgFrontendFrame, PgStartupPacket,
     SqlIndeterminate, SqlRisk, assess_sql, build_error_response, build_ready_for_query,
     build_startup_message, parse_frontend_frame, parse_postgres_dsn, parse_startup_packet,
-    redact_sql_preview,
+    redact_sql_preview, sql_may_start_copy,
 };
 use hyperion_core::{AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SecretVault};
 use rand::RngCore;
@@ -1347,7 +1347,7 @@ async fn handle_pg_connection(
                             // A simple Query destroys the unnamed statement and portal.
                             prepared.forget_unnamed();
                             let risk = assess_sql(sql);
-                            Some((risk, redact_sql_preview(sql), may_start_copy(risk, sql)))
+                            Some((risk, redact_sql_preview(sql), sql_may_start_copy(risk, sql)))
                         }
                         FrameInspection::Parse { statement, sql } => {
                             if !prepared.record_statement(statement, sql) {
@@ -1513,16 +1513,6 @@ const MAX_TRACKED_PREPARED: usize = 1024;
 
 /// Per-connection extended-protocol state: statement name -> (risk, redacted preview) and
 /// portal name -> statement name. Approval is evaluated on every Execute and never cached.
-/// Whether running `sql` could put the backend into COPY-in mode: its full, unredacted text
-/// mentions `COPY` anywhere, or Hyperion cannot classify it (any indeterminate verdict). Never
-/// decided from the bounded preview, which can cut a trailing `COPY` off.
-fn may_start_copy(risk: SqlRisk, sql: &str) -> bool {
-    matches!(risk, SqlRisk::Indeterminate(_))
-        || sql
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|word| word.eq_ignore_ascii_case("COPY"))
-}
-
 /// Longest statement or portal name tracked (drivers use short generated names).
 const MAX_TRACKED_NAME_BYTES: usize = 256;
 /// Longest redacted SQL preview kept per prepared statement or portal.
@@ -1560,7 +1550,7 @@ fn bounded_preview(sql: &str) -> String {
 struct Tracked {
     risk: SqlRisk,
     preview: String,
-    /// Decided from the full SQL text by [`may_start_copy`].
+    /// Decided from the full SQL text by [`sql_may_start_copy`].
     may_copy: bool,
     cycles: [u64; 2],
 }
@@ -1646,7 +1636,7 @@ impl PreparedState {
                 Tracked {
                     risk,
                     preview: bounded_preview(sql),
-                    may_copy: may_start_copy(risk, sql),
+                    may_copy: sql_may_start_copy(risk, sql),
                     cycles: [self.client_cycle; 2],
                 }
             };
@@ -2383,8 +2373,11 @@ mod tests {
         copying.confirm_through(1);
         assert!(copying.record_portal("", "s"));
         assert_eq!(copying.risk_for_portal("").0, SqlRisk::Safe);
-        assert!(may_start_copy(SqlRisk::Safe, "COPY t FROM STDIN"));
-        assert!(!may_start_copy(SqlRisk::Safe, "SELECT copyright FROM t"));
+        assert!(sql_may_start_copy(SqlRisk::Safe, "COPY t FROM STDIN"));
+        assert!(!sql_may_start_copy(
+            SqlRisk::Safe,
+            "SELECT copyright FROM t"
+        ));
         copying.note_possible_copy();
         copying.note_sync();
         assert!(copying.risk_for_portal("").0.needs_approval());

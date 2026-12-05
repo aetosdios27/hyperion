@@ -1397,6 +1397,17 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
     SqlRisk::Safe
 }
 
+/// Whether running `sql` could put the backend into COPY-in mode: its full, unredacted text
+/// mentions `COPY` anywhere, or Hyperion cannot classify it (any indeterminate verdict). Never
+/// decided from the bounded preview, which can cut a trailing `COPY` off.
+#[must_use]
+pub fn sql_may_start_copy(risk: SqlRisk, sql: &str) -> bool {
+    matches!(risk, SqlRisk::Indeterminate(_))
+        || sql
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("COPY"))
+}
+
 /// Structural SQL preview safe to persist and display: keywords, identifiers, operators and
 /// `$n` parameters are kept; every literal (strings, dollar-quoted bodies, numbers) becomes
 /// `[REDACTED]` and comments are dropped. SQL the strict lexer rejects is not echoed at all.
