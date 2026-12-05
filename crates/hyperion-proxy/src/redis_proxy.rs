@@ -22,7 +22,7 @@ use hyperion_core::redis_resp::{
     MAX_REDIS_COMMAND_BYTES, ParsedCommand, RedisCommand, RedisControl, RedisDsn, RedisRiskKind,
     RedisVerdict, ReplyEvent, RespReplyFramer, RespSecretScrubber, build_redis_error,
     build_redis_ok, classify_redis_command, encode_command, parse_command, parse_redis_dsn,
-    redact_redis_preview,
+    redact_redis_preview, rewrite_hello_identity,
 };
 use hyperion_core::{AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SecretVault};
 use rustls::pki_types::ServerName;
@@ -64,6 +64,8 @@ const MAX_MULTI_PREVIEWS: usize = 16;
 const RETAINED_CLIENT_BUF_BYTES: usize = 64 * 1024;
 /// Bytes of each reply kept to confirm transaction state (`+OK`, `-EXECABORT`).
 const FRAME_HEAD_BYTES: usize = 16;
+/// Largest HELLO reply buffered for its identity rewrite.
+const MAX_HELLO_REPLY_BYTES: usize = 1024 * 1024;
 /// Deadline for every client / upstream write and flush.
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Commands one transaction may queue before the session is closed.
@@ -477,6 +479,20 @@ struct Authenticated {
     host_port: String,
     db: u32,
     leftover: Vec<u8>,
+    real_user: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Rewrites the real username in the identity fields of a (scrubbed) HELLO reply.
+fn hello_identity(
+    config: &RedisProxyConfig,
+    dsn: &RedisDsn,
+    reply: &[u8],
+) -> Result<Vec<u8>, String> {
+    match dsn.user.as_ref() {
+        Some(user) => rewrite_hello_identity(reply, user.as_bytes(), config.ghost_user.as_bytes())
+            .map_err(|err| format!("malformed upstream redis HELLO reply: {err}")),
+        None => Ok(reply.to_vec()),
+    }
 }
 
 async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(), String> {
@@ -485,13 +501,9 @@ async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
 }
 
 /// Real credential bytes mapped to their ghost counterparts, for reply scrubbing. The password
-/// is rewritten everywhere. The username is rewritten only in status and error replies, unless
-/// `user_everywhere` (the HELLO reply, whose fields describe the connection's identity).
-fn scrubber_for(
-    config: &RedisProxyConfig,
-    dsn: &RedisDsn,
-    user_everywhere: bool,
-) -> RespSecretScrubber {
+/// is rewritten everywhere. The username is rewritten only in status and error replies (and,
+/// separately, in the identity fields of HELLO replies).
+fn scrubber_for(config: &RedisProxyConfig, dsn: &RedisDsn) -> RespSecretScrubber {
     let mut everywhere: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
     let mut status_only: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
     if let Some(pass) = dsn.password.as_ref() {
@@ -505,11 +517,7 @@ fn scrubber_for(
             Zeroizing::new(user.as_bytes().to_vec()),
             config.ghost_user.as_bytes().to_vec(),
         );
-        if user_everywhere {
-            everywhere.push(pair);
-        } else {
-            status_only.push(pair);
-        }
+        status_only.push(pair);
     }
     RespSecretScrubber::new(everywhere, status_only)
 }
@@ -637,17 +645,17 @@ async fn authenticate_client(
         let client_reply = match how {
             ClientAuth::Hello { .. } => {
                 let mut scrubbed = Vec::with_capacity(reply.len());
-                if scrubber_for(config, &dsn, true)
+                if scrubber_for(config, &dsn)
                     .feed(&reply, &mut scrubbed)
                     .is_err()
                 {
                     return Err("unsafe upstream redis handshake reply".to_owned());
                 }
-                scrubbed
+                hello_identity(config, &dsn, &scrubbed)?
             }
             ClientAuth::Auth => build_redis_ok(),
         };
-        let scrubber = scrubber_for(config, &dsn, false);
+        let scrubber = scrubber_for(config, &dsn);
         write_flush(client, &client_reply).await?;
         return Ok(Some(Authenticated {
             upstream,
@@ -656,6 +664,10 @@ async fn authenticate_client(
             host_port: format!("{}:{}", dsn.host, dsn.port),
             db: dsn.db,
             leftover: std::mem::take(&mut buf),
+            real_user: dsn
+                .user
+                .as_ref()
+                .map(|u| Zeroizing::new(u.as_bytes().to_vec())),
         }));
     }
 }
@@ -734,6 +746,8 @@ enum Track {
         in_txn: bool,
         discard: bool,
     },
+    /// A later `HELLO`: its reply is buffered and its identity fields rewritten.
+    Hello,
 }
 
 const END_EXEC: Track = Track::EndTxn {
@@ -758,6 +772,70 @@ enum Disposition {
     Forward,
     ForwardAndPop,
     SwallowAndPop,
+    BufferAndPop,
+}
+
+/// Shape of one raw (unscrubbed) upstream reply, used to confirm transaction state.
+#[derive(Default)]
+struct RawFrame {
+    kind: u8,
+    head: Vec<u8>,
+    len: usize,
+}
+
+/// Frames the raw upstream bytes alongside the scrubbed stream. Scrubbing keeps top-level
+/// frames one-to-one, so the n-th scrubbed reply's raw shape is the n-th entry here.
+#[derive(Default)]
+struct RawFrames {
+    framer: RespReplyFramer,
+    current: RawFrame,
+    in_frame: bool,
+    done: VecDeque<RawFrame>,
+}
+
+impl RawFrames {
+    fn append(&mut self, seg: &[u8]) {
+        let room = FRAME_HEAD_BYTES.saturating_sub(self.current.head.len());
+        self.current
+            .head
+            .extend_from_slice(&seg[..room.min(seg.len())]);
+        self.current.len = self.current.len.saturating_add(seg.len());
+    }
+
+    fn feed(&mut self, raw: &[u8]) -> Result<(), String> {
+        let mut events = Vec::new();
+        self.framer
+            .feed(raw, &mut events)
+            .map_err(|err| format!("malformed upstream redis reply: {err}"))?;
+        let mut cursor = 0;
+        for ev in events {
+            match ev {
+                ReplyEvent::Start { at, kind } => {
+                    cursor = at;
+                    self.in_frame = true;
+                    self.current = RawFrame {
+                        kind,
+                        head: Vec::with_capacity(FRAME_HEAD_BYTES),
+                        len: 0,
+                    };
+                }
+                ReplyEvent::End { at } => {
+                    self.append(&raw[cursor..at]);
+                    cursor = at;
+                    self.in_frame = false;
+                    self.done.push_back(std::mem::take(&mut self.current));
+                }
+            }
+        }
+        if self.in_frame {
+            self.append(&raw[cursor..]);
+        }
+        // At most one chunk's frames plus one lagging frame can be outstanding.
+        if self.done.len() > IO_CHUNK_BYTES {
+            return Err("too many outstanding upstream redis replies".to_owned());
+        }
+        Ok(())
+    }
 }
 
 enum AfterDecision {
@@ -864,11 +942,12 @@ struct Relay<C, U> {
     digest: [u8; 32],
     slots: VecDeque<Slot>,
     disposition: Disposition,
-    /// RESP type byte of the reply currently being routed.
-    frame_kind: u8,
-    /// First bytes and total length of the reply currently being routed.
-    frame_head: Vec<u8>,
-    frame_len: usize,
+    /// Raw shapes of upstream replies, for transaction-state confirmation.
+    raw: RawFrames,
+    /// Real username, rewritten in the identity fields of later HELLO replies.
+    real_user: Option<Zeroizing<Vec<u8>>>,
+    /// The later HELLO reply being buffered.
+    hello_buf: Vec<u8>,
     streaming: bool,
     multi: MultiState,
     pending: Option<Pending>,
@@ -982,24 +1061,28 @@ where
         if seg.is_empty() {
             return Ok(());
         }
-        let room = FRAME_HEAD_BYTES.saturating_sub(self.frame_head.len());
-        self.frame_head
-            .extend_from_slice(&seg[..room.min(seg.len())]);
-        self.frame_len = self.frame_len.saturating_add(seg.len());
         match self.disposition {
             Disposition::Forward | Disposition::ForwardAndPop => {
                 timed_io("client write", self.client_w.write_all(seg)).await
+            }
+            Disposition::BufferAndPop => {
+                if self.hello_buf.len().saturating_add(seg.len()) > MAX_HELLO_REPLY_BYTES {
+                    return Err("upstream redis HELLO reply too large".to_owned());
+                }
+                self.hello_buf.extend_from_slice(seg);
+                Ok(())
             }
             Disposition::SwallowAndPop => Ok(()),
             Disposition::Idle => Err("upstream bytes outside a reply frame".to_owned()),
         }
     }
 
-    /// A reply finished: apply the transaction state it confirms. Any reply that leaves the
-    /// transaction state uncertain ends the session.
-    fn on_reply_complete(&mut self, slot: Option<Slot>) -> Result<(), String> {
-        let is_error = matches!(self.frame_kind, b'-' | b'!');
-        let is_ok = self.frame_len == 5 && self.frame_head == b"+OK\r\n";
+    /// A reply finished: apply the transaction state it confirms, judged on the raw upstream
+    /// bytes (scrubbing may rewrite `+OK` when the real password is `OK`). Any reply that
+    /// leaves the transaction state uncertain ends the session.
+    fn on_reply_complete(&mut self, slot: Option<Slot>, raw: &RawFrame) -> Result<(), String> {
+        let is_error = matches!(raw.kind, b'-' | b'!');
+        let is_ok = raw.len == 5 && raw.head == b"+OK\r\n";
         let uncertain = || Err("redis transaction state uncertain; closing".to_owned());
         match slot {
             Some(Slot::Forward(Track::Multi)) => {
@@ -1016,7 +1099,10 @@ where
                 self.awaiting_txn = false;
                 let consistent = match (in_txn, discard) {
                     (true, true) => is_ok,
-                    (true, false) => !is_error || self.frame_head.starts_with(b"-EXECABORT"),
+                    // EXEC: the results array, a null (WATCH abort), or EXECABORT.
+                    (true, false) => {
+                        matches!(raw.kind, b'*' | b'_') || raw.head.starts_with(b"-EXECABORT")
+                    }
                     (false, _) => is_error,
                 };
                 if !consistent {
@@ -1037,6 +1123,7 @@ where
         framer: &mut RespReplyFramer,
         raw: &[u8],
     ) -> Result<(), String> {
+        self.raw.feed(raw)?;
         let mut data = Vec::with_capacity(raw.len());
         scrubber
             .feed(raw, &mut data)
@@ -1051,13 +1138,14 @@ where
                 ReplyEvent::Start { at, kind } => {
                     self.write_client_segment(&data[cursor..at]).await?;
                     cursor = at;
-                    self.frame_kind = kind;
-                    self.frame_head.clear();
-                    self.frame_len = 0;
                     self.disposition = if self.streaming || kind == b'>' {
                         Disposition::Forward
                     } else {
                         match self.slots.front() {
+                            Some(Slot::Forward(Track::Hello)) => {
+                                self.hello_buf.clear();
+                                Disposition::BufferAndPop
+                            }
                             Some(Slot::Forward(_)) => Disposition::ForwardAndPop,
                             Some(Slot::Swallow) => Disposition::SwallowAndPop,
                             // Locals are flushed at every boundary, so an empty queue means the
@@ -1069,12 +1157,32 @@ where
                 ReplyEvent::End { at } => {
                     self.write_client_segment(&data[cursor..at]).await?;
                     cursor = at;
+                    let Some(raw_frame) = self.raw.done.pop_front() else {
+                        return Err("upstream redis reply framing diverged".to_owned());
+                    };
+                    if self.disposition == Disposition::BufferAndPop {
+                        let reply = std::mem::take(&mut self.hello_buf);
+                        let reply = match self.real_user.as_ref() {
+                            Some(user) => rewrite_hello_identity(
+                                &reply,
+                                user,
+                                self.config.ghost_user.as_bytes(),
+                            )
+                            .map_err(|err| {
+                                format!("malformed upstream redis HELLO reply: {err}")
+                            })?,
+                            None => reply,
+                        };
+                        timed_io("client write", self.client_w.write_all(&reply)).await?;
+                    }
                     if matches!(
                         self.disposition,
-                        Disposition::ForwardAndPop | Disposition::SwallowAndPop
+                        Disposition::ForwardAndPop
+                            | Disposition::SwallowAndPop
+                            | Disposition::BufferAndPop
                     ) {
                         let slot = self.slots.pop_front();
-                        self.on_reply_complete(slot)?;
+                        self.on_reply_complete(slot, &raw_frame)?;
                     }
                     self.disposition = Disposition::Idle;
                     self.flush_locals().await?;
@@ -1439,7 +1547,7 @@ where
             return self.local(build_redis_error(WRONGPASS_MSG)).await;
         }
         let bytes = build_upstream_hello(hello.proto.as_deref(), None, hello.setname.as_deref());
-        self.forward(&bytes, Slot::Forward(Track::None)).await?;
+        self.forward(&bytes, Slot::Forward(Track::Hello)).await?;
         Ok(Flow::Continue)
     }
 }
@@ -1481,9 +1589,9 @@ async fn handle_redis_connection(
         digest: auth.dsn_digest,
         slots: VecDeque::new(),
         disposition: Disposition::Idle,
-        frame_kind: 0,
-        frame_head: Vec::with_capacity(FRAME_HEAD_BYTES),
-        frame_len: 0,
+        raw: RawFrames::default(),
+        real_user: auth.real_user,
+        hello_buf: Vec::new(),
         streaming: false,
         multi: MultiState::default(),
         pending: None,
@@ -1560,9 +1668,13 @@ async fn handle_redis_connection(
     }
     .await;
 
-    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.client_w.flush()).await;
-    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.client_w.shutdown()).await;
-    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, relay.upstream_w.shutdown()).await;
+    // One deadline for the whole teardown.
+    let _ = tokio::time::timeout(IO_WRITE_TIMEOUT, async {
+        let _ = relay.client_w.flush().await;
+        let _ = relay.client_w.shutdown().await;
+        let _ = relay.upstream_w.shutdown().await;
+    })
+    .await;
     result
 }
 

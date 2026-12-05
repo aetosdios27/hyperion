@@ -144,7 +144,11 @@ async fn serve_fake(mut stream: TcpStream, recorded: Recorded, knobs: FakeKnobs)
                     authed = true;
                 }
                 if authed {
-                    b"%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_vec()
+                    format!(
+                        "%3\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n+user\r\n${}\r\n{REAL_USER}\r\n",
+                        REAL_USER.len()
+                    )
+                    .into_bytes()
                 } else {
                     b"-NOAUTH HELLO must be called with the client already authenticated\r\n"
                         .to_vec()
@@ -189,6 +193,8 @@ async fn serve_fake(mut stream: TcpStream, recorded: Recorded, knobs: FakeKnobs)
             }
             "GET" => b"$5\r\nvalue\r\n".to_vec(),
             "PWINT" => format!(":{real_password}\r\n").into_bytes(),
+            // Allowed (read-only) command whose scalar reply equals the password.
+            "DBSIZE" => format!(":{real_password}\r\n").into_bytes(),
             "SUBSCRIBE" => b"*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n".to_vec(),
             "ERRUSER" => format!("-ERR user {REAL_USER} lacks permission\r\n").into_bytes(),
             "DEBUGECHO" => format!(
@@ -447,7 +453,18 @@ async fn redis_hello_auth_relays_hello_reply() {
         .await
         .expect("w");
     let replies = read_replies(&mut client, 1).await;
-    assert!(replies[0].starts_with(b"%2\r\n"), "{:?}", replies[0]);
+    assert!(replies[0].starts_with(b"%3\r\n"), "{:?}", replies[0]);
+    // The identity field names the ghost user, never the real one.
+    let ghost_field = format!("+user\r\n${}\r\n{user}\r\n", user.len());
+    assert!(
+        replies[0].ends_with(ghost_field.as_bytes()),
+        "{:?}",
+        replies[0]
+    );
+    // A later HELLO (forwarded without AUTH) gets the same identity rewrite.
+    client.write_all(&encode(&["HELLO", "3"])).await.expect("w");
+    let later = read_replies(&mut client, 1).await;
+    assert!(later[0].ends_with(ghost_field.as_bytes()), "{:?}", later[0]);
     let all: Vec<u8> = replies.concat();
     assert!(
         !all.windows(REAL_PASSWORD.len())
@@ -972,6 +989,16 @@ async fn redis_local_auth_ok_is_not_scrubbed_when_password_is_ok() {
     let mut client = connect_authed(&h).await; // asserts the reply is exactly +OK
     client.write_all(&encode(&["PING"])).await.expect("w");
     assert_eq!(read_replies(&mut client, 1).await[0], b"+PONG\r\n");
+    // MULTI's raw `+OK` confirms the transaction even though the scrubbed reply is rewritten.
+    let mut batch = encode(&["MULTI"]);
+    batch.extend(encode(&["SET", "k", "v"]));
+    batch.extend(encode(&["EXEC"]));
+    client.write_all(&batch).await.expect("w");
+    let replies = read_replies(&mut client, 3).await;
+    assert_eq!(replies[0], format!("+{SESSION_TOKEN}\r\n").into_bytes());
+    assert_eq!(replies[1], b"+QUEUED\r\n");
+    assert!(replies[2].starts_with(b"*1\r\n"), "{:?}", replies[2]);
+    assert!(fake.names().contains(&"EXEC".to_owned()));
     h.proxy.shutdown().await;
 }
 
@@ -981,9 +1008,12 @@ async fn redis_numeric_password_in_scalar_reply_closes_the_session() {
     let h = start_harness(fake.addr, 1, None).await;
     use_password(&fake, &h, "73519264");
     let mut client = connect_authed(&h).await;
-    client.write_all(&encode(&["PWINT"])).await.expect("w");
+    // DBSIZE is auto-allowed, so it reaches the fake and its scalar reply is the password.
+    client.write_all(&encode(&["DBSIZE"])).await.expect("w");
     let mut rest = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the session must close before the deadline");
+    assert!(fake.names().contains(&"DBSIZE".to_owned()));
     assert!(
         !rest.windows(8).any(|w| w == b"73519264"),
         "the scalar must never reach the client"
