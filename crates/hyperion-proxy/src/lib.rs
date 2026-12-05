@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+// Only the `differential-sigv4` integration test uses these oracle crates.
+#[cfg(feature = "differential-sigv4")]
+use {aws_credential_types as _, aws_sigv4 as _, aws_smithy_runtime_api as _};
+
 pub mod aws_broker;
 pub mod ca;
 pub mod control;

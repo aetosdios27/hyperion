@@ -27,6 +27,13 @@ tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 zeroize.workspace = true
+# Oracle for the Postgres differential test only (real libpg_query); never on by default.
+pg_query = { version = "18", optional = true }
+
+[features]
+# `cargo test -p hyperion-core --features differential-pg --test differential_pg -- --ignored`
+differential-pg = ["dep:pg_query"]
 
 [dev-dependencies]
 proptest = "1"
+

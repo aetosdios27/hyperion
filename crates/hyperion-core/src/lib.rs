@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+// Only the `differential-pg` integration test uses the libpg_query oracle.
+#[cfg(feature = "differential-pg")]
+use pg_query as _;
+
 pub mod aws;
 pub mod aws_sigv4;
 pub mod bundle;
