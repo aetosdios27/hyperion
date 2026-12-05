@@ -1297,6 +1297,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             ))
             .context(crate::sandbox::StrictSetupError)
         })?;
+        crate::sandbox::check_unprivileged().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("{err:#}"),
+                "run hyperion as your normal user (not via sudo)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
         crate::sandbox_net::probe_network_isolation().map_err(|err| {
             anyhow::Error::from(Hint::new(
                 format!("--strict cannot isolate the network here: {err:#}"),

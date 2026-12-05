@@ -835,6 +835,42 @@ pub fn private_runtime_dir() -> Result<tempfile::TempDir> {
     imp::private_runtime_dir()
 }
 
+/// Name of the fixed per-user directory (in `$XDG_RUNTIME_DIR` or `/dev/shm`) holding
+/// every run's env handoff; masked inside each sandbox.
+pub const HANDOFF_BASE_NAME: &str = "hyperion-strict";
+
+/// Why `--strict` must refuse a privileged caller, if it must: as root (or with an
+/// effective CAP_SYS_ADMIN) the agent could undo the namespaces and mounts it relies on.
+/// `status` is the text of `/proc/self/status`.
+pub fn privileged_reason(euid: u32, status: &str) -> Option<&'static str> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    if euid == 0 {
+        return Some("it is running as root (uid 0)");
+    }
+    let cap_eff = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .map(str::trim);
+    match cap_eff.and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
+        Some(caps) if caps & (1 << CAP_SYS_ADMIN) == 0 => None,
+        Some(_) => Some("it holds CAP_SYS_ADMIN"),
+        None => Some("its capabilities cannot be determined"),
+    }
+}
+
+/// Refuses `--strict` for privileged callers (fail closed).
+pub fn check_unprivileged() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let euid = rustix::process::geteuid().as_raw();
+        if let Some(why) = privileged_reason(euid, &status) {
+            bail!("--strict refuses to run because {why}; run it as an unprivileged user");
+        }
+    }
+    Ok(())
+}
+
 /// Upper bound on the agent environment file.
 pub const MAX_AGENT_ENV_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on agent environment entries.
@@ -947,6 +983,10 @@ fn take_agent_env(path: Option<&Path>) -> Result<Vec<(OsString, OsString)>> {
     let raw = std::fs::read(path)
         .with_context(|| format!("strict sandbox: cannot read {}", path.display()))?;
     let _ = std::fs::remove_file(path);
+    // Leave the (sandbox-private) handoff dir empty: drop this run's now-empty subdir.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
     decode_agent_env(&raw)
 }
 
@@ -1122,6 +1162,23 @@ mod imp {
         nrs.to_vec()
     }
 
+    /// Mount-topology and namespace syscalls: the agent has no business with them (defence
+    /// in depth over the namespaces and masks).
+    pub(super) fn namespace_syscalls() -> Vec<i64> {
+        with_x32(&[
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_move_mount,
+            libc::SYS_open_tree,
+            libc::SYS_fsmount,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_pivot_root,
+        ])
+    }
+
     /// io_uring bypasses both seccomp and (for sockets) the family allowlist: always denied.
     pub(super) fn io_uring_syscalls() -> Vec<i64> {
         with_x32(&[
@@ -1155,7 +1212,11 @@ mod imp {
                 .map_err(|e| anyhow!("strict sandbox: invalid seccomp rule: {e}"))
         };
         let mut rules = std::collections::BTreeMap::new();
-        for nr in keyring_syscalls().into_iter().chain(io_uring_syscalls()) {
+        for nr in keyring_syscalls()
+            .into_iter()
+            .chain(io_uring_syscalls())
+            .chain(namespace_syscalls())
+        {
             rules.insert(nr, Vec::new());
         }
         let mut allowed = vec![libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
@@ -1409,6 +1470,85 @@ mod imp {
         Ok(())
     }
 
+    /// `<runtime>/hyperion-strict`: the one fixed directory every run's env handoff lives
+    /// under, so the sandbox can mask all of them at once. Created 0700 if missing; an
+    /// existing one must be a real directory owned by this uid with mode 0700.
+    fn handoff_base(runtime: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let base = runtime.join(super::HANDOFF_BASE_NAME);
+        match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => bail!("strict sandbox: cannot create {}: {e}", base.display()),
+        }
+        let meta = std::fs::symlink_metadata(&base)
+            .map_err(|e| anyhow!("strict sandbox: cannot inspect {}: {e}", base.display()))?;
+        if !meta.is_dir()
+            || meta.uid() != rustix::process::getuid().as_raw()
+            || meta.mode() & 0o777 != 0o700
+        {
+            bail!(
+                "strict sandbox: {} is not a private directory of this user",
+                base.display()
+            );
+        }
+        Ok(base)
+    }
+
+    /// Supervisor side (in the private mount namespace, before the inner starts): moves
+    /// this run's env handoff onto a fresh private tmpfs mounted over the whole handoff
+    /// base, so the agent can never see another concurrent run's handoff — and, once the
+    /// inner has read and deleted its own file, sees an empty directory.
+    fn isolate_handoff(agent_env: Option<&Path>) -> Result<()> {
+        use nix::mount::{MsFlags, mount};
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let Some(file) = agent_env else {
+            bail!("strict sandbox: the sandbox needs --agent-env");
+        };
+        let run_dir = file.parent();
+        let base = run_dir.and_then(Path::parent);
+        let (Some(run_dir), Some(base)) = (run_dir, base) else {
+            bail!("strict sandbox: invalid agent env path");
+        };
+        if base.file_name() != Some(std::ffi::OsStr::new(super::HANDOFF_BASE_NAME)) {
+            bail!(
+                "strict sandbox: the agent env must live under a {} directory",
+                super::HANDOFF_BASE_NAME
+            );
+        }
+        let meta = std::fs::symlink_metadata(file)
+            .map_err(|e| anyhow!("strict sandbox: cannot read the agent env: {e}"))?;
+        if !meta.is_file() || meta.len() > super::MAX_AGENT_ENV_BYTES as u64 {
+            bail!("strict sandbox: invalid agent environment file");
+        }
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read(file)
+                .map_err(|e| anyhow!("strict sandbox: cannot read the agent env: {e}"))?,
+        );
+        let _ = std::fs::remove_file(file);
+        let size = format!("mode=0700,size={}", 2 * super::MAX_AGENT_ENV_BYTES);
+        mount(
+            Some("tmpfs"),
+            base,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            Some(size.as_str()),
+        )
+        .map_err(|e| anyhow!("strict sandbox: cannot mask the env handoff dir: {e}"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(run_dir)
+            .map_err(|e| anyhow!("strict sandbox: cannot stage the agent env: {e}"))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .and_then(|mut f| f.write_all(&raw))
+            .map_err(|e| anyhow!("strict sandbox: cannot stage the agent env: {e}"))
+    }
+
     pub(super) fn private_runtime_dir() -> Result<tempfile::TempDir> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let mut tried = Vec::new();
@@ -1421,8 +1561,9 @@ mod imp {
                 tried.push(format!("{}: {e:#}", base.display()));
                 continue;
             }
+            let base = handoff_base(&base)?;
             let dir = tempfile::Builder::new()
-                .prefix("hyperion-strict-")
+                .prefix("run-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(&base)
                 .map_err(|e| anyhow!("strict sandbox: cannot create a runtime dir: {e}"))?;
@@ -1641,10 +1782,12 @@ mod imp {
         use std::process::ExitCode;
 
         super::probe_support()?;
+        super::check_unprivileged()?;
         // Must run single-threaded (user namespaces); after CLONE_NEWPID this process may not
         // create threads at all, so everything below is a thread-free poll loop.
         crate::sandbox_net::isolate_network()?;
         apply_masks(&plan.masked)?;
+        isolate_handoff(plan.agent_env.as_deref())?;
         let exe = std::env::current_exe()
             .map_err(|e| anyhow!("strict sandbox: cannot locate the hyperion binary: {e}"))?;
         let mut forwarder = spawn_forwarder(plan, &exe)?;
@@ -2283,6 +2426,38 @@ mod tests {
                 assert_eq!(meta.mode() & 0o777, 0o700);
             }
             Err(err) => eprintln!("SKIP: no in-memory runtime dir here: {err:#}"),
+        }
+    }
+
+    #[test]
+    fn privileged_callers_are_refused() {
+        let status = |cap: &str| format!("Name:\thyperion\nCapEff:\t{cap}\n");
+        assert!(privileged_reason(1000, &status("0000000000000000")).is_none());
+        assert!(privileged_reason(0, &status("0000000000000000")).is_some());
+        assert!(privileged_reason(1000, &status("0000000000200000")).is_some());
+        assert!(privileged_reason(1000, &status("000001ffffffffff")).is_some());
+        assert!(
+            privileged_reason(1000, "Name:\thyperion\n").is_some(),
+            "unknown caps"
+        );
+        assert!(privileged_reason(1000, &status("zz")).is_some());
+        // The test runner itself is unprivileged.
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(check_unprivileged().is_ok());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_denies_mount_and_namespace_syscalls() {
+        let rules = imp::seccomp_rules(true).expect("rules");
+        for nr in [
+            libc::SYS_mount,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_fsopen,
+        ] {
+            assert_eq!(rules.get(&nr).map(Vec::len), Some(0), "{nr} unconditional");
         }
     }
 

@@ -200,6 +200,23 @@ fn zz_strict_probe_child() {
     if let Ok(path) = std::env::var("HYP_PROBE_WRITE_OK_FILE") {
         report("write_workdir", fs::write(path, "ok").is_ok());
     }
+    if let Ok(dir) = std::env::var("HYP_PROBE_HANDOFF_BASE") {
+        let verdict = match fs::read_dir(&dir).map(Iterator::count) {
+            Ok(0) => "empty",
+            Ok(_) => "visible",
+            Err(_) => "denied",
+        };
+        println!("PROBE handoff_listing={verdict}");
+    }
+    if std::env::var("HYP_PROBE_UNSHARE").is_ok() {
+        // unshare needs a single-threaded process: use hyperion's own namespace probe.
+        let ok = Command::new(env!("CARGO_BIN_EXE_hyperion"))
+            .arg(PROBE_NETNS_SUBCOMMAND)
+            .env_remove(SIMULATE_NO_USERNS_ENV)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        report("unshare", ok);
+    }
     if let Ok(path) = std::env::var("HYP_PROBE_MASKED_FILE") {
         let verdict = match fs::read(&path) {
             Ok(bytes) if bytes.is_empty() => "empty",
@@ -303,7 +320,7 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
     let denied_port = denied.local_addr().expect("addr").port();
     serve_forward_socket(fwd.path(), allowed_port);
 
-    let env_file = fresh_agent_env_path();
+    let (_env_dir, env_file) = fresh_agent_env_path();
     let mut cmd = Command::new(hyperion_bin());
     cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
         .args(["--forward-dir", fwd.path().to_str().expect("utf-8")])
@@ -547,11 +564,12 @@ fn probe_cmd() -> Command {
     cmd
 }
 
-/// A fresh path for a hand-run `__sandbox-exec`'s private agent env file.
-fn fresh_agent_env_path() -> std::path::PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    std::env::temp_dir().join(format!("hyp-strict-e2e-env-{}-{n}", std::process::id()))
+/// A fresh private handoff dir (under the fixed `hyperion-strict` base, as `hyperion run`
+/// uses) and the agent env path inside it, for a hand-run `__sandbox-exec`.
+fn fresh_agent_env_path() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = hyperion_cli::sandbox::private_runtime_dir().expect("private runtime dir");
+    let file = dir.path().join("agent.env");
+    (dir, file)
 }
 
 /// Runs a hand-built `__sandbox-exec` (with `--agent-env env_file`) the way `hyperion run`
@@ -608,7 +626,7 @@ fn strict_child_cannot_use_kernel_keyrings() {
         .env("HYP_PROBE_KEY_DESC", &desc)
         .output()
         .expect("probe");
-    let env_file = fresh_agent_env_path();
+    let (_env_dir, env_file) = fresh_agent_env_path();
     let strict = output_with_agent_env(
         sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_KEY_DESC", &desc),
         &env_file,
@@ -647,7 +665,7 @@ fn strict_child_does_not_inherit_open_descriptors() {
         .env("HYP_PROBE_INHERITED_FD", &fd)
         .output()
         .expect("probe");
-    let env_file = fresh_agent_env_path();
+    let (_env_dir, env_file) = fresh_agent_env_path();
     let strict = output_with_agent_env(
         sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_INHERITED_FD", &fd),
         &env_file,
@@ -891,7 +909,7 @@ fn strict_allowlists_socket_families_and_blocks_host_unix_sockets() {
         .expect("probe");
     assert_eq!(probe_result(&open, "connect_host_unix"), "ok");
 
-    let env_file = fresh_agent_env_path();
+    let (_env_dir, env_file) = fresh_agent_env_path();
     let out = output_with_agent_env(
         sandbox_exec_probe(home.path(), &env_file)
             .env("HYP_PROBE_SOCKETS", "1")
@@ -1230,4 +1248,70 @@ fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
         fs::read_to_string(&extra).expect("prod.env"),
         "OTHER_MODE=prod-config-value\n"
     );
+}
+
+#[test]
+fn strict_agent_cannot_see_other_runs_env_handoffs() {
+    if !strict_or_skip("strict_agent_cannot_see_other_runs_env_handoffs") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    // A concurrent run's pending handoff, as `hyperion run` would stage it.
+    let (decoy_dir, decoy) = fresh_agent_env_path();
+    hyperion_cli::sandbox::write_agent_env(
+        &decoy,
+        [("OTHER_RUN_SECRET".into(), "decoy-value".into())],
+    )
+    .expect("decoy");
+    let base = decoy_dir.path().parent().expect("base").to_path_buf();
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_HANDOFF_BASE", &base)
+        .env("HYP_PROBE_MASKED_FILE", &decoy)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing = probe_result(&out, "handoff_listing");
+    assert!(
+        listing == "empty" || listing == "denied",
+        "handoff base {listing}"
+    );
+    assert_eq!(
+        probe_result(&out, "masked_read"),
+        "denied",
+        "decoy readable"
+    );
+    assert!(decoy.exists(), "the host handoff is untouched");
+}
+
+#[test]
+fn strict_agent_cannot_create_namespaces() {
+    if !strict_or_skip("strict_agent_cannot_create_namespaces") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let open = probe_cmd()
+        .env("HYP_PROBE_UNSHARE", "1")
+        .output()
+        .expect("probe");
+    assert_eq!(probe_result(&open, "unshare"), "ok");
+    let (_env_dir, env_file) = fresh_agent_env_path();
+    let out = output_with_agent_env(
+        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_UNSHARE", "1"),
+        &env_file,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(probe_result(&out, "unshare"), "denied");
 }
