@@ -1290,13 +1290,21 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
 
     // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
     let strict_support = if args.strict {
-        Some(crate::sandbox::probe_support().map_err(|err| {
+        let support = crate::sandbox::probe_support().map_err(|err| {
             anyhow::Error::from(Hint::new(
                 format!("--strict cannot be enforced here: {err:#}"),
                 "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
             ))
             .context(crate::sandbox::StrictSetupError)
-        })?)
+        })?;
+        crate::sandbox_net::probe_network_isolation().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot isolate the network here: {err:#}"),
+                "enable unprivileged user namespaces, or run without --strict (see `hyp doctor`)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        Some(support)
     } else {
         None
     };
@@ -1422,8 +1430,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         })
         .collect();
 
-    let strict_wrapped = match strict_command(&daemon, data_dir, &args, strict_support) {
-        Ok(wrapped) => wrapped,
+    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support) {
+        Ok(run) => run,
         Err(err) => {
             let _ = daemon.shutdown().await;
             return Err(err.context(crate::sandbox::StrictSetupError));
@@ -1431,8 +1439,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     };
 
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
-        let (program, child_args): (&str, &[String]) = if let Some((p, a)) = &strict_wrapped {
-            (p.as_str(), a.as_slice())
+        let (program, child_args): (&str, &[String]) = if let Some(run) = &strict_run {
+            (run.program.as_str(), run.args.as_slice())
         } else if args.sandbox_agent {
             ("sandbox-agent", &args.cmd)
         } else {
@@ -1458,9 +1466,9 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             }
         }
     } else {
-        let mut command = if let Some((p, a)) = &strict_wrapped {
-            let mut cmd = TokioCommand::new(p);
-            cmd.args(a);
+        let mut command = if let Some(run) = &strict_run {
+            let mut cmd = TokioCommand::new(&run.program);
+            cmd.args(&run.args);
             cmd
         } else if args.sandbox_agent {
             let mut cmd = TokioCommand::new("sandbox-agent");
@@ -1579,6 +1587,14 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     Ok(exit_code)
 }
 
+/// v0.4 `--strict`: how the agent is spawned, plus the relays it reaches Hyperion through.
+struct StrictRun {
+    program: String,
+    args: Vec<String>,
+    /// Kept alive until the run ends; dropping it stops the relays.
+    _relay: crate::sandbox_relay::StrictRelay,
+}
+
 /// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
 /// around the agent command, or `None` when strict mode is off.
 fn strict_command(
@@ -1586,7 +1602,7 @@ fn strict_command(
     data_dir: &Path,
     args: &RunArgs,
     support: Option<crate::sandbox::StrictSupport>,
-) -> Result<Option<(String, Vec<String>)>> {
+) -> Result<Option<StrictRun>> {
     let Some(support) = support else {
         return Ok(None);
     };
@@ -1597,11 +1613,14 @@ fn strict_command(
             .iter()
             .map(|(_, _, h)| h.local_addr.port()),
     );
+    let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_ports)?;
+    let forward_dir = relay.dir();
     let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
         data_dir,
         listener_ports: &listener_ports,
         ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
         policy_path: daemon.policy.path.as_deref(),
+        forward_dir: Some(&forward_dir),
     })?;
     let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
         ("sandbox-agent", &args.cmd)
@@ -1609,11 +1628,14 @@ fn strict_command(
         (args.cmd[0].as_str(), &args.cmd[1..])
     };
     let exe = std::env::current_exe().context("--strict: cannot locate the hyperion binary")?;
-    let wrapped = plan.wrap_command(&exe, program, child_args)?;
+    let (wrapped_program, wrapped_args) = plan.wrap_command(&exe, program, child_args)?;
     anstream::eprintln!(
         "  {} {}",
         paint(ACCENT, "▣"),
-        paint(DIM, format!("strict sandbox · {}", support.describe()))
+        paint(
+            DIM,
+            format!("{} · private network namespace", support.describe())
+        )
     );
     for gap in support.open_gaps() {
         anstream::eprintln!(
@@ -1625,7 +1647,11 @@ fn strict_command(
             )
         );
     }
-    Ok(Some(wrapped))
+    Ok(Some(StrictRun {
+        program: wrapped_program,
+        args: wrapped_args,
+        _relay: relay,
+    }))
 }
 
 fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {

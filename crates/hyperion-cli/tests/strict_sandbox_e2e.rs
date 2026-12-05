@@ -15,6 +15,7 @@ use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::sandbox::{
     SANDBOX_EXEC_SUBCOMMAND, SANDBOX_SETUP_FAILED_EXIT, SIMULATE_UNSUPPORTED_ENV, probe_support,
 };
+use hyperion_cli::sandbox_net::{PROBE_NETNS_SUBCOMMAND, SIMULATE_NO_USERNS_ENV};
 use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
 use tempfile::tempdir;
 
@@ -32,6 +33,7 @@ fn cli_cmd(home: &Path, cwd: &Path) -> Command {
     cmd.env(NO_POPUP_ENV, "1");
     cmd.env(NO_ENV_FILE_ENV, "1");
     cmd.env_remove(SIMULATE_UNSUPPORTED_ENV);
+    cmd.env_remove(SIMULATE_NO_USERNS_ENV);
     cmd
 }
 
@@ -51,13 +53,28 @@ fn probe_argv() -> Vec<String> {
 }
 
 fn landlock_or_skip(test: &str) -> bool {
-    match probe_support() {
-        Ok(_) => true,
-        Err(err) => {
-            eprintln!("SKIP {test}: strict sandbox unsupported here: {err:#}");
-            false
-        }
+    strict_or_skip(test)
+}
+
+/// `true` when both Landlock and unprivileged user/network namespaces work here.
+fn strict_or_skip(test: &str) -> bool {
+    if let Err(err) = probe_support() {
+        eprintln!("SKIP {test}: Landlock unsupported here: {err:#}");
+        return false;
     }
+    let netns = Command::new(hyperion_bin())
+        .arg(PROBE_NETNS_SUBCOMMAND)
+        .env_remove(SIMULATE_NO_USERNS_ENV)
+        .output()
+        .expect("netns probe");
+    if !netns.status.success() {
+        eprintln!(
+            "SKIP {test}: network namespaces unavailable: {}",
+            String::from_utf8_lossy(&netns.stderr)
+        );
+        return false;
+    }
+    true
 }
 
 fn probe_result(out: &Output, name: &str) -> String {
@@ -119,6 +136,35 @@ fn zz_strict_probe_child() {
         let write = fs::OpenOptions::new().append(true).open(&path).is_ok();
         report("write_policy", write);
     }
+    if let Ok(addr) = std::env::var("HYP_PROBE_EXTERNAL_ADDR")
+        && let Ok(addr) = addr.parse::<std::net::SocketAddr>()
+    {
+        report(
+            "connect_external",
+            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
+        );
+    }
+    if let Ok(var) = std::env::var("HYP_PROBE_PG_ENV") {
+        // The Ghost DSN's loopback port; an SSLRequest is answered locally with 'N'.
+        let port = std::env::var(var).ok().and_then(|dsn| {
+            let rest = dsn.split("@127.0.0.1:").nth(1)?;
+            rest.split('/').next()?.parse::<u16>().ok()
+        });
+        let ok = port.is_some_and(|port| {
+            use std::io::{Read, Write};
+            let Ok(mut s) =
+                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))
+            else {
+                return false;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reply = [0u8; 1];
+            s.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).is_ok()
+                && s.read_exact(&mut reply).is_ok()
+                && reply[0] == b'N'
+        });
+        report("ghost_pg", ok);
+    }
     if let Ok(path) = std::env::var("HYP_PROBE_LIST_DIR") {
         report("list_home", fs::read_dir(path).is_ok());
     }
@@ -146,23 +192,54 @@ fn zz_strict_probe_child() {
     }
 }
 
+/// The host's primary non-loopback IPv4 address, if any (no packet is sent).
+fn host_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Serves `<dir>/<port>.sock` like `hyperion run` does: relays to `127.0.0.1:<port>`.
+fn serve_forward_socket(dir: &Path, port: u16) {
+    let listener =
+        std::os::unix::net::UnixListener::bind(dir.join(format!("{port}.sock"))).expect("uds");
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut unix) = conn else { return };
+            std::thread::spawn(move || {
+                if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)) {
+                    let mut tcp2 = tcp.try_clone().expect("clone");
+                    let mut unix2 = unix.try_clone().expect("clone");
+                    std::thread::spawn(move || std::io::copy(&mut unix2, &mut tcp2));
+                    let _ = std::io::copy(&mut tcp, &mut unix);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
-    if !landlock_or_skip("sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir") {
+    if !strict_or_skip("sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir") {
         return;
     }
     let home = tempdir().expect("home");
     let work = tempdir().expect("work");
+    let fwd = tempdir().expect("fwd");
     fs::write(home.path().join("vault.age"), "super-secret").expect("vault");
     fs::write(home.path().join("ca.pem"), "cert").expect("ca");
 
-    let allowed = TcpListener::bind("127.0.0.1:0").expect("bind allowed");
+    // The "proxy" listens on every address, like a remote host would on the same port.
+    let allowed = TcpListener::bind("0.0.0.0:0").expect("bind allowed");
     let denied = TcpListener::bind("127.0.0.1:0").expect("bind denied");
     let allowed_port = allowed.local_addr().expect("addr").port();
     let denied_port = denied.local_addr().expect("addr").port();
+    serve_forward_socket(fwd.path(), allowed_port);
 
     let mut cmd = Command::new(hyperion_bin());
     cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
+        .args(["--forward-dir", fwd.path().to_str().expect("utf-8")])
         .args(["--allow-tcp-port", &allowed_port.to_string()])
         .args(["--hide", home.path().to_str().expect("utf-8")])
         .args([
@@ -178,7 +255,12 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
         .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca.pem"))
         .env("HYP_PROBE_WRITE_OK_FILE", work.path().join("out.txt"))
         .env("HYP_PROBE_LIST_DIR", home.path())
-        .env_remove(SIMULATE_UNSUPPORTED_ENV);
+        .env_remove(SIMULATE_UNSUPPORTED_ENV)
+        .env_remove(SIMULATE_NO_USERNS_ENV);
+    let external = host_ip().map(|ip| std::net::SocketAddr::new(ip, allowed_port));
+    if let Some(addr) = external {
+        cmd.env("HYP_PROBE_EXTERNAL_ADDR", addr.to_string());
+    }
     let out = cmd.output().expect("run sandbox-exec");
     assert!(
         out.status.success(),
@@ -194,6 +276,19 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
     assert_eq!(probe_result(&out, "list_home"), "denied");
     // Sanity: outside the sandbox the denied port really is reachable.
     assert!(try_connect(denied_port));
+
+    // A1 regression: the allowed port number on a non-loopback address must be unreachable
+    // (Landlock port rules alone would allow it; the private network namespace does not).
+    match external {
+        Some(addr) => {
+            assert!(
+                TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
+                "sanity: {addr} reachable from the host"
+            );
+            assert_eq!(probe_result(&out, "connect_external"), "denied");
+        }
+        None => eprintln!("SKIP A1 external-address check: no non-loopback IPv4 address"),
+    }
 }
 
 #[test]
@@ -252,6 +347,12 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
     assert_eq!(probe_result(&out, "list_home"), "denied");
     assert_eq!(fs::read(&policy).expect("policy"), policy_before);
     assert!(String::from_utf8_lossy(&out.stderr).contains("strict sandbox"));
+    // Lifetime: no forwarder or supervisor for this run survives it.
+    assert!(
+        sandbox_processes_for(home.path()).is_empty(),
+        "leftover sandbox processes: {:?}",
+        sandbox_processes_for(home.path())
+    );
 }
 
 #[test]
@@ -380,6 +481,7 @@ fn probe_cmd() -> Command {
 
 fn sandbox_exec_probe(home: &Path) -> Command {
     let mut cmd = Command::new(hyperion_bin());
+    cmd.env_remove(SIMULATE_NO_USERNS_ENV);
     cmd.arg(SANDBOX_EXEC_SUBCOMMAND)
         .args(["--hide", home.to_str().expect("utf-8")])
         .arg("--")
@@ -497,4 +599,130 @@ fn run_strict_refuses_hard_linked_protected_files() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("hard links"));
     assert!(!marker.exists(), "child must never run");
+}
+
+#[test]
+fn run_strict_reaches_ghost_postgres_through_the_forwarder() {
+    if !strict_or_skip("run_strict_reaches_ghost_postgres_through_the_forwarder") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let set = cli_cmd(home.path(), work.path())
+        .args([
+            "secret",
+            "set",
+            "DATABASE_URL",
+            "--value",
+            "postgres://app:real-password@127.0.0.1:1/appdb",
+        ])
+        .output()
+        .expect("secret set");
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let out = cli_cmd(home.path(), work.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--strict",
+            "-s",
+            "DATABASE_URL=DATABASE_URL",
+            "--",
+        ])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_PG_ENV", "DATABASE_URL")
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(probe_result(&out, "connect_allowed"), "ok");
+    assert_eq!(probe_result(&out, "ghost_pg"), "ok");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("real-password"));
+}
+
+#[test]
+fn strict_refuses_with_125_when_user_namespaces_are_unavailable() {
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let marker = work.path().join("child-ran");
+
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .env(SIMULATE_NO_USERNS_ENV, "1")
+        .output()
+        .expect("run --strict");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("user namespaces"), "{stderr}");
+    assert!(!marker.exists());
+
+    // The helper itself refuses too (no silent Landlock-only fallback).
+    let out = Command::new(hyperion_bin())
+        .args([SANDBOX_EXEC_SUBCOMMAND, "--", "touch"])
+        .arg(&marker)
+        .env(SIMULATE_NO_USERNS_ENV, "1")
+        .env_remove(SIMULATE_UNSUPPORTED_ENV)
+        .output()
+        .expect("sandbox-exec");
+    if probe_support().is_ok() {
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("user namespaces"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT))
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn inner_sandbox_refuses_without_its_supervisor() {
+    let work = tempdir().expect("work");
+    let marker = work.path().join("child-ran");
+    let out = Command::new(hyperion_bin())
+        .args(["__sandbox-exec-inner", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .expect("inner");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT))
+    );
+    assert!(!marker.exists());
+}
+
+/// Live `__sandbox-*` processes whose command line mentions `home` (this run's paths).
+fn sandbox_processes_for(home: &Path) -> Vec<String> {
+    let needle = home.to_string_lossy().into_owned();
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if cmdline.contains("__sandbox-") && cmdline.contains(&needle) {
+            found.push(cmdline);
+        }
+    }
+    found
 }
