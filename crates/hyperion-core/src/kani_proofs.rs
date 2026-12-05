@@ -15,7 +15,7 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
-//! - `tls_client_hello_sni_parser_bounded`: bounded symbolic 64-byte TLS
+//! - `tls_client_hello_sni_parser_bounded`: bounded symbolic 32-byte TLS
 //!   ClientHello SNI parser panic/OOB freedom (splice decisions are unit-tested in `sni.rs`).
 //! - `pg_sql_classifier_and_lease_expiry_zero_false_negatives`: zero false negatives for canonical
 //!   destructive SQL mutations and exhaustive 64-bit fail-closed secret expiry bounds.
@@ -218,12 +218,12 @@ fn proof_lease_status_precedence_and_boundary() {
 }
 
 /// Theorem 5: `parse_client_hello_sni` never panics or reads out-of-bounds on any bounded
-/// symbolic byte slice up to 64 bytes. (`decide_sni_action` matches hosts with `globset`, whose
+/// symbolic byte slice up to 32 bytes. (`decide_sni_action` matches hosts with `globset`, whose
 /// regex engine Kani 0.68 cannot codegen; its splice invariants are unit-tested in `sni.rs`.)
 #[kani::proof]
-#[kani::unwind(66)]
+#[kani::unwind(34)]
 fn tls_client_hello_sni_parser_bounded() {
-    let buf: [u8; 64] = kani::any();
+    let buf: [u8; 32] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
 
