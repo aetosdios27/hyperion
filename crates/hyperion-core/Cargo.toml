@@ -37,3 +37,11 @@ differential-pg = ["dep:pg_query"]
 [dev-dependencies]
 proptest = "1"
 
+# Instruction-count benchmarks (Valgrind). Linux only; run with `cargo bench -p hyperion-core`
+# after `cargo install iai-callgrind-runner --version 0.16.2`.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+iai-callgrind = "0.16.2"
+
+[[bench]]
+name = "parsers"
+harness = false
