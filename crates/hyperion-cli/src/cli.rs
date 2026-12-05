@@ -612,6 +612,11 @@ pub struct RunArgs {
     /// (also enabled by `[ssh_agent] enabled = true`). Fails closed without SSH_AUTH_SOCK.
     #[arg(long = "ssh-agent")]
     pub ssh_agent: bool,
+    /// Kernel-enforced sandbox (Linux Landlock ABI 4+): the command may only open TCP
+    /// connections to this run's Hyperion listeners and cannot read the Hyperion data dir or
+    /// write the policy. Refuses to start where it cannot be enforced.
+    #[arg(long)]
+    pub strict: bool,
 
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]

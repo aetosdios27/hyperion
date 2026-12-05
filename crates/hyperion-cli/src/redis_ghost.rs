@@ -51,6 +51,13 @@ impl RedisGhosts {
         ))
     }
 
+    /// Loopback addresses of the running listeners (relayed into a `--strict` sandbox).
+    pub(crate) fn listener_addrs(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        self.listeners
+            .iter()
+            .map(|(_, _, handle)| handle.local_addr)
+    }
+
     pub(crate) async fn shutdown(self) {
         for (_, _, handle) in self.listeners {
             handle.shutdown().await;

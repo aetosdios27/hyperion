@@ -240,6 +240,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             "1" | "true" | "yes" | "on"
                         )
                     }),
+                strict: false,
                 cmd,
             };
             cmd_run(&data_dir, args).await
@@ -1374,6 +1375,34 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         .into());
     }
 
+    // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
+    let strict_support = if args.strict {
+        let support = crate::sandbox::probe_support().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot be enforced here: {err:#}"),
+                "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        crate::sandbox::check_unprivileged().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("{err:#}"),
+                "run hyperion as your normal user (not via sudo)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        crate::sandbox_net::probe_network_isolation().map_err(|err| {
+            anyhow::Error::from(Hint::new(
+                format!("--strict cannot isolate the network here: {err:#}"),
+                "enable unprivileged user namespaces, or run without --strict (see `hyp doctor`)",
+            ))
+            .context(crate::sandbox::StrictSetupError)
+        })?;
+        Some(support)
+    } else {
+        None
+    };
+
     ensure_initialized(data_dir, false)?;
 
     let base_vault = open_vault(data_dir)?;
@@ -1559,9 +1588,28 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     } else {
         &[]
     };
+    let env_files = loaded_env_files(&args.env_files, auto_env_loaded);
+    if args.strict && ssh_auth_sock.is_some() {
+        // The per-run agent socket lives outside the sandbox's network namespace and Unix
+        // sockets are filtered inside it, so the combination cannot work: refuse clearly.
+        let _ = daemon.shutdown().await;
+        return Err(anyhow::anyhow!(
+            "--strict cannot be combined with the ssh-agent proxy yet (--ssh-agent or [ssh_agent] enabled)"
+        )
+        .context(crate::sandbox::StrictSetupError));
+    }
+    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support, &env_files) {
+        Ok(run) => run,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err.context(crate::sandbox::StrictSetupError));
+        }
+    };
 
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
-        let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        let (program, child_args): (&str, &[String]) = if let Some(run) = &strict_run {
+            (run.program.as_str(), run.args.as_slice())
+        } else if args.sandbox_agent {
             ("sandbox-agent", &args.cmd)
         } else {
             (args.cmd[0].as_str(), &args.cmd[1..])
@@ -1578,17 +1626,22 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             env_remove: aws_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
+            strict_env_file: strict_run.as_ref().map(|run| run.env_file.as_path()),
         })
         .await
         {
             Ok(codes) => codes,
             Err(err) => {
                 let _ = daemon.shutdown().await;
-                return Err(err);
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         }
     } else {
-        let mut command = if args.sandbox_agent {
+        let mut command = if let Some(run) = &strict_run {
+            let mut cmd = TokioCommand::new(&run.program);
+            cmd.args(&run.args);
+            cmd
+        } else if args.sandbox_agent {
             let mut cmd = TokioCommand::new("sandbox-agent");
             cmd.args(&args.cmd);
             cmd
@@ -1644,7 +1697,14 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
         }
 
-        let mut child = match command.spawn() {
+        // --strict: the agent environment travels in a private file and is applied only at
+        // the final exec; the sandbox helpers start from a cleared, fixed environment.
+        let strict_env = match &strict_run {
+            Some(run) => strict_isolate_env(&mut command, &run.env_file),
+            None => Ok(()),
+        };
+        let spawned = strict_env.and_then(|()| command.spawn().map_err(anyhow::Error::from));
+        let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 let _ = daemon.shutdown().await;
@@ -1653,7 +1713,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 } else {
                     args.cmd[0].as_str()
                 };
-                return Err(err).with_context(|| format!("failed to spawn command '{program}'"));
+                let err = err.context(format!("failed to spawn command '{program}'"));
+                return Err(strict_spawn_error(err, strict_run.is_some()));
             }
         };
 
@@ -1712,6 +1773,129 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         None => {}
     }
     Ok(exit_code)
+}
+
+/// v0.4 `--strict`: how the agent is spawned, plus the relays it reaches Hyperion through.
+#[cfg_attr(not(unix), allow(dead_code))] // never constructed off unix: --strict refuses
+struct StrictRun {
+    program: String,
+    args: Vec<String>,
+    /// Private file the agent environment is written to (read and deleted by the sandbox).
+    env_file: PathBuf,
+    /// Kept alive until the run ends; dropping it stops the relays.
+    #[cfg(unix)]
+    _relay: crate::sandbox_relay::StrictRelay,
+    /// In-memory (tmpfs) 0700 dir holding `env_file`; removed when the run ends.
+    #[cfg(unix)]
+    _env_dir: tempfile::TempDir,
+}
+
+/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`),
+/// absolute: they hold real secrets, so `--strict` hides them from the agent.
+fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: bool) -> Vec<PathBuf> {
+    let mut files = explicit.to_vec();
+    if auto_loaded_dotenv {
+        files.push(PathBuf::from(crate::storage::DEFAULT_DOTENV_FILENAME));
+    }
+    files
+}
+
+/// A failure to start the `--strict` sandbox is a setup failure (exit 125), never a plain
+/// command error the caller could mistake for the agent's own exit status.
+fn strict_spawn_error(err: anyhow::Error, strict: bool) -> anyhow::Error {
+    if strict {
+        err.context(crate::sandbox::StrictSetupError)
+    } else {
+        err
+    }
+}
+
+/// Moves the (fully assembled) child environment into the private agent env file and
+/// leaves the sandbox helper with only its trusted environment.
+fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()> {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (key, value) in command.as_std().get_envs() {
+        match value {
+            Some(value) => env.insert(key.to_owned(), value.to_owned()),
+            None => env.remove(key),
+        };
+    }
+    crate::sandbox::write_agent_env(env_file, env)?;
+    command.env_clear();
+    command.envs(crate::sandbox::helper_env());
+    Ok(())
+}
+
+/// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
+/// around the agent command, or `None` when strict mode is off.
+#[cfg(unix)]
+fn strict_command(
+    daemon: &RunningDaemon,
+    data_dir: &Path,
+    args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    env_files: &[PathBuf],
+) -> Result<Option<StrictRun>> {
+    let Some(support) = support else {
+        return Ok(None);
+    };
+    let mut listener_addrs = vec![daemon.proxy_addr];
+    listener_addrs.extend(daemon.pg_proxies.iter().map(|(_, _, h)| h.local_addr));
+    listener_addrs.extend(daemon.redis_ghosts.listener_addrs());
+    let relay = crate::sandbox_relay::StrictRelay::start(data_dir, &listener_addrs)?;
+    let forward_dir = relay.dir();
+    // The agent env may hold real secrets from the user's shell: tmpfs only, never disk.
+    let env_dir = crate::sandbox::private_runtime_dir()?;
+    let env_file = env_dir.path().join("agent.env");
+    let plan = crate::sandbox::build_run_plan(&crate::sandbox::RunPlanInputs {
+        data_dir,
+        listener_addrs: &listener_addrs,
+        ca_paths: &[&daemon.ca_cert_path, &daemon.ca_bundle_path],
+        policy_path: daemon.policy.path.as_deref(),
+        forward_dir: Some(&forward_dir),
+        env_files,
+        agent_env: Some(&env_file),
+    })?;
+    let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        ("sandbox-agent", &args.cmd)
+    } else {
+        (args.cmd[0].as_str(), &args.cmd[1..])
+    };
+    let exe = std::env::current_exe().context("--strict: cannot locate the hyperion binary")?;
+    let (wrapped_program, wrapped_args) = plan.wrap_command(&exe, program, child_args)?;
+    anstream::eprintln!(
+        "  {} {}",
+        paint(ACCENT, "▣"),
+        paint(
+            DIM,
+            format!("{} · private network namespace", support.describe())
+        )
+    );
+    for limit in support.limitations() {
+        anstream::eprintln!("  {} {}", paint(WARN, "!"), paint(DIM, limit));
+    }
+    Ok(Some(StrictRun {
+        program: wrapped_program,
+        args: wrapped_args,
+        env_file,
+        _relay: relay,
+        _env_dir: env_dir,
+    }))
+}
+
+#[cfg(not(unix))]
+fn strict_command(
+    _daemon: &RunningDaemon,
+    _data_dir: &Path,
+    _args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    _env_files: &[PathBuf],
+) -> Result<Option<StrictRun>> {
+    match support {
+        None => Ok(None),
+        Some(_) => anyhow::bail!("--strict is unsupported on this platform"),
+    }
 }
 
 fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
@@ -2081,6 +2265,26 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[test]
+    fn strict_spawn_failures_map_to_setup_error_only_in_strict_mode() {
+        let err = || anyhow::anyhow!("failed to spawn command 'agent'");
+        assert!(crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), true)
+        ));
+        assert!(!crate::sandbox::is_strict_setup_error(
+            &super::strict_spawn_error(err(), false)
+        ));
+    }
+
+    #[test]
+    fn strict_hides_explicit_and_auto_loaded_env_files() {
+        let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
+        assert_eq!(super::loaded_env_files(&explicit, false), explicit);
+        let auto = super::loaded_env_files(&[], true);
+        assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
+        assert!(super::loaded_env_files(&[], false).is_empty());
+    }
 
     #[test]
     fn merge_no_proxy_none_returns_loopback_defaults() {
