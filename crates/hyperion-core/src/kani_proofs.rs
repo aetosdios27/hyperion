@@ -15,8 +15,8 @@
 //! - `proof_lease_empty_scopes_always_fail_closed`: exhaustive over all 64-bit timestamps and
 //!   revocation states for an empty-scope lease against a fixed `GET api.github.com/repos/org/repo`
 //!   request.
-//! - `tls_client_hello_sni_parser_bounded_and_unmatched_splices`: bounded symbolic 64-byte TLS
-//!   ClientHello SNI parser panic/OOB freedom + unmatched/missing SNI splicing invariants.
+//! - `tls_client_hello_sni_parser_bounded`: bounded symbolic 64-byte TLS
+//!   ClientHello SNI parser panic/OOB freedom (splice decisions are unit-tested in `sni.rs`).
 //! - `pg_sql_classifier_and_lease_expiry_zero_false_negatives`: zero false negatives for canonical
 //!   destructive SQL mutations and exhaustive 64-bit fail-closed secret expiry bounds.
 //!
@@ -28,13 +28,11 @@
 use std::collections::BTreeMap;
 
 use crate::bundle::is_secret_expired;
-use crate::lease::{
-    CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, LeasesConfig,
-};
+use crate::lease::{CapabilityScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus};
 use crate::pg_sql::classify_destructive_sql;
-use crate::policy::{DefaultsConfig, HyperionConfig, RequestMeta};
+use crate::policy::RequestMeta;
 use crate::protocol::EscalationStatus;
-use crate::sni::{SniDecision, decide_sni_action, parse_client_hello_sni};
+use crate::sni::parse_client_hello_sni;
 
 fn symbolic_escalation_status() -> EscalationStatus {
     match kani::any::<u8>() % 6 {
@@ -220,41 +218,16 @@ fn proof_lease_status_precedence_and_boundary() {
 }
 
 /// Theorem 5: `parse_client_hello_sni` never panics or reads out-of-bounds on any bounded
-/// symbolic byte slice up to 64 bytes, and `decide_sni_action` splices unmatched or missing SNI
-/// hosts under default `Allow` policy when no capability lease is active.
+/// symbolic byte slice up to 64 bytes. (`decide_sni_action` matches hosts with `globset`, whose
+/// regex engine Kani 0.68 cannot codegen; its splice invariants are unit-tested in `sni.rs`.)
 #[kani::proof]
 #[kani::unwind(66)]
-fn tls_client_hello_sni_parser_bounded_and_unmatched_splices() {
+fn tls_client_hello_sni_parser_bounded() {
     let buf: [u8; 64] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
 
     let _status = parse_client_hello_sni(&buf[..len]);
-
-    let default_allow_config = HyperionConfig {
-        version: 1,
-        defaults: DefaultsConfig::default(),
-        rules: Vec::new(),
-        secrets: BTreeMap::new(),
-        leases: LeasesConfig::default(),
-        notifications: None,
-    };
-    let placeholders = vec![String::from("HYP_GHOST_STRIPE_API_KEY")];
-
-    assert_eq!(
-        decide_sni_action(
-            Some("unmatched.example.com"),
-            &placeholders,
-            &default_allow_config,
-            &[],
-            false,
-        ),
-        SniDecision::Splice
-    );
-    assert_eq!(
-        decide_sni_action(None, &placeholders, &default_allow_config, &[], false),
-        SniDecision::Splice
-    );
 }
 
 /// Theorem 6: `classify_destructive_sql` has zero false negatives across all canonical
