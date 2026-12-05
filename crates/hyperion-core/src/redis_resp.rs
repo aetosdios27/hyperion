@@ -1647,6 +1647,11 @@ impl RespSecretScrubber {
         let Some((&kind, rest)) = body.split_first() else {
             return Err(RespError::BadType);
         };
+        // A credential that begins with the type byte itself (a password like `+…` or `#…`)
+        // never matches inside `rest` and cannot be rewritten without breaking the frame.
+        if self.match_at(body, 0, true).is_some() {
+            return Err(RespError::CredentialInScalar);
+        }
         match kind {
             b'+' | b'-' => {
                 out.push(kind);
@@ -1658,8 +1663,11 @@ impl RespSecretScrubber {
                 )?);
                 out.extend_from_slice(b"\r\n");
             }
-            // A scalar cannot be rewritten without changing its type or value: fail closed.
-            b':' | b',' | b'(' | b'#' | b'_' if self.contains_any(rest) => {
+            // A scalar (or aggregate length) cannot be rewritten without changing its type or
+            // value: fail closed.
+            b':' | b',' | b'(' | b'#' | b'_' | b'*' | b'%' | b'~' | b'>' | b'|'
+                if self.contains_any(rest) =>
+            {
                 return Err(RespError::CredentialInScalar);
             }
             b'$' | b'=' | b'!' => {
@@ -1690,7 +1698,11 @@ impl RespSecretScrubber {
                     }
                 }
             }
-            _ => out.extend_from_slice(line),
+            b':' | b',' | b'(' | b'#' | b'_' | b'*' | b'%' | b'~' | b'>' | b'|' => {
+                out.extend_from_slice(line);
+            }
+            // Not a RESP type: it would otherwise pass through unscanned.
+            _ => return Err(RespError::BadType),
         }
         Ok(())
     }
@@ -2242,6 +2254,44 @@ mod tests {
                 "chunk {chunk}"
             );
         }
+    }
+
+    #[test]
+    fn scrubber_rejects_lines_it_cannot_scan() {
+        // Found by the `redis_scrubber` fuzz target: a line with a non-RESP type byte used to
+        // pass through unscanned, carrying the real password with it.
+        let pairs = [("s3cret", "GHOST")];
+        for data in [&b"0*s3cret\r\n"[..], b"?s3cret\r\n", b"*1\r\nXs3cret\r\n"] {
+            for chunk in [1, 4, 1000] {
+                assert_eq!(
+                    scrub_all(&pairs, data, chunk),
+                    Err(RespError::BadType),
+                    "{data:?}"
+                );
+            }
+        }
+        // An aggregate length that spells the password is refused like a scalar.
+        assert_eq!(
+            scrub_all(&[("12", "GHOST")], b"*12\r\n", 1000),
+            Err(RespError::CredentialInScalar)
+        );
+        // Also found by the fuzzer: a password that starts with the reply's type byte.
+        for (pw, line) in [
+            ("#s3cret", &b"#s3cretly\r\n"[..]),
+            ("+okpw", b"+okpwx\r\n"),
+            ("-err1x", b"-err1x\r\n"),
+        ] {
+            for chunk in [1, 1000] {
+                assert_eq!(
+                    scrub_all(&[(pw, "GHOST")], line, chunk),
+                    Err(RespError::CredentialInScalar),
+                    "{pw}"
+                );
+            }
+        }
+        // Clean aggregate headers and scalars still pass untouched.
+        let ok = b"*2\r\n:1\r\n%1\r\n+k\r\n_\r\n";
+        assert_eq!(scrub_all(&pairs, ok, 3), Ok(ok.to_vec()));
     }
 
     #[test]
