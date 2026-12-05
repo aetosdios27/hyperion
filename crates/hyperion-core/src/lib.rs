@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+// Only the `differential-pg` integration test uses the libpg_query oracle.
+#[cfg(feature = "differential-pg")]
+use pg_query as _;
+
 pub mod aws;
 pub mod aws_sigv4;
 pub mod bundle;
@@ -47,7 +51,8 @@ pub use ghost::{
 };
 pub use git_push::{
     GIT_FORCE_PUSH_RULE_ID, GitGuardConfig, GitPushError, PushEndpoint, RefUpdate,
-    classify_push_endpoint, is_receive_pack_request, parse_receive_pack_commands,
+    classify_push_endpoint, is_receive_pack_request, parse_commit_parents,
+    parse_receive_pack_commands,
 };
 pub use lease::{
     CapabilityScope, CustomLeaseScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision,
@@ -63,7 +68,8 @@ pub use pg_sql::{
     build_error_response, build_ghost_postgres_dsn, build_ghost_postgres_session_dsn,
     build_ready_for_query, build_startup_message, classify_destructive_sql,
     extract_ghost_pg_placeholder, ghost_pg_user_for, is_ghost_postgres_dsn, parse_frontend_frame,
-    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, strip_sql_comments,
+    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, sql_may_start_copy,
+    strip_sql_comments,
 };
 pub use policy::{
     DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,

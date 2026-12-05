@@ -1,0 +1,193 @@
+name: Nightly
+
+# Automatic bug-finding for every wire parser: coverage-guided fuzzing, differential tests
+# against the real implementations, and an instruction-count performance baseline.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds to fuzz each target
+        required: false
+        default: "600"
+      diff_cases:
+        description: Random cases per differential test
+        required: false
+        default: "3000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aws_classify
+          - aws_sigv4
+          - git_push
+          - pg_sql
+          - pg_wire
+          - policy
+          - redis_command
+          - redis_reply
+          - redis_scrubber
+          - sni
+          - sni_structured
+          - ssh_agent_wire
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '600' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz-${{ matrix.target }}
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "corpus/${{ matrix.target }}"
+          cargo +nightly fuzz run -O "${{ matrix.target }}" "corpus/${{ matrix.target }}" -- \
+            -max_total_time="${FUZZ_SECONDS}" -rss_limit_mb=2048 -timeout=10 -print_final_stats=1
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload grown corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  differential:
+    name: Differential (real git, OpenSSH, Redis, Postgres, aws-sigv4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      HYP_DIFF_CASES: ${{ github.event.inputs.diff_cases || '3000' }}
+      HYP_DIFF_REDIS_ADDR: 127.0.0.1:6379
+      HYP_DIFF_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install tools (git, OpenSSH, psql, libclang for libpg_query)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git openssh-client postgresql-client libclang-dev clang
+          git --version
+          ssh -V
+          psql --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: differential
+
+      - name: hyperion-core differential tests
+        run: >-
+          cargo test -p hyperion-core --features differential-pg
+          --test differential_git --test differential_openssh
+          --test differential_redis --test differential_pg
+          -- --ignored --nocapture
+
+      - name: hyperion-proxy SigV4 differential test
+        run: >-
+          cargo test -p hyperion-proxy --features differential-sigv4
+          --test differential_sigv4 -- --ignored --nocapture
+
+  perf:
+    name: Perf baseline (iai-callgrind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Valgrind
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: perf
+
+      - name: Install iai-callgrind-runner (must match the iai-callgrind library version)
+        run: cargo install iai-callgrind-runner --version 0.16.2 --locked
+
+      - name: Run instruction-count benchmarks
+        run: cargo bench -p hyperion-core --bench parsers
+
+      - name: Upload Callgrind results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iai-callgrind
+          path: target/iai
+          if-no-files-found: ignore
+          retention-days: 30

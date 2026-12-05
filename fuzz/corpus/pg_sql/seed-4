@@ -1,0 +1,1 @@
+COPY t TO '/etc/passwd'

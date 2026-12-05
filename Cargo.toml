@@ -5,7 +5,7 @@ members = [
     "crates/hyperion-proxy",
     "crates/hyperion-cli",
 ]
-exclude = ["vendor"]
+exclude = ["vendor", "fuzz"]
 
 [workspace.package]
 version = "0.2.0"
