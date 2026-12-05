@@ -1,0 +1,38 @@
+name: PR Title
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions: {}
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: PR Title
+    runs-on: ubuntu-latest
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - name: Enforce Conventional Commit PR title
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PR_TITLE" == *$'\n'* ]] || [[ "$PR_TITLE" == *$'\r'* ]]; then
+            echo "error: PR title must be a single line." >&2
+            exit 1
+          fi
+          pattern='^(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)(\([a-z0-9_-]+\))?!?: .{3,}$'
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "error: PR title '$PR_TITLE' must match Conventional Commits: <type>(<optional-scope>): <description>" >&2
+            echo "Valid types: feat, fix, chore, docs, refactor, test, perf, ci, build, style, revert" >&2
+            exit 1
+          fi
+          echo "PR title valid: $PR_TITLE"

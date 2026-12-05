@@ -4,12 +4,12 @@ on:
   pull_request:
     types:
       - opened
-      - edited
       - synchronize
       - reopened
   push:
     branches:
       - main
+  merge_group:
 
 permissions:
   contents: read
@@ -19,28 +19,36 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pr-title:
-    name: PR Title
-    if: github.event_name == 'pull_request'
+  changes:
+    name: Detect Changes
     runs-on: ubuntu-latest
-    env:
-      PR_TITLE: ${{ github.event.pull_request.title }}
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # Pushes to main and merge-queue runs always run every job.
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      core: ${{ github.event_name != 'pull_request' || steps.filter.outputs.core == 'true' }}
+      ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.ui == 'true' }}
     steps:
-      - name: Enforce Conventional Commit PR title
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$PR_TITLE" == *$'\n'* ]] || [[ "$PR_TITLE" == *$'\r'* ]]; then
-            echo "error: PR title must be a single line." >&2
-            exit 1
-          fi
-          pattern='^(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)(\([a-z0-9_-]+\))?!?: .{3,}$'
-          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
-            echo "error: PR title '$PR_TITLE' must match Conventional Commits: <type>(<optional-scope>): <description>" >&2
-            echo "Valid types: feat, fix, chore, docs, refactor, test, perf, ci, build, style, revert" >&2
-            exit 1
-          fi
-          echo "PR title valid: $PR_TITLE"
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v4.0.3
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'vendor/**'
+              - 'deny.toml'
+              - '.github/workflows/ci.yml'
+            core:
+              - 'crates/hyperion-core/**'
+              - 'Cargo.lock'
+            ui:
+              - 'ui/**'
 
   hygiene:
     name: Repo Hygiene
@@ -85,6 +93,14 @@ jobs:
             fi
           done < <(git ls-files -z)
 
+      - name: Install Rust toolchain (rustfmt only)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - name: Validate tracked git hooks
         shell: bash
         run: |
@@ -96,99 +112,122 @@ jobs:
 
   rust:
     name: Rust
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Use mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2.90.14
+        with:
+          tool: cargo-nextest
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests (nextest)
+        run: cargo nextest run --workspace --retries 2
+
+      - name: Run doc tests
+        run: cargo test --workspace --doc
+
+  cargo-deny:
+    name: Cargo Deny
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Detect Rust workspace
-        id: detect
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "No Cargo.toml yet — skipping Rust checks until workspace is scaffolded."
-          fi
-
-      - name: Install Rust toolchain
-        if: steps.detect.outputs.exists == 'true'
-        uses: dtolnay/rust-toolchain@stable
+      - name: Check advisories, bans, licenses, and sources
+        uses: EmbarkStudios/cargo-deny-action@v2.1.5
         with:
-          components: rustfmt, clippy
-
-      - name: Restore Rust cache
-        if: steps.detect.outputs.exists == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        if: steps.detect.outputs.exists == 'true'
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        if: steps.detect.outputs.exists == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        if: steps.detect.outputs.exists == 'true'
-        run: cargo test --workspace
+          command: check
+          arguments: --locked
 
   ui:
     name: UI
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Detect UI package
-        id: detect
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f ui/package.json ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "No ui/package.json yet — skipping UI build until frontend is scaffolded."
-          fi
-
       - name: Setup Bun
-        if: steps.detect.outputs.exists == 'true'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@v2.2.0
 
       - name: Install UI dependencies
-        if: steps.detect.outputs.exists == 'true'
         working-directory: ui
         run: bun install --frozen-lockfile
 
       - name: Typecheck UI
-        if: steps.detect.outputs.exists == 'true'
         working-directory: ui
         run: bun run typecheck
 
       - name: Build UI
-        if: steps.detect.outputs.exists == 'true'
         working-directory: ui
         run: bun run build
 
   formal-verification:
     name: Formal Verification (Kani)
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KANI_VERSION: "0.68.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run Kani proofs on hyperion-core
-        uses: model-checking/kani-github-action@v1
+      # The Kani action has no cache input, so cache its install dir and the
+      # proof build dir around it. cargo-kani itself is still reinstalled.
+      - name: Cache Kani install and proof builds
+        uses: actions/cache@v6.1.0
         with:
-          kani-version: "0.68.0"
+          path: |
+            ~/.kani
+            target/kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-
+
+      - name: Run Kani proofs on hyperion-core
+        uses: model-checking/kani-github-action@v1.1
+        with:
+          kani-version: ${{ env.KANI_VERSION }}
           args: "-p hyperion-core --output-format terse"
 
   windows-check:
     name: Windows Build Check
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -197,9 +236,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
-          key: windows-check
+          shared-key: windows-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check workspace compiles on Windows
         run: cargo check --workspace --all-targets
@@ -207,13 +247,16 @@ jobs:
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [pr-title, hygiene, rust, ui, formal-verification, windows-check]
+    needs: [changes, hygiene, rust, cargo-deny, ui, formal-verification, windows-check]
     if: always()
     env:
-      EVENT_NAME: ${{ github.event_name }}
-      PR_TITLE_RESULT: ${{ needs.pr-title.result }}
+      CHANGES_RESULT: ${{ needs.changes.result }}
       HYGIENE_RESULT: ${{ needs.hygiene.result }}
+      RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+      CORE_CHANGED: ${{ needs.changes.outputs.core }}
+      UI_CHANGED: ${{ needs.changes.outputs.ui }}
       RUST_RESULT: ${{ needs.rust.result }}
+      DENY_RESULT: ${{ needs.cargo-deny.result }}
       UI_RESULT: ${{ needs.ui.result }}
       KANI_RESULT: ${{ needs.formal-verification.result }}
       WINDOWS_RESULT: ${{ needs.windows-check.result }}
@@ -222,21 +265,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "event=$EVENT_NAME pr-title=$PR_TITLE_RESULT hygiene=$HYGIENE_RESULT rust=$RUST_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT windows-check=$WINDOWS_RESULT"
+          echo "changes=$CHANGES_RESULT (rust=$RUST_CHANGED core=$CORE_CHANGED ui=$UI_CHANGED)"
+          echo "hygiene=$HYGIENE_RESULT rust=$RUST_RESULT cargo-deny=$DENY_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT windows-check=$WINDOWS_RESULT"
 
-          if [ "$HYGIENE_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$UI_RESULT" != "success" ] || [ "$KANI_RESULT" != "success" ] || [ "$WINDOWS_RESULT" != "success" ]; then
-            echo "error: one or more required jobs failed or did not succeed." >&2
-            exit 1
-          fi
+          failed=0
+          require_success() {
+            if [ "$2" != "success" ]; then
+              echo "error: $1 did not succeed ($2)." >&2
+              failed=1
+            fi
+          }
+          # A path-filtered job may be skipped only when its filter did not match.
+          require_gated() {
+            local name="$1" result="$2" changed="$3"
+            if [ "$result" = "success" ]; then
+              return
+            fi
+            if [ "$result" = "skipped" ] && [ "$changed" = "false" ]; then
+              echo "$name skipped: no relevant changes."
+              return
+            fi
+            echo "error: $name did not succeed ($result, changed=$changed)." >&2
+            failed=1
+          }
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ "$PR_TITLE_RESULT" != "success" ]; then
-              echo "error: pr-title check did not succeed ($PR_TITLE_RESULT)." >&2
-              exit 1
-            fi
-          else
-            if [ "$PR_TITLE_RESULT" != "success" ] && [ "$PR_TITLE_RESULT" != "skipped" ]; then
-              echo "error: unexpected pr-title result ($PR_TITLE_RESULT)." >&2
-              exit 1
-            fi
-          fi
+          require_success changes "$CHANGES_RESULT"
+          require_success hygiene "$HYGIENE_RESULT"
+          require_gated rust "$RUST_RESULT" "$RUST_CHANGED"
+          require_gated cargo-deny "$DENY_RESULT" "$RUST_CHANGED"
+          require_gated windows-check "$WINDOWS_RESULT" "$RUST_CHANGED"
+          require_gated formal-verification "$KANI_RESULT" "$CORE_CHANGED"
+          require_gated ui "$UI_RESULT" "$UI_CHANGED"
+
+          exit "$failed"
