@@ -225,8 +225,14 @@ impl AwsBroker {
             );
         }
 
-        // 1. Validate every auth input before choosing a path.
+        // 1. Validate every auth input before choosing a path. Off AWS endpoints (and
+        //    `[aws] extra_hosts`) only requests carrying recognisable AWS auth are validated.
         let query = uri.query();
+        let trusted_extra = self.is_trusted_extra_host(host);
+        let aws_like = is_aws_host(host) || trusted_extra;
+        if !aws_like && !carries_aws_auth(headers, query) {
+            return AwsInspection::NotBrokered;
+        }
         let auth = match collect_auth_inputs(headers, query) {
             Ok(a) => a,
             Err(msg) => return reject(AWS_BROKER_RULE_ID, msg),
@@ -246,8 +252,6 @@ impl AwsBroker {
                 .as_deref()
                 .is_some_and(|c| c.contains(ghost))
             || auth.sigv2_key.as_deref().is_some_and(|k| k.contains(ghost));
-        let trusted_extra = self.is_trusted_extra_host(host);
-        let aws_like = is_aws_host(host) || trusted_extra;
 
         // 2. Query-string auth (presigned URLs) is never brokered.
         if query_auth {
@@ -310,6 +314,13 @@ impl AwsBroker {
         for name in headers.keys() {
             let n = name.as_str();
             let must_sign = n == "content-type" || n == "x-amz-target" || n.starts_with("x-amz-");
+            // S3 binds x-amz-content-sha256 through the canonical payload hash line (and it
+            // is checked against the body below), so it need not be listed in SignedHeaders.
+            if n == X_AMZ_CONTENT_SHA256
+                && UriEncodingMode::for_service(&parsed.scope.service) == UriEncodingMode::S3
+            {
+                continue;
+            }
             if must_sign && !parsed.signed_headers.iter().any(|h| h == n) {
                 return reject(
                     AWS_BROKER_RULE_ID,
@@ -453,7 +464,7 @@ impl AwsBroker {
         req: &BrokeredAwsRequest,
         vault: &dyn SecretVault,
         method: &str,
-        uri: &Uri,
+        uri: &mut Uri,
         headers: &mut HeaderMap,
         body: &[u8],
     ) -> Result<Vec<InjectedSecret>, AwsBrokerError> {
@@ -466,6 +477,19 @@ impl AwsBroker {
         headers.remove(header::AUTHORIZATION);
         headers.remove(X_AMZ_SECURITY_TOKEN);
         headers.remove(X_AMZ_DATE);
+        // Sign over exactly the authority sent upstream: drop a default port from the URI
+        // (which becomes HTTP/2 `:authority`) and set `Host` to the same value.
+        let authority = canonical_authority(uri).ok_or_else(|| resign_err("authority"))?;
+        if uri.authority().map(http::uri::Authority::as_str) != Some(authority.as_str()) {
+            let mut parts = uri.clone().into_parts();
+            parts.authority = Some(authority.parse().map_err(|_| resign_err("authority"))?);
+            *uri = Uri::from_parts(parts).map_err(|_| resign_err("authority"))?;
+        }
+        headers.remove(header::HOST);
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str(&authority).map_err(|_| resign_err("host"))?,
+        );
         // Responses are scrubbed for the real key id/token, which needs an identity body.
         headers.insert(
             header::ACCEPT_ENCODING,
@@ -547,6 +571,11 @@ impl AwsBroker {
                 placeholder: placeholder.clone(),
                 secret: SecretValue::new(creds.secret_access_key.expose()),
             },
+            // The outgoing real signature: scrubbed and withheld from error bodies.
+            InjectedSecret {
+                placeholder: placeholder.clone(),
+                secret: SecretValue::new(signature.as_str()),
+            },
         ];
         if let Some(token) = creds.session_token {
             injected.push(InjectedSecret {
@@ -568,11 +597,14 @@ const SIGNATURE_DIAGNOSTIC_MARKERS: &[&str] = &[
     "String-to-Sign",
 ];
 
-fn contains_signature_diagnostics(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
+fn contains_signature_diagnostics(body: &[u8], secrets: &[&str]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     SIGNATURE_DIAGNOSTIC_MARKERS
         .iter()
-        .any(|m| text.contains(m))
+        .any(|m| text.contains(&m.to_ascii_lowercase()))
+        || secrets
+            .iter()
+            .any(|s| !s.is_empty() && text.contains(&s.to_ascii_lowercase()))
 }
 
 fn valid_error_code(code: &str) -> bool {
@@ -601,7 +633,13 @@ fn extract_error_code(body: &[u8]) -> Option<String> {
 /// For a brokered request's non-2xx response: when the body carries AWS signature
 /// diagnostics (or cannot be inspected), replace it with a fixed body that keeps only the
 /// status and the error `Code`.
-pub async fn sanitize_aws_error_response(res: Response<Body>, max_bytes: usize) -> Response<Body> {
+/// `secrets` are the real values used to re-sign (key id, token, outgoing signature): a body
+/// echoing any of them (case-insensitively) is replaced too.
+pub async fn sanitize_aws_error_response(
+    res: Response<Body>,
+    max_bytes: usize,
+    secrets: &[&str],
+) -> Response<Body> {
     let (mut parts, body) = res.into_parts();
     let encoded = parts
         .headers
@@ -618,7 +656,7 @@ pub async fn sanitize_aws_error_response(res: Response<Body>, max_bytes: usize) 
         .ok();
     let replace = match &collected {
         None => true,
-        Some(b) => encoded || contains_signature_diagnostics(b),
+        Some(b) => encoded || contains_signature_diagnostics(b, secrets),
     };
     let out: Bytes = match (&collected, replace) {
         (Some(b), false) => b.clone(),
@@ -690,6 +728,29 @@ fn decode_component(raw: &str) -> Result<String, &'static str> {
         .ok_or("invalid percent-encoding in query auth parameters")
 }
 
+/// Cheap, lenient check for recognisable AWS auth: an `AWS4-HMAC-SHA256` Authorization
+/// header, or an `X-Amz-Algorithm` / `X-Amz-Credential` / `X-Amz-Signature` /
+/// `AWSAccessKeyId` query parameter. Malformed input is never an error here.
+fn carries_aws_auth(headers: &HeaderMap, query: Option<&str>) -> bool {
+    const PREFIX: &[u8] = b"AWS4-HMAC-SHA256";
+    let header = headers.get_all(header::AUTHORIZATION).iter().any(|v| {
+        let b = v.as_bytes().trim_ascii_start();
+        b.len() >= PREFIX.len() && b[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    });
+    header
+        || query.unwrap_or("").split('&').any(|pair| {
+            let k = pair.split_once('=').map_or(pair, |(k, _)| k);
+            let key = percent_decode_strict(k, "query")
+                .map(|d| String::from_utf8_lossy(&d).into_owned())
+                .unwrap_or_else(|_| k.to_owned())
+                .to_ascii_lowercase();
+            matches!(
+                key.as_str(),
+                "x-amz-algorithm" | "x-amz-credential" | "x-amz-signature" | "awsaccesskeyid"
+            )
+        })
+}
+
 fn collect_auth_inputs(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -706,6 +767,8 @@ fn collect_auth_inputs(
     };
     let (mut credential, mut signature, mut sigv2_key, mut sigv2_sig) =
         (None, 0usize, None, 0usize);
+    let mut seen_fields: Vec<String> = Vec::new();
+    let mut algorithm = false;
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = decode_component(k)?.to_ascii_lowercase();
@@ -733,18 +796,47 @@ fn collect_auth_inputs(
                     return Err(dup());
                 }
             }
+            "x-amz-algorithm"
+            | "x-amz-date"
+            | "x-amz-security-token"
+            | "x-amz-expires"
+            | "x-amz-signedheaders"
+            | "x-amz-content-sha256" => {
+                if seen_fields.contains(&key) {
+                    return Err(dup());
+                }
+                if key == "x-amz-algorithm" {
+                    algorithm = true;
+                }
+                seen_fields.push(key);
+            }
             _ => {}
         }
     }
     let presign_credential = match (credential, signature) {
         (Some(c), _) => Some(c),
         (None, 1) => Some(String::new()),
+        (None, _) if algorithm => Some(String::new()),
         (None, _) => None,
     };
     Ok(AuthInputs {
         header,
         presign_credential,
         sigv2_key,
+    })
+}
+
+/// `host[:port]` of `uri`, with the scheme's default port dropped.
+fn canonical_authority(uri: &Uri) -> Option<String> {
+    let authority = uri.authority()?;
+    let default_port = match uri.scheme_str() {
+        Some("http") => 80,
+        Some("https") | None => 443,
+        _ => return None,
+    };
+    Some(match authority.port_u16() {
+        Some(p) if p != default_port => format!("{}:{p}", authority.host()),
+        _ => authority.host().to_owned(),
     })
 }
 
@@ -920,9 +1012,9 @@ mod tests {
         assert_eq!(req.operation.action.as_deref(), Some("GetObject"));
         assert_eq!(req.verdict, AwsVerdict::Defer);
         let injected = b
-            .resign(&req, &vault, "GET", &uri, &mut h, b"")
+            .resign(&req, &vault, "GET", &mut uri.clone(), &mut h, b"")
             .expect("resign");
-        assert_eq!(injected.len(), 3);
+        assert_eq!(injected.len(), 4);
         let auth = h
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -1076,8 +1168,15 @@ mod tests {
         ) else {
             panic!("expected brokered");
         };
-        b.resign(&req, &vault, "PUT", &uri, &mut h, b"5\r\nhello\r\n0\r\n")
-            .expect("resign");
+        b.resign(
+            &req,
+            &vault,
+            "PUT",
+            &mut uri.clone(),
+            &mut h,
+            b"5\r\nhello\r\n0\r\n",
+        )
+        .expect("resign");
         assert_eq!(
             h.get(X_AMZ_CONTENT_SHA256).and_then(|v| v.to_str().ok()),
             Some(STREAMING_UNSIGNED_PAYLOAD_TRAILER)
@@ -1148,6 +1247,190 @@ mod tests {
 
     fn rejected(i: &AwsInspection) -> bool {
         matches!(i, AwsInspection::Reject { .. })
+    }
+
+    #[test]
+    fn duplicate_presign_auth_fields_are_rejected() {
+        let (b, _vault) = broker();
+        let host = "bucket.s3.amazonaws.com";
+        for field in [
+            "X-Amz-Date=20150830T123600Z",
+            "X-Amz-Security-Token=t",
+            "X-Amz-Expires=60",
+            "X-Amz-SignedHeaders=host",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        ] {
+            let q = format!(
+                "X-Amz-Credential=AKIAOTHER0000000000%2Fx&X-Amz-Signature=a&{field}&{field}"
+            );
+            let uri: Uri = format!("https://{host}/k?{q}").parse().expect("uri");
+            let AwsInspection::Reject { message, .. } =
+                b.inspect("GET", host, &uri, &HeaderMap::new(), b"", &[])
+            else {
+                panic!("{field} duplicate must be rejected");
+            };
+            assert!(message.contains("duplicate"), "{message}");
+        }
+    }
+
+    #[test]
+    fn non_aws_requests_without_aws_auth_are_not_validated() {
+        let (b, _vault) = broker();
+        let uri: Uri = "https://api.example.com/cb?signature=a&signature=b&%FF=1"
+            .parse()
+            .expect("uri");
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        h.append(header::AUTHORIZATION, HeaderValue::from_static("Basic y"));
+        assert!(matches!(
+            b.inspect("GET", "api.example.com", &uri, &h, b"", &[]),
+            AwsInspection::NotBrokered
+        ));
+        // The same inputs on an AWS host are still validated.
+        let aws: Uri = "https://bucket.s3.amazonaws.com/k?signature=a&signature=b"
+            .parse()
+            .expect("uri");
+        assert!(rejected(&b.inspect(
+            "GET",
+            "bucket.s3.amazonaws.com",
+            &aws,
+            &HeaderMap::new(),
+            b"",
+            &[]
+        )));
+    }
+
+    #[test]
+    fn s3_payload_hash_may_be_bound_by_the_canonical_payload_line() {
+        let (b, _vault) = broker();
+        let ghost = b.ghost_credentials();
+        let uri: Uri = "https://bucket.s3.amazonaws.com/key.txt"
+            .parse()
+            .expect("uri");
+        let body = b"hello";
+        let signed_without_sha = |sha: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::HOST,
+                HeaderValue::from_static("bucket.s3.amazonaws.com"),
+            );
+            sign(
+                &ghost.access_key_id,
+                ghost.secret_access_key.expose(),
+                "PUT",
+                &uri,
+                &mut h,
+                body,
+                "s3",
+            );
+            h.insert(
+                X_AMZ_CONTENT_SHA256,
+                HeaderValue::from_str(sha).expect("hv"),
+            );
+            h
+        };
+        let ok = signed_without_sha(&sha256_hex(body));
+        assert!(matches!(
+            b.inspect("PUT", "bucket.s3.amazonaws.com", &uri, &ok, body, &[]),
+            AwsInspection::Brokered(_)
+        ));
+        // A hash that does not match the body is still rejected.
+        let bad = signed_without_sha(&sha256_hex(b"other"));
+        assert!(rejected(&b.inspect(
+            "PUT",
+            "bucket.s3.amazonaws.com",
+            &uri,
+            &bad,
+            body,
+            &[]
+        )));
+    }
+
+    #[test]
+    fn resign_signs_the_authority_actually_sent() {
+        let (b, vault) = broker();
+        let ghost = b.ghost_credentials();
+        let mut uri: Uri = "https://bucket.s3.amazonaws.com:443/key.txt"
+            .parse()
+            .expect("uri");
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::HOST,
+            HeaderValue::from_static("bucket.s3.amazonaws.com:443"),
+        );
+        sign(
+            &ghost.access_key_id,
+            ghost.secret_access_key.expose(),
+            "GET",
+            &uri,
+            &mut h,
+            b"",
+            "s3",
+        );
+        let AwsInspection::Brokered(req) =
+            b.inspect("GET", "bucket.s3.amazonaws.com", &uri, &h, b"", &[])
+        else {
+            panic!("expected brokered");
+        };
+        b.resign(&req, &vault, "GET", &mut uri, &mut h, b"")
+            .expect("resign");
+        assert_eq!(
+            uri.authority().map(|a| a.as_str()),
+            Some("bucket.s3.amazonaws.com")
+        );
+        assert_eq!(
+            h.get(header::HOST).and_then(|v| v.to_str().ok()),
+            Some("bucket.s3.amazonaws.com")
+        );
+        let auth = h
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("auth");
+        let parsed = parse_sigv4_authorization(auth).expect("parse");
+        let amz_date = h
+            .get(X_AMZ_DATE)
+            .and_then(|v| v.to_str().ok())
+            .expect("date");
+        let canonical = canonical_request(&CanonicalInput {
+            method: "GET",
+            path: uri.path(),
+            query: uri.query(),
+            headers: &signing_headers(&h, &uri).expect("headers"),
+            signed_headers: &parsed.signed_headers,
+            payload_hash: &sha256_hex(b""),
+            uri_mode: UriEncodingMode::S3,
+        })
+        .expect("canonical");
+        let real_secret = REAL.split(':').nth(1).expect("secret");
+        assert_eq!(
+            compute_signature(real_secret, amz_date, &parsed.scope, &canonical),
+            parsed.signature
+        );
+    }
+
+    #[tokio::test]
+    async fn error_bodies_echoing_real_values_are_withheld() {
+        for (body, secrets) in [
+            (
+                "<Error><Code>X</Code><stringtosign>a</stringtosign></Error>",
+                vec![],
+            ),
+            (
+                "<Error><Code>InvalidClientTokenId</Code><Message>akiarealrealreal0001</Message></Error>",
+                vec!["AKIAREALREALREAL0001"],
+            ),
+        ] {
+            let res = Response::builder()
+                .status(403)
+                .body(Body::from(body))
+                .expect("res");
+            let out = sanitize_aws_error_response(res, 1 << 20, &secrets).await;
+            let bytes = out.into_body().collect().await.expect("body").to_bytes();
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            assert!(!text.contains("stringtosign"), "{text}");
+            assert!(!text.contains("akiarealrealreal0001"), "{text}");
+            assert!(text.contains("withheld"), "{text}");
+        }
     }
 
     #[test]
@@ -1294,7 +1577,7 @@ mod tests {
             .status(403)
             .body(Body::from(body))
             .expect("res");
-        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        let out = sanitize_aws_error_response(res, 1 << 20, &[]).await;
         assert_eq!(out.status(), 403);
         let bytes = out.into_body().collect().await.expect("body").to_bytes();
         let text = String::from_utf8_lossy(&bytes);
@@ -1316,7 +1599,7 @@ mod tests {
             .status(400)
             .body(Body::from(plain))
             .expect("res");
-        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        let out = sanitize_aws_error_response(res, 1 << 20, &[]).await;
         let bytes = out.into_body().collect().await.expect("body").to_bytes();
         assert_eq!(&bytes[..], plain.as_bytes());
         // Oversized or encoded bodies are replaced.
@@ -1325,7 +1608,7 @@ mod tests {
             .header(header::CONTENT_ENCODING, "br")
             .body(Body::from("binary"))
             .expect("res");
-        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        let out = sanitize_aws_error_response(res, 1 << 20, &[]).await;
         assert!(out.headers().get(header::CONTENT_ENCODING).is_none());
         let bytes = out.into_body().collect().await.expect("body").to_bytes();
         assert!(String::from_utf8_lossy(&bytes).contains("UnknownError"));
@@ -1409,6 +1692,9 @@ mod tests {
             panic!("expected brokered");
         };
         vault.remove("HYP_GHOST_AWS").expect("rm");
-        assert!(b.resign(&req, &vault, "GET", &uri, &mut h, b"").is_err());
+        assert!(
+            b.resign(&req, &vault, "GET", &mut uri.clone(), &mut h, b"")
+                .is_err()
+        );
     }
 }

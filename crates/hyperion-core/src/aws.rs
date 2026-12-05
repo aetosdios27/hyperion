@@ -485,13 +485,6 @@ fn form_actions(form: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn query_has(query: &str, name: &str) -> bool {
-    query.split('&').any(|p| {
-        let k = p.split_once('=').map_or(p, |(k, _)| k);
-        percent_decode_strict(k, "query").is_ok_and(|d| d == name.as_bytes())
-    })
-}
-
 /// S3 subresources that select a configuration operation: `(name, object stem, bucket stem)`.
 /// The action is the method verb (`Get`/`Put`/`Delete`) followed by the stem.
 const S3_CONFIG_SUBRESOURCES: &[(&str, &str, &str)] = &[

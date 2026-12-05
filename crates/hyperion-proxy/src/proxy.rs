@@ -1198,6 +1198,31 @@ impl HyperionProxyHandler {
             }
         }
 
+        // The AWS broker's vault entry is reserved: generic substitution never expands it, on
+        // any request (placeholders are recomputed after an approver's edit).
+        if let Some(broker) = self.shared.aws_broker()
+            && placeholders.iter().any(|p| p == broker.placeholder())
+        {
+            let msg = "AWS broker failed closed: the AWS credential placeholder may not be sent";
+            self.record_and_publish(AuditEvent {
+                id: request_id,
+                ts_ms,
+                method,
+                host,
+                path,
+                action: PolicyAction::Deny,
+                rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
+                ghost_placeholders: placeholders,
+                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                escalation_id,
+                escalation_status,
+                latency_ms: Some(elapsed_ms(started_at)),
+                error: Some(msg.to_owned()),
+                lease_id: active_lease_id,
+            });
+            return plain_error_response(StatusCode::FORBIDDEN, msg).into();
+        }
+
         let substituted = match self.shared.ghost.substitute_request_for_host(
             &host,
             &headers_vec,
@@ -1397,7 +1422,7 @@ impl HyperionProxyHandler {
                         brokered,
                         self.shared.vault.as_ref(),
                         &method,
-                        &parts.uri,
+                        &mut parts.uri,
                         &mut new_headers,
                         &substituted.body,
                     )
@@ -1468,7 +1493,12 @@ impl HyperionProxyHandler {
         };
         let res = if in_flight.aws_brokered && !res.status().is_success() {
             let max = self.shared.policy.defaults().max_response_body_bytes;
-            crate::aws_broker::sanitize_aws_error_response(res, max).await
+            let secrets: Vec<&str> = in_flight
+                .injected
+                .iter()
+                .map(|i| i.secret.expose())
+                .collect();
+            crate::aws_broker::sanitize_aws_error_response(res, max, &secrets).await
         } else {
             res
         };

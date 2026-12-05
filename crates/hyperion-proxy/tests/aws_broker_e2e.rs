@@ -138,6 +138,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with_policy("version = 1\n").await
+}
+
+async fn harness_with_policy(policy_toml: &str) -> Harness {
     let seen: Arc<Mutex<Seen>> = Arc::default();
     let upstream_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -150,7 +154,7 @@ async fn harness() -> Harness {
         let _ = axum::serve(upstream_listener, app).await;
     });
 
-    let policy = Arc::new(PolicyEngine::from_toml("version = 1\n").expect("policy"));
+    let policy = Arc::new(PolicyEngine::from_toml(policy_toml).expect("policy"));
     let vault = Arc::new(InMemoryVault::new());
     vault
         .set(
@@ -453,5 +457,75 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
     assert!(
         !h.shared
             .is_session_allowed("GET", &h.upstream.to_string(), "/")
+    );
+}
+
+#[tokio::test]
+async fn approver_edit_cannot_expand_the_reserved_aws_placeholder() {
+    let h = harness_with_policy(
+        r#"
+        version = 1
+
+        [[rules]]
+        id = "freeze-local"
+        action = "freeze"
+        hosts = ["127.0.0.1"]
+        methods = ["POST"]
+        timeout_secs = 30
+    "#,
+    )
+    .await;
+    let mut rx = h.shared.coordinator.subscribe();
+    let coordinator = Arc::clone(&h.shared.coordinator);
+    let approver = tokio::spawn(async move {
+        loop {
+            if let Ok(WsServerEvent::EscalationCreated { escalation }) = rx.recv().await {
+                let path = escalation.capability_path.clone().expect("capability path");
+                let token = path.split_once("token=").expect("token").1.to_owned();
+                coordinator
+                    .decide(
+                        &escalation.id,
+                        &token,
+                        DecisionRequest {
+                            action: DecisionAction::Edit,
+                            edited_headers: None,
+                            edited_body: Some("creds=HYP_GHOST_AWS".to_owned()),
+                            reason: None,
+                            remember_session: false,
+                        },
+                        now_ms(),
+                    )
+                    .expect("edit");
+                return;
+            }
+        }
+    });
+
+    let tcp = TcpStream::connect(h.proxy).await.expect("connect proxy");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/plain", h.upstream))
+        .header(header::HOST, h.upstream.to_string())
+        .body(Full::new(Bytes::from_static(b"hello")))
+        .expect("req");
+    let res = tokio::time::timeout(Duration::from_secs(15), sender.send_request(req))
+        .await
+        .expect("in time")
+        .expect("send");
+    approver.await.expect("approver");
+    let status = res.status();
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_no_real_creds(&HeaderMap::new(), &body);
+    assert!(
+        h.seen.lock().expect("seen").authorizations.is_empty(),
+        "nothing may reach upstream"
     );
 }
