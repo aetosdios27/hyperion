@@ -15,12 +15,14 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hyperion_core::redis_resp::{
     MAX_REDIS_COMMAND_BYTES, ParsedCommand, RedisCommand, RedisControl, RedisDsn, RedisRiskKind,
-    RedisVerdict, ReplyEvent, RespReplyFramer, build_redis_error, build_redis_ok,
-    classify_redis_command, encode_command, parse_command, parse_redis_dsn, redact_redis_preview,
+    RedisVerdict, ReplyEvent, RespReplyFramer, RespSecretScrubber, build_redis_error,
+    build_redis_ok, classify_redis_command, encode_command, parse_command, parse_redis_dsn,
+    redact_redis_preview,
 };
 use hyperion_core::{AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SecretVault};
 use rustls::pki_types::ServerName;
@@ -40,7 +42,7 @@ use crate::escalate::{
     EscalationCoordinator, FreezeRequest, FreezeResolution, PROTOCOL_HEADER, current_time_ms,
     generate_id,
 };
-use crate::pg_proxy::{BufferBudget, UpstreamStream, build_default_root_store};
+use crate::pg_proxy::{UpstreamStream, build_default_root_store};
 
 const MAX_CONCURRENT_REDIS_CONNECTIONS: usize = 256;
 const LOCAL_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,6 +62,14 @@ const MAX_HANDSHAKE_REPLY_BYTES: usize = 1024 * 1024;
 /// Previews collected for one transaction's escalation.
 const MAX_MULTI_PREVIEWS: usize = 16;
 const RETAINED_CLIENT_BUF_BYTES: usize = 64 * 1024;
+/// Deadline for every client / upstream write and flush.
+const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Commands one transaction may queue before the session is closed.
+const MAX_MULTI_COMMANDS: usize = 10_000;
+/// Encoded bytes one transaction may queue before the session is closed.
+const MAX_MULTI_BYTES: usize = 32 * 1024 * 1024;
+const CREDENTIAL_REVEAL_MSG: &str =
+    "NOPERM Hyperion refuses commands whose reply would reveal the real Redis credential";
 
 const CREDENTIAL_EXPIRED_MSG: &str = "ERR Hyperion lease expired";
 const NOAUTH_MSG: &str = "NOAUTH Authentication required.";
@@ -460,6 +470,7 @@ async fn open_upstream(
 
 struct Authenticated {
     upstream: UpstreamStream,
+    scrubber: RespSecretScrubber,
     dsn_digest: [u8; 32],
     host_port: String,
     db: u32,
@@ -467,12 +478,26 @@ struct Authenticated {
 }
 
 async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(), String> {
-    w.write_all(bytes)
-        .await
-        .map_err(|err| format!("redis write failed: {err}"))?;
-    w.flush()
-        .await
-        .map_err(|err| format!("redis flush failed: {err}"))
+    timed_io("redis write", w.write_all(bytes)).await?;
+    timed_io("redis flush", w.flush()).await
+}
+
+/// Real credential bytes mapped to their ghost counterparts, for reply scrubbing.
+fn scrubber_for(config: &RedisProxyConfig, dsn: &RedisDsn) -> RespSecretScrubber {
+    let mut pairs: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = Vec::new();
+    if let Some(pass) = dsn.password.as_ref() {
+        pairs.push((
+            Zeroizing::new(pass.as_bytes().to_vec()),
+            config.session_token.as_bytes().to_vec(),
+        ));
+    }
+    if let Some(user) = dsn.user.as_ref() {
+        pairs.push((
+            Zeroizing::new(user.as_bytes().to_vec()),
+            config.ghost_user.as_bytes().to_vec(),
+        ));
+    }
+    RespSecretScrubber::new(pairs)
 }
 
 /// Runs the pre-auth phase. `Ok(None)` means the client quit or disconnected.
@@ -593,9 +618,17 @@ async fn authenticate_client(
                 return Err(err);
             }
         };
-        write_flush(client, &reply).await?;
+        let mut scrubber = scrubber_for(config, &dsn);
+        let mut scrubbed = Vec::with_capacity(reply.len());
+        if scrubber.feed(&reply, &mut scrubbed).is_err() {
+            return Err("malformed upstream redis handshake reply".to_owned());
+        }
+        // A fresh scrubber for the session: the handshake reply was a complete frame.
+        let scrubber = scrubber_for(config, &dsn);
+        write_flush(client, &scrubbed).await?;
         return Ok(Some(Authenticated {
             upstream,
+            scrubber,
             dsn_digest: dsn_digest(&dsn),
             host_port: format!("{}:{}", dsn.host, dsn.port),
             db: dsn.db,
@@ -611,14 +644,76 @@ fn zeroize_args(cmd: RedisCommand) {
 }
 
 // ---------------------------------------------------------------------------
+// Buffer budget
+// ---------------------------------------------------------------------------
+
+/// Process-wide cap on client bytes buffered by Ghost Redis sessions (separate from Postgres).
+const MAX_TOTAL_BUFFERED_REDIS_BYTES: usize = 64 * 1024 * 1024;
+static TOTAL_BUFFERED_REDIS_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// A session's share of [`MAX_TOTAL_BUFFERED_REDIS_BYTES`], released on drop.
+#[derive(Default)]
+struct RedisBudget {
+    held: usize,
+}
+
+impl RedisBudget {
+    fn reserve(&mut self, n: usize) -> bool {
+        let mut cur = TOTAL_BUFFERED_REDIS_BYTES.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur
+                .checked_add(n)
+                .filter(|next| *next <= MAX_TOTAL_BUFFERED_REDIS_BYTES)
+            else {
+                return false;
+            };
+            match TOTAL_BUFFERED_REDIS_BYTES.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.held = self.held.saturating_add(n);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&mut self, n: usize) {
+        let n = n.min(self.held);
+        self.held -= n;
+        TOTAL_BUFFERED_REDIS_BYTES.fetch_sub(n, Ordering::AcqRel);
+    }
+}
+
+impl Drop for RedisBudget {
+    fn drop(&mut self) {
+        self.release(self.held);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Relay
 // ---------------------------------------------------------------------------
+
+/// Transaction state a reply confirms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Track {
+    None,
+    /// `MULTI`: the transaction is active only once upstream replies `+OK`.
+    Multi,
+    /// `EXEC` / `DISCARD`: nothing is routed until upstream has answered.
+    EndTxn,
+}
 
 /// Who owns the next upstream reply.
 #[derive(Debug)]
 enum Slot {
     /// Forward the reply to the client.
-    Forward,
+    Forward(Track),
     /// Consume the reply silently (a `DISCARD` Hyperion sent in place of a denied `EXEC`).
     Swallow,
     /// A local reply, emitted once every earlier slot has been answered.
@@ -636,8 +731,8 @@ enum Disposition {
 enum AfterDecision {
     /// Forward this command; `streaming` switches the connection to streaming mode.
     Forward { bytes: Vec<u8>, streaming: bool },
-    /// Gate an `EXEC`; `streaming` if a queued command changes the reply stream.
-    Exec { streaming: bool },
+    /// Gate the client's `EXEC` (forwarded exactly as parsed).
+    Exec { bytes: Vec<u8>, streaming: bool },
 }
 
 type DecisionFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -647,29 +742,85 @@ struct Pending {
     then: AfterDecision,
 }
 
+/// A stream-changing command approved and waiting for earlier replies to drain.
+struct Held {
+    bytes: Vec<u8>,
+    track: Track,
+}
+
 #[derive(Default)]
 struct MultiState {
     active: bool,
     poisoned: bool,
     worst: Option<RedisRiskKind>,
+    /// Redacted preview of the command that set `worst`; always shown first.
+    worst_preview: Option<String>,
     streaming: bool,
     previews: Vec<String>,
     queued: usize,
+    queued_bytes: usize,
 }
 
 impl MultiState {
-    /// Records a queued command for the EXEC escalation preview (bounded).
-    fn note_queued(&mut self, cmd: &RedisCommand) {
-        self.queued += 1;
-        if self.previews.len() < MAX_MULTI_PREVIEWS {
-            self.previews.push(redact_redis_preview(&cmd.args));
+    fn active() -> Self {
+        Self {
+            active: true,
+            ..Self::default()
         }
+    }
+
+    /// Records a queued command for the EXEC escalation preview (bounded).
+    fn note_queued(&mut self, preview: String, bytes: usize) {
+        self.queued += 1;
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        if self.previews.len() < MAX_MULTI_PREVIEWS {
+            self.previews.push(preview);
+        }
+    }
+
+    fn escalation_preview(&self) -> String {
+        let mut preview = format!("MULTI ({} queued):", self.queued);
+        if let Some(worst) = &self.worst_preview {
+            preview.push(' ');
+            preview.push_str(worst);
+            preview.push(';');
+        }
+        for p in &self.previews {
+            if Some(p) == self.worst_preview.as_ref() {
+                continue;
+            }
+            preview.push(' ');
+            preview.push_str(p);
+            preview.push(';');
+        }
+        if self.queued > self.previews.len() {
+            preview.push_str(" …");
+        }
+        preview
     }
 }
 
 enum Flow {
     Continue,
     Close,
+}
+
+async fn timed_io<F>(what: &str, fut: F) -> Result<(), String>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
+    match tokio::time::timeout(IO_WRITE_TIMEOUT, fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("{what} failed: {err}")),
+        Err(_) => Err(format!("{what} timed out")),
+    }
+}
+
+fn wrong_arity(name: &str) -> Vec<u8> {
+    build_redis_error(&format!(
+        "ERR wrong number of arguments for '{}' command",
+        name.to_ascii_lowercase()
+    ))
 }
 
 struct Relay<C, U> {
@@ -681,13 +832,18 @@ struct Relay<C, U> {
     digest: [u8; 32],
     slots: VecDeque<Slot>,
     disposition: Disposition,
+    /// RESP type byte of the reply currently being routed.
+    frame_kind: u8,
     streaming: bool,
     multi: MultiState,
     pending: Option<Pending>,
-    /// An approved stream-changing command waiting for earlier replies to drain.
-    held: Option<Vec<u8>>,
+    held: Option<Held>,
+    /// Waiting for upstream's reply to MULTI / EXEC / DISCARD before routing more commands.
+    awaiting_txn: bool,
     client_buf: Vec<u8>,
-    budget: BufferBudget,
+    budget: RedisBudget,
+    /// Budget bytes kept for a command parked for approval or held for draining.
+    inflight_reserved: usize,
 }
 
 impl<C, U> Relay<C, U>
@@ -696,45 +852,56 @@ where
     U: AsyncWrite + Unpin,
 {
     fn can_read_client(&self) -> bool {
-        self.pending.is_none() && self.held.is_none() && self.slots.len() < MAX_PENDING_REPLIES
+        self.pending.is_none()
+            && self.held.is_none()
+            && !self.awaiting_txn
+            && self.slots.len() < MAX_PENDING_REPLIES
     }
 
     fn credential_expired(&self) -> bool {
         !credential_still_valid(&self.config, &self.digest)
     }
 
+    /// Ends the session for an expired credential. The error is written only where it
+    /// cannot land out of order (no outstanding replies, not mid-frame, not streaming).
     async fn close_expired(&mut self) -> Flow {
-        let _ = write_flush(
-            &mut self.client_w,
-            &build_redis_error(CREDENTIAL_EXPIRED_MSG),
-        )
-        .await;
+        if self.slots.is_empty() && !self.disposition_open() && !self.streaming {
+            let _ = write_flush(
+                &mut self.client_w,
+                &build_redis_error(CREDENTIAL_EXPIRED_MSG),
+            )
+            .await;
+        }
         Flow::Close
     }
 
     async fn forward(&mut self, bytes: &[u8], slot: Slot) -> Result<(), String> {
-        self.upstream_w
-            .write_all(bytes)
-            .await
-            .map_err(|err| format!("failed forwarding command upstream: {err}"))?;
-        self.upstream_w
-            .flush()
-            .await
-            .map_err(|err| format!("failed flushing upstream: {err}"))?;
-        if !self.streaming {
-            self.slots.push_back(slot);
+        timed_io(
+            "forwarding command upstream",
+            self.upstream_w.write_all(bytes),
+        )
+        .await?;
+        timed_io("flushing upstream", self.upstream_w.flush()).await?;
+        if self.streaming {
+            return Ok(());
         }
+        if matches!(slot, Slot::Forward(Track::Multi | Track::EndTxn)) {
+            self.awaiting_txn = true;
+        }
+        self.slots.push_back(slot);
         Ok(())
     }
 
-    /// Queues a local reply in order. In streaming mode order cannot be guaranteed: close.
+    /// Queues a local reply in order; it is written only at a reply boundary. In streaming
+    /// mode order cannot be guaranteed, so the connection closes without writing.
     async fn local(&mut self, bytes: Vec<u8>) -> Result<Flow, String> {
         if self.streaming {
-            let _ = write_flush(&mut self.client_w, &bytes).await;
             return Ok(Flow::Close);
         }
         self.slots.push_back(Slot::Local(bytes));
-        self.flush_locals().await?;
+        if !self.disposition_open() {
+            self.flush_locals().await?;
+        }
         Ok(Flow::Continue)
     }
 
@@ -742,29 +909,32 @@ where
         let mut wrote = false;
         while let Some(Slot::Local(_)) = self.slots.front() {
             if let Some(Slot::Local(bytes)) = self.slots.pop_front() {
-                self.client_w
-                    .write_all(&bytes)
-                    .await
-                    .map_err(|err| format!("client write failed: {err}"))?;
+                timed_io("client write", self.client_w.write_all(&bytes)).await?;
                 wrote = true;
             }
         }
         if wrote {
-            self.client_w
-                .flush()
-                .await
-                .map_err(|err| format!("client flush failed: {err}"))?;
+            timed_io("client flush", self.client_w.flush()).await?;
         }
         Ok(())
     }
 
     async fn try_release_held(&mut self) -> Result<(), String> {
-        if self.slots.is_empty()
-            && !self.disposition_open()
-            && let Some(bytes) = self.held.take()
-        {
+        if !self.slots.is_empty() || self.disposition_open() || self.held.is_none() {
+            return Ok(());
+        }
+        // The approval may have waited on earlier replies: re-check the credential.
+        if self.credential_expired() {
+            self.close_expired().await;
+            return Err("redis credential expired before a held command was released".to_owned());
+        }
+        if let Some(held) = self.held.take() {
+            self.forward(&held.bytes, Slot::Forward(held.track)).await?;
             self.streaming = true;
-            self.forward(&bytes, Slot::Forward).await?;
+            self.slots.clear();
+            self.awaiting_txn = false;
+            let reserved = std::mem::take(&mut self.inflight_reserved);
+            self.budget.release(reserved);
         }
         Ok(())
     }
@@ -778,25 +948,45 @@ where
             return Ok(());
         }
         match self.disposition {
-            Disposition::Forward | Disposition::ForwardAndPop => self
-                .client_w
-                .write_all(seg)
-                .await
-                .map_err(|err| format!("client write failed: {err}")),
+            Disposition::Forward | Disposition::ForwardAndPop => {
+                timed_io("client write", self.client_w.write_all(seg)).await
+            }
             Disposition::SwallowAndPop => Ok(()),
             Disposition::Idle => Err("upstream bytes outside a reply frame".to_owned()),
         }
     }
 
-    /// Routes one chunk of upstream bytes to reply slots.
+    /// A reply finished: apply the transaction state it confirms.
+    fn on_reply_complete(&mut self, slot: Option<Slot>) {
+        let is_error = matches!(self.frame_kind, b'-' | b'!');
+        if let Some(Slot::Forward(track)) = slot {
+            match track {
+                Track::None => {}
+                Track::Multi => {
+                    if !is_error && !self.multi.active {
+                        self.multi = MultiState::active();
+                    }
+                    self.awaiting_txn = false;
+                }
+                Track::EndTxn => self.awaiting_txn = false,
+            }
+        }
+    }
+
+    /// Scrubs and routes one chunk of upstream bytes to reply slots.
     async fn on_upstream(
         &mut self,
+        scrubber: &mut RespSecretScrubber,
         framer: &mut RespReplyFramer,
-        data: &[u8],
+        raw: &[u8],
     ) -> Result<(), String> {
+        let mut data = Vec::with_capacity(raw.len());
+        scrubber
+            .feed(raw, &mut data)
+            .map_err(|err| format!("malformed upstream redis reply: {err}"))?;
         let mut events = Vec::new();
         framer
-            .feed(data, &mut events)
+            .feed(&data, &mut events)
             .map_err(|err| format!("malformed upstream redis reply: {err}"))?;
         let mut cursor = 0;
         for ev in events {
@@ -804,14 +994,15 @@ where
                 ReplyEvent::Start { at, kind } => {
                     self.write_client_segment(&data[cursor..at]).await?;
                     cursor = at;
+                    self.frame_kind = kind;
                     self.disposition = if self.streaming || kind == b'>' {
                         Disposition::Forward
                     } else {
                         match self.slots.front() {
-                            Some(Slot::Forward) => Disposition::ForwardAndPop,
+                            Some(Slot::Forward(_)) => Disposition::ForwardAndPop,
                             Some(Slot::Swallow) => Disposition::SwallowAndPop,
-                            // Locals are flushed eagerly, so an empty queue means the server
-                            // replied to nothing Hyperion forwarded: desync, fail closed.
+                            // Locals are flushed at every boundary, so an empty queue means the
+                            // server replied to nothing Hyperion forwarded: desync, fail closed.
                             _ => return Err("unsolicited upstream redis reply".to_owned()),
                         }
                     };
@@ -823,7 +1014,8 @@ where
                         self.disposition,
                         Disposition::ForwardAndPop | Disposition::SwallowAndPop
                     ) {
-                        self.slots.pop_front();
+                        let slot = self.slots.pop_front();
+                        self.on_reply_complete(slot);
                     }
                     self.disposition = Disposition::Idle;
                     self.flush_locals().await?;
@@ -831,10 +1023,7 @@ where
             }
         }
         self.write_client_segment(&data[cursor..]).await?;
-        self.client_w
-            .flush()
-            .await
-            .map_err(|err| format!("client flush failed: {err}"))?;
+        timed_io("client flush", self.client_w.flush()).await?;
         self.try_release_held().await
     }
 
@@ -853,32 +1042,43 @@ where
         if allowed && self.credential_expired() {
             return Ok(self.close_expired().await);
         }
-        match then {
+        let flow = match then {
             AfterDecision::Forward { bytes, streaming } => {
                 if !allowed {
-                    return self.local(build_redis_error(DENIED_MSG)).await;
-                }
-                if streaming {
-                    self.held = Some(bytes);
-                    self.try_release_held().await?;
+                    self.local(build_redis_error(DENIED_MSG)).await?
+                } else if streaming {
+                    self.held = Some(Held {
+                        bytes,
+                        track: Track::None,
+                    });
+                    Flow::Continue
                 } else {
-                    self.forward(&bytes, Slot::Forward).await?;
+                    self.forward(&bytes, Slot::Forward(Track::None)).await?;
+                    Flow::Continue
                 }
             }
-            AfterDecision::Exec { streaming } => {
+            AfterDecision::Exec { bytes, streaming } => {
                 if !allowed {
-                    return self.abort_exec(EXEC_DENIED_MSG).await;
-                }
-                let exec = encode_command(&[b"EXEC".as_slice()]);
-                if streaming {
-                    self.held = Some(exec);
-                    self.try_release_held().await?;
+                    self.abort_exec(EXEC_DENIED_MSG).await?
+                } else if streaming {
+                    self.held = Some(Held {
+                        bytes,
+                        track: Track::EndTxn,
+                    });
+                    Flow::Continue
                 } else {
-                    self.forward(&exec, Slot::Forward).await?;
+                    self.forward(&bytes, Slot::Forward(Track::EndTxn)).await?;
+                    Flow::Continue
                 }
             }
+        };
+        if self.held.is_some() {
+            self.try_release_held().await?;
+        } else {
+            let reserved = std::mem::take(&mut self.inflight_reserved);
+            self.budget.release(reserved);
         }
-        Ok(Flow::Continue)
+        Ok(flow)
     }
 
     /// Replaces `EXEC` with `DISCARD` upstream (reply swallowed) and answers locally.
@@ -902,14 +1102,22 @@ where
             };
             self.client_buf.drain(..consumed);
             self.client_buf.shrink_to(RETAINED_CLIENT_BUF_BYTES);
-            self.budget.release(consumed);
             let ParsedCommand::Command(cmd) = parsed else {
+                self.budget.release(consumed);
                 continue;
             };
             if self.credential_expired() {
                 return Ok(self.close_expired().await);
             }
-            if let Flow::Close = self.route(cmd).await? {
+            let flow = self.route(cmd).await?;
+            // A command parked for approval keeps its reservation until it is dispatched or
+            // discarded; everything else has been forwarded or answered.
+            if self.pending.is_some() {
+                self.inflight_reserved = consumed;
+            } else {
+                self.budget.release(consumed);
+            }
+            if let Flow::Close = flow {
                 return Ok(Flow::Close);
             }
         }
@@ -917,18 +1125,75 @@ where
     }
 
     async fn route(&mut self, cmd: RedisCommand) -> Result<Flow, String> {
-        let verdict = classify_redis_command(&cmd.args);
-        match verdict {
+        let name = cmd.name();
+        // Arity Redis would reject: answered locally, never forwarded (a rejected MULTI must
+        // not look like an open transaction, a malformed EXEC must not become a valid one).
+        let bad_arity = match name.as_str() {
+            "MULTI" | "EXEC" | "DISCARD" | "UNWATCH" => cmd.args.len() != 1,
+            "WATCH" => cmd.args.len() < 2,
+            _ => false,
+        };
+        if bad_arity {
+            if self.multi.active {
+                self.multi.poisoned = true;
+            }
+            return self.local(wrong_arity(&name)).await;
+        }
+        match classify_redis_command(&cmd.args) {
             RedisVerdict::Allow => {
                 if self.multi.active {
-                    self.multi.note_queued(&cmd);
+                    return self.queue_in_multi(&cmd, None).await;
                 }
-                self.forward(&cmd.encode(), Slot::Forward).await?;
+                self.forward(&cmd.encode(), Slot::Forward(Track::None))
+                    .await?;
                 Ok(Flow::Continue)
+            }
+            RedisVerdict::Deny => {
+                if self.multi.active {
+                    self.multi.poisoned = true;
+                }
+                self.local(build_redis_error(CREDENTIAL_REVEAL_MSG)).await
             }
             RedisVerdict::Escalate(kind) => self.route_risky(kind, &cmd).await,
             RedisVerdict::Control(control) => self.route_control(control, cmd).await,
         }
+    }
+
+    /// Forwards a command into an open transaction (queued, not run), recording its risk.
+    /// Oversized transactions are discarded upstream and the session closes.
+    async fn queue_in_multi(
+        &mut self,
+        cmd: &RedisCommand,
+        risk: Option<RedisRiskKind>,
+    ) -> Result<Flow, String> {
+        let bytes = cmd.encode();
+        if self.multi.queued >= MAX_MULTI_COMMANDS
+            || self.multi.queued_bytes.saturating_add(bytes.len()) > MAX_MULTI_BYTES
+        {
+            let discard = encode_command(&[b"DISCARD".as_slice()]);
+            let _ = timed_io(
+                "discarding transaction",
+                self.upstream_w.write_all(&discard),
+            )
+            .await;
+            let _ = timed_io("flushing upstream", self.upstream_w.flush()).await;
+            return Ok(Flow::Close);
+        }
+        let preview = redact_redis_preview(&cmd.args);
+        if let Some(kind) = risk {
+            if self
+                .multi
+                .worst
+                .is_none_or(|w| kind.severity() > w.severity())
+            {
+                self.multi.worst = Some(kind);
+                self.multi.worst_preview = Some(preview.clone());
+            }
+            self.multi.streaming |= kind.changes_reply_stream();
+        }
+        self.multi.note_queued(preview, bytes.len());
+        self.forward(&bytes, Slot::Forward(Track::None)).await?;
+        Ok(Flow::Continue)
     }
 
     async fn route_risky(
@@ -938,17 +1203,7 @@ where
     ) -> Result<Flow, String> {
         if self.multi.active {
             // Queued, not run: record the risk now and gate EXEC on the worst one.
-            if self
-                .multi
-                .worst
-                .is_none_or(|w| kind.severity() > w.severity())
-            {
-                self.multi.worst = Some(kind);
-            }
-            self.multi.streaming |= kind.changes_reply_stream();
-            self.multi.note_queued(cmd);
-            self.forward(&cmd.encode(), Slot::Forward).await?;
-            return Ok(Flow::Continue);
+            return self.queue_in_multi(cmd, Some(kind)).await;
         }
         self.start_escalation(
             kind,
@@ -968,7 +1223,8 @@ where
     ) -> Result<Flow, String> {
         match control {
             RedisControl::Quit => {
-                self.forward(&cmd.encode(), Slot::Forward).await?;
+                self.forward(&cmd.encode(), Slot::Forward(Track::None))
+                    .await?;
                 Ok(Flow::Continue)
             }
             RedisControl::Reset => {
@@ -986,36 +1242,35 @@ where
                 let same_db = cmd.args.len() == 2
                     && std::str::from_utf8(&cmd.args[1])
                         .ok()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|s| s.parse::<u32>().ok())
                         == Some(self.db);
-                if same_db {
-                    if self.multi.active {
-                        self.multi.note_queued(&cmd);
-                    }
-                    self.forward(&cmd.encode(), Slot::Forward).await?;
-                    Ok(Flow::Continue)
-                } else {
-                    self.route_risky(RedisRiskKind::CrossDb, &cmd).await
+                if !same_db {
+                    return self.route_risky(RedisRiskKind::CrossDb, &cmd).await;
                 }
+                if self.multi.active {
+                    return self.queue_in_multi(&cmd, None).await;
+                }
+                self.forward(&cmd.encode(), Slot::Forward(Track::None))
+                    .await?;
+                Ok(Flow::Continue)
             }
             RedisControl::Multi => {
-                if !self.multi.active {
-                    self.multi = MultiState {
-                        active: true,
-                        ..MultiState::default()
-                    };
-                }
-                self.forward(&cmd.encode(), Slot::Forward).await?;
+                // Active only once upstream confirms; routing pauses until it answers.
+                self.forward(&cmd.encode(), Slot::Forward(Track::Multi))
+                    .await?;
                 Ok(Flow::Continue)
             }
             RedisControl::Discard => {
                 self.multi = MultiState::default();
-                self.forward(&cmd.encode(), Slot::Forward).await?;
+                self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
+                    .await?;
                 Ok(Flow::Continue)
             }
             RedisControl::Exec => {
                 if !self.multi.active {
-                    self.forward(&cmd.encode(), Slot::Forward).await?;
+                    self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
                 let multi = std::mem::take(&mut self.multi);
@@ -1024,20 +1279,16 @@ where
                 }
                 match multi.worst {
                     None => {
-                        self.forward(&cmd.encode(), Slot::Forward).await?;
+                        self.forward(&cmd.encode(), Slot::Forward(Track::EndTxn))
+                            .await?;
                         Ok(Flow::Continue)
                     }
                     Some(kind) => {
-                        let mut preview = format!("MULTI ({} queued):", multi.queued);
-                        for p in &multi.previews {
-                            preview.push(' ');
-                            preview.push_str(p);
-                            preview.push(';');
-                        }
                         self.start_escalation(
                             kind,
-                            preview,
+                            multi.escalation_preview(),
                             AfterDecision::Exec {
+                                bytes: cmd.encode(),
                                 streaming: multi.streaming,
                             },
                         );
@@ -1091,7 +1342,7 @@ where
             return self.local(build_redis_error(WRONGPASS_MSG)).await;
         }
         let bytes = build_upstream_hello(hello.proto.as_deref(), None, hello.setname.as_deref());
-        self.forward(&bytes, Slot::Forward).await?;
+        self.forward(&bytes, Slot::Forward(Track::None)).await?;
         Ok(Flow::Continue)
     }
 }
@@ -1120,7 +1371,7 @@ async fn handle_redis_connection(
 
     let (mut client_r, client_w) = tokio::io::split(client);
     let (mut upstream_r, upstream_w) = tokio::io::split(auth.upstream);
-    let mut budget = BufferBudget::default();
+    let mut budget = RedisBudget::default();
     if !budget.reserve(auth.leftover.len()) {
         return Err("redis buffer budget exhausted".to_owned());
     }
@@ -1133,13 +1384,17 @@ async fn handle_redis_connection(
         digest: auth.dsn_digest,
         slots: VecDeque::new(),
         disposition: Disposition::Idle,
+        frame_kind: 0,
         streaming: false,
         multi: MultiState::default(),
         pending: None,
         held: None,
+        awaiting_txn: false,
         client_buf: auth.leftover,
         budget,
+        inflight_reserved: 0,
     };
+    let mut scrubber = auth.scrubber;
     let mut framer = RespReplyFramer::new();
     let mut client_chunk = vec![0u8; IO_CHUNK_BYTES];
     let mut upstream_chunk = vec![0u8; IO_CHUNK_BYTES];
@@ -1179,7 +1434,7 @@ async fn handle_redis_connection(
                         Ok(n) => n,
                         Err(err) => return Err(format!("upstream read error: {err}")),
                     };
-                    relay.on_upstream(&mut framer, &upstream_chunk[..n]).await?;
+                    relay.on_upstream(&mut scrubber, &mut framer, &upstream_chunk[..n]).await?;
                     if let Flow::Close = relay.process_client().await? {
                         return Ok(());
                     }
@@ -1343,6 +1598,27 @@ mod tests {
         let default_user = parse_redis_dsn("redis://:pw@h").expect("dsn");
         let hello = build_upstream_hello(None, Some(&default_user), None);
         assert!(hello.windows(7).any(|w| w == b"default"));
+    }
+
+    #[test]
+    fn transaction_preview_leads_with_the_deciding_command_past_the_cap() {
+        let mut multi = MultiState::active();
+        for i in 0..(MAX_MULTI_PREVIEWS + 4) {
+            multi.note_queued(format!("SET k{i} [1 args redacted]"), 10);
+        }
+        let worst = redact_redis_preview(&[b"FLUSHALL".to_vec()]);
+        multi.worst = Some(RedisRiskKind::Flush);
+        multi.worst_preview = Some(worst.clone());
+        multi.note_queued(worst, 10);
+        let preview = multi.escalation_preview();
+        assert!(
+            preview.starts_with(&format!(
+                "MULTI ({} queued): FLUSHALL;",
+                MAX_MULTI_PREVIEWS + 5
+            )),
+            "{preview}"
+        );
+        assert!(preview.ends_with('…'));
     }
 
     #[test]

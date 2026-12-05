@@ -1465,12 +1465,12 @@ static TOTAL_BUFFERED_PG_BYTES: std::sync::atomic::AtomicUsize =
 
 /// A session's share of [`MAX_TOTAL_BUFFERED_PG_BYTES`], released on drop.
 #[derive(Default)]
-pub(crate) struct BufferBudget {
+struct BufferBudget {
     held: usize,
 }
 
 impl BufferBudget {
-    pub(crate) fn reserve(&mut self, n: usize) -> bool {
+    fn reserve(&mut self, n: usize) -> bool {
         use std::sync::atomic::Ordering;
         let mut cur = TOTAL_BUFFERED_PG_BYTES.load(Ordering::Acquire);
         loop {
@@ -1495,7 +1495,7 @@ impl BufferBudget {
         }
     }
 
-    pub(crate) fn release(&mut self, n: usize) {
+    fn release(&mut self, n: usize) {
         let n = n.min(self.held);
         self.held -= n;
         TOTAL_BUFFERED_PG_BYTES.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);

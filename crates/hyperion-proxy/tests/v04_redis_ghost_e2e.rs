@@ -30,6 +30,8 @@ struct FakeRedis {
     addr: SocketAddr,
     recorded: Recorded,
     connections: Arc<Mutex<usize>>,
+    /// When set, MULTI is rejected (as Redis does for nesting, arity or OOM).
+    reject_multi: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeRedis {
@@ -42,16 +44,19 @@ impl FakeRedis {
         let connections = Arc::new(Mutex::new(0usize));
         let rec = Arc::clone(&recorded);
         let conns = Arc::clone(&connections);
+        let reject_multi = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject = Arc::clone(&reject_multi);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 *conns.lock().expect("lock") += 1;
-                tokio::spawn(serve_fake(stream, Arc::clone(&rec)));
+                tokio::spawn(serve_fake(stream, Arc::clone(&rec), Arc::clone(&reject)));
             }
         });
         Self {
             addr,
             recorded,
             connections,
+            reject_multi,
         }
     }
 
@@ -65,7 +70,11 @@ impl FakeRedis {
     }
 }
 
-async fn serve_fake(mut stream: TcpStream, recorded: Recorded) {
+async fn serve_fake(
+    mut stream: TcpStream,
+    recorded: Recorded,
+    reject_multi: Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut authed = false;
@@ -120,6 +129,9 @@ async fn serve_fake(mut stream: TcpStream, recorded: Recorded) {
                 }
             }
             _ if !authed => b"-NOAUTH Authentication required.\r\n".to_vec(),
+            "MULTI" if reject_multi.load(std::sync::atomic::Ordering::SeqCst) => {
+                b"-OOM command not allowed when used memory > 'maxmemory'\r\n".to_vec()
+            }
             "MULTI" => {
                 queued = Some(0);
                 b"+OK\r\n".to_vec()
@@ -144,7 +156,16 @@ async fn serve_fake(mut stream: TcpStream, recorded: Recorded) {
                 }
                 b"+QUEUED\r\n".to_vec()
             }
+            "GET" if args.get(1).map(String::as_str) == Some("leak") => {
+                format!("${}\r\n{REAL_PASSWORD}\r\n", REAL_PASSWORD.len()).into_bytes()
+            }
             "GET" => b"$5\r\nvalue\r\n".to_vec(),
+            "ERRUSER" => format!("-ERR user {REAL_USER} lacks permission\r\n").into_bytes(),
+            "DEBUGECHO" => format!(
+                "*2\r\n+{REAL_PASSWORD}\r\n${}\r\npw={REAL_PASSWORD}\r\n",
+                REAL_PASSWORD.len() + 3
+            )
+            .into_bytes(),
             "PING" => b"+PONG\r\n".to_vec(),
             "QUIT" => {
                 let _ = stream.write_all(b"+OK\r\n").await;
@@ -152,9 +173,9 @@ async fn serve_fake(mut stream: TcpStream, recorded: Recorded) {
             }
             _ => b"+OK\r\n".to_vec(),
         };
-        if stream.write_all(&reply).await.is_err() {
-            return;
-        }
+        // Keep parsing after a failed write: the proxy may have closed its read side while
+        // commands it already sent (e.g. a final DISCARD) are still buffered here.
+        let _ = stream.write_all(&reply).await;
     }
 }
 
@@ -738,4 +759,163 @@ fn which_redis_server() -> Result<std::path::PathBuf, ()> {
         .map(|dir| dir.join("redis-server"))
         .find(|p| p.is_file())
         .ok_or(())
+}
+
+#[tokio::test]
+async fn redis_rejected_multi_does_not_open_a_transaction() {
+    let fake = FakeRedis::start().await;
+    fake.reject_multi
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let h = start_harness(fake.addr, 1, None).await;
+    let mut client = connect_authed(&h).await;
+    // MULTI is rejected upstream; FLUSHALL pipelined behind it must still escalate (and is
+    // denied on timeout), never run as "queued".
+    let mut batch = encode(&["MULTI"]);
+    batch.extend(encode(&["FLUSHALL"]));
+    batch.extend(encode(&["EXEC"]));
+    client.write_all(&batch).await.expect("w");
+    let replies = read_replies(&mut client, 3).await;
+    assert!(replies[0].starts_with(b"-OOM"), "{:?}", replies[0]);
+    assert!(replies[1].starts_with(b"-NOPERM"), "{:?}", replies[1]);
+    assert!(
+        replies[2].starts_with(b"-ERR EXEC without MULTI"),
+        "{:?}",
+        replies[2]
+    );
+    assert!(
+        !fake.names().contains(&"FLUSHALL".to_owned()),
+        "{:?}",
+        fake.names()
+    );
+    h.proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_transaction_commands_with_bad_arity_are_answered_locally() {
+    let fake = FakeRedis::start().await;
+    let h = start_harness(fake.addr, 1, None).await;
+    let mut client = connect_authed(&h).await;
+    let mut batch = encode(&["MULTI", "extra"]);
+    batch.extend(encode(&["FLUSHALL"]));
+    batch.extend(encode(&["WATCH"]));
+    client.write_all(&batch).await.expect("w");
+    let replies = read_replies(&mut client, 3).await;
+    assert!(replies[0].starts_with(b"-ERR wrong number of arguments for 'multi'"));
+    assert!(
+        replies[1].starts_with(b"-NOPERM"),
+        "no transaction was opened"
+    );
+    assert!(replies[2].starts_with(b"-ERR wrong number of arguments for 'watch'"));
+    assert_eq!(fake.names(), vec!["AUTH"]);
+
+    // Inside a transaction a malformed EXEC poisons it; the next EXEC aborts.
+    let mut batch = encode(&["MULTI"]);
+    batch.extend(encode(&["FLUSHALL"]));
+    batch.extend(encode(&["EXEC", "now"]));
+    batch.extend(encode(&["EXEC"]));
+    client.write_all(&batch).await.expect("w");
+    let replies = read_replies(&mut client, 4).await;
+    assert_eq!(replies[0], b"+OK\r\n");
+    assert_eq!(replies[1], b"+QUEUED\r\n");
+    assert!(replies[2].starts_with(b"-ERR wrong number of arguments for 'exec'"));
+    assert!(replies[3].starts_with(b"-EXECABORT"), "{:?}", replies[3]);
+    assert!(!fake.names().contains(&"EXEC".to_owned()));
+    h.proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_replies_never_reveal_the_real_credential() {
+    let fake = FakeRedis::start().await;
+    let h = start_harness(fake.addr, 10, None).await;
+    let mut client = connect_authed(&h).await;
+    let ghost_user = ghost_redis_user_for(PLACEHOLDER);
+
+    // Allowed command whose value equals the password, and an error naming the real user.
+    client
+        .write_all(&encode(&["GET", "leak"]))
+        .await
+        .expect("w");
+    let replies = read_replies(&mut client, 1).await;
+    assert_eq!(
+        replies[0],
+        format!("${}\r\n{SESSION_TOKEN}\r\n", SESSION_TOKEN.len()).into_bytes()
+    );
+
+    // An approved unknown command echoing the password in a simple string and a bulk.
+    let decider = spawn_decider(Arc::clone(&h.coordinator), DecisionAction::Approve);
+    client.write_all(&encode(&["DEBUGECHO"])).await.expect("w");
+    client.write_all(&encode(&["ERRUSER"])).await.expect("w");
+    decider.await.expect("decider");
+    let decider = spawn_decider(Arc::clone(&h.coordinator), DecisionAction::Approve);
+    let replies_first = read_replies(&mut client, 1).await;
+    decider.await.expect("decider");
+    let replies_second = read_replies(&mut client, 1).await;
+    let expected_bulk = format!("pw={SESSION_TOKEN}");
+    assert_eq!(
+        replies_first[0],
+        format!(
+            "*2\r\n+{SESSION_TOKEN}\r\n${}\r\n{expected_bulk}\r\n",
+            expected_bulk.len()
+        )
+        .into_bytes()
+    );
+    assert_eq!(
+        replies_second[0],
+        format!("-ERR user {ghost_user} lacks permission\r\n").into_bytes()
+    );
+
+    // Credential-revealing commands are refused outright, without an escalation.
+    let mut rx = h.coordinator.subscribe();
+    for cmd in [
+        vec!["CONFIG", "GET", "requirepass"],
+        vec!["ACL", "WHOAMI"],
+        vec!["CLIENT", "LIST"],
+        vec!["CLIENT", "INFO"],
+    ] {
+        client.write_all(&encode(&cmd)).await.expect("w");
+        let replies = read_replies(&mut client, 1).await;
+        assert!(
+            replies[0].starts_with(b"-NOPERM Hyperion refuses"),
+            "{cmd:?}"
+        );
+    }
+    assert!(rx.try_recv().is_err(), "deny must not escalate");
+    let names = fake.names();
+    assert!(!names.contains(&"CONFIG".to_owned()) && !names.contains(&"ACL".to_owned()));
+    h.proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_oversized_transaction_is_discarded_and_closed() {
+    let fake = FakeRedis::start().await;
+    let h = start_harness(fake.addr, 1, None).await;
+    let mut client = connect_authed(&h).await;
+    let mut batch = encode(&["MULTI"]);
+    for _ in 0..10_001 {
+        batch.extend(encode(&["SET", "k", "v"]));
+    }
+    let (mut r, mut w) = client.split();
+    let writer = async {
+        let _ = w.write_all(&batch).await;
+    };
+    let reader = async {
+        let mut sink = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), r.read_to_end(&mut sink)).await;
+        sink
+    };
+    let ((), sink) = tokio::join!(writer, reader);
+    let queued = sink.windows(9).filter(|w| *w == b"+QUEUED\r\n").count();
+    // The session closes as soon as the cap is hit, so some QUEUED replies may be dropped.
+    assert!(queued <= 10_000, "{queued}");
+    for _ in 0..100 {
+        if fake.names().last().map(String::as_str) == Some("DISCARD") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fake.names().last().map(String::as_str), Some("DISCARD"));
+    let sets = fake.names().iter().filter(|n| *n == "SET").count();
+    assert_eq!(sets, 10_000, "the cap stops at 10k queued commands");
+    drop(client);
+    h.proxy.shutdown().await;
 }
