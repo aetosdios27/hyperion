@@ -37,14 +37,26 @@ pub const CREDENTIAL_RETURNING_ACTIONS: &[&str] = &[
     "iam:CreateAccessKey",
     "iam:CreateServiceSpecificCredential",
     "iam:ResetServiceSpecificCredential",
+    "sts:GetWebIdentityToken",
     "sso:GetRoleCredentials",
-    "portal.sso:GetRoleCredentials",
+    "awsssoportal:GetRoleCredentials",
+    "sso-oidc:CreateToken*",
     "cognito-identity:GetCredentialsForIdentity",
+    "cognito-identity:GetOpenIdToken*",
     "ecr:GetAuthorizationToken",
+    "ecr-public:GetAuthorizationToken",
     "codeartifact:GetAuthorizationToken",
     "redshift:GetClusterCredentials*",
+    "redshift-serverless:GetCredentials",
+    "s3:CreateSession",
+    "s3express:CreateSession",
     "rds-db:connect",
 ];
+
+/// Default `allow` patterns: read-only identity calls that return no credentials.
+pub fn default_aws_allow() -> Vec<String> {
+    vec!["sts:GetCallerIdentity".to_owned()]
+}
 
 fn default_placeholder() -> String {
     DEFAULT_AWS_PLACEHOLDER.to_owned()
@@ -91,6 +103,10 @@ pub struct AwsConfig {
     /// Signing services the child may call. Empty means every service.
     #[serde(default)]
     pub allowed_services: Vec<String>,
+    /// `service:Action` globs exempt from `escalate` (never from the hard denylist or `deny`).
+    /// Defaults to `sts:GetCallerIdentity`.
+    #[serde(default = "default_aws_allow")]
+    pub allow: Vec<String>,
     /// `service:Action` globs that Freeze-and-Escalate. Replaces the defaults when set.
     #[serde(default = "default_aws_escalate")]
     pub escalate: Vec<String>,
@@ -112,6 +128,7 @@ impl Default for AwsConfig {
             enabled: false,
             credentials: default_placeholder(),
             allowed_services: Vec::new(),
+            allow: default_aws_allow(),
             escalate: default_aws_escalate(),
             deny: Vec::new(),
             extra_hosts: Vec::new(),
@@ -141,7 +158,11 @@ impl AwsConfig {
         if !is_valid_placeholder(&self.credentials) {
             return Err("credentials must be a HYP_GHOST_* placeholder".to_owned());
         }
-        for (name, list) in [("escalate", &self.escalate), ("deny", &self.deny)] {
+        for (name, list) in [
+            ("escalate", &self.escalate),
+            ("deny", &self.deny),
+            ("allow", &self.allow),
+        ] {
             if list.len() > MAX_AWS_PATTERNS {
                 return Err(format!("{name} has more than {MAX_AWS_PATTERNS} entries"));
             }
@@ -219,7 +240,8 @@ fn pattern_matches(pattern: &str, service: &str, action: &str) -> bool {
 
 const AWS_HOST_SUFFIXES: &[&str] = &[".amazonaws.com", ".amazonaws.com.cn", ".api.aws"];
 
-/// `true` for `*.amazonaws.com`, `*.amazonaws.com.cn` and `*.api.aws` (port stripped).
+/// `true` for any host under `*.amazonaws.com`, `*.amazonaws.com.cn` or `*.api.aws` (port
+/// stripped). This includes customer-controlled shapes; see [`is_aws_service_endpoint`].
 pub fn is_aws_host(host: &str) -> bool {
     let h = normalize_host(host);
     AWS_HOST_SUFFIXES
@@ -227,30 +249,129 @@ pub fn is_aws_host(host: &str) -> bool {
         .any(|sfx| h.ends_with(sfx) && h.len() > sfx.len())
 }
 
-/// Best-effort signing service derived from the endpoint host (independent of what the
-/// client claims in its credential scope), e.g. `bucket.s3.us-east-1.amazonaws.com` → `s3`.
-pub fn aws_service_from_host(host: &str) -> Option<String> {
+fn aws_host_labels(host: &str) -> Option<Vec<String>> {
     let h = normalize_host(host);
     let stem = AWS_HOST_SUFFIXES
         .iter()
         .find_map(|sfx| h.strip_suffix(sfx))?;
-    let labels: Vec<&str> = stem.split('.').collect();
-    if labels
+    let labels: Vec<String> = stem.split('.').map(ToOwned::to_owned).collect();
+    labels
         .iter()
-        .any(|l| *l == "s3" || l.starts_with("s3-") || *l == "s3express")
-    {
+        .all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .then_some(labels)
+}
+
+/// `us-east-1`, `eu-central-2`, `us-gov-west-1`, `cn-north-1`, `us-isob-east-1`, ...
+fn is_region(label: &str) -> bool {
+    let parts: Vec<&str> = label.split('-').collect();
+    let (geo, rest) = match parts.as_slice() {
+        [geo, rest @ ..] => (*geo, rest),
+        [] => return false,
+    };
+    let rest = match rest {
+        [p, more @ ..] if matches!(*p, "gov" | "iso" | "isob" | "isoe" | "isof") => more,
+        r => r,
+    };
+    geo.len() == 2
+        && geo.bytes().all(|b| b.is_ascii_lowercase())
+        && matches!(rest, [dir, n] if !dir.is_empty()
+            && dir.bytes().all(|b| b.is_ascii_lowercase())
+            && (1..=2).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Labels that only appear in customer-resource hostnames (EC2 public DNS, ELB, S3 static
+/// websites, API Gateway / VPC endpoints, RDS/ElastiCache/OpenSearch resource endpoints).
+fn is_customer_label(l: &str) -> bool {
+    l == "compute"
+        || l.starts_with("compute-")
+        || l == "elb"
+        || l.starts_with("s3-website")
+        || l == "execute-api"
+        || l == "vpce"
+        || l == "cache"
+        || (l.starts_with("ec2-") && l.as_bytes().get(4).is_some_and(u8::is_ascii_digit))
+        || l.starts_with("ip-")
+}
+
+fn is_s3_endpoint_label(l: &str) -> bool {
+    l == "s3"
+        || l == "s3-accesspoint"
+        || l == "s3-control"
+        || l == "s3-external-1"
+        || l.starts_with("s3express")
+        || l.strip_prefix("s3-").is_some_and(is_region)
+        || l.strip_prefix("s3-fips-").is_some_and(is_region)
+}
+
+/// AWS-defined prefixes in front of a service label (`api.ecr`, `runtime.sagemaker`,
+/// `portal.sso`, `data.iot`, ...).
+const ENDPOINT_PREFIXES: &[&str] = &["api", "runtime", "data", "portal", "streams"];
+
+/// `true` only for recognised AWS *service* endpoint shapes:
+/// `service[.region]`, `service.dualstack.region`, `prefix.service.region`, and the S3
+/// bucket virtual-host / path / access-point / directory-bucket forms. Customer-resource
+/// hostnames (EC2 public DNS, ELB, S3 websites, execute-api, VPC endpoints) are excluded.
+pub fn is_aws_service_endpoint(host: &str) -> bool {
+    let Some(labels) = aws_host_labels(host) else {
+        return false;
+    };
+    if labels.iter().any(|l| is_customer_label(l)) {
+        return false;
+    }
+    let l: Vec<&str> = labels.iter().map(String::as_str).collect();
+    // S3: `[bucket labels...].<s3 endpoint>[.dualstack][.region]` (bucket names may be dotted).
+    if let Some(i) = l.iter().position(|x| is_s3_endpoint_label(x)) {
+        return match &l[i + 1..] {
+            [] => true,
+            [r] => is_region(r),
+            ["dualstack", r] => is_region(r),
+            _ => false,
+        };
+    }
+    match l.as_slice() {
+        [_svc] => true,
+        [_svc, r] if is_region(r) => true,
+        [_svc, "dualstack", r] if is_region(r) => true,
+        [p, _svc, r] if ENDPOINT_PREFIXES.contains(p) && is_region(r) => true,
+        _ => false,
+    }
+}
+
+/// Signing name for a host-derived service label (`email` → `ses`, ...).
+fn alias_service(label: &str) -> String {
+    match label {
+        "email" => "ses",
+        "oidc" => "sso-oidc",
+        "s3express" => "s3",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// Best-effort signing service derived from the endpoint host (independent of what the
+/// client claims in its credential scope), e.g. `bucket.s3.us-east-1.amazonaws.com` → `s3`.
+pub fn aws_service_from_host(host: &str) -> Option<String> {
+    let labels = aws_host_labels(host)?;
+    if labels.iter().any(|l| is_s3_endpoint_label(l)) {
         return Some("s3".to_owned());
     }
     let first = labels.first()?;
-    let first = first.strip_suffix("-fips").unwrap_or(first);
-    if first.is_empty()
-        || !first
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return None;
+    if first == "portal" && labels.get(1).is_some_and(|l| l == "sso") {
+        return Some("awsssoportal".to_owned());
     }
-    Some(first.to_owned())
+    let svc = if ENDPOINT_PREFIXES.contains(&first.as_str()) && labels.len() >= 3 {
+        labels.get(1)?
+    } else {
+        first
+    };
+    let svc = svc.strip_suffix("-fips").unwrap_or(svc);
+    (!svc.is_empty()).then(|| alias_service(svc))
 }
 
 /// What a request does, as far as the broker can tell cheaply.
@@ -260,12 +381,12 @@ pub struct AwsOperation {
     pub service: String,
     /// Service derived from the host, when derivable.
     pub host_service: Option<String>,
-    /// API action, when derivable (`X-Amz-Target`, `Action=`, RPCv2 path, S3 heuristics).
+    /// API action, when derivable from the service's own protocol.
     pub action: Option<String>,
 }
 
 impl AwsOperation {
-    /// `service:Action` (or `service:*unknown*`) for audit rows.
+    /// `service:Action` (or `service:<unknown>`) for audit rows.
     pub fn label(&self) -> String {
         format!(
             "{}:{}",
@@ -279,30 +400,90 @@ fn valid_action_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_AWS_PATTERN_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn action_from_form(form: &str) -> Option<String> {
+/// Services that speak the AWS query protocol (`Action=` selects the operation).
+const QUERY_PROTOCOL_SERVICES: &[&str] = &[
+    "sts",
+    "iam",
+    "ec2",
+    "sns",
+    "rds",
+    "elasticloadbalancing",
+    "autoscaling",
+    "cloudformation",
+    "monitoring",
+    "ses",
+    "redshift",
+    "elasticache",
+    "elasticbeanstalk",
+    "sdb",
+    "cloudsearch",
+    "importexport",
+];
+
+/// Services whose credential-issuing operations are REST paths.
+const REST_CREDENTIAL_SERVICES: &[&str] = &["sso-oidc", "awsssoportal"];
+
+/// Credential-issuing services: an operation that cannot be classified there is denied.
+pub const CREDENTIAL_ISSUING_SERVICES: &[&str] =
+    &["sts", "sso", "sso-oidc", "awsssoportal", "cognito-identity"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    S3,
+    Query,
+    RestCredential,
+    Json,
+}
+
+fn protocol_of(service: &str) -> Protocol {
+    if service == "s3" || service == "s3express" || service.starts_with("s3-") {
+        Protocol::S3
+    } else if QUERY_PROTOCOL_SERVICES.contains(&service) {
+        Protocol::Query
+    } else if REST_CREDENTIAL_SERVICES.contains(&service) {
+        Protocol::RestCredential
+    } else {
+        Protocol::Json
+    }
+}
+
+/// All `Action` values in a query/form string. Parameter names are percent-decoded.
+fn form_actions(form: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
     for pair in form.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == "Action" {
-            let decoded = percent_decode_strict(v, "Action").ok()?;
-            let s = String::from_utf8(decoded).ok()?;
-            return valid_action_name(&s).then_some(s);
+        let key = percent_decode_strict(k, "query").map_err(|e| e.to_string())?;
+        if key.eq_ignore_ascii_case(b"action") {
+            let decoded = percent_decode_strict(v, "Action").map_err(|e| e.to_string())?;
+            let s = String::from_utf8(decoded).map_err(|_| "non-UTF-8 Action".to_owned())?;
+            if !valid_action_name(&s) {
+                return Err("malformed Action parameter".to_owned());
+            }
+            out.push(s);
         }
     }
-    None
+    Ok(out)
+}
+
+fn query_has(query: &str, name: &str) -> bool {
+    query.split('&').any(|p| {
+        let k = p.split_once('=').map_or(p, |(k, _)| k);
+        percent_decode_strict(k, "query").is_ok_and(|d| d == name.as_bytes())
+    })
 }
 
 fn s3_action(method: &str, path: &str, query: Option<&str>, host: &str) -> Option<String> {
     let q = query.unwrap_or("");
-    let has = |name: &str| {
-        q.split('&')
-            .any(|p| p.split_once('=').map_or(p, |(k, _)| k) == name)
-    };
+    let has = |name: &str| query_has(q, name);
     let h = normalize_host(host);
     // Virtual-hosted style (`bucket.s3...`) puts the bucket in the host; path style in the path.
     let virtual_hosted = h
         .split('.')
         .next()
-        .is_some_and(|first| first != "s3" && !first.starts_with("s3-") && first != "s3express");
+        .is_some_and(|first| !is_s3_endpoint_label(first));
     let trimmed = path.trim_start_matches('/');
     let has_key = if virtual_hosted {
         !trimmed.is_empty()
@@ -310,6 +491,8 @@ fn s3_action(method: &str, path: &str, query: Option<&str>, host: &str) -> Optio
         trimmed.split_once('/').is_some_and(|(_, k)| !k.is_empty())
     };
     let action = match method {
+        // S3 Express directory buckets: returns session credentials.
+        "GET" if has("session") => "CreateSession",
         "DELETE" if has("policy") => "DeleteBucketPolicy",
         "DELETE" if has("uploadId") => "AbortMultipartUpload",
         "DELETE" if has_key => "DeleteObject",
@@ -327,7 +510,23 @@ fn s3_action(method: &str, path: &str, query: Option<&str>, host: &str) -> Optio
     Some(action.to_owned())
 }
 
-/// Derives service and action. `headers` names may be any case.
+fn rest_credential_action(service: &str, path: &str) -> Option<String> {
+    let action = match (service, path.trim_end_matches('/')) {
+        ("sso-oidc", "/token") => "CreateToken",
+        ("sso-oidc", "/client/register") => "RegisterClient",
+        ("sso-oidc", "/device_authorization") => "StartDeviceAuthorization",
+        ("awsssoportal", "/federation/credentials") => "GetRoleCredentials",
+        ("awsssoportal", "/assignment/roles") => "ListAccountRoles",
+        ("awsssoportal", "/assignment/accounts") => "ListAccounts",
+        ("awsssoportal", "/logout") => "Logout",
+        _ => return None,
+    };
+    Some(action.to_owned())
+}
+
+/// Derives service and action using ONLY the operation selector of the service's protocol:
+/// S3 REST rules for S3, `Action` for query services, `X-Amz-Target` (or the RPCv2 path) for
+/// JSON services. Ambiguous or conflicting selectors are an error (the broker denies).
 pub fn classify_aws_request(
     service: &str,
     host: &str,
@@ -336,59 +535,74 @@ pub fn classify_aws_request(
     query: Option<&str>,
     headers: &[(String, String)],
     body: &[u8],
-) -> AwsOperation {
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
+) -> Result<AwsOperation, String> {
     let host_service = aws_service_from_host(host);
-    let mut action: Option<String> = None;
-
-    if let Some(target) = header("x-amz-target") {
-        action = target
-            .rsplit('.')
-            .next()
-            .map(str::trim)
-            .filter(|a| valid_action_name(a))
-            .map(ToOwned::to_owned);
-    }
-    if action.is_none()
-        && let Some(q) = query
+    let protocol = protocol_of(service);
+    if let Some(hs) = host_service.as_deref()
+        && protocol_of(hs) != protocol
     {
-        action = action_from_form(q);
+        return Err(format!(
+            "credential scope service '{service}' does not match the endpoint's protocol"
+        ));
     }
-    if action.is_none()
-        && header("content-type").is_some_and(|ct| {
-            ct.to_ascii_lowercase()
+    let targets: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-target"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let is_form = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.to_ascii_lowercase()
                 .starts_with("application/x-www-form-urlencoded")
-        })
-        && body.len() <= MAX_ACTION_SCAN_BYTES
-        && let Ok(text) = std::str::from_utf8(body)
-    {
-        action = action_from_form(text);
-    }
-    if action.is_none() {
-        // Smithy RPCv2: `/service/<Name>/operation/<Op>`.
-        let segs: Vec<&str> = path.split('/').collect();
-        if segs.len() == 5
-            && segs[1] == "service"
-            && segs[3] == "operation"
-            && valid_action_name(segs[4])
-        {
-            action = Some(segs[4].to_owned());
+    });
+
+    let action = match protocol {
+        Protocol::S3 => s3_action(&method.to_ascii_uppercase(), path, query, host),
+        Protocol::RestCredential => rest_credential_action(service, path),
+        Protocol::Query => {
+            if !targets.is_empty() {
+                return Err("X-Amz-Target on a query-protocol service".to_owned());
+            }
+            let mut actions = form_actions(query.unwrap_or(""))?;
+            if is_form {
+                if body.len() > MAX_ACTION_SCAN_BYTES {
+                    return Err("form body too large to classify".to_owned());
+                }
+                let text =
+                    std::str::from_utf8(body).map_err(|_| "non-UTF-8 form body".to_owned())?;
+                actions.extend(form_actions(text)?);
+            }
+            match actions.as_slice() {
+                [] => None,
+                [one] => Some(one.clone()),
+                _ => return Err("duplicate or conflicting Action parameters".to_owned()),
+            }
         }
-    }
-    let is_s3 = service == "s3" || host_service.as_deref() == Some("s3");
-    if action.is_none() && is_s3 {
-        action = s3_action(&method.to_ascii_uppercase(), path, query, host);
-    }
-    AwsOperation {
+        Protocol::Json => match targets.as_slice() {
+            [] => {
+                // Smithy RPCv2: `/service/<Name>/operation/<Op>`.
+                let segs: Vec<&str> = path.split('/').collect();
+                (segs.len() == 5
+                    && segs[1] == "service"
+                    && segs[3] == "operation"
+                    && valid_action_name(segs[4]))
+                .then(|| segs[4].to_owned())
+            }
+            [target] => {
+                let a = target.rsplit('.').next().map(str::trim).unwrap_or("");
+                if !valid_action_name(a) {
+                    return Err("malformed X-Amz-Target".to_owned());
+                }
+                Some(a.to_owned())
+            }
+            _ => return Err("multiple X-Amz-Target headers".to_owned()),
+        },
+    };
+    Ok(AwsOperation {
         service: service.to_owned(),
         host_service,
         action,
-    }
+    })
 }
 
 /// Outcome of the `[aws]` policy for one operation.
@@ -407,8 +621,8 @@ pub enum AwsVerdict {
 
 impl AwsConfig {
     /// Evaluates `op` against the hard-coded credential-returning denylist, then `deny`, then
-    /// `allowed_services`, then `escalate`. Both the scope service and the host-derived
-    /// service are checked; the strictest outcome wins.
+    /// `allowed_services`, then `allow`, then `escalate`. Both the scope service and the
+    /// host-derived service are checked; the strictest outcome wins.
     pub fn evaluate(&self, op: &AwsOperation) -> AwsVerdict {
         let action = op.action.as_deref().unwrap_or("");
         let mut services: Vec<&str> = vec![op.service.as_str()];
@@ -425,18 +639,14 @@ impl AwsConfig {
                 .map(ToOwned::to_owned)
         };
 
-        // An unknown action on a service with credential-returning actions cannot be proven
-        // safe, so it is treated like the riskiest action of that service.
+        // An operation that cannot be classified on a credential-issuing service cannot be
+        // proven safe, so it is treated like the riskiest action of that service.
         let unknown_on_cred_service = op.action.is_none()
-            && CREDENTIAL_RETURNING_ACTIONS.iter().any(|p| {
-                p.split_once(':')
-                    .is_some_and(|(svc, _)| services.iter().any(|s| glob_match(svc, s)))
-            })
             && services
                 .iter()
-                .any(|s| matches!(*s, "sts" | "sso" | "portal.sso" | "cognito-identity"));
+                .any(|s| CREDENTIAL_ISSUING_SERVICES.contains(s));
         if let Some(p) = any(CREDENTIAL_RETURNING_ACTIONS.to_vec())
-            .or_else(|| unknown_on_cred_service.then(|| "unknown-action".to_owned()))
+            .or_else(|| unknown_on_cred_service.then(|| "unclassified-operation".to_owned()))
         {
             return AwsVerdict::Deny {
                 rule_id: "aws-credential-returning".to_owned(),
@@ -460,6 +670,9 @@ impl AwsConfig {
                 rule_id: "aws-service-not-allowed".to_owned(),
                 reason: format!("AWS service for {label} is not in [aws] allowed_services"),
             };
+        }
+        if op.action.is_some() && any(self.allow.iter().map(String::as_str).collect()).is_some() {
+            return AwsVerdict::Defer;
         }
         if let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
             return AwsVerdict::Freeze {
@@ -631,7 +844,7 @@ mod tests {
             &h(&[("X-Amz-Target", "DynamoDB_20120810.DeleteTable")]),
             b"{}",
         );
-        assert_eq!(o.action.as_deref(), Some("DeleteTable"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("DeleteTable"));
         let o = classify_aws_request(
             "iam",
             "iam.amazonaws.com",
@@ -641,7 +854,7 @@ mod tests {
             &[],
             b"",
         );
-        assert_eq!(o.action.as_deref(), Some("ListUsers"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("ListUsers"));
         let o = classify_aws_request(
             "sts",
             "sts.amazonaws.com",
@@ -654,7 +867,7 @@ mod tests {
             )]),
             b"Action=AssumeRole&Version=2011-06-15&RoleArn=x",
         );
-        assert_eq!(o.action.as_deref(), Some("AssumeRole"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("AssumeRole"));
         let o = classify_aws_request(
             "s3",
             "bucket.s3.amazonaws.com",
@@ -664,7 +877,7 @@ mod tests {
             &[],
             b"",
         );
-        assert_eq!(o.action.as_deref(), Some("DeleteBucket"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("DeleteBucket"));
         let o = classify_aws_request(
             "s3",
             "s3.us-east-1.amazonaws.com",
@@ -674,7 +887,7 @@ mod tests {
             &[],
             b"",
         );
-        assert_eq!(o.action.as_deref(), Some("DeleteBucket"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("DeleteBucket"));
         let o = classify_aws_request(
             "s3",
             "s3.us-east-1.amazonaws.com",
@@ -684,20 +897,20 @@ mod tests {
             &[],
             b"",
         );
-        assert_eq!(o.action.as_deref(), Some("DeleteObject"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("DeleteObject"));
         let o = classify_aws_request("s3", "bucket.s3.amazonaws.com", "GET", "/k", None, &[], b"");
-        assert_eq!(o.action.as_deref(), Some("GetObject"));
+        assert_eq!(o.expect("classify").action.as_deref(), Some("GetObject"));
         let o = classify_aws_request(
-            "cloudwatch",
-            "monitoring.us-east-1.amazonaws.com",
+            "logs",
+            "logs.us-east-1.amazonaws.com",
             "POST",
             "/service/GraniteServiceVersion20100801/operation/DeleteAlarms",
             None,
             &[],
             b"",
         );
-        assert_eq!(o.action.as_deref(), Some("DeleteAlarms"));
-        // Malformed action names are ignored, not trusted.
+        assert_eq!(o.expect("classify").action.as_deref(), Some("DeleteAlarms"));
+        // Malformed action names are rejected, not trusted.
         let o = classify_aws_request(
             "iam",
             "iam.amazonaws.com",
@@ -707,7 +920,273 @@ mod tests {
             &[],
             b"",
         );
-        assert_eq!(o.action, None);
+        assert!(o.is_err());
+    }
+
+    fn hv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    const FORM: (&str, &str) = (
+        "content-type",
+        "application/x-www-form-urlencoded; charset=utf-8",
+    );
+
+    #[test]
+    fn operation_selector_follows_the_service_protocol() {
+        // X-Amz-Target cannot shadow an STS form Action: it is a conflict on a query service.
+        assert!(
+            classify_aws_request(
+                "sts",
+                "sts.amazonaws.com",
+                "POST",
+                "/",
+                None,
+                &hv(&[FORM, ("x-amz-target", "Foo.GetCallerIdentity")]),
+                b"Action=AssumeRole",
+            )
+            .is_err()
+        );
+        // Action in both query and form, or twice, is a conflict.
+        for (q, body) in [
+            (Some("Action=GetCallerIdentity"), &b"Action=AssumeRole"[..]),
+            (None, &b"Action=GetCallerIdentity&Action=AssumeRole"[..]),
+        ] {
+            assert!(
+                classify_aws_request(
+                    "sts",
+                    "sts.amazonaws.com",
+                    "POST",
+                    "/",
+                    q,
+                    &hv(&[FORM]),
+                    body
+                )
+                .is_err()
+            );
+        }
+        // Encoded parameter names are decoded before comparing.
+        let o = classify_aws_request(
+            "sts",
+            "sts.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &hv(&[FORM]),
+            b"%41ction=AssumeRole",
+        )
+        .expect("classify");
+        assert_eq!(o.action.as_deref(), Some("AssumeRole"));
+        // S3 REST rules ignore X-Amz-Target and Action parameters.
+        let o = classify_aws_request(
+            "s3",
+            "bucket.s3.us-east-1.amazonaws.com",
+            "PUT",
+            "/",
+            Some("policy&Action=GetObject"),
+            &hv(&[("x-amz-target", "S3.GetObject")]),
+            b"{}",
+        )
+        .expect("classify");
+        assert_eq!(o.action.as_deref(), Some("PutBucketPolicy"));
+        // JSON services use X-Amz-Target only; two targets are a conflict.
+        assert!(
+            classify_aws_request(
+                "dynamodb",
+                "dynamodb.us-east-1.amazonaws.com",
+                "POST",
+                "/",
+                None,
+                &hv(&[
+                    ("x-amz-target", "A.GetItem"),
+                    ("x-amz-target", "A.DeleteTable")
+                ]),
+                b"{}",
+            )
+            .is_err()
+        );
+        // A scope service whose protocol differs from the endpoint's is a conflict.
+        assert!(
+            classify_aws_request(
+                "s3",
+                "iam.amazonaws.com",
+                "GET",
+                "/",
+                Some("Action=ListUsers"),
+                &[],
+                b""
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_issuing_operations_are_hard_denied() {
+        let cfg = AwsConfig::default();
+        let deny = |svc: &str,
+                    host: &str,
+                    method: &str,
+                    path: &str,
+                    q: Option<&str>,
+                    h: &[(&str, &str)],
+                    body: &[u8]| {
+            let op =
+                classify_aws_request(svc, host, method, path, q, &hv(h), body).expect("classify");
+            assert!(
+                matches!(cfg.evaluate(&op), AwsVerdict::Deny { .. }),
+                "{op:?} must be denied"
+            );
+        };
+        deny(
+            "s3express",
+            "mybucket--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com",
+            "GET",
+            "/",
+            Some("session"),
+            &[],
+            b"",
+        );
+        deny(
+            "sts",
+            "sts.us-west-2.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[FORM],
+            b"Action=GetWebIdentityToken",
+        );
+        deny(
+            "ecr-public",
+            "api.ecr-public.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[(
+                "x-amz-target",
+                "SpencerFrontendService.GetAuthorizationToken",
+            )],
+            b"{}",
+        );
+        deny(
+            "redshift-serverless",
+            "redshift-serverless.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[("x-amz-target", "RedshiftServerless.GetCredentials")],
+            b"{}",
+        );
+        deny(
+            "redshift",
+            "redshift.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[FORM],
+            b"Action=GetClusterCredentialsWithIAM",
+        );
+        deny(
+            "codeartifact",
+            "codeartifact.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[("x-amz-target", "CodeArtifact.GetAuthorizationToken")],
+            b"",
+        );
+        deny(
+            "cognito-identity",
+            "cognito-identity.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[("x-amz-target", "AWSCognitoIdentityService.GetOpenIdToken")],
+            b"{}",
+        );
+        deny(
+            "cognito-identity",
+            "cognito-identity.us-east-1.amazonaws.com",
+            "POST",
+            "/",
+            None,
+            &[(
+                "x-amz-target",
+                "AWSCognitoIdentityService.GetCredentialsForIdentity",
+            )],
+            b"{}",
+        );
+        deny(
+            "sso-oidc",
+            "oidc.us-east-1.amazonaws.com",
+            "POST",
+            "/token",
+            None,
+            &[],
+            b"{}",
+        );
+        deny(
+            "awsssoportal",
+            "portal.sso.us-east-1.amazonaws.com",
+            "GET",
+            "/federation/credentials",
+            None,
+            &[],
+            b"",
+        );
+        // Unclassifiable operations on credential-issuing services.
+        deny(
+            "sso-oidc",
+            "oidc.us-east-1.amazonaws.com",
+            "POST",
+            "/something/new",
+            None,
+            &[],
+            b"{}",
+        );
+        deny("sts", "sts.amazonaws.com", "POST", "/", None, &[], b"");
+    }
+
+    #[test]
+    fn only_aws_service_endpoint_shapes_are_recognised() {
+        for good in [
+            "iam.amazonaws.com",
+            "sts.amazonaws.com",
+            "sts.us-west-2.amazonaws.com",
+            "ec2-fips.us-gov-west-1.amazonaws.com",
+            "s3.amazonaws.com",
+            "s3-us-west-2.amazonaws.com",
+            "bucket.s3.amazonaws.com",
+            "bucket.s3.us-east-1.amazonaws.com",
+            "my.bucket.name.s3.us-east-1.amazonaws.com",
+            "bucket.s3.dualstack.us-east-1.amazonaws.com",
+            "ap-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
+            "b--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com",
+            "api.ecr-public.us-east-1.amazonaws.com",
+            "portal.sso.us-east-1.amazonaws.com",
+            "runtime.sagemaker.us-east-1.amazonaws.com",
+            "ec2.cn-north-1.amazonaws.com.cn",
+            "lambda.us-east-1.api.aws",
+        ] {
+            assert!(is_aws_service_endpoint(good), "{good}");
+        }
+        for bad in [
+            "ec2-1-2-3-4.compute-1.amazonaws.com",
+            "ec2-1-2-3-4.us-west-2.compute.amazonaws.com",
+            "my-lb-123.us-east-1.elb.amazonaws.com",
+            "bucket.s3-website-us-east-1.amazonaws.com",
+            "bucket.s3-website.us-east-1.amazonaws.com",
+            "abc123.execute-api.us-east-1.amazonaws.com",
+            "vpce-1.sts.us-east-1.vpce.amazonaws.com",
+            "mydb.abc.us-east-1.rds.amazonaws.com",
+            "search-x.us-east-1.es.amazonaws.com",
+            "attacker.example.com",
+            "amazonaws.com",
+        ] {
+            assert!(!is_aws_service_endpoint(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -725,8 +1204,16 @@ mod tests {
             cfg.evaluate(&op("sts", "sts.amazonaws.com", None)),
             AwsVerdict::Deny { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             cfg.evaluate(&op("sts", "sts.amazonaws.com", Some("GetCallerIdentity"))),
+            AwsVerdict::Defer
+        );
+        assert!(matches!(
+            cfg.evaluate(&op(
+                "sts",
+                "sts.amazonaws.com",
+                Some("DecodeAuthorizationMessage")
+            )),
             AwsVerdict::Freeze { .. }
         ));
         assert!(matches!(
@@ -946,7 +1433,7 @@ mod tests {
                 ("content-type".to_owned(), "application/x-www-form-urlencoded".to_owned()),
             ];
             let op = classify_aws_request("s3", "b.s3.amazonaws.com", "DELETE", &path, Some(&query), &headers, &body);
-            let _ = AwsConfig::default().evaluate(&op);
+            if let Ok(op) = op { let _ = AwsConfig::default().evaluate(&op); }
         }
 
         #[test]

@@ -21,7 +21,7 @@ pub mod vault;
 pub use aws::{
     AwsConfig, AwsCredentials, AwsOperation, AwsVerdict, CREDENTIAL_RETURNING_ACTIONS,
     DEFAULT_AWS_PLACEHOLDER, classify_aws_request, generate_ghost_secret_access_key,
-    ghost_access_key_id_for, is_aws_host, parse_aws_credentials,
+    ghost_access_key_id_for, is_aws_host, is_aws_service_endpoint, parse_aws_credentials,
 };
 pub use aws_sigv4::AwsSigError;
 pub use bundle::{
