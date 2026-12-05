@@ -403,6 +403,20 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
                 let path = escalation.capability_path.clone().expect("capability path");
                 let token = path.split_once("token=").expect("token").1.to_owned();
                 assert_eq!(escalation.rule_id.as_deref(), Some("aws:iam:ListUsers"));
+                // Brokered AWS escalations are not editable (E3).
+                let edit = coordinator.decide(
+                    &escalation.id,
+                    &token,
+                    DecisionRequest {
+                        action: DecisionAction::Edit,
+                        edited_headers: None,
+                        edited_body: Some("Action=CreateAccessKey".to_owned()),
+                        reason: None,
+                        remember_session: false,
+                    },
+                    now_ms(),
+                );
+                assert!(edit.is_err(), "edit must be refused");
                 coordinator
                     .decide(
                         &escalation.id,

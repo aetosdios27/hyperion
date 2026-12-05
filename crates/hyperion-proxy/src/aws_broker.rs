@@ -17,8 +17,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
-use http::{HeaderMap, Uri};
+use http::{HeaderMap, Response, Uri};
+use http_body_util::BodyExt;
+use hudsucker::Body;
 use hyperion_core::aws_sigv4::{
     AwsSigError, CanonicalInput, CredentialScope, STREAMING_PAYLOAD_PREFIX,
     STREAMING_UNSIGNED_PAYLOAD_TRAILER, UNSIGNED_PAYLOAD, UriEncodingMode, build_authorization,
@@ -29,7 +32,7 @@ use hyperion_core::aws_sigv4::{
 use hyperion_core::{
     AwsConfig, AwsOperation, AwsVerdict, InjectedSecret, SecretValue, SecretVault,
     classify_aws_request, generate_ghost_secret_access_key, ghost_access_key_id_for, is_aws_host,
-    normalize_host, parse_aws_credentials,
+    is_aws_service_endpoint, normalize_host, parse_aws_credentials,
 };
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -178,8 +181,15 @@ impl AwsBroker {
         }
     }
 
-    fn is_broker_host(&self, host: &str) -> bool {
-        is_aws_host(host) || self.extra_hosts.iter().any(|h| *h == normalize_host(host))
+    /// `true` for every host the broker must see in clear (MITM, never TLS-splice): any
+    /// `*.amazonaws.com` / `*.amazonaws.com.cn` / `*.api.aws` host and `[aws] extra_hosts`.
+    pub fn must_intercept(&self, host: &str) -> bool {
+        is_aws_host(host) || self.is_trusted_extra_host(host)
+    }
+
+    fn is_trusted_extra_host(&self, host: &str) -> bool {
+        let h = normalize_host(host);
+        self.extra_hosts.contains(&h)
     }
 
     fn foreign(&self, what: &str) -> AwsInspection {
@@ -214,56 +224,102 @@ impl AwsBroker {
                 "the AWS credential placeholder may not be sent in a request",
             );
         }
-        if !self.is_broker_host(host) {
+
+        // 1. Validate every auth input before choosing a path.
+        let query = uri.query();
+        let auth = match collect_auth_inputs(headers, query) {
+            Ok(a) => a,
+            Err(msg) => return reject(AWS_BROKER_RULE_ID, msg),
+        };
+        let header_auth = auth.header.as_deref().filter(|v| is_aws_authorization(v));
+        let query_auth = auth.presign_credential.is_some() || auth.sigv2_key.is_some();
+        if header_auth.is_none() && !query_auth {
             return AwsInspection::NotBrokered;
         }
+        if header_auth.is_some() && query_auth {
+            return reject(AWS_BROKER_RULE_ID, "mixed header and query-string AWS auth");
+        }
+        let ghost = self.ghost_access_key_id.as_str();
+        let mentions_ghost = header_auth.is_some_and(|v| v.contains(ghost))
+            || auth
+                .presign_credential
+                .as_deref()
+                .is_some_and(|c| c.contains(ghost))
+            || auth.sigv2_key.as_deref().is_some_and(|k| k.contains(ghost));
+        let trusted_extra = self.is_trusted_extra_host(host);
+        let aws_like = is_aws_host(host) || trusted_extra;
 
-        let query = uri.query();
-        if let Some(q) = query
-            && let Some(cred) = presigned_credential(q)
-        {
-            return if cred.contains(&self.ghost_access_key_id) {
-                reject(
+        // 2. Query-string auth (presigned URLs) is never brokered.
+        if query_auth {
+            if mentions_ghost {
+                return reject(
                     AWS_BROKER_RULE_ID,
-                    "presigned AWS URLs (X-Amz-Signature) are not brokered; use header signing",
-                )
+                    "presigned / query-string AWS auth with the ghost key is not brokered; use header signing",
+                );
+            }
+            if auth.sigv2_key.is_some() && aws_like {
+                return reject(
+                    AWS_BROKER_RULE_ID,
+                    "SigV2 query-string auth is not supported",
+                );
+            }
+            return if aws_like {
+                self.foreign("the presigned URL's AWS access key id")
             } else {
-                // Presigned URLs minted elsewhere are bearer capability URLs, not child creds.
+                AwsInspection::NotBrokered
+            };
+        }
+        let Some(auth_value) = header_auth else {
+            return AwsInspection::NotBrokered;
+        };
+
+        // 3. Ghost auth is only honoured on recognised AWS service endpoints over HTTPS, or on
+        //    explicitly trusted `[aws] extra_hosts` (which may be plain HTTP, e.g. LocalStack).
+        let https = uri.scheme_str() == Some("https");
+        let endpoint_ok = trusted_extra || (https && is_aws_service_endpoint(host));
+        if mentions_ghost && !endpoint_ok {
+            return reject(
+                AWS_BROKER_RULE_ID,
+                "ghost AWS credentials are only brokered to AWS service endpoints over HTTPS",
+            );
+        }
+        let parsed = match parse_sigv4_authorization(auth_value) {
+            Ok(p) => p,
+            Err(err) if mentions_ghost => {
+                return reject(
+                    AWS_BROKER_RULE_ID,
+                    format!("ghost-keyed request rejected: {err}"),
+                );
+            }
+            Err(_) if aws_like => return self.foreign("the request's AWS signature"),
+            Err(_) => return AwsInspection::NotBrokered,
+        };
+        if parsed.scope.access_key_id != ghost {
+            return if aws_like {
+                self.foreign("the request's AWS access key id")
+            } else {
                 AwsInspection::NotBrokered
             };
         }
 
-        let mut auth_values = headers.get_all(header::AUTHORIZATION).iter();
-        let Some(auth) = auth_values.next() else {
-            return AwsInspection::NotBrokered;
-        };
-        if auth_values.next().is_some() {
-            return reject(AWS_BROKER_RULE_ID, "multiple Authorization headers");
+        // 4. Bind the signed host to the authority actually dialed.
+        if let Err(msg) = check_host_binding(headers, uri) {
+            return reject(AWS_BROKER_RULE_ID, msg);
         }
-        let Ok(auth) = auth.to_str() else {
-            return reject(AWS_BROKER_RULE_ID, "non-ASCII Authorization header");
-        };
-        if !is_aws_authorization(auth) {
-            return AwsInspection::NotBrokered;
-        }
-        let parsed = match parse_sigv4_authorization(auth) {
-            Ok(p) => p,
-            Err(err) => {
-                return if auth.contains(&self.ghost_access_key_id) {
-                    reject(
-                        AWS_BROKER_RULE_ID,
-                        format!("ghost-keyed request rejected: {err}"),
-                    )
-                } else {
-                    self.foreign("the request's AWS signature")
-                };
+        // 5. Every operation-selecting or AWS header present must be signed.
+        for name in headers.keys() {
+            let n = name.as_str();
+            let must_sign = n == "content-type" || n == "x-amz-target" || n.starts_with("x-amz-");
+            if must_sign && !parsed.signed_headers.iter().any(|h| h == n) {
+                return reject(
+                    AWS_BROKER_RULE_ID,
+                    format!("header '{n}' is present but not covered by the SigV4 signature"),
+                );
             }
-        };
-        if parsed.scope.access_key_id != self.ghost_access_key_id {
-            return self.foreign("the request's AWS access key id");
         }
 
-        // Payload: only unsigned or single-shot hashed bodies can be re-signed.
+        // 6. Payload: the body must be bound by the signature, except S3 unsigned payloads
+        //    over HTTPS.
         let content_sha = match single_header(headers, X_AMZ_CONTENT_SHA256) {
             Ok(v) => v,
             Err(msg) => return reject(AWS_BROKER_RULE_ID, msg),
@@ -272,11 +328,13 @@ impl AwsBroker {
             v.to_str()
                 .map_or(true, |s| s.to_ascii_lowercase().contains("aws-chunked"))
         });
+        let s3_https =
+            https && UriEncodingMode::for_service(&parsed.scope.service) == UriEncodingMode::S3;
         let payload = match content_sha.as_deref() {
-            Some(v) if v == STREAMING_UNSIGNED_PAYLOAD_TRAILER => {
-                PayloadMode::Literal(v.to_owned())
-            }
-            Some(v) if v.starts_with(STREAMING_PAYLOAD_PREFIX) => {
+            Some(v)
+                if v.starts_with(STREAMING_PAYLOAD_PREFIX)
+                    && v != STREAMING_UNSIGNED_PAYLOAD_TRAILER =>
+            {
                 return reject(
                     AWS_STREAMING_RULE_ID,
                     "signed aws-chunked streaming payloads cannot be re-signed by the AWS broker; \
@@ -284,13 +342,21 @@ impl AwsBroker {
                      UNSIGNED-PAYLOAD or unsigned trailers)",
                 );
             }
+            Some(v) if v == STREAMING_UNSIGNED_PAYLOAD_TRAILER || v == UNSIGNED_PAYLOAD => {
+                if !s3_https {
+                    return reject(
+                        AWS_BROKER_RULE_ID,
+                        "unsigned payloads are only brokered for S3 over HTTPS",
+                    );
+                }
+                PayloadMode::Literal(v.to_owned())
+            }
             _ if aws_chunked => {
                 return reject(
                     AWS_STREAMING_RULE_ID,
                     "aws-chunked body without an unsigned-trailer payload hash",
                 );
             }
-            Some(UNSIGNED_PAYLOAD) => PayloadMode::Literal(UNSIGNED_PAYLOAD.to_owned()),
             Some(v) => {
                 let is_hex = v.len() == 64
                     && v.bytes()
@@ -306,6 +372,8 @@ impl AwsBroker {
                 }
                 PayloadMode::Hashed
             }
+            // No header: the canonical request carries SHA-256(body) computed here, so the
+            // signature still binds the exact body.
             None => PayloadMode::Hashed,
         };
 
@@ -347,16 +415,23 @@ impl AwsBroker {
             );
         }
 
-        let header_pairs: Vec<(String, String)> = header_vec;
-        let operation = classify_aws_request(
+        let operation = match classify_aws_request(
             &parsed.scope.service,
             host,
             method,
             uri.path(),
             query,
-            &header_pairs,
+            &header_vec,
             body,
-        );
+        ) {
+            Ok(op) => op,
+            Err(msg) => {
+                return reject(
+                    AWS_BROKER_RULE_ID,
+                    format!("ambiguous AWS operation: {msg}"),
+                );
+            }
+        };
         let verdict = self.config.evaluate(&operation);
         if let AwsVerdict::Deny { rule_id, reason } = verdict {
             return reject(&rule_id, reason);
@@ -483,6 +558,106 @@ impl AwsBroker {
     }
 }
 
+/// Markers of AWS signature diagnostics (which echo canonical requests, string-to-sign and
+/// signatures computed with the REAL credentials).
+const SIGNATURE_DIAGNOSTIC_MARKERS: &[&str] = &[
+    "StringToSign",
+    "CanonicalRequest",
+    "SignatureProvided",
+    "Canonical String",
+    "String-to-Sign",
+];
+
+fn contains_signature_diagnostics(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    SIGNATURE_DIAGNOSTIC_MARKERS
+        .iter()
+        .any(|m| text.contains(m))
+}
+
+fn valid_error_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Extracts the AWS error `Code` (XML `<Code>`, JSON `__type`/`code`/`Code`).
+fn extract_error_code(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    if let Some(start) = text.find("<Code>") {
+        let rest = &text[start + "<Code>".len()..];
+        let code = rest.split("</Code>").next()?.trim();
+        return valid_error_code(code).then(|| code.to_owned());
+    }
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw = ["__type", "code", "Code"]
+        .iter()
+        .find_map(|k| json.get(*k).and_then(serde_json::Value::as_str))?;
+    let code = raw.rsplit('#').next()?.split(':').next()?.trim();
+    valid_error_code(code).then(|| code.to_owned())
+}
+
+/// For a brokered request's non-2xx response: when the body carries AWS signature
+/// diagnostics (or cannot be inspected), replace it with a fixed body that keeps only the
+/// status and the error `Code`.
+pub async fn sanitize_aws_error_response(res: Response<Body>, max_bytes: usize) -> Response<Body> {
+    let (mut parts, body) = res.into_parts();
+    let encoded = parts
+        .headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| {
+            v.to_str()
+                .map_or(true, |s| !s.trim().eq_ignore_ascii_case("identity"))
+        });
+    let collected = http_body_util::Limited::new(body, max_bytes)
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .ok();
+    let replace = match &collected {
+        None => true,
+        Some(b) => encoded || contains_signature_diagnostics(b),
+    };
+    let out: Bytes = match (&collected, replace) {
+        (Some(b), false) => b.clone(),
+        _ => {
+            let code = collected
+                .as_deref()
+                .filter(|_| !encoded)
+                .and_then(extract_error_code)
+                .unwrap_or_else(|| "UnknownError".to_owned());
+            let is_json = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("json"));
+            let msg = "AWS rejected the request; signature diagnostics withheld by Hyperion";
+            let body = if is_json {
+                serde_json::json!({ "__type": code, "message": msg }).to_string()
+            } else {
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{msg}</Message></Error>"
+                )
+            };
+            if !is_json {
+                parts.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/xml"),
+                );
+            }
+            Bytes::from(body)
+        }
+    };
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(out.len()));
+    Response::from_parts(parts, Body::from(out))
+}
+
 fn load_real_credentials(
     placeholder: &str,
     vault: &dyn SecretVault,
@@ -498,28 +673,110 @@ fn load_real_credentials(
     })
 }
 
-/// Returns the decoded `X-Amz-Credential` of a presigned query (or an empty marker when only
-/// `X-Amz-Signature` is present). `None` when the query is not presigned.
-fn presigned_credential(query: &str) -> Option<String> {
-    let mut presigned = false;
-    let mut credential = String::new();
-    for pair in query.split('&') {
+/// Every AWS auth input of a request, validated before the broker chooses a path.
+struct AuthInputs {
+    /// The single `Authorization` header, if any.
+    header: Option<String>,
+    /// Decoded `X-Amz-Credential` (or empty when only `X-Amz-Signature` is present).
+    presign_credential: Option<String>,
+    /// Decoded SigV2 `AWSAccessKeyId`.
+    sigv2_key: Option<String>,
+}
+
+fn decode_component(raw: &str) -> Result<String, &'static str> {
+    percent_decode_strict(raw, "query")
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or("invalid percent-encoding in query auth parameters")
+}
+
+fn collect_auth_inputs(
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<AuthInputs, &'static str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let header = match (values.next(), values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err("multiple Authorization headers"),
+        (Some(v), None) => Some(
+            v.to_str()
+                .map_err(|_| "non-ASCII Authorization header")?
+                .to_owned(),
+        ),
+    };
+    let (mut credential, mut signature, mut sigv2_key, mut sigv2_sig) =
+        (None, 0usize, None, 0usize);
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode_strict(k, "query")
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_else(|| k.to_owned());
-        if key.eq_ignore_ascii_case("x-amz-signature") {
-            presigned = true;
-        } else if key.eq_ignore_ascii_case("x-amz-credential") {
-            presigned = true;
-            credential = percent_decode_strict(v, "query")
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| v.to_owned());
+        let key = decode_component(k)?.to_ascii_lowercase();
+        let dup = || "duplicate AWS query auth parameters";
+        match key.as_str() {
+            "x-amz-credential" => {
+                if credential.replace(decode_component(v)?).is_some() {
+                    return Err(dup());
+                }
+            }
+            "x-amz-signature" => {
+                signature += 1;
+                if signature > 1 {
+                    return Err(dup());
+                }
+            }
+            "awsaccesskeyid" => {
+                if sigv2_key.replace(decode_component(v)?).is_some() {
+                    return Err(dup());
+                }
+            }
+            "signature" => {
+                sigv2_sig += 1;
+                if sigv2_sig > 1 {
+                    return Err(dup());
+                }
+            }
+            _ => {}
         }
     }
-    presigned.then_some(credential)
+    let presign_credential = match (credential, signature) {
+        (Some(c), _) => Some(c),
+        (None, 1) => Some(String::new()),
+        (None, _) => None,
+    };
+    Ok(AuthInputs {
+        header,
+        presign_credential,
+        sigv2_key,
+    })
+}
+
+/// The `Host` header (when present) must name exactly the authority being dialed.
+fn check_host_binding(headers: &HeaderMap, uri: &Uri) -> Result<(), &'static str> {
+    let authority = uri
+        .authority()
+        .ok_or("AWS request without an absolute authority")?;
+    let default_port = match uri.scheme_str() {
+        Some("http") => 80,
+        _ => 443,
+    };
+    let canon = |host: &str, port: Option<u16>| match port {
+        Some(p) if p != default_port => format!("{}:{p}", host.to_ascii_lowercase()),
+        _ => host.to_ascii_lowercase(),
+    };
+    let dialed = canon(authority.host(), authority.port_u16());
+    let mut hosts = headers.get_all(header::HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (None, _) => Ok(()),
+        (Some(_), Some(_)) => Err("multiple Host headers"),
+        (Some(v), None) => {
+            let v = v.to_str().map_err(|_| "non-ASCII Host header")?;
+            let parsed: http::uri::Authority =
+                v.trim().parse().map_err(|_| "malformed Host header")?;
+            if canon(parsed.host(), parsed.port_u16()) == dialed {
+                Ok(())
+            } else {
+                Err("Host header does not match the dialed authority")
+            }
+        }
+    }
 }
 
 fn single_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, &'static str> {
@@ -885,8 +1142,193 @@ mod tests {
                 b"",
                 &[]
             ),
-            AwsInspection::NotBrokered
+            AwsInspection::Reject { .. }
         ));
+    }
+
+    fn rejected(i: &AwsInspection) -> bool {
+        matches!(i, AwsInspection::Reject { .. })
+    }
+
+    #[test]
+    fn query_auth_inputs_are_validated_first() {
+        let (b, _vault) = broker();
+        let ghost = b.ghost_credentials().access_key_id;
+        let host = "bucket.s3.amazonaws.com";
+        for q in [
+            "X-Amz-Credential=AKIAOTHER0000000000%2Fx&X-Amz-Credential=y&X-Amz-Signature=a"
+                .to_owned(),
+            "X-Amz-Credential=AKIAOTHER0000000000%2Fx&X-Amz-Signature=a&X-Amz-Signature=b"
+                .to_owned(),
+            "AWSAccessKeyId=AKIAOTHER0000000000&Signature=abc&Expires=1".to_owned(),
+            format!("AWSAccessKeyId={ghost}&Signature=abc"),
+            format!(
+                "x-amz-credential={ghost}%2F20150830%2Fus-east-1%2Fs3%2Faws4_request&x-amz-signature=a"
+            ),
+        ] {
+            let uri: Uri = format!("https://{host}/k?{q}").parse().expect("uri");
+            assert!(
+                rejected(&b.inspect("GET", host, &uri, &HeaderMap::new(), b"", &[])),
+                "{q}"
+            );
+        }
+        // Header auth and query auth mixed.
+        let (uri, h) = get_object(&b, b.ghost_credentials().secret_access_key.expose());
+        let mixed: Uri = format!("{uri}?X-Amz-Signature=abc").parse().expect("uri");
+        assert!(rejected(&b.inspect("GET", host, &mixed, &h, b"", &[])));
+    }
+
+    #[test]
+    fn ghost_auth_only_on_https_service_endpoints() {
+        let (b, _vault) = broker();
+        let ghost = b.ghost_credentials();
+        for (url, host) in [
+            (
+                "http://bucket.s3.amazonaws.com/key.txt",
+                "bucket.s3.amazonaws.com",
+            ),
+            (
+                "https://ec2-1-2-3-4.compute-1.amazonaws.com/x",
+                "ec2-1-2-3-4.compute-1.amazonaws.com",
+            ),
+            (
+                "https://my-lb-1.us-east-1.elb.amazonaws.com/x",
+                "my-lb-1.us-east-1.elb.amazonaws.com",
+            ),
+            (
+                "https://b.s3-website-us-east-1.amazonaws.com/x",
+                "b.s3-website-us-east-1.amazonaws.com",
+            ),
+            ("https://attacker.example.com/x", "attacker.example.com"),
+        ] {
+            let uri: Uri = url.parse().expect("uri");
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).expect("hv"));
+            sign(
+                &ghost.access_key_id,
+                ghost.secret_access_key.expose(),
+                "GET",
+                &uri,
+                &mut h,
+                b"",
+                "s3",
+            );
+            assert!(
+                rejected(&b.inspect("GET", host, &uri, &h, b"", &[])),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_binds_body_headers_and_host() {
+        let (b, _vault) = broker();
+        let ghost = b.ghost_credentials();
+        // UNSIGNED-PAYLOAD with a body on a non-S3 service.
+        let uri: Uri = "https://sts.amazonaws.com/".parse().expect("uri");
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("sts.amazonaws.com"));
+        h.insert(
+            X_AMZ_CONTENT_SHA256,
+            HeaderValue::from_static(UNSIGNED_PAYLOAD),
+        );
+        sign(
+            &ghost.access_key_id,
+            ghost.secret_access_key.expose(),
+            "POST",
+            &uri,
+            &mut h,
+            b"",
+            "sts",
+        );
+        assert!(rejected(&b.inspect(
+            "POST",
+            "sts.amazonaws.com",
+            &uri,
+            &h,
+            b"Action=AssumeRole",
+            &[]
+        )));
+
+        // An unsigned x-amz-* / content-type / x-amz-target header.
+        let (uri, mut h) = get_object(&b, ghost.secret_access_key.expose());
+        h.insert("x-amz-target", HeaderValue::from_static("S3.Anything"));
+        assert!(rejected(&b.inspect(
+            "GET",
+            "bucket.s3.amazonaws.com",
+            &uri,
+            &h,
+            b"",
+            &[]
+        )));
+        let (uri, mut h) = get_object(&b, ghost.secret_access_key.expose());
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(rejected(&b.inspect(
+            "GET",
+            "bucket.s3.amazonaws.com",
+            &uri,
+            &h,
+            b"",
+            &[]
+        )));
+
+        // Host header that disagrees with the dialed authority.
+        let (_, h) = get_object(&b, ghost.secret_access_key.expose());
+        let other: Uri = "https://other.s3.amazonaws.com/key.txt"
+            .parse()
+            .expect("uri");
+        assert!(rejected(&b.inspect(
+            "GET",
+            "other.s3.amazonaws.com",
+            &other,
+            &h,
+            b"",
+            &[]
+        )));
+    }
+
+    #[tokio::test]
+    async fn signature_diagnostics_are_withheld_from_error_bodies() {
+        let body = "<Error><Code>SignatureDoesNotMatch</Code><StringToSign>AWS4-HMAC-SHA256 x</StringToSign><CanonicalRequest>GET /</CanonicalRequest><SignatureProvided>abc</SignatureProvided></Error>";
+        let res = Response::builder()
+            .status(403)
+            .body(Body::from(body))
+            .expect("res");
+        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        assert_eq!(out.status(), 403);
+        let bytes = out.into_body().collect().await.expect("body").to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{text}"
+        );
+        for m in [
+            "StringToSign",
+            "CanonicalRequest",
+            "SignatureProvided",
+            "AWS4-HMAC",
+        ] {
+            assert!(!text.contains(m), "{text}");
+        }
+        // Plain errors pass through untouched.
+        let plain = r#"{"__type":"ThrottlingException","message":"slow down"}"#;
+        let res = Response::builder()
+            .status(400)
+            .body(Body::from(plain))
+            .expect("res");
+        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        let bytes = out.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(&bytes[..], plain.as_bytes());
+        // Oversized or encoded bodies are replaced.
+        let res = Response::builder()
+            .status(500)
+            .header(header::CONTENT_ENCODING, "br")
+            .body(Body::from("binary"))
+            .expect("res");
+        let out = sanitize_aws_error_response(res, 1 << 20).await;
+        assert!(out.headers().get(header::CONTENT_ENCODING).is_none());
+        let bytes = out.into_body().collect().await.expect("body").to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("UnknownError"));
     }
 
     #[test]
