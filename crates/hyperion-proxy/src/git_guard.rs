@@ -66,21 +66,31 @@ fn resolve_trusted_git(path_var: &std::ffi::OsStr, uid: u32) -> Option<PathBuf> 
     if uid == 0 {
         return None;
     }
+    first_git_on_path(path_var, |git| {
+        is_trusted_path(git, uid) && git_version(git).is_some_and(|v| v >= MIN_GIT_VERSION)
+    })
+}
+
+/// The first canonical `git` on `path_var` that `acceptable` passes; later entries are
+/// still considered when an earlier one is rejected.
+fn first_git_on_path(
+    path_var: &std::ffi::OsStr,
+    acceptable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git"))
         .filter(|candidate| candidate.is_file())
         .filter_map(|candidate| candidate.canonicalize().ok())
-        .find(|canonical| is_trusted_path(canonical, uid))
-        .filter(|git| git_version(git).is_some_and(|v| v >= MIN_GIT_VERSION))
+        .find(|canonical| acceptable(canonical))
 }
 
-/// Oldest git trusted to honour the verifier's hardening (`GIT_NO_LAZY_FETCH` et al.).
-const MIN_GIT_VERSION: (u32, u32) = (2, 44);
+/// Oldest git trusted to honour the verifier's hardening (2.44.0 ignores `GIT_NO_LAZY_FETCH`).
+const MIN_GIT_VERSION: (u32, u32, u32) = (2, 44, 1);
 const GIT_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs `git --version` with an empty environment, bounded in time.
-fn git_version(git: &Path) -> Option<(u32, u32)> {
+fn git_version(git: &Path) -> Option<(u32, u32, u32)> {
     let mut child = std::process::Command::new(git)
         .arg("--version")
         .env_clear()
@@ -113,8 +123,9 @@ fn git_version(git: &Path) -> Option<(u32, u32)> {
     parse_git_version(&out)
 }
 
-/// `git version 2.44.0 (...)` -> `(2, 44)`.
-fn parse_git_version(out: &str) -> Option<(u32, u32)> {
+/// `git version 2.44.1 (...)` -> `(2, 44, 1)`; the patch level is its leading digits
+/// (`2.45.0.windows.1`, `2.46.0-rc1`) and must be present.
+fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
     let version = out
         .strip_prefix("git version ")?
         .split_whitespace()
@@ -122,7 +133,12 @@ fn parse_git_version(out: &str) -> Option<(u32, u32)> {
     let mut parts = version.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
+    let patch = parts.next()?;
+    let digits = patch
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch.len());
+    let patch = patch.get(..digits)?.parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// The daemon's uid, read from a file it just created (no `unsafe`, no libc).
@@ -818,19 +834,47 @@ mod tests {
     }
 
     #[test]
+    fn pinning_skips_rejected_gits_and_keeps_looking() {
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        for dir in [&first, &second] {
+            std::fs::write(dir.path().join("git"), b"").expect("write");
+        }
+        let path = std::env::join_paths([first.path(), second.path()]).expect("join");
+        let wanted = second.path().join("git").canonicalize().expect("canonical");
+        // The first git fails (untrusted or too old); the second, passing both, is pinned.
+        assert_eq!(
+            first_git_on_path(&path, |git| git == wanted),
+            Some(wanted.clone())
+        );
+        assert_eq!(first_git_on_path(&path, |_| false), None);
+    }
+
+    #[test]
     fn a_root_daemon_never_pins_git() {
         let path = std::env::var_os("PATH").unwrap_or_default();
         assert_eq!(resolve_trusted_git(&path, 0), None);
     }
 
     #[test]
-    fn git_older_than_2_44_is_not_trusted() {
-        assert_eq!(parse_git_version("git version 2.56.0\n"), Some((2, 56)));
+    fn git_older_than_2_44_1_is_not_trusted() {
+        assert_eq!(parse_git_version("git version 2.56.0\n"), Some((2, 56, 0)));
         assert_eq!(
             parse_git_version("git version 2.44.1 (Apple Git-150)\n"),
-            Some((2, 44))
+            Some((2, 44, 1))
         );
-        assert!(parse_git_version("git version 2.43.0\n").is_some_and(|v| v < MIN_GIT_VERSION));
+        assert_eq!(
+            parse_git_version("git version 2.45.0.windows.1\n"),
+            Some((2, 45, 0))
+        );
+        for old in ["git version 2.43.9\n", "git version 2.44.0\n"] {
+            assert!(
+                parse_git_version(old).is_some_and(|v| v < MIN_GIT_VERSION),
+                "{old}"
+            );
+        }
+        assert!(parse_git_version("git version 2.44.1\n").is_some_and(|v| v >= MIN_GIT_VERSION));
+        assert_eq!(parse_git_version("git version 2.44\n"), None);
         assert_eq!(parse_git_version("hub version 2.50"), None);
         assert_eq!(parse_git_version("git version x.y"), None);
         assert_eq!(git_version(Path::new("/nonexistent/git")), None);
