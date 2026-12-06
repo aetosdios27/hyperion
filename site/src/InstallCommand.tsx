@@ -4,7 +4,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 
 const REVERT_MS = 1600;
 
-function useCopy(text: string) {
+export function useCopy(text: string) {
   const [copiedAt, setCopiedAt] = useState<number | null>(null);
   const ref = useRef<HTMLElement>(null);
 
@@ -31,7 +31,7 @@ function useCopy(text: string) {
 
 const ICON = "col-start-1 row-start-1 transition-[opacity,scale,filter] duration-200 ease-out motion-reduce:transition-none";
 
-function CopyGlyph({ copied }: { copied: boolean }) {
+export function CopyGlyph({ copied }: { copied: boolean }) {
   return (
     <span className="grid" aria-hidden="true">
       <svg
