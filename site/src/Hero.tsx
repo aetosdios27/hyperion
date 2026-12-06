@@ -1,4 +1,4 @@
-import { HeroArt } from "./Dither";
+import { KeyArt } from "./KeyArt";
 import { CopyPill } from "./InstallCommand";
 import { VERSION } from "./links";
 
@@ -57,13 +57,13 @@ export function Hero() {
           </p>
           {/* Phones: a cropped band of the mosaic right under the CTA, FROZEN chip on top. */}
           <div className="relative -mx-4 mt-8 h-[300px] sm:-mx-[4vw] lg:hidden">
-            <HeroArt compact />
+            <KeyArt compact />
           </div>
         </div>
       </div>
       {/* Desktop: the right half, edge to edge, edges fading into the page. */}
       <div className="absolute top-0 right-0 bottom-0 hidden w-[51%] lg:block">
-        <HeroArt />
+        <KeyArt />
       </div>
     </section>
   );
