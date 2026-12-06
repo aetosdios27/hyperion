@@ -1,12 +1,12 @@
 # Hyperion
 
-> Agents get placeholders. You keep the keys. Hyperion is a single-binary, local-first Rust proxy that hides real API keys from AI coding agents (Ghost Credentials) and pauses dangerous outbound HTTP requests until a human approves (Freeze-and-Escalate).
+> Let it run. Your agent calls real APIs holding fake keys (`HYP_GHOST_*`). Hyperion, a single-binary local Rust proxy, puts the real key on the wire outside the agent, pinned to the host it belongs to, and freezes policy-matched requests (repo deletes, `DROP TABLE`, Stripe refunds) mid-flight until a human approves.
 
 - Repository: https://github.com/aetosdios27/hyperion
-- Releases: https://github.com/aetosdios27/hyperion/releases
+- Current release: v0.3.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.0)
 - License: Apache-2.0
-- Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`)
-- Safety: `#![forbid(unsafe_code)]`, 4 Kani formal verification proofs in CI, fail-closed policy and response scrubbing, zero cloud account or telemetry
+- Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`); release archives carry SLSA build provenance
+- Safety: `#![forbid(unsafe_code)]`, 6 Kani model-checking harnesses and 12 fuzz targets in CI, `cargo-deny`, 21 red-team findings fixed in v0.3.0, no cloud account, no telemetry
 
 ## Quickstart
 
@@ -18,37 +18,32 @@ curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/i
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
 
-hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py
+hyp claude          # same as: hyp run -- claude. Also: hyp codex, hyp opencode, hyp python agent.py
+hyp run --strict -- claude   # kernel-enforced: the agent cannot read the vault or bypass the proxy
 ```
 
-`hyp` (alias for `hyperion`) silently initializes `~/.hyperion` on first run, auto-loads `./.env` ephemerally (secrets as `HYP_GHOST_*` placeholders, non-secret config such as `PORT` as plaintext), applies the built-in `default` dangerous-write policy preset, and runs your agent (`claude`, `codex`, `opencode`, etc.) behind the local MITM proxy.
+On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secrets become `HYP_GHOST_*` placeholders; config like `PORT` passes through; the file is not modified), applies the `default` policy preset, and runs the agent behind the local proxy.
 
-## Core Primitives
+## What ships in v0.3.0
 
-1. **Ghost Credentials Proxy & Committable `.env`:** Child agents only receive placeholder tokens (`HYP_GHOST_*`). `hyp env ghost` moves secrets from `.env` into the vault and writes safe `HYP_GHOST_*` placeholders back. Hyperion swaps real secrets in memory on outbound requests and scrubs them back to `[REDACTED:HYP_GHOST_*]` on responses, including rolling-window streaming SSE/chunked responses (with fail-closed compressed-response rejection).
-2. **Host Scoping, LLM Body Protection & TOFU Pinning:** Built-in host bindings restrict known keys (`STRIPE_*`, `GITHUB_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.) to their real API hosts. Non-LLM secrets never substitute on LLM inference hosts (`api.anthropic.com`, `api.openai.com`, etc.), LLM request bodies are never substituted, and unscoped custom `.env` secrets freeze on first contact with an unseen host before pinning for the session.
-3. **Freeze-and-Escalate & Multiplayer Notifications:** Policy-matched outbound requests pause in-flight and surface in the host's native UI — bottom-docked inline terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, MCP `elicitation/create` (`hyperion mcp`), an isolated `cloudflared` tunnel (`--tunnel`), or Slack Block Kit + HMAC-SHA256 signed webhooks (`[notifications]` + `hyp notify set-secret`).
-4. **Capability Leases & Custom Scopes:** Mint scoped, TTL-bounded, instantly revocable leases (`hyp lease mint`, `hyp run --lease-scope ...`) using 8 HTTPS/443-pinned built-in scopes or declarative `[leases.scopes.<name>]` (`policy:<name>`) rules in `hyperion.toml`.
-5. **Split-Plane Container Egress Gateway & `hyp docker run`:** Run zero-secret Docker containers in one command (`hyp docker run --lease-scope github:read -- --rm alpine ...`) or serve a long-lived gateway (`hyp gateway`) with the control plane strictly on host loopback.
-6. **Local Audit Trail:** Every proxied request, policy match, lease ID, escalation decision, and ghost placeholder name (never secret values) is logged to a local SQLite WAL database (`hyperion audit`).
+1. **Ghost Credentials:** host-pinned swap in headers and URIs over HTTP/1.1, HTTP/2, HTTPS and WebSocket upgrades; HTTP Basic auth (`curl -u`) decoded and swapped; responses and WebSocket server messages scrubbed for raw, percent, Base64 (incl. phase-shifted Basic), hex, JSON-escaped and reversed forms. TOFU host pinning for custom secrets. LLM request bodies never get substitution.
+2. **Protocol guards:** per-run Ghost Postgres and Ghost Redis loopback proxies (destructive SQL and commands freeze), AWS SigV4 broker (`--aws`), ssh-agent sign gate (`--ssh-agent`), git force-push guard, SNI-checked TLS with opt-in splicing.
+3. **Freeze-and-Escalate:** the exact request is held unsent. Approve, deny, edit (HTTP) or allow for session from an inline terminal drawer, tmux popup, floating terminal, embedded dashboard, `--tunnel` card, or Slack / HMAC webhooks. Links are signed and single-use. `hyp mcp` is notify-only and cannot approve.
+4. **`--strict`:** Linux (6.7+, Landlock ABI 4+) private user/network/PID/mount namespaces + Landlock + seccomp; macOS deny-by-default Seatbelt (`sandbox-exec`) that also makes `.git/config` and hooks read-only. Windows fails closed (use WSL 2).
+5. **Teams and containers:** `hyp lease share` / `hyp env hydrate` signed, encrypted, expiring secret bundles; capability leases; `hyp docker run`; `hyp gateway`.
+6. **Operations:** `hyp status`, `hyp doctor --deep|--fix`, `hyp audit`, `hyp update`, `hyp uninstall [--keep-vault]`, `hyp policy trust|lock`.
 
-## Measured Numbers (Release Binary, Linux Loopback)
+## Known limits
 
-- Startup: **4 ms** median (15 starts)
-- Idle memory: **13.3 MB** RSS
-- Added latency: **0.23 ms** median per request (500 direct vs. 500 proxied requests, including policy evaluation and SQLite WAL audit write)
+- Custom HMAC request signing other than AWS SigV4
+- Raw TCP/UDP other than Postgres, Redis and ssh-agent
+- In default mode, a same-user agent can read local files or ignore `HTTP_PROXY` (use `--strict`)
+- Clients with hard-coded certificate pins (splice them)
+- Root, or a same-user process that can `ptrace` Hyperion
 
-## Known Limits
+## Documentation for agents
 
-- AWS SigV4 / HMAC request signing (cannot swap credentials after signature computation)
-- Raw non-HTTP TCP connections (closed fail-closed)
-- Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY` environment variables (default Docker bridge is credential isolation, not L3 firewalling)
-- Binaries with hardcoded TLS certificate pinning
-- `hyp docker run` requires Linux or macOS (for synchronous pre-mint Unix signal handling)
-
-## Documentation for Agents
-
-- [Full Reference (llms-full.txt)](./llms-full.txt): Complete CLI reference, policy schema, MCP server tools, harness adapters, and security architecture
-- [Markdown Landing Page (agents.md)](./agents.md): Clean zero-JS Markdown version of the homepage
-- [GitHub README](https://github.com/aetosdios27/hyperion#readme): Source repository documentation
-- [Security Policy](https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md): Vulnerability disclosure and threat model
+- [Full reference (llms-full.txt)](./llms-full.txt): CLI, policy schema, MCP tools, security architecture
+- [Markdown landing page (agents.md)](./agents.md)
+- [GitHub README](https://github.com/aetosdios27/hyperion#readme)
+- [Security policy and threat model](https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md)

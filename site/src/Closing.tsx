@@ -25,7 +25,7 @@ export function Closing() {
       <h2 id="get" className="mt-8">
         Get Hyperion
       </h2>
-      <p className="mt-4 text-[17px] text-muted">Free and open source, for Linux and macOS.</p>
+      <p className="mt-4 text-[17px] text-muted">Free and open source, for Linux, macOS and Windows.</p>
       <div className="mt-8 w-full max-w-[640px] text-left">
         <InstallCommand />
       </div>

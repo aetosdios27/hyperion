@@ -1,6 +1,8 @@
-# Hyperion — Agents get placeholders. You keep the keys.
+# Hyperion: Let it run.
 
-**Hyperion** is a single-binary, local-first Rust proxy for AI coding agents (`claude`, `codex`, `opencode`, `cursor`, `t3`). Agents only ever see fake placeholder credentials (`HYP_GHOST_*`), real secrets are swapped in memory on the wire and scrubbed from responses, and dangerous outbound writes pause until you approve, edit, or deny them.
+Your agent calls real APIs holding **fake keys**. The real ones go on the wire outside the agent. Repo deletes, `DROP TABLE`, anything your policy names **freezes mid-flight** until you approve it.
+
+Hyperion is one Rust binary that runs on your machine. It works with Claude Code, Codex, OpenCode, `gh`, `curl` and `psql`, unmodified. Current release: **v0.3.0**.
 
 ## Install
 
@@ -18,38 +20,31 @@ irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.
 ## Run
 
 ```bash
-hyp <your-agent>   # e.g. hyp codex, hyp opencode, hyp claude, hyp python agent.py
+hyp claude                    # no .env changes
+hyp run --strict -- claude    # the agent can't read the vault or route around the proxy
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```
 
-- Auto-initializes `~/.hyperion` (local CA, policy, SQLite WAL audit log) on first run.
-- Auto-loads `./.env` ephemerally: secrets become `HYP_GHOST_*` placeholders without being written to disk, and non-secret config such as `PORT` passes through as plaintext. Use `hyp env ghost` to rewrite `.env` with committable `HYP_GHOST_*` placeholders.
-- Auto-applies the built-in `default` dangerous-write policy preset (Stripe, GitHub, Cloud, Messaging).
+## Hiding the key is half the job
 
-## What It Does
+A proxy that swaps in your real token will swap it straight into `DELETE /repos/acme/prod`. Hyperion holds that exact request, unsent, until you decide.
 
-- **Key on the wire, never in the prompt:** Placeholders are bound to their real API hosts. Non-LLM secrets never substitute on LLM API hosts (`api.anthropic.com`, `api.openai.com`, etc.), and LLM request bodies are never substituted.
-- **Capability Leases & custom scopes:** Mint scoped, TTL-bounded, instantly revocable leases (`hyp lease mint`, `hyp run --lease-scope ...`) using 8 HTTPS/443-pinned built-in scopes or declarative `[leases.scopes.<name>]` (`policy:<name>`) rules.
-- **Zero-secret containers:** `hyp docker run` and `hyp gateway` expose a lease-authenticated proxy data plane while keeping the control plane strictly on host loopback.
-- **Inline & multiplayer approvals:** Bottom-docked terminal drawer (`[a]` Approve, `[s]` Session, `[d]` Deny, `[e]` Edit, `[v]` Details), `tmux display-popup`, notify-only MCP tools (`hyperion mcp`: list/report pending escalations, never approve), mobile web card (`--tunnel`), or Slack Block Kit + HMAC-SHA256 signed webhooks (`[notifications]` + `hyp notify set-secret`).
-- **Streaming response scrubbing:** Rolling-window redaction strips echoed secrets from SSE/chunked responses and rejects compressed responses fail-closed when secrets are injected.
-- **Formally verified zero-unsafe binary:** Written in Rust (`#![forbid(unsafe_code)]`), 4 Kani formal proofs in CI, Apache-2.0 licensed, no cloud account, no telemetry.
+- **Ghost Credentials:** the agent sees `GH_TOKEN=HYP_GHOST_GITHUB_TOKEN`. The real key is swapped in on the wire, only for its own host, over HTTP, HTTPS, WebSocket and HTTP Basic auth, and scrubbed out of every response in every common encoding.
+- **Freeze-and-Escalate:** policy-matched requests wait in flight. Approve, deny, edit or allow for session from your terminal, tmux, the dashboard, a `--tunnel` link or Slack. The agent cannot approve itself: `hyp mcp` is notify-only.
+- **Protocol guards:** Ghost Postgres and Ghost Redis freeze destructive statements; the AWS broker re-signs SigV4; the ssh-agent gate holds signatures for unknown hosts; force-pushes to `main` freeze.
+- **`--strict`:** Linux Landlock + namespaces + seccomp, or macOS Seatbelt. In default mode a same-user process can still read your files; `--strict` makes that a wall.
 
-## By the Numbers
+## We tried to break it
 
-| Metric | Measured Value |
-| :--- | :--- |
-| Startup | **4 ms** median |
-| Idle memory | **13.3 MB** |
-| Added latency | **0.23 ms** median per request |
+21 red-team findings fixed in v0.3.0. 12 fuzz targets. 6 Kani model-checking harnesses as a CI gate. `cargo-deny` on every PR. SLSA build provenance on every release archive.
 
-## Known Limits
+## Known limits
 
-- AWS-style request signing (SigV4)
-- Raw non-HTTP TCP connections
-- Agents that ignore `HTTP_PROXY` / `HTTPS_PROXY`
-- Hardcoded TLS certificate pinning
-- `hyp docker run` requires Linux or macOS (pre-mint Unix signal handling)
+- Custom request signing other than AWS SigV4
+- Raw TCP/UDP other than Postgres, Redis and ssh-agent
+- Default mode does not stop a same-user agent from reading local files (use `--strict`)
+- Clients with hard-coded certificate pins
+- `--strict` fails closed on Windows (use WSL 2)
 
 ## Links
 
@@ -57,3 +52,4 @@ hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.gith
 - Full agent reference: [`/llms-full.txt`](./llms-full.txt)
 - GitHub: https://github.com/aetosdios27/hyperion
 - Releases: https://github.com/aetosdios27/hyperion/releases
+- Security: https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md
