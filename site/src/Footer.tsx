@@ -41,21 +41,24 @@ const external = (href: string) => href.startsWith("http");
 export function Footer() {
   return (
     <footer className="relative overflow-hidden border-t border-border bg-bg">
-      <div className="wrap pt-24 sm:pt-32">
+      <div className="wrap pt-20 sm:pt-28">
         <div className="grid gap-16 lg:grid-cols-12 lg:gap-10">
           <div className="lg:col-span-5">
             <p className="eyebrow text-muted">
               <span className="tick mr-3 bg-violet-hi" aria-hidden="true" />
               signing off
             </p>
-            <p className="mt-6 text-[clamp(44px,6vw,84px)] leading-[0.95] font-bold tracking-[-0.045em] text-fg">
+            <p className="mt-6 text-[clamp(40px,4.6vw,64px)] leading-[0.95] font-bold tracking-[-0.045em] text-fg">
               Go to bed.
               <br />
               <span className="font-pixel font-normal tracking-[-0.02em] text-violet-hi">Let it run.</span>
             </p>
-            <p className="mt-8 max-w-[380px] text-[16px] leading-[1.6] text-soft">
-              The agent keeps working. Anything your policy names waits for you on the wire, and nothing leaves until
-              you say so.
+            <p className="mt-10 inline-flex items-center gap-2.5 rounded-full border border-border px-3.5 py-1.5 font-mono text-[12px] text-soft">
+              <span className="relative flex size-2" aria-hidden="true">
+                <span className="absolute inset-0 animate-ping bg-violet-hi opacity-60 motion-reduce:hidden" />
+                <span className="relative size-2 bg-violet-hi" />
+              </span>
+              runs on your machine · no servers to go down
             </p>
           </div>
 
@@ -63,13 +66,13 @@ export function Footer() {
             {COLUMNS.map((col) => (
               <div key={col.title}>
                 <p className="font-mono text-[11px] tracking-[0.14em] text-faint uppercase">{col.title}</p>
-                <ul className="mt-5 space-y-3">
+                <ul className="mt-5 space-y-2.5">
                   {col.links.map(([label, href]) => (
                     <li key={label}>
                       <a
                         href={href}
                         {...(external(href) ? { target: "_blank", rel: "noreferrer" } : {})}
-                        className="group text-[15px] text-soft transition-colors hover:text-fg"
+                        className="group text-[14px] text-soft transition-colors hover:text-fg"
                       >
                         <span className="relative">
                           {label}
@@ -89,7 +92,7 @@ export function Footer() {
           </nav>
         </div>
 
-        <div className="mt-24 flex flex-col gap-4 border-t border-border py-6 font-mono text-[12px] text-muted sm:flex-row sm:items-center sm:justify-between">
+        <div className="mt-20 flex flex-col gap-4 border-t border-border py-6 font-mono text-[12px] text-muted sm:flex-row sm:items-center sm:justify-between">
           <span className="flex items-center gap-3">
             <Mark size={14} />
             <span>
@@ -159,7 +162,7 @@ function Wordmark() {
       if (disposed || !box || !canvas || !ctx) return;
       const W = box.clientWidth;
       pitch = Math.max(5, Math.round(W / 170));
-      size = Math.max(3, pitch - Math.max(1, Math.round(pitch * 0.18)));
+      size = pitch - 1;
 
       // Measure the word at a reference size, then scale it to span the width.
       const probe = document.createElement("canvas").getContext("2d");
@@ -197,7 +200,7 @@ function Wordmark() {
           const py = Math.floor(gy * pitch + pitch / 2);
           if ((data[(py * off.width + px) * 4 + 3] ?? 0) < 128) continue;
           // Bright at the cap line, dissolving toward the crop.
-          const v = 1 - 0.7 * (gy / rows) ** 1.3;
+          const v = 1 - 0.5 * (gy / rows) ** 2.2;
           lit.push({ cx: gx * pitch, cy: gy * pitch, gx, gy, v, violet: false });
         }
       }
@@ -223,9 +226,9 @@ function Wordmark() {
     function draw(t: number) {
       if (!canvas || !ctx) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = "#121215";
+      ctx.fillStyle = "#0f0f12";
       for (let gy = 0; gy < rows; gy++) for (let gx = 0; gx < cols; gx++) ctx.fillRect(gx * pitch, gy * pitch, size, size);
-      const r = pitch * 14;
+      const r = pitch * 11;
       const pulse = 0.55 + 0.45 * Math.sin(t / 420);
       for (const c of cells) {
         if (c.violet) {
@@ -235,16 +238,22 @@ function Wordmark() {
           ctx.globalAlpha = 1;
           continue;
         }
-        let v = c.v;
+        const v = c.v;
+        const th = BAYER[(c.gy % 4) * 4 + (c.gx % 4)] ?? 0.5;
         if (pointer.energy > 0) {
+          // Under the pointer, cells flip to the frozen violet, dithered by distance.
           const dx = c.cx - pointer.x;
           const dy = c.cy - pointer.y;
           const d2 = dx * dx + dy * dy;
-          if (d2 < r * r) v += (1 - Math.sqrt(d2) / r) * 0.6 * pointer.energy;
+          if (d2 < r * r && (1 - Math.sqrt(d2) / r) * 1.4 * pointer.energy > th) {
+            ctx.fillStyle = VIOLET;
+            ctx.fillRect(c.cx, c.cy, size, size);
+            continue;
+          }
         }
         const scaled = Math.min(0.999, Math.max(0, v)) * (RAMP.length - 1);
         const lo = Math.floor(scaled);
-        const step = scaled - lo > (BAYER[(c.gy % 4) * 4 + (c.gx % 4)] ?? 0.5) ? lo + 1 : lo;
+        const step = scaled - lo > th ? lo + 1 : lo;
         ctx.fillStyle = RAMP[Math.min(RAMP.length - 1, step)] ?? VIOLET;
         ctx.fillRect(c.cx, c.cy, size, size);
       }
