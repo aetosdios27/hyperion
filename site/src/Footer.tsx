@@ -94,6 +94,15 @@ export function Footer() {
           </a>
         </div>
       </div>
+
+      <div
+        aria-hidden="true"
+        className="pointer-events-none overflow-hidden select-none pt-2"
+      >
+        <p className="wrap translate-y-[18%] bg-gradient-to-b from-white/[0.08] via-white/[0.04] to-transparent bg-clip-text text-center text-[clamp(72px,17.5vw,252px)] leading-[0.8] font-bold tracking-[-0.06em] text-transparent">
+          hyperion
+        </p>
+      </div>
     </footer>
   );
 }
