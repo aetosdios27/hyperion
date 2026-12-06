@@ -16,7 +16,7 @@
 //! behind a host firewall or a Docker `--internal` network.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -386,7 +386,10 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     );
     let control = format!(
         "{} {}",
-        paint(LINK, daemon.dashboard_url()),
+        paint(
+            LINK,
+            daemon.dashboard_url_for_stderr(io::stderr().is_terminal())
+        ),
         paint(DIM, "· host loopback only")
     );
     let ca_mount = format!(

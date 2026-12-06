@@ -1361,26 +1361,211 @@ fn word_key(lexeme: &Lexeme) -> Option<String> {
     }
 }
 
+/// Curated allowlist of pure read-only SQL built-in functions permitted inside
+/// `SELECT` / `WITH` / `VALUES` / `EXPLAIN` queries without escalation.
+/// Any other function call (including `nextval`, `setval`, `currval`, `lastval`,
+/// and user-defined functions) escalates for human approval.
+const SAFE_READ_FUNCTIONS: &[&str] = &[
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "COALESCE",
+    "NULLIF",
+    "LOWER",
+    "UPPER",
+    "TRIM",
+    "BTRIM",
+    "LTRIM",
+    "RTRIM",
+    "LENGTH",
+    "CHAR_LENGTH",
+    "OCTET_LENGTH",
+    "SUBSTRING",
+    "SUBSTR",
+    "LEFT",
+    "RIGHT",
+    "CONCAT",
+    "CONCAT_WS",
+    "REPLACE",
+    "SPLIT_PART",
+    "STRPOS",
+    "POSITION",
+    "NOW",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CLOCK_TIMESTAMP",
+    "STATEMENT_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
+    "DATE_TRUNC",
+    "DATE_PART",
+    "EXTRACT",
+    "AGE",
+    "TO_CHAR",
+    "TO_DATE",
+    "TO_TIMESTAMP",
+    "TO_NUMBER",
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "FLOOR",
+    "ROUND",
+    "TRUNC",
+    "MOD",
+    "POWER",
+    "SQRT",
+    "GREATEST",
+    "LEAST",
+    "JSON_BUILD_OBJECT",
+    "JSONB_BUILD_OBJECT",
+    "JSON_AGG",
+    "JSONB_AGG",
+    "ARRAY_AGG",
+    "STRING_AGG",
+    "ROW_NUMBER",
+    "RANK",
+    "DENSE_RANK",
+    "LEAD",
+    "LAG",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "VERSION",
+    "CURRENT_DATABASE",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "INET_CLIENT_ADDR",
+    "PG_TYPEOF",
+    "CAST",
+    "EXISTS",
+    "ANY",
+    "ALL",
+    "SOME",
+    "UNNEST",
+    "GENERATE_SERIES",
+    "BOOL_AND",
+    "BOOL_OR",
+    "EVERY",
+    "JSON_EXTRACT_PATH_TEXT",
+    "JSONB_EXTRACT_PATH_TEXT",
+];
+
+/// SQL syntax keywords and built-in type names that may legitimately precede `(`
+/// in a read-only query without being a function invocation.
+const SQL_SYNTAX_BEFORE_LPAREN: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "ON",
+    "AS",
+    "HAVING",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CASE",
+    "JOIN",
+    "USING",
+    "OVER",
+    "FILTER",
+    "WITHIN",
+    "BY",
+    "GROUP",
+    "ORDER",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "DISTINCT",
+    "VALUES",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "SIMILAR",
+    "TO",
+    "IS",
+    "LIMIT",
+    "OFFSET",
+    "LATERAL",
+    "ARRAY",
+    "ROW",
+    "PARTITION",
+    "VARCHAR",
+    "CHAR",
+    "CHARACTER",
+    "BPCHAR",
+    "NUMERIC",
+    "DECIMAL",
+    "DEC",
+    "BIT",
+    "VARBIT",
+    "FLOAT",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "TIME",
+    "TIMETZ",
+    "INTERVAL",
+];
+
 /// Returns `true` only when a `SELECT` / `WITH` / `VALUES` statement contains no mutating
-/// keywords (including data-modifying CTEs or `SELECT ... INTO`) and no row-locking clauses
-/// (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`).
+/// keywords (including data-modifying CTEs or `SELECT ... INTO`), no row-locking clauses
+/// (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`), and no function calls
+/// outside [`SAFE_READ_FUNCTIONS`].
 fn is_pure_read_query(statement: &[Lexeme]) -> bool {
     for (idx, lexeme) in statement.iter().enumerate() {
-        let Lexeme::Word(w) = lexeme else {
-            continue;
-        };
-        let upper = w.to_ascii_uppercase();
-        if FORBIDDEN_IN_READ_QUERY.contains(&upper.as_str()) {
-            return false;
-        }
-        if upper == "FOR"
-            && let Some(Lexeme::Word(next)) = statement.get(idx + 1)
-            && matches!(
-                next.to_ascii_uppercase().as_str(),
-                "UPDATE" | "NO" | "SHARE" | "KEY"
-            )
-        {
-            return false;
+        let is_func_call = matches!(statement.get(idx + 1), Some(Lexeme::LParen));
+        match lexeme {
+            Lexeme::Word(w) => {
+                let upper = w.to_ascii_uppercase();
+                if FORBIDDEN_IN_READ_QUERY.contains(&upper.as_str()) {
+                    return false;
+                }
+                if upper == "FOR"
+                    && let Some(Lexeme::Word(next)) = statement.get(idx + 1)
+                    && matches!(
+                        next.to_ascii_uppercase().as_str(),
+                        "UPDATE" | "NO" | "SHARE" | "KEY"
+                    )
+                {
+                    return false;
+                }
+                if is_func_call && !SQL_SYNTAX_BEFORE_LPAREN.contains(&upper.as_str()) {
+                    if !SAFE_READ_FUNCTIONS.contains(&upper.as_str()) {
+                        return false;
+                    }
+                    // Reject schema-qualified calls unless explicitly `pg_catalog.<safe_fn>`.
+                    if idx >= 1 && matches!(statement.get(idx - 1), Some(Lexeme::Punct('.'))) {
+                        let schema_ok = idx >= 2
+                            && statement.get(idx - 2).and_then(word_key).as_deref()
+                                == Some("PG_CATALOG");
+                        if !schema_ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Lexeme::QuotedIdent(_) if is_func_call => {
+                let Some(upper) = word_key(lexeme) else {
+                    return false;
+                };
+                if !SAFE_READ_FUNCTIONS.contains(&upper.as_str()) {
+                    return false;
+                }
+                if idx >= 1 && matches!(statement.get(idx - 1), Some(Lexeme::Punct('.'))) {
+                    let schema_ok = idx >= 2
+                        && statement.get(idx - 2).and_then(word_key).as_deref()
+                            == Some("PG_CATALOG");
+                    if !schema_ok {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     true
@@ -1525,6 +1710,10 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
                 Some(Lexeme::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION")
             ),
             "SET" => is_safe_set(statement),
+            "COMMIT" | "ROLLBACK" => !statement
+                .iter()
+                .skip(1)
+                .any(|l| word_key(l).as_deref() == Some("PREPARED")),
             other => SAFE_TX_CONTROL_STATEMENTS.contains(&other),
         };
         if !allowed {
@@ -1585,6 +1774,7 @@ mod tests {
         use SqlIndeterminate as I;
         let cases: &[(&str, SqlRisk)] = &[
             ("SELECT 1;", SqlRisk::Safe),
+            ("SELECT count(*) FROM users WHERE id = 1", SqlRisk::Safe),
             ("SELECT * FROM users WHERE id = 1", SqlRisk::Safe),
             (
                 "WITH active AS (SELECT id FROM users WHERE active = true) SELECT * FROM active",
@@ -1747,6 +1937,14 @@ mod tests {
             "SET SESSION AUTHORIZATION postgres",
             "SET LOCAL statement_timeout = 0",
             "SET log_statement = 'none'",
+            "SELECT nextval('s')",
+            "SELECT setval('s', 1)",
+            "SELECT currval('s')",
+            "SELECT lastval()",
+            "SELECT my_writer_fn()",
+            "SELECT public.count(*)",
+            "COMMIT PREPARED 'x'",
+            "ROLLBACK PREPARED 'x'",
         ];
         for sql in must_escalate {
             let risk = assess_sql(sql);

@@ -65,12 +65,14 @@ Hyperion operates across three explicit security tiers depending on platform and
 - Body substitution is **OFF by default** (header-only unless explicitly opted in).
 - `hyp run` keeps its per-session operator token strictly in memory (never passed to the child or written to disk).
 - `SSH_AUTH_SOCK` is stripped from the child environment unless `--ssh-agent` is explicitly enabled.
+- Default-mode `HYPERION_ACTIVE` guards (blocking nested `hyp run` and `unghost --allow-secret` inside an active session) are accidental-use / defense-in-depth checks—a hostile same-UID process can unset environment variables—while `--strict` is the kernel-enforced boundary.
 - **Boundary:** Same-OS-user processes still share user-level filesystem privileges. Default mode protects against prompt injection, accidental secret echo/exfiltration, and unapproved writes, but cannot stop a hostile same-UID process from reading local user files or opening direct sockets that ignore `HTTP_PROXY`.
 
-### Tier 2 — Strict Mode (`hyp run --strict`, Linux 5.13+ Landlock)
-- Kernel-enforced isolation without root (user + network + PID + mount namespaces, Landlock ABI 4+, seccomp):
+### Tier 2 — Strict Mode (`hyp run --strict`, Linux 6.7+ Landlock ABI v4)
+- Kernel-enforced isolation without root (user + network + PID + mount namespaces, Landlock ABI v4+ for TCP socket scoping, seccomp):
   - `$HOME` is mounted read-only.
   - Well-known credential paths (`~/.hyperion`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.npmrc`, `~/.kube`, `~/.docker`, etc.) are hidden, and loaded `.env` files are masked.
+  - Ambient secret-named shell environment variables are stripped from the child environment.
   - Filesystem writes are restricted to the workspace and `/tmp`.
   - Outbound sockets are restricted to Hyperion's own loopback listeners (no direct external network route).
   - Unmatched hosts default to **Freeze**.

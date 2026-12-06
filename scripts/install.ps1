@@ -78,7 +78,7 @@ try {
 
     if ($GhSupportsAttestation) {
         Write-Host "Verifying GitHub SLSA build provenance for $Archive..."
-        & $GhCmd.Source attestation verify $ArchivePath --repo $Repo
+        & $GhCmd.Source attestation verify $ArchivePath --repo $Repo --signer-workflow "$Repo/.github/workflows/release.yml"
         if ($LASTEXITCODE -ne 0) {
             throw "SLSA provenance verification failed for $Archive."
         }

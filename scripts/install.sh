@@ -69,7 +69,8 @@ verify_provenance() {
 
   if command -v gh >/dev/null 2>&1 && gh attestation --help >/dev/null 2>&1; then
     echo "Verifying GitHub SLSA build provenance for ${archive}..."
-    if gh attestation verify "$archive_path" --repo "$REPO"; then
+    if gh attestation verify "$archive_path" --repo "$REPO" \
+      --signer-workflow "${REPO}/.github/workflows/release.yml"; then
       echo "Verified SLSA build provenance for ${archive} via gh attestation."
     else
       fail "SLSA provenance verification failed for ${archive}"

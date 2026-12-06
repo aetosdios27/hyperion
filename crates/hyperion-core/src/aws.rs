@@ -84,8 +84,9 @@ pub fn default_aws_allow() -> Vec<String> {
         "dynamodb:Scan",
         "dynamodb:DescribeTable",
         "dynamodb:ListTables",
-        "cloudformation:Describe*",
-        "cloudformation:List*",
+        "cloudformation:ListStacks",
+        "cloudformation:ListStackResources",
+        "cloudformation:DescribeStackEvents",
         "cloudwatch:GetMetric*",
         "cloudwatch:ListMetrics",
         "cloudwatch:DescribeAlarms",
@@ -484,6 +485,16 @@ const QUERY_PROTOCOL_SERVICES: &[&str] = &[
 /// Services whose credential-issuing operations are REST paths.
 const REST_CREDENTIAL_SERVICES: &[&str] = &["sso-oidc", "awsssoportal", "codeartifact"];
 
+/// REST-protocol services where `X-Amz-Target` is NEVER an operation selector.
+const REST_PROTOCOL_SERVICES: &[&str] = &[
+    "lambda",
+    "eks",
+    "apigateway",
+    "execute-api",
+    "route53",
+    "cloudfront",
+];
+
 /// Credential-issuing services: an operation that cannot be classified there is denied.
 pub const CREDENTIAL_ISSUING_SERVICES: &[&str] = &[
     "sts",
@@ -499,6 +510,7 @@ enum Protocol {
     S3,
     Query,
     RestCredential,
+    Rest,
     Json,
 }
 
@@ -509,6 +521,8 @@ fn protocol_of(service: &str) -> Protocol {
         Protocol::Query
     } else if REST_CREDENTIAL_SERVICES.contains(&service) {
         Protocol::RestCredential
+    } else if REST_PROTOCOL_SERVICES.contains(&service) {
+        Protocol::Rest
     } else {
         Protocol::Json
     }
@@ -757,6 +771,28 @@ fn rest_credential_action(service: &str, path: &str) -> Option<String> {
     Some(action.to_owned())
 }
 
+fn rest_service_action(service: &str, method: &str, path: &str) -> Option<String> {
+    if service != "lambda" || !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/2015-03-31/functions" {
+        return Some("ListFunctions".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("/2015-03-31/functions/")
+        && let Some(name) = rest.strip_suffix("/configuration")
+        && !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.to_ascii_lowercase().contains("%2f")
+        && name != "."
+        && name != ".."
+    {
+        return Some("GetFunctionConfiguration".to_owned());
+    }
+    None
+}
+
 /// Derives service and action using ONLY the operation selector of the service's protocol:
 /// S3 REST rules for S3, `Action` for query services, `X-Amz-Target` (or the RPCv2 path) for
 /// JSON services. Ambiguous or conflicting selectors are an error (the broker denies).
@@ -802,6 +838,7 @@ pub fn classify_aws_request(
             action
         }
         Protocol::RestCredential => rest_credential_action(service, path),
+        Protocol::Rest => rest_service_action(service, method, path),
         Protocol::Query => {
             if !targets.is_empty() {
                 return Err("X-Amz-Target on a query-protocol service".to_owned());
@@ -1804,7 +1841,12 @@ mod tests {
             (
                 "cloudformation",
                 "cloudformation.us-east-1.amazonaws.com",
-                "DescribeStacks",
+                "ListStacks",
+            ),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "DescribeStackEvents",
             ),
             (
                 "cloudwatch",
@@ -1877,6 +1919,11 @@ mod tests {
                 "DeleteRecoveryPoint",
             ),
             ("ec2", "ec2.us-east-1.amazonaws.com", "RunInstances"),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "DescribeStacks",
+            ),
         ] {
             let verdict = cfg.evaluate(&op(svc, host, Some(action)));
             assert!(
@@ -1884,6 +1931,50 @@ mod tests {
                 "{svc}:{action} must freeze, got {verdict:?}"
             );
         }
+
+        // REST-protocol services must never trust a spoofed X-Amz-Target header.
+        let spoofed_lambda = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "DELETE",
+            "/2015-03-31/functions/prod",
+            None,
+            &hv(&[("x-amz-target", "AWSLambda.ListFunctions")]),
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(spoofed_lambda.action, None);
+        assert!(matches!(
+            cfg.evaluate(&spoofed_lambda),
+            AwsVerdict::Freeze { .. }
+        ));
+
+        // Legitimate read-only Lambda REST paths still classify and defer.
+        let list_fns = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "GET",
+            "/2015-03-31/functions",
+            None,
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(list_fns.action.as_deref(), Some("ListFunctions"));
+        assert_eq!(cfg.evaluate(&list_fns), AwsVerdict::Defer);
+
+        let get_cfg = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "GET",
+            "/2015-03-31/functions/my-fn/configuration",
+            None,
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(get_cfg.action.as_deref(), Some("GetFunctionConfiguration"));
+        assert_eq!(cfg.evaluate(&get_cfg), AwsVerdict::Defer);
     }
 
     #[test]

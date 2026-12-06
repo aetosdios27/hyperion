@@ -574,6 +574,7 @@ async fn security_headers(req: Request<AxumBody>, next: Next) -> Response {
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -765,6 +766,12 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
 
         // Blocked relay path (403) also carries security headers
         let forbidden = app
@@ -780,5 +787,12 @@ mod tests {
         assert!(forbidden.headers().contains_key("content-security-policy"));
         assert!(forbidden.headers().contains_key("referrer-policy"));
         assert!(forbidden.headers().contains_key("x-content-type-options"));
+        assert_eq!(
+            forbidden
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 }

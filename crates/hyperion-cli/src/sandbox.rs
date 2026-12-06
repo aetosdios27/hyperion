@@ -619,66 +619,104 @@ pub fn is_sensitive_home_path(home: &Path, path: &Path) -> bool {
     false
 }
 
-/// Enumerates existing sensitive credential/config entries under `home` (and `home/.config`)
-/// that must be omitted from `--strict` Landlock grants.
-pub fn collect_sensitive_home_paths(home: &Path) -> Vec<PathBuf> {
-    let mut hidden = Vec::new();
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return hidden;
-    };
-    for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let path = entry.path();
-        if SENSITIVE_HOME_ENTRIES.contains(&name_str) {
-            if let Ok(real) = std::fs::canonicalize(&path)
-                && real.parent().is_some()
-            {
-                hidden.push(real);
-            }
-            if path.parent().is_some() {
-                hidden.push(path);
-            }
-        } else if name_str == ".config"
-            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
-            && let Ok(cfg_entries) = std::fs::read_dir(&path)
-        {
-            for cfg_entry in cfg_entries.flatten().take(MAX_DIR_ENTRIES) {
-                let cfg_name = cfg_entry.file_name();
-                let Some(cfg_str) = cfg_name.to_str() else {
-                    continue;
-                };
-                if SENSITIVE_CONFIG_ENTRIES.contains(&cfg_str) {
-                    let cfg_path = cfg_entry.path();
-                    if let Ok(real) = std::fs::canonicalize(&cfg_path)
-                        && real.parent().is_some()
-                    {
-                        hidden.push(real);
-                    }
-                    if cfg_path.parent().is_some() {
-                        hidden.push(cfg_path);
-                    }
-                }
-            }
+fn xdg_config_home_from_env() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn push_sensitive_if_exists(path: &Path, hidden: &mut Vec<PathBuf>) {
+    if std::fs::symlink_metadata(path).is_err() {
+        return;
+    }
+    if let Ok(real) = std::fs::canonicalize(path)
+        && real.parent().is_some()
+    {
+        hidden.push(real);
+    }
+    if path.parent().is_some() {
+        hidden.push(path.to_path_buf());
+    }
+}
+
+fn probe_sensitive_config_dir(config_dir: &Path, hidden: &mut Vec<PathBuf>) {
+    let mut dirs_to_probe = Vec::with_capacity(2);
+    if let Ok(canon) = std::fs::canonicalize(config_dir)
+        && canon.is_dir()
+    {
+        dirs_to_probe.push(canon);
+    }
+    if std::fs::metadata(config_dir).is_ok_and(|m| m.is_dir())
+        && !dirs_to_probe.iter().any(|d| d == config_dir)
+    {
+        dirs_to_probe.push(config_dir.to_path_buf());
+    }
+    for dir in dirs_to_probe {
+        for cfg_name in SENSITIVE_CONFIG_ENTRIES {
+            let cfg_path = dir.join(cfg_name);
+            push_sensitive_if_exists(&cfg_path, hidden);
         }
     }
+}
+
+/// Enumerates existing sensitive credential/config entries under `home`, `home/.config`
+/// (following symlinked dotfiles directories), and an optional `XDG_CONFIG_HOME` override
+/// by probing every known entry directly so large directories never truncate coverage.
+pub fn collect_sensitive_home_paths_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut hidden = Vec::new();
+    for name in SENSITIVE_HOME_ENTRIES {
+        let path = home.join(name);
+        push_sensitive_if_exists(&path, &mut hidden);
+    }
+
+    probe_sensitive_config_dir(&home.join(".config"), &mut hidden);
+    if let Some(xdg) = xdg_config_home
+        && xdg.is_absolute()
+    {
+        probe_sensitive_config_dir(xdg, &mut hidden);
+    }
+
     hidden.sort();
     hidden.dedup();
     hidden
 }
 
+/// Enumerates existing sensitive credential/config entries under `home` (and `home/.config` /
+/// `$XDG_CONFIG_HOME`) that must be omitted from `--strict` Landlock grants.
+pub fn collect_sensitive_home_paths(home: &Path) -> Vec<PathBuf> {
+    collect_sensitive_home_paths_with_xdg(home, xdg_config_home_from_env().as_deref())
+}
+
 /// Builds the unified canonical filesystem level map for `--strict`:
 /// - Filesystem root `/` defaults to read-only (`Grant::Read`).
 /// - Only explicitly allowed `writable` roots receive `FsLevel::ReadWrite` (never `$HOME`).
-/// - Existing sensitive `$HOME` credential/config entries receive `FsLevel::Hidden`.
+/// - Existing sensitive `$HOME` credential/config entries (including `$XDG_CONFIG_HOME` and
+///   symlinked `~/.config`) receive `FsLevel::Hidden`.
 /// - Hyperion's `protected` paths (`data_dir`, `ca_paths`, `policy_path`, `forward_dir`) apply
 ///   last and always take precedence over `writable` (e.g. `cwd/hyperion.toml` stays `ReadOnly`).
 pub fn build_fs_rules(
     protected: &BTreeMap<PathBuf, PathAccess>,
     writable: &BTreeSet<PathBuf>,
     home_dir: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, FsLevel>> {
+    build_fs_rules_with_xdg(
+        protected,
+        writable,
+        home_dir,
+        xdg_config_home_from_env().as_deref(),
+    )
+}
+
+/// Like [`build_fs_rules`], with an explicit optional `XDG_CONFIG_HOME` directory.
+pub fn build_fs_rules_with_xdg(
+    protected: &BTreeMap<PathBuf, PathAccess>,
+    writable: &BTreeSet<PathBuf>,
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
 ) -> Result<BTreeMap<PathBuf, FsLevel>> {
     let canon_home = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
     let mut rules: BTreeMap<PathBuf, FsLevel> = BTreeMap::new();
@@ -696,7 +734,17 @@ pub fn build_fs_rules(
     }
 
     if let Some(ref home) = canon_home {
-        for sensitive in collect_sensitive_home_paths(home) {
+        for sensitive in collect_sensitive_home_paths_with_xdg(home, xdg_config_home) {
+            rules.insert(sensitive, FsLevel::Hidden);
+        }
+    } else if let Some(xdg) = xdg_config_home
+        && xdg.is_absolute()
+    {
+        let mut hidden = Vec::new();
+        probe_sensitive_config_dir(xdg, &mut hidden);
+        hidden.sort();
+        hidden.dedup();
+        for sensitive in hidden {
             rules.insert(sensitive, FsLevel::Hidden);
         }
     }
@@ -1142,7 +1190,13 @@ pub fn sandbox_inner_main(args: &[OsString]) -> ExitCode {
             return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
         }
     };
-    if let Err(err) = imp::apply(&plan) {
+    let xdg_config_home = env
+        .iter()
+        .find(|(k, _)| k == "XDG_CONFIG_HOME")
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|p| p.is_absolute())
+        .or_else(xdg_config_home_from_env);
+    if let Err(err) = imp::apply(&plan, xdg_config_home.as_deref()) {
         eprintln!("hyperion: refusing to run the command unsandboxed: {err:#}");
         return ExitCode::from(SANDBOX_SETUP_FAILED_EXIT);
     }
@@ -1420,21 +1474,12 @@ mod imp {
         }
     }
 
-    pub(super) fn apply(plan: &StrictPlan) -> Result<()> {
+    pub(super) fn apply(plan: &StrictPlan, xdg_config_home: Option<&Path>) -> Result<()> {
         let support = super::probe_support()?;
         let abi = abi_for(support.abi);
         // Landlock never revokes descriptors that are already open: none may cross the exec.
         mark_inherited_fds_cloexec()?;
         let rules = super::canonicalize_rules(&plan.protected)?;
-        check_no_hard_links(&rules)?;
-        let mut stdio_rules = rules.clone();
-        for path in &plan.masked {
-            if let Ok(real) = std::fs::canonicalize(path) {
-                stdio_rules.insert(real, super::PathAccess::Hidden);
-            }
-            stdio_rules.insert(path.clone(), super::PathAccess::Hidden);
-        }
-        check_stdio(&stdio_rules)?;
         let mut writable = plan.writable.clone();
         if writable.is_empty() {
             for candidate in [
@@ -1457,7 +1502,35 @@ mod imp {
                 }
             }
         }
-        let fs_rules = super::build_fs_rules(&rules, &writable, plan.home_dir.as_deref())?;
+        let fs_rules = super::build_fs_rules_with_xdg(
+            &rules,
+            &writable,
+            plan.home_dir.as_deref(),
+            xdg_config_home,
+        )?;
+        // Run hard-link and stdio checks against the complete protected set (Hyperion's own
+        // protected paths PLUS discovered home/config credential protections).
+        let mut complete_protected = rules.clone();
+        for (path, level) in &fs_rules {
+            let access = match level {
+                super::FsLevel::Hidden => super::PathAccess::Hidden,
+                super::FsLevel::ReadOnly => super::PathAccess::ReadOnly,
+                super::FsLevel::ReadWrite => continue,
+            };
+            complete_protected
+                .entry(path.clone())
+                .and_modify(|existing| *existing = (*existing).min(access))
+                .or_insert(access);
+        }
+        check_no_hard_links(&complete_protected)?;
+        let mut stdio_rules = complete_protected;
+        for path in &plan.masked {
+            if let Ok(real) = std::fs::canonicalize(path) {
+                stdio_rules.insert(real, super::PathAccess::Hidden);
+            }
+            stdio_rules.insert(path.clone(), super::PathAccess::Hidden);
+        }
+        check_stdio(&stdio_rules)?;
         let grants = super::compute_fs_grants_for_levels(&fs_rules, &mut ProcResolver)?;
 
         let all = handled_fs(abi);
@@ -1708,12 +1781,24 @@ mod imp {
                 );
             }
             if meta.is_dir() {
+                let is_cargo_root = path.file_name() == Some(std::ffi::OsStr::new(".cargo"));
                 let entries = std::fs::read_dir(&path)
                     .map_err(|e| anyhow!("strict sandbox: cannot list {}: {e}", path.display()))?;
                 for entry in entries {
                     let entry = entry.map_err(|e| {
                         anyhow!("strict sandbox: cannot list {}: {e}", path.display())
                     })?;
+                    // Skip non-credential Cargo crate caches and toolchain binaries (which can
+                    // contain tens of thousands of source files or rustup hard links) while still
+                    // checking `~/.cargo/credentials*` and `~/.cargo/config*`.
+                    if is_cargo_root
+                        && matches!(
+                            entry.file_name().to_str(),
+                            Some("registry" | "git" | "advisory-dbs" | "bin")
+                        )
+                    {
+                        continue;
+                    }
                     stack.push(entry.path());
                     if stack.len() > MAX_LINK_SCAN {
                         bail!("strict sandbox: too many files under protected paths to verify");
@@ -2215,7 +2300,10 @@ mod imp {
         bail!("--strict is unsupported on this platform (Linux with Landlock ABI 4+ only)")
     }
 
-    pub(super) fn apply(_plan: &StrictPlan) -> Result<()> {
+    pub(super) fn apply(
+        _plan: &StrictPlan,
+        _xdg_config_home: Option<&std::path::Path>,
+    ) -> Result<()> {
         super::probe_support().map(|_| ())
     }
 
@@ -2661,6 +2749,82 @@ mod tests {
             home,
             &home.join(".config").join("starship.toml")
         ));
+    }
+
+    #[test]
+    fn collect_sensitive_home_paths_hides_xdg_config_home_entries() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let home = root.join("home");
+        let xdg = root.join("custom-xdg");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&xdg).expect("xdg");
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            std::fs::create_dir_all(xdg.join(entry)).expect("mkdir sensitive");
+            std::fs::write(xdg.join(entry).join("secret.txt"), "top-secret").expect("write");
+        }
+        std::fs::write(xdg.join("starship.toml"), "format = '$all'").expect("write benign");
+
+        let hidden = collect_sensitive_home_paths_with_xdg(&home, Some(&xdg));
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            assert!(
+                hidden.contains(&xdg.join(entry)),
+                "XDG_CONFIG_HOME/{entry} must be hidden; got {hidden:?}"
+            );
+        }
+        assert!(!hidden.contains(&xdg.join("starship.toml")));
+
+        let fs_rules =
+            build_fs_rules_with_xdg(&BTreeMap::new(), &BTreeSet::new(), Some(&home), Some(&xdg))
+                .expect("build_fs_rules_with_xdg");
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            assert_eq!(
+                fs_rules.get(&xdg.join(entry)),
+                Some(&FsLevel::Hidden),
+                "XDG_CONFIG_HOME/{entry} must have FsLevel::Hidden"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_sensitive_home_paths_follows_symlinked_dot_config() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let home = root.join("home");
+        let dotfiles_cfg = root.join("dotfiles").join("config");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&dotfiles_cfg).expect("dotfiles");
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            std::fs::create_dir_all(dotfiles_cfg.join(entry)).expect("mkdir sensitive");
+            std::fs::write(dotfiles_cfg.join(entry).join("creds"), "secret").expect("write");
+        }
+        std::fs::write(dotfiles_cfg.join("starship.toml"), "ok").expect("write benign");
+        std::os::unix::fs::symlink(&dotfiles_cfg, home.join(".config")).expect("symlink .config");
+
+        let hidden = collect_sensitive_home_paths_with_xdg(&home, None);
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            assert!(
+                hidden.contains(&dotfiles_cfg.join(entry)),
+                "canonical target for symlinked ~/.config/{entry} must be hidden; got {hidden:?}"
+            );
+            assert!(
+                hidden.contains(&home.join(".config").join(entry)),
+                "symlink path ~/.config/{entry} must be hidden; got {hidden:?}"
+            );
+        }
+        assert!(!hidden.contains(&dotfiles_cfg.join("starship.toml")));
+
+        let fs_rules =
+            build_fs_rules_with_xdg(&BTreeMap::new(), &BTreeSet::new(), Some(&home), None)
+                .expect("build_fs_rules_with_xdg");
+        for entry in SENSITIVE_CONFIG_ENTRIES {
+            assert_eq!(
+                fs_rules.get(&dotfiles_cfg.join(entry)),
+                Some(&FsLevel::Hidden),
+                "canonical dotfiles target {entry} must be Hidden in fs_rules"
+            );
+        }
     }
 
     #[test]
