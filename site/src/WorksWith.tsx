@@ -1,63 +1,52 @@
-// Official wordmarks (svgl.app / Wikimedia Commons), shown monochrome inside a clean architectural grid.
+// Official wordmarks (svgl.app / Wikimedia Commons), rendered monochrome in one unified marquee.
 type Logo = { file: string; name: string; h: number };
 
-const TOOLS: readonly Logo[] = [
-  { file: "claude", name: "Claude Code", h: 20 },
-  { file: "github", name: "GitHub CLI", h: 20 },
-  { file: "curl", name: "curl", h: 22 },
-  { file: "git", name: "Git", h: 24 },
-  { file: "postgresql", name: "PostgreSQL", h: 28 },
-  { file: "redis", name: "Redis", h: 20 },
-  { file: "docker", name: "Docker", h: 20 },
-  { file: "aws", name: "AWS", h: 24 },
+const LOGOS: readonly Logo[] = [
+  { file: "claude", name: "Claude Code", h: 24 },
+  { file: "openai", name: "OpenAI", h: 48 },
+  { file: "anthropic", name: "Anthropic", h: 15 },
+  { file: "gemini", name: "Gemini", h: 28 },
+  { file: "github", name: "GitHub", h: 24 },
+  { file: "stripe", name: "Stripe", h: 32 },
+  { file: "postgresql", name: "PostgreSQL", h: 34 },
+  { file: "redis", name: "Redis", h: 24 },
+  { file: "aws", name: "AWS", h: 28 },
+  { file: "cloudflare", name: "Cloudflare", h: 30 },
+  { file: "vercel", name: "Vercel", h: 20 },
+  { file: "docker", name: "Docker", h: 24 },
+  { file: "git", name: "Git", h: 28 },
+  { file: "curl", name: "curl", h: 26 },
+  { file: "slack", name: "Slack", h: 25 },
+  { file: "resend", name: "Resend", h: 19 },
 ];
 
-const KEYS: readonly Logo[] = [
-  { file: "openai", name: "OpenAI", h: 40 },
-  { file: "anthropic", name: "Anthropic", h: 13 },
-  { file: "gemini", name: "Gemini", h: 24 },
-  { file: "stripe", name: "Stripe", h: 26 },
-  { file: "cloudflare", name: "Cloudflare", h: 26 },
-  { file: "vercel", name: "Vercel", h: 17 },
-  { file: "slack", name: "Slack", h: 21 },
-  { file: "resend", name: "Resend", h: 16 },
-];
-
-function LogoGrid({ label, logos }: { label: string; logos: readonly Logo[] }) {
+function Strip({ dupe }: { dupe: boolean }) {
   return (
-    <div>
-      <p className="eyebrow mb-3 text-muted">
-        <span className="tick mr-3 bg-violet-hi" aria-hidden="true" />
-        {label}
-      </p>
-      <ul
-        aria-label={label}
-        className="grid grid-cols-2 gap-px border border-border bg-border sm:grid-cols-4 lg:grid-cols-8"
-      >
-        {logos.map((l) => (
-          <li
-            key={l.file}
-            className="flex h-20 items-center justify-center bg-bg px-4 transition-colors duration-150 hover:bg-raised"
-          >
-            <img
-              src={`/logos/${l.file}.svg`}
-              alt={l.name}
-              style={{ height: l.h }}
-              className="logo max-w-[112px] w-auto object-contain"
-              draggable={false}
-            />
-          </li>
-        ))}
-      </ul>
-    </div>
+    <ul
+      className={`flex shrink-0 items-center ${dupe ? "marquee-dupe" : ""}`}
+      aria-hidden={dupe || undefined}
+      aria-label={dupe ? undefined : "Supported tools and APIs"}
+    >
+      {LOGOS.map((l) => (
+        <li key={l.file} className="flex h-16 shrink-0 items-center px-[clamp(28px,3.6vw,52px)]">
+          <img
+            src={`/logos/${l.file}.svg`}
+            alt={dupe ? "" : l.name}
+            style={{ height: l.h }}
+            className="logo w-auto max-w-none"
+            draggable={false}
+          />
+        </li>
+      ))}
+    </ul>
   );
 }
 
-/** Static, crisp architectural logo grids — zero scrolling marquee noise. */
+/** One clean, unified infinite logo marquee — pauses on hover, respects reduced motion. */
 export function WorksWith() {
   return (
     <section id="works-with" aria-labelledby="works-with-title" className="border-t border-border bg-surface">
-      <div className="wrap py-20 sm:py-24">
+      <div className="wrap pt-20 sm:pt-24">
         <div className="grid gap-4 lg:grid-cols-12 lg:items-end lg:gap-16">
           <div className="lg:col-span-6">
             <p className="eyebrow">
@@ -73,17 +62,21 @@ export function WorksWith() {
             ghost listeners, ssh-agent a private per-run socket, AWS a SigV4 re-signer.
           </p>
         </div>
-
-        <div className="mt-14 space-y-8">
-          <LogoGrid label="runs unmodified" logos={TOOLS} />
-          <LogoGrid label="keys pinned out of the box" logos={KEYS} />
-        </div>
-
-        <p className="mt-6 font-mono text-[11px] text-faint">
-          Also built in: Fly.io, SendGrid. Any other API: a [secrets.NAME] scope in hyperion.toml, or it freezes on
-          first contact. Logos are trademarks of their owners.
-        </p>
       </div>
+
+      <div className="marquee mt-14 border-y border-border py-9 sm:py-11">
+        <div className="marquee-mask overflow-hidden">
+          <div className="marquee-track flex w-max">
+            <Strip dupe={false} />
+            <Strip dupe={true} />
+          </div>
+        </div>
+      </div>
+
+      <p className="wrap py-4 font-mono text-[11px] text-faint">
+        Also built in: Fly.io, SendGrid. Any other API: a [secrets.NAME] scope in hyperion.toml, or it freezes on first
+        contact. Logos are trademarks of their owners.
+      </p>
     </section>
   );
 }
