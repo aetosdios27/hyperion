@@ -38,6 +38,21 @@ breaks Hyperion's fail-closed rule.
    forwarders are spawned under the connection's `tokio_graceful` guard (`spawn_guarded`)
    and cancelled on shutdown, so `Proxy::start` returns only after none of them can still
    forward traffic. Upstream spawns them detached.
+8. **WebSocket handshake results and request extensions reach the handlers.** The proxy
+   negotiates upstream before replying with `101` and passes the selected subprotocol through.
+   `HttpHandler::handle_websocket_status` receives the status for auditing.
+   `WebSocketHandler::with_upgrade_extensions` receives connection-local state for message
+   redaction. The frame relay declines WebSocket extensions, including payload compression.
+   The upstream handshake and frame I/O suppress tracing because Tungstenite can log raw
+   headers and payloads. WebSocket request and forwarding spans log the scheme, authority
+   and path, with userinfo and the query omitted.
+9. **WebSocket handshake validation and hop-by-hop header removal.** The outbound upgrade
+   strips headers nominated by any `Connection` value and other hop-by-hop headers before
+   writing canonical upgrade headers. The downstream key must decode from a single
+   `Sec-WebSocket-Key` header to 16 bytes before the proxy connects upstream.
+10. **WebSocket message and frame limits.** Both directions use Hyperion’s corresponding
+    request or response body cap. An incoming frame or message that exceeds the limit, or a
+    scrubbed message that grows beyond it, closes the relay with code `1009`.
 
 `should_intercept_connect` returning `false` still tunnels as upstream does. Hyperion
 returns `false` from `should_intercept_tls` only for SNI-selective splicing, after
@@ -47,5 +62,5 @@ returns `false` from `should_intercept_tls` only for SNI-selective splicing, aft
 
 Download the new hudsucker release, copy its `src/` over this one, re-apply
 `hyperion.patch` (`patch -p1` from this directory, fixing any rejects), and run the
-`connect_tunnel_*` tests in `crates/hyperion-proxy/tests/https_mitm_e2e.rs`. Drop this
-directory once an equivalent hook lands upstream.
+`connect_tunnel_*` tests in `crates/hyperion-proxy/tests/https_mitm_e2e.rs` and the
+`v05_websocket_ghost_e2e` suite. Drop this directory once equivalent hooks land upstream.
