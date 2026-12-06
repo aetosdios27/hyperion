@@ -1,9 +1,5 @@
 use crate::{
-    HttpHandler,
-    NoopHandler,
-    Proxy,
-    WebSocketHandler,
-    certificate_authority::CertificateAuthority,
+    HttpHandler, NoopHandler, Proxy, WebSocketHandler, certificate_authority::CertificateAuthority,
 };
 use hyper_util::{
     client::legacy::{Builder as ClientBuilder, connect::Connect},
@@ -18,7 +14,6 @@ use std::{
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::{ClientConfig, crypto::CryptoProvider};
-use tokio_tungstenite::Connector;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -156,6 +151,11 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             .with_tls_config(rustls_config.clone())
             .https_or_http()
             .enable_http1();
+        let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(rustls_config)
+            .https_or_http()
+            .enable_http1()
+            .build();
 
         #[cfg(feature = "http2")]
         let https = https.enable_http2();
@@ -169,7 +169,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             client: None,
             http_handler: NoopHandler::new(),
             websocket_handler: NoopHandler::new(),
-            websocket_connector: Some(Connector::Rustls(Arc::new(rustls_config))),
+            websocket_connector: Some(websocket_connector),
             server: None,
             graceful_shutdown: pending(),
         })
@@ -200,7 +200,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             }
         };
 
-        let tokio_tls_connector = tokio_native_tls::TlsConnector::from(tls_connector.clone());
+        let tokio_tls_connector = tokio_native_tls::TlsConnector::from(tls_connector);
         let https = hyper_tls::HttpsConnector::from((HttpConnector::new(), tokio_tls_connector));
 
         ProxyBuilder(WantsHandlers {
@@ -210,7 +210,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
             client: None,
             http_handler: NoopHandler::new(),
             websocket_handler: NoopHandler::new(),
-            websocket_connector: Some(Connector::NativeTls(tls_connector)),
+            websocket_connector: None,
             server: None,
             graceful_shutdown: pending(),
         })
@@ -246,7 +246,7 @@ pub struct WantsHandlers<CA, C, H, W, F> {
     client: Option<ClientBuilder>,
     http_handler: H,
     websocket_handler: W,
-    websocket_connector: Option<Connector>,
+    websocket_connector: Option<C>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
 }
@@ -288,8 +288,8 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         })
     }
 
-    /// Set the connector to use when connecting to WebSocket servers.
-    pub fn with_websocket_connector(self, connector: Connector) -> Self {
+    /// Set an HTTP/1.1 connector for WebSocket handshakes.
+    pub fn with_websocket_connector(self, connector: C) -> Self {
         ProxyBuilder(WantsHandlers {
             websocket_connector: Some(connector),
             ..self.0

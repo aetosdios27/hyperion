@@ -572,8 +572,8 @@ export const App = Html.component({
           return $.evolve({ editMode: (v) => !v, submitError: null });
         }
 
-        // No capability token means the operator arrived from the dashboard; the HttpOnly
-        // session cookie authorizes the decision instead.
+        // No capability token means the operator arrived from the dashboard; the in-memory
+        // operator credential authorizes the decision.
         const token = $.model.route.token;
 
         const trimmedReason = $.model.reason.trim();

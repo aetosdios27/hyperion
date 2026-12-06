@@ -26,15 +26,14 @@ async fn spawn_test_control_plane() -> (TempDir, Arc<EscalationCoordinator>, Str
     let ledger = Arc::new(AuditLedger::open(dir.path().join("audit.db")).expect("ledger"));
     let tokens = Arc::new(CapabilityTokenService::new([0x42u8; 32]));
     let coordinator = Arc::new(EscalationCoordinator::new(ledger, tokens));
-    // Mirror `hyp up`: the operator token lives in `<data_dir>/control.token`, where the MCP
-    // server (spawned by the harness, not by Hyperion) reads it.
-    let operator_token = generate_operator_token();
+    // Mirror `hyp up`: the harness reads the audit-only credential from disk.
+    let audit_token = generate_operator_token();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
-    write_control_token(dir.path(), addr.port(), operator_token.as_str())
+    write_control_token(dir.path(), addr.port(), audit_token.as_str())
         .expect("write control token");
     let app = local_router(
-        ControlState::new(Arc::clone(&coordinator)).with_operator_token(operator_token),
+        ControlState::new(Arc::clone(&coordinator)).with_audit_token(&audit_token),
         None,
     );
     tokio::spawn(async move {

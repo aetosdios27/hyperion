@@ -1191,6 +1191,7 @@ HOST={random_token}
     let out = cli_cmd(home_dir.path(), project_dir.path())
         .args([
             "run",
+            "--verbose",
             "--no-pty",
             "-s",
             "STRIPE=STRIPE_API_KEY",

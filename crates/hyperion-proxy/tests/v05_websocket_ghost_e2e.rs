@@ -16,9 +16,7 @@ use hudsucker::tokio_tungstenite::{
     tungstenite::{
         Error, Message,
         client::IntoClientRequest,
-        handshake::server::{
-            ErrorResponse, Request as UpgradeRequest, Response as UpgradeResponse,
-        },
+        handshake::server::{Request as UpgradeRequest, Response as UpgradeResponse},
         protocol::frame::{
             Frame,
             coding::{CloseCode, Data, OpCode},
@@ -748,46 +746,145 @@ async fn policy_denies_or_freezes_wss_before_connecting_to_upstream() {
         .await;
 }
 
+async fn read_handshake_head<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> String {
+    let mut head = String::new();
+    loop {
+        assert!(
+            reader
+                .read_line(&mut head)
+                .await
+                .expect("read handshake head")
+                > 0
+        );
+        if head.ends_with("\r\n\r\n") {
+            return head;
+        }
+    }
+}
+
+async fn rejected_websocket_response(proxy: &TestProxy, port: u16, path: &str) -> (String, String) {
+    timeout(TIMEOUT, async {
+        let authority = format!("localhost:{port}");
+        let tcp = proxy.open_tunnel(&authority).await;
+        let name = ServerName::try_from("localhost").expect("TLS name");
+        let mut tls = TlsConnector::from(Arc::clone(&proxy.tls))
+            .connect(name, tcp)
+            .await
+            .expect("TLS to Hyperion");
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer {GHOST}\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes()).await.expect("write handshake");
+        let mut reader = BufReader::new(tls);
+        let head = read_handshake_head(&mut reader).await;
+        let length = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("length"))
+        }).expect("content-length");
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.expect("complete rejection body");
+        (head, String::from_utf8(body).expect("text rejection body"))
+    }).await.expect("rejection response timed out")
+}
+
 #[tokio::test]
-#[allow(
-    clippy::result_large_err,
-    reason = "Tungstenite specifies the callback error type"
-)]
-async fn upstream_rejection_is_audited_without_forwarding_secret_echoes() {
+async fn upstream_websocket_rejection_forwards_status_and_scrubs_the_complete_chunked_body() {
     let (upstream, acceptor, tls) = tls_upstream().await;
     let port = upstream.local_addr().expect("upstream address").port();
     let proxy = TestProxy::start(POLICY, Some(tls)).await;
     let upstream_task = tokio::spawn(async move {
         let (tcp, _) = upstream.accept().await.expect("accept upstream");
         let tls = acceptor.accept(tcp).await.expect("upstream TLS");
-        let err = accept_hdr_async(tls, |req: &UpgradeRequest, _: UpgradeResponse| {
-            assert_eq!(
-                req.headers()[header::AUTHORIZATION],
-                format!("Bearer {SECRET}")
-            );
-            let mut res = ErrorResponse::new(Some(SECRET.to_owned()));
-            *res.status_mut() = StatusCode::UNAUTHORIZED;
-            res.headers_mut()
-                .insert("x-echo", HeaderValue::from_static(SECRET));
-            Err(res)
-        })
-        .await
-        .expect_err("server rejects upgrade");
-        assert!(matches!(err, Error::Http(_)));
+        let mut io = BufReader::new(tls);
+        let request = read_handshake_head(&mut io).await.to_ascii_lowercase();
+        assert!(request.contains(&format!("authorization: bearer {SECRET}")));
+        assert!(request.contains("accept-encoding: identity"));
+        let head = format!(
+            "HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\nx-echo: {SECRET}\r\n\r\n"
+        );
+        io.write_all(head.as_bytes()).await.expect("write headers");
+        for part in [
+            "Incorrect API key: sk-",
+            "test-websocket-secret-91; masked: sk-test-****91",
+        ] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let chunk = format!("{:x}\r\n{part}\r\n", part.len());
+            io.write_all(chunk.as_bytes()).await.expect("write chunk");
+        }
+        io.write_all(b"0\r\nx-trailer: sk-test-websocket-secret-91\r\n\r\n")
+            .await
+            .expect("write trailer");
     });
 
-    let err = proxy.wss("localhost", port, "/unauthorized").await;
-    if let Err(Error::Http(response)) = &err {
-        assert!(!response.headers().contains_key("x-echo"));
-    }
-    assert_upgrade_error(err, StatusCode::UNAUTHORIZED);
+    let (head, body) = rejected_websocket_response(&proxy, port, "/unauthorized").await;
+    assert!(head.starts_with("HTTP/1.1 401 "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("x-echo: {}", REDACTED.to_ascii_lowercase()))
+    );
+    assert!(!head.contains(SECRET));
+    assert_eq!(
+        body,
+        format!("Incorrect API key: {REDACTED}; masked: {REDACTED}")
+    );
     let event = proxy.upgrade_event("/unauthorized");
     assert_eq!(event.status_code, Some(401));
     assert_eq!(event.ghost_placeholders, [GHOST]);
-    assert!(event.error.is_some());
     timeout(TIMEOUT, upstream_task)
         .await
         .expect("upstream timed out")
         .expect("upstream task");
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn upstream_websocket_rejection_fails_closed_on_overflow_truncation_and_encoding_errors() {
+    let (upstream, acceptor, tls) = tls_upstream().await;
+    let port = upstream.local_addr().expect("upstream address").port();
+    let policy = format!("{POLICY}\n[defaults]\nmax_response_body_bytes = 64");
+    let proxy = TestProxy::start(&policy, Some(tls)).await;
+
+    let cases = [
+        ("/oversize", "Content-Length: 65", SECRET.repeat(5)),
+        ("/truncated", "Content-Length: 63", SECRET.to_owned()),
+        (
+            "/encoded",
+            "Content-Encoding: br\r\nContent-Length: 27",
+            SECRET.to_owned(),
+        ),
+        (
+            "/corrupt-gzip",
+            "Content-Encoding: gzip\r\nContent-Length: 27",
+            SECRET.to_owned(),
+        ),
+        (
+            "/transfer-encoded",
+            "Transfer-Encoding: gzip, chunked",
+            format!("1b\r\n{SECRET}\r\n0\r\n\r\n"),
+        ),
+        ("/expanded", "Content-Length: 54", SECRET.repeat(2)),
+    ];
+    for (path, headers, body) in cases {
+        let server = async {
+            let (tcp, _) = upstream.accept().await.expect("accept upstream");
+            let tls = acceptor.accept(tcp).await.expect("upstream TLS");
+            let mut io = BufReader::new(tls);
+            read_handshake_head(&mut io).await;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\n{headers}\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = io.write_all(response.as_bytes()).await;
+            let _ = io.shutdown().await;
+        };
+
+        let ((), (head, body)) =
+            tokio::join!(server, rejected_websocket_response(&proxy, port, path));
+        assert!(head.starts_with("HTTP/1.1 502 "), "{path}: {head}");
+        assert!(!body.contains(SECRET), "{path} leaked the secret");
+        let event = proxy.upgrade_event(path);
+        assert_eq!(event.status_code, Some(502));
+        assert_eq!(event.ghost_placeholders, [GHOST]);
+    }
     proxy.stop().await;
 }

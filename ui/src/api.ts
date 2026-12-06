@@ -70,40 +70,35 @@ async function mapHttpError(res: Response): Promise<ApiError> {
   };
 }
 
-const OPERATOR_TOKEN_KEY = "hyperion.operatorToken";
 const OPERATOR_TOKEN_HEADER = "x-hyperion-operator-token";
+let operatorToken: string | null = null;
 
-function readOperatorToken(): string | null {
-  try {
-    return window.sessionStorage.getItem(OPERATOR_TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-/** Adds the operator token header when this tab holds one. */
+/** Adds the operator token header when this page holds one. */
 function withOperator(headers: Record<string, string>): Record<string, string> {
-  const token = readOperatorToken();
-  return token ? { ...headers, [OPERATOR_TOKEN_HEADER]: token } : headers;
+  return operatorToken ? { ...headers, [OPERATOR_TOKEN_HEADER]: operatorToken } : headers;
 }
 
-/**
- * Moves a `#token=<operator_token>` URL fragment into `sessionStorage` and strips it from the
- * URL with `history.replaceState`. No cookie: browsers send cookies to every port on a host, so
- * any other loopback service opened in this browser could harvest one. `sessionStorage` is
- * scoped to this exact origin (including port) and this tab.
- */
+/** Redeems the launch code once and keeps the operator credential only in page memory. */
 export async function bootstrapOperatorSession(): Promise<boolean> {
-  if (typeof window === "undefined") return false;
-  const hash = window.location.hash;
-  if (!hash || hash.length <= 1) return readOperatorToken() !== null;
-  const params = new URLSearchParams(hash.slice(1));
-  const token = params.get("token")?.trim();
-  if (!token) return readOperatorToken() !== null;
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  if (!params.has("code")) return false;
 
   window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  const code = params.get("code");
+  if (!code || !/^[a-f0-9]{64}$/.test(code)) return false;
   try {
-    window.sessionStorage.setItem(OPERATOR_TOKEN_KEY, token);
+    const response = await fetch("/api/dashboard-session", {
+      method: "POST",
+      mode: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    if (!response.ok) return false;
+    const { token }: { token?: unknown } = await response.json();
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) return false;
+    operatorToken = token;
     return true;
   } catch {
     return false;
@@ -115,7 +110,7 @@ export async function bootstrapOperatorSession(): Promise<boolean> {
  * Returns "locked" when this tab has no valid operator token, so callers stop retrying.
  */
 async function fetchWsTicket(): Promise<string | "locked" | null> {
-  if (readOperatorToken() === null) return "locked";
+  if (operatorToken === null) return "locked";
   try {
     const res = await fetch("/api/ws-ticket", {
       method: "POST",

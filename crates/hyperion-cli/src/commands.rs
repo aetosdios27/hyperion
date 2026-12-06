@@ -147,10 +147,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Up(args) => {
-            cmd_up(&data_dir, args).await?;
+            cmd_up(&data_dir, args, cli.verbose).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run(args) => cmd_run(&data_dir, args).await,
+        Command::Run(args) => cmd_run(&data_dir, args, cli.verbose).await,
         Command::Audit(args) => {
             cmd_audit(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
@@ -161,10 +161,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Gateway(args) => {
-            crate::gateway_cmd::cmd_gateway(&data_dir, args).await?;
+            crate::gateway_cmd::cmd_gateway(&data_dir, args, cli.verbose).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Docker(args) => crate::docker_cmd::cmd_docker(&data_dir, args).await,
+        Command::Docker(args) => crate::docker_cmd::cmd_docker(&data_dir, args, cli.verbose).await,
         Command::Mcp(args) => {
             cmd_mcp(&data_dir, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -246,7 +246,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 strict: false,
                 cmd,
             };
-            cmd_run(&data_dir, args).await
+            cmd_run(&data_dir, args, cli.verbose).await
         }
     }
 }
@@ -605,7 +605,7 @@ pub(crate) struct RunningDaemon {
     feed: term::Feed,
     policy: PolicyInfo,
     surface: ResolvedSurface,
-    operator_token: Zeroizing<String>,
+    control_state: ControlState,
     /// Removed on shutdown so stale credentials do not accumulate.
     /// `None` for ephemeral `hyp run` / `hyp docker run` sessions so children cannot read it.
     control_token_path: Option<PathBuf>,
@@ -646,26 +646,79 @@ impl RunningDaemon {
         self.tunnel.as_ref().map(TunnelHandle::public_url)
     }
 
-    /// Stops the daemon and returns the session stats once the feed has drained.
-    /// Dashboard link carrying the operator token in the URL fragment (never sent to the
-    /// server; the UI exchanges it for a session cookie and strips it from history).
-    ///
-    /// For wrapped sessions (`write_control_token == false`, i.e. `hyp run` and
-    /// `hyp docker run`), the `#token=...` fragment is omitted whenever stderr is not a TTY
-    /// so captured harness/workspace logs never leak the operator token to the agent.
     pub(crate) fn dashboard_url(&self) -> String {
-        self.dashboard_url_for_stderr(io::stderr().is_terminal())
+        format!("http://{}", self.control_addr)
     }
 
-    pub(crate) fn dashboard_url_for_stderr(&self, stderr_is_tty: bool) -> String {
-        format_dashboard_url(
-            self.control_addr,
-            self.operator_token.as_str(),
-            self.control_token_path.is_some(),
-            stderr_is_tty,
-        )
+    pub(crate) fn open_dashboard(&self) {
+        let Some(code) = self.control_state.mint_dashboard_code() else {
+            return;
+        };
+        let url = Zeroizing::new(format!("{}/#code={}", self.dashboard_url(), code.as_str()));
+        let mut launcher = if cfg!(target_os = "macos") {
+            TokioCommand::new("open")
+        } else if cfg!(target_os = "windows") {
+            let mut command = TokioCommand::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler");
+            command
+        } else {
+            TokioCommand::new("xdg-open")
+        };
+
+        // Browser helpers may include the URL in errors. Keep their output off the terminal.
+        if launcher
+            .arg(url.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_err()
+        {
+            self.control_state.consume_dashboard_code(&code);
+            anstream::eprintln!("Could not launch the dashboard browser");
+        }
     }
 
+    pub(crate) async fn wait_for_operator(&self, can_open_dashboard: bool) {
+        if !can_open_dashboard {
+            wait_for_shutdown_signal().await;
+            return;
+        }
+
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
+        let Ok(_raw) = crate::pty::RawModeGuard::enter() else {
+            wait_for_shutdown_signal().await;
+            return;
+        };
+        let stop = wait_for_shutdown_signal();
+        tokio::pin!(stop);
+
+        loop {
+            let key = tokio::select! {
+                () = &mut stop => return,
+                event = tokio::task::spawn_blocking(|| {
+                    if poll(Duration::from_millis(100))? { read().map(Some) } else { Ok(None) }
+                }) => event,
+            };
+            match key {
+                Ok(Ok(Some(Event::Key(key)))) if key.kind == KeyEventKind::Press => {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => return,
+                        (KeyCode::Char('o'), KeyModifiers::NONE) => self.open_dashboard(),
+                        _ => {}
+                    }
+                }
+                Ok(Ok(_)) => {}
+                _ => {
+                    drop(_raw);
+                    stop.await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Stops the daemon and returns the session stats once the feed has drained.
     pub(crate) async fn shutdown(self) -> Result<SessionStats> {
         if let Some(ref token_path) = self.control_token_path {
             let _ = std::fs::remove_file(token_path);
@@ -695,15 +748,21 @@ impl RunningDaemon {
             .context("daemon background task panicked")?;
         // Dropping the last coordinator handle closes the event channel, letting the feed
         // render any final audit rows (e.g. cancelled escalations) before it exits.
+        drop(self.control_state);
         drop(self.coordinator);
         drop(liveness_lock);
         let stats = self.feed.finish(Duration::from_millis(500)).await;
         proxy_result.and(server_result).map(|()| stats)
     }
 
-    /// Builds a crisp 1-line summary title for `hyperion run` (active preset + ghost count).
-    fn run_summary_title(&self, ghosts: &[(String, String)], auto_env_loaded: bool) -> String {
-        let mut parts: Vec<String> = vec!["session".to_owned()];
+    pub(crate) fn print_compact_banner(
+        &self,
+        ghosts: &[(String, String)],
+        label: Option<&str>,
+        shortcut: Option<&str>,
+    ) {
+        let mut parts = vec![paint(BOLD, "◆ hyperion")];
+        parts.extend(label.map(str::to_owned));
         if self.policy.default_preset_auto_applied {
             parts.push("default preset".to_owned());
         } else if !self.policy.presets.is_empty() {
@@ -711,13 +770,20 @@ impl RunningDaemon {
         }
         if !ghosts.is_empty() {
             let noun = if ghosts.len() == 1 { "ghost" } else { "ghosts" };
-            if auto_env_loaded {
-                parts.push(format!("{} {noun} (auto .env)", ghosts.len()));
-            } else {
-                parts.push(format!("{} {noun}", ghosts.len()));
+            let mut names: Vec<_> = ghosts
+                .iter()
+                .take(3)
+                .map(|(name, _)| name.clone())
+                .collect();
+            if ghosts.len() > 3 {
+                names.push(format!("+{} more", ghosts.len() - 3));
             }
+            parts.push(format!("{} {noun} ({})", ghosts.len(), names.join(", ")));
         }
-        parts.join(&format!(" {} ", paint(DIM, "·")))
+        if let Some(shortcut) = shortcut {
+            parts.push(format!("{shortcut}: dashboard"));
+        }
+        anstream::eprintln!("{}", parts.join(" · "));
     }
 
     /// Prints the session banner (addresses, policy, optional ghost bindings, plaintext config
@@ -874,26 +940,20 @@ pub(crate) struct DaemonStartParams<'a> {
 }
 
 pub(crate) struct DaemonStartOptions {
-    /// Persist `control-<port>.token` to `data_dir` for out-of-process CLI/MCP clients.
-    /// `true` for long-lived daemons (`hyp up`, `hyp gateway`); `false` for wrapped sessions
-    /// (`hyp run`, `hyp docker run`) so the child cannot read it and self-approve escalations.
+    /// Publish an audit-only credential for out-of-process MCP clients of standalone daemons.
     pub(crate) write_control_token: bool,
     /// When `true` (`hyp run --strict`), tighten `defaults.unmatched_action` from `Allow` to
     /// `Freeze` so unmatched hosts cannot silently exfiltrate data.
     pub(crate) strict_unmatched_freeze: bool,
 }
 
-fn format_dashboard_url(
-    control_addr: SocketAddr,
-    operator_token: &str,
-    write_control_token: bool,
-    stderr_is_tty: bool,
-) -> String {
-    if write_control_token || stderr_is_tty {
-        format!("http://{control_addr}/#token={operator_token}")
-    } else {
-        format!("http://{control_addr}")
-    }
+pub(crate) fn has_operator_terminal() -> bool {
+    let context = SurfaceContext::detect(false, false);
+    io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && !context.in_tmux
+        && !context.inside_ade_runner
+        && std::env::var_os("STY").is_none()
 }
 
 /// Returns `true` when an inherited shell environment variable name looks like an ambient
@@ -1128,9 +1188,9 @@ pub(crate) async fn start_daemon_with_options(
     }
     // CRITICAL SECURITY INVARIANT: the gateway's data plane may face containers or the
     // network, but its control plane (approvals, audit, events) stays on host loopback.
-    if params.gateway && !params.control_addr.ip().is_loopback() {
+    if !params.control_addr.ip().is_loopback() {
         bail!(
-            "refusing to bind the gateway control plane on non-loopback address {}",
+            "refusing to bind the control plane on non-loopback address {}",
             params.control_addr
         );
     }
@@ -1277,23 +1337,23 @@ pub(crate) async fn start_daemon_with_options(
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
-    let operator_token = generate_operator_token();
-    // Take the liveness lock before publishing the token so a token file never outlives proof
+    let mut control_state =
+        ControlState::new(Arc::clone(&coordinator)).with_allowed_port(bound_control_addr.port());
+    // Take the liveness lock before publishing the audit credential so its file never outlives proof
     // that its daemon is running.
     let daemon_lock = acquire_daemon_lock(params.data_dir, bound_control_addr.port())?;
     let daemon_lock_path = control_lock_path(params.data_dir, bound_control_addr.port());
     let control_token_path = if options.write_control_token {
+        let audit_token = generate_operator_token();
+        control_state = control_state.with_audit_token(&audit_token);
         Some(write_control_token(
             params.data_dir,
             bound_control_addr.port(),
-            operator_token.as_str(),
+            &audit_token,
         )?)
     } else {
         None
     };
-    let control_state = ControlState::new(Arc::clone(&coordinator))
-        .with_operator_token(operator_token.clone())
-        .with_allowed_port(bound_control_addr.port());
     let ui_router = ui_static_router();
     let local_app = with_shutdown_cancellation(
         local_router(control_state.clone(), Some(ui_router.clone())),
@@ -1306,6 +1366,7 @@ pub(crate) async fn start_daemon_with_options(
 
     // The control plane and the relay (which cloudflared points at) serve right away; the
     // MITM proxy, the only source of escalations, serves last (see `proxy_task` below).
+    let relay_state = control_state.clone();
     let server_task = tokio::spawn(async move {
         let control_fut = async move {
             axum::serve(control_listener, local_app)
@@ -1318,7 +1379,7 @@ pub(crate) async fn start_daemon_with_options(
 
         if let Some(relay_listener) = relay_listener {
             let relay_app = with_shutdown_cancellation(
-                relay_router(control_state, Some(ui_router)),
+                relay_router(relay_state, Some(ui_router)),
                 relay_shutdown_watch_rx,
             );
             let relay_fut = async move {
@@ -1521,7 +1582,7 @@ pub(crate) async fn start_daemon_with_options(
         feed,
         policy: policy_info,
         surface: params.surface,
-        operator_token,
+        control_state,
         control_token_path,
         daemon_lock,
         daemon_lock_path,
@@ -1542,7 +1603,7 @@ pub(crate) fn warn_auto_dotenv(reason: &str) {
     );
 }
 
-async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
+async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
     ensure_initialized(data_dir, false)?;
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
@@ -1572,57 +1633,74 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     })
     .await?;
 
-    // `hyperion up` has no child process, so non-secret config has nowhere to go.
-    daemon.print_banner(
-        &paint(OK, "ready"),
-        &loaded_env.bindings,
-        &[],
-        loaded_env.auto_loaded_dotenv,
-        None,
-    );
-    if let Some(public_url) = &args.public_url {
+    let can_open_dashboard = has_operator_terminal();
+    if verbose {
+        // `hyperion up` has no child process, so non-secret config has nowhere to go.
+        daemon.print_banner(
+            &paint(
+                OK,
+                if can_open_dashboard {
+                    "ready · o: dashboard"
+                } else {
+                    "ready"
+                },
+            ),
+            &loaded_env.bindings,
+            &[],
+            loaded_env.auto_loaded_dotenv,
+            None,
+        );
+        if let Some(public_url) = &args.public_url {
+            anstream::eprintln!(
+                "{}",
+                term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+            );
+            anstream::eprintln!();
+        }
+        let proxy_url = format!("http://{}", daemon.proxy_addr);
+        let ca = daemon.ca_cert_path.display().to_string();
+        let bundle = daemon.ca_bundle_path.display().to_string();
+        let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
+        anstream::eprintln!("  {}", paint(DIM, "point an agent at it:"));
         anstream::eprintln!(
-            "{}",
-            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+            "    {}",
+            paint(
+                BOLD,
+                format!(
+                    "export HTTPS_PROXY={proxy_url} HTTP_PROXY={proxy_url} https_proxy={proxy_url} http_proxy={proxy_url} NODE_USE_ENV_PROXY=1"
+                )
+            )
+        );
+        anstream::eprintln!(
+            "    {}",
+            paint(
+                BOLD,
+                format!("export NO_PROXY={no_proxy} no_proxy={no_proxy}")
+            )
+        );
+        anstream::eprintln!(
+            "    {}",
+            paint(
+                BOLD,
+                format!(
+                    "export SSL_CERT_FILE={bundle} REQUESTS_CA_BUNDLE={bundle} CURL_CA_BUNDLE={bundle} AWS_CA_BUNDLE={bundle} PIP_CERT={bundle} GIT_SSL_CAINFO={bundle} NODE_EXTRA_CA_CERTS={ca} DENO_CERT={ca}"
+                )
+            )
         );
         anstream::eprintln!();
+        anstream::eprintln!("  {}", paint(DIM, "watching for requests · ctrl-c to stop"));
+        anstream::eprintln!("{}", term::rule());
+    } else {
+        let label = format!("proxy http://{}", daemon.proxy_addr);
+        daemon.print_compact_banner(
+            &loaded_env.bindings,
+            Some(&label),
+            can_open_dashboard.then_some("o"),
+        );
     }
-    let proxy_url = format!("http://{}", daemon.proxy_addr);
-    let ca = daemon.ca_cert_path.display().to_string();
-    let bundle = daemon.ca_bundle_path.display().to_string();
-    let no_proxy = merge_no_proxy(current_no_proxy_env().as_deref());
-    anstream::eprintln!("  {}", paint(DIM, "point an agent at it:"));
-    anstream::eprintln!(
-        "    {}",
-        paint(
-            BOLD,
-            format!(
-                "export HTTPS_PROXY={proxy_url} HTTP_PROXY={proxy_url} https_proxy={proxy_url} http_proxy={proxy_url} NODE_USE_ENV_PROXY=1"
-            )
-        )
-    );
-    anstream::eprintln!(
-        "    {}",
-        paint(
-            BOLD,
-            format!("export NO_PROXY={no_proxy} no_proxy={no_proxy}")
-        )
-    );
-    anstream::eprintln!(
-        "    {}",
-        paint(
-            BOLD,
-            format!(
-                "export SSL_CERT_FILE={bundle} REQUESTS_CA_BUNDLE={bundle} CURL_CA_BUNDLE={bundle} AWS_CA_BUNDLE={bundle} PIP_CERT={bundle} GIT_SSL_CAINFO={bundle} NODE_EXTRA_CA_CERTS={ca} DENO_CERT={ca}"
-            )
-        )
-    );
-    anstream::eprintln!();
-    anstream::eprintln!("  {}", paint(DIM, "watching for requests · ctrl-c to stop"));
-    anstream::eprintln!("{}", term::rule());
     let started = Instant::now();
 
-    wait_for_shutdown_signal().await;
+    daemon.wait_for_operator(can_open_dashboard).await;
     let stats = daemon.shutdown().await?;
     anstream::eprintln!();
     anstream::eprint!(
@@ -1637,7 +1715,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
+async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCode> {
     if std::env::var_os("HYPERION_ACTIVE").is_some_and(|v| v == "1") {
         return Err(Hint::new(
             "refusing nested `hyp run` inside an active Hyperion session",
@@ -1791,20 +1869,33 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     )
     .await?;
 
-    let title = daemon.run_summary_title(&secret_env_bindings, auto_env_loaded);
-    daemon.print_banner(
-        &title,
-        &secret_env_bindings,
-        &config_env,
-        auto_env_loaded,
-        session_lease.as_ref(),
-    );
-    anstream::eprintln!(
-        "  {} {}",
-        paint(ACCENT, "▸"),
-        paint(BOLD, display_command(&args.cmd, args.sandbox_agent))
-    );
-    anstream::eprintln!("{}", term::rule());
+    let can_open_dashboard = surface == ResolvedSurface::Terminal && has_operator_terminal();
+    if verbose {
+        let title = if can_open_dashboard {
+            "session · Ctrl+]: dashboard"
+        } else {
+            "session"
+        };
+        daemon.print_banner(
+            title,
+            &secret_env_bindings,
+            &config_env,
+            auto_env_loaded,
+            session_lease.as_ref(),
+        );
+        anstream::eprintln!(
+            "  {} {}",
+            paint(ACCENT, "▸"),
+            paint(BOLD, display_command(&args.cmd, args.sandbox_agent))
+        );
+        anstream::eprintln!("{}", term::rule());
+    } else {
+        daemon.print_compact_banner(
+            &secret_env_bindings,
+            None,
+            can_open_dashboard.then_some("Ctrl+]"),
+        );
+    }
     let started = Instant::now();
 
     let proxy_url = format!("http://{}", daemon.proxy_addr);
@@ -1967,6 +2058,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             secret_env_bindings: &secret_env_bindings,
             env_remove: &child_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
+            dashboard: can_open_dashboard.then_some(&daemon),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
             strict_env_file: strict_run.as_ref().and_then(StrictRun::env_file),
             #[cfg(target_os = "macos")]
@@ -2790,23 +2882,6 @@ mod tests {
         let raw_external = super::read_verified_explicit_config(&external, &data_dir)
             .expect("pinned external config is trusted");
         assert_eq!(raw_external, "version = 1\n");
-    }
-
-    #[test]
-    fn dashboard_url_hides_token_on_non_tty_wrapped_sessions() {
-        let addr: std::net::SocketAddr = "127.0.0.1:43123".parse().expect("addr");
-        assert_eq!(
-            super::format_dashboard_url(addr, "op-secret", false, false),
-            "http://127.0.0.1:43123"
-        );
-        assert_eq!(
-            super::format_dashboard_url(addr, "op-secret", false, true),
-            "http://127.0.0.1:43123/#token=op-secret"
-        );
-        assert_eq!(
-            super::format_dashboard_url(addr, "op-secret", true, false),
-            "http://127.0.0.1:43123/#token=op-secret"
-        );
     }
 
     #[test]

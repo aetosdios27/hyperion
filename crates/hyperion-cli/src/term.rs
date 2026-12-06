@@ -667,6 +667,14 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         ));
     }
 
+    if ev.action == PolicyAction::Allow
+        && (ev.error.is_none() || matches!(ev.status_code, Some(502 | 504)))
+    {
+        // An upstream failure can follow a successful substitution, including on a
+        // WebSocket upgrade. Count the injected ghosts from the in-flight audit event.
+        s.ghost_swaps += ev.ghost_placeholders.len() as u64;
+    }
+
     match ev.action {
         PolicyAction::Deny => {
             s.denied += 1;
@@ -729,7 +737,6 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
             }
             None => {
                 s.allowed += 1;
-                s.ghost_swaps += ev.ghost_placeholders.len() as u64;
                 Some(format!(
                     "{}  {}{tail}",
                     line_prefix_with_width(
@@ -938,6 +945,24 @@ mod tests {
         assert_eq!(s.denied, 2);
         assert_eq!(s.ghost_swaps, 2);
         assert_eq!(s.tunnels_refused, 1);
+    }
+
+    #[test]
+    fn stats_count_ghost_swaps_on_failed_websocket_handshakes() {
+        let mut stats = SessionStats::default();
+        let mut failed = audit(PolicyAction::Allow, "GET", Some(502));
+        failed.error = Some("WebSocket handshake failed".to_owned());
+        render_audit(&failed, &mut stats);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.ghost_swaps, 1);
+
+        let mut denied = audit(PolicyAction::Allow, "GET", Some(403));
+        denied.error = Some("ghost substitution failed closed".to_owned());
+        render_audit(&denied, &mut stats);
+        assert_eq!(
+            stats.ghost_swaps, 1,
+            "a substitution error never injected the placeholder"
+        );
     }
 
     #[test]

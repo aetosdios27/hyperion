@@ -18,7 +18,7 @@ use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
-/// Operator tokens are written per control port (`control-<port>.token`) so concurrent daemons
+/// Audit credentials are written per control port (`control-<port>.token`) so concurrent daemons
 /// (`hyp up` plus any number of `hyp <agent>` sessions) never overwrite each other's credential.
 pub const CONTROL_TOKEN_PREFIX: &str = "control-";
 pub const CONTROL_TOKEN_SUFFIX: &str = ".token";
@@ -69,14 +69,14 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     Ok(home.join(".hyperion"))
 }
 
-/// Path of the operator token file for the control plane listening on `port`.
+/// Path of the audit credential file for the control plane listening on `port`.
 pub fn control_token_path(dir: &Path, port: u16) -> PathBuf {
     dir.join(format!(
         "{CONTROL_TOKEN_PREFIX}{port}{CONTROL_TOKEN_SUFFIX}"
     ))
 }
 
-/// All operator token files currently present in `dir`.
+/// All audit credential files currently present in `dir`.
 pub fn list_control_token_paths(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -94,7 +94,7 @@ pub fn list_control_token_paths(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Persists the 32-byte operator token for the control plane on `port` to
+/// Persists the 32-byte audit credential for the control plane on `port` to
 /// `<dir>/control-<port>.token` with owner-only `0o600` permissions on Unix.
 pub fn write_control_token(dir: &Path, port: u16, token: &str) -> Result<PathBuf> {
     ensure_data_dir(dir)?;
@@ -220,7 +220,7 @@ pub fn control_lock_path(dir: &Path, port: u16) -> PathBuf {
 /// Takes the exclusive per-daemon liveness lock `<dir>/control-<port>.lock` and returns the
 /// open handle; the lock is held for as long as the handle lives and is released by the OS
 /// when the daemon exits or crashes. Lets `hyp doctor` tell whether *this* data dir's daemon is
-/// running without any network probe (and so without ever sending the operator token).
+/// running without any network probe (and so without sending the audit credential).
 pub fn acquire_daemon_lock(dir: &Path, port: u16) -> Result<fs::File> {
     ensure_data_dir(dir)?;
     let path = control_lock_path(dir, port);

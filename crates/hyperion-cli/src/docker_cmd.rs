@@ -16,7 +16,7 @@
 //! behind a host firewall or a Docker `--internal` network.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -203,14 +203,18 @@ const DOCKER_CLI_TIMEOUT: Duration = Duration::from_secs(5);
 const DOCKER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Dispatches `hyperion docker <subcommand>`.
-pub async fn cmd_docker(data_dir: &Path, args: DockerArgs) -> Result<ExitCode> {
+pub async fn cmd_docker(data_dir: &Path, args: DockerArgs, verbose: bool) -> Result<ExitCode> {
     match args.command {
-        DockerCommand::Run(run_args) => cmd_docker_run(data_dir, run_args).await,
+        DockerCommand::Run(run_args) => cmd_docker_run(data_dir, run_args, verbose).await,
     }
 }
 
 /// Runs a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
-pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<ExitCode> {
+pub async fn cmd_docker_run(
+    data_dir: &Path,
+    args: DockerRunArgs,
+    verbose: bool,
+) -> Result<ExitCode> {
     // Enforce all fail-closed security invariants before touching disk, SQLite, or sockets.
     if !args.control_addr.ip().is_loopback() {
         return Err(Hint::new(
@@ -379,53 +383,54 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     };
     drop(lease_token);
 
-    let data_plane = format!(
-        "http://{} {}",
-        daemon.proxy_addr,
-        paint(DIM, "· lease-authenticated proxy only")
-    );
-    let control = format!(
-        "{} {}",
-        paint(
-            LINK,
-            daemon.dashboard_url_for_stderr(io::stderr().is_terminal())
-        ),
-        paint(DIM, "· host loopback only")
-    );
-    let ca_mount = format!(
-        "{} {}",
-        term::tilde(&daemon.ca_cert_path),
-        paint(DIM, format!("→ {CONTAINER_CA_PATH}:ro"))
-    );
-    daemon.print_banner_with(
-        &paint(OK, "docker gateway ready"),
-        &[
-            ("data plane", data_plane),
-            ("control", control),
-            ("ca mount", ca_mount),
-        ],
-        &secret_env_bindings,
-        &config_env,
-        auto_env_loaded,
-        Some(&session_lease),
-    );
-    if let Some(public_url) = &args.public_url {
-        anstream::eprintln!(
-            "{}",
-            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+    if verbose {
+        let data_plane = format!(
+            "http://{} {}",
+            daemon.proxy_addr,
+            paint(DIM, "· lease-authenticated proxy only")
         );
-    }
+        let control = format!(
+            "{} {}",
+            paint(LINK, daemon.dashboard_url()),
+            paint(DIM, "· host loopback only")
+        );
+        let ca_mount = format!(
+            "{} {}",
+            term::tilde(&daemon.ca_cert_path),
+            paint(DIM, format!("→ {CONTAINER_CA_PATH}:ro"))
+        );
+        daemon.print_banner_with(
+            &paint(OK, "docker gateway ready"),
+            &[
+                ("data plane", data_plane),
+                ("control", control),
+                ("ca mount", ca_mount),
+            ],
+            &secret_env_bindings,
+            &config_env,
+            auto_env_loaded,
+            Some(&session_lease),
+        );
+        if let Some(public_url) = &args.public_url {
+            anstream::eprintln!(
+                "{}",
+                term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+            );
+        }
 
-    let mut preview_cmd = Vec::with_capacity(args.docker_args.len() + 2);
-    preview_cmd.push(args.docker_bin.clone());
-    preview_cmd.push("run".to_owned());
-    preview_cmd.extend(args.docker_args.iter().cloned());
-    anstream::eprintln!(
-        "  {} {}",
-        paint(ACCENT, "▸"),
-        paint(BOLD, display_command(&preview_cmd, false))
-    );
-    anstream::eprintln!("{}", term::rule());
+        let mut preview_cmd = Vec::with_capacity(args.docker_args.len() + 2);
+        preview_cmd.push(args.docker_bin.clone());
+        preview_cmd.push("run".to_owned());
+        preview_cmd.extend(args.docker_args.iter().cloned());
+        anstream::eprintln!(
+            "  {} {}",
+            paint(ACCENT, "▸"),
+            paint(BOLD, display_command(&preview_cmd, false))
+        );
+        anstream::eprintln!("{}", term::rule());
+    } else {
+        daemon.print_compact_banner(&secret_env_bindings, Some("docker gateway ready"), None);
+    }
 
     let mut command = TokioCommand::new(&args.docker_bin);
     if let Some(pin) = daemon_pin {
@@ -2459,7 +2464,7 @@ mod tests {
         let Command::Docker(docker) = cli.command else {
             panic!("expected Docker command");
         };
-        let err = cmd_docker(dir.path(), docker)
+        let err = cmd_docker(dir.path(), docker, false)
             .await
             .expect_err("IPv4-mapped loopback --listen must be refused");
         let msg = format!("{err:#}");
@@ -2485,7 +2490,7 @@ mod tests {
         let Command::Docker(docker) = cli.command else {
             panic!("expected Docker command");
         };
-        let err = cmd_docker(dir.path(), docker)
+        let err = cmd_docker(dir.path(), docker, false)
             .await
             .expect_err("non-loopback control_addr must be refused");
         let msg = format!("{err:#}");

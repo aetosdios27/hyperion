@@ -42,6 +42,7 @@ pub struct PtyRunConfig<'a> {
     /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
     pub env_remove: &'a [&'a str],
     pub coordinator: Arc<EscalationCoordinator>,
+    pub(crate) dashboard: Option<&'a crate::commands::RunningDaemon>,
     /// v0.4: per-run ssh-agent proxy socket, when enabled.
     pub ssh_auth_sock: Option<&'a Path>,
     /// v0.4 `--strict`: the private file the assembled agent environment moves to; the
@@ -118,10 +119,10 @@ impl OverlayGate {
     }
 }
 
-struct RawModeGuard;
+pub(crate) struct RawModeGuard;
 
 impl RawModeGuard {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         enable_raw_mode().context("failed to enable raw mode for PTY session")?;
         Ok(Self)
     }
@@ -323,8 +324,14 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 
     // Thread 2: stdin -> PTY master (pauses cleanly while overlay owns stdin).
     let in_gate = Arc::clone(&gate);
+    let (dashboard_tx, mut dashboard_rx) = tokio::sync::mpsc::channel(1);
+    let dashboard_key = config.dashboard.is_some();
     let in_thread = std::thread::spawn(move || {
-        forward_stdin_loop(&in_gate, &mut pty_writer);
+        forward_stdin_loop(
+            &in_gate,
+            &mut pty_writer,
+            dashboard_key.then_some(dashboard_tx),
+        );
     });
 
     // Task 3: forward SIGWINCH to PTY master on Unix.
@@ -341,12 +348,17 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         let _ = child_exit_tx.send(code);
     });
 
-    // Main async loop: listen for child exit OR frozen escalations.
+    // Main async loop: listen for child exit, operator shortcuts, and frozen escalations.
     let mut events_rx = config.coordinator.subscribe();
     let raw_code = loop {
         tokio::select! {
             res = &mut child_exit_rx => {
                 break res.ok().flatten();
+            }
+            Some(()) = dashboard_rx.recv() => {
+                if let Some(daemon) = config.dashboard {
+                    daemon.open_dashboard();
+                }
             }
             ev = events_rx.recv() => {
                 match ev {
@@ -420,7 +432,11 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 }
 
 #[cfg(unix)]
-fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+fn forward_stdin_loop(
+    gate: &OverlayGate,
+    pty_writer: &mut Box<dyn Write + Send>,
+    dashboard_tx: Option<tokio::sync::mpsc::Sender<()>>,
+) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let stdin = io::stdin();
@@ -459,10 +475,9 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
                 match stdin.lock().read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if pty_writer.write_all(&buf[..n]).is_err() {
+                        if forward_input(pty_writer, &buf[..n], dashboard_tx.as_ref()).is_err() {
                             break;
                         }
-                        let _ = pty_writer.flush();
                     }
                     Err(_) => break,
                 }
@@ -475,7 +490,11 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
 }
 
 #[cfg(not(unix))]
-fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+fn forward_stdin_loop(
+    gate: &OverlayGate,
+    pty_writer: &mut Box<dyn Write + Send>,
+    dashboard_tx: Option<tokio::sync::mpsc::Sender<()>>,
+) {
     let stdin = io::stdin();
     let mut buf = [0u8; 1024];
     while !gate.stopped.load(Ordering::Acquire) {
@@ -489,14 +508,29 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
         match stdin.lock().read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if pty_writer.write_all(&buf[..n]).is_err() {
+                if forward_input(pty_writer, &buf[..n], dashboard_tx.as_ref()).is_err() {
                     break;
                 }
-                let _ = pty_writer.flush();
             }
             Err(_) => break,
         }
     }
+}
+
+fn forward_input(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    dashboard_tx: Option<&tokio::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    // Intercept a standalone Ctrl+]. Leave escape sequences and pastes intact.
+    if bytes == b"\x1d"
+        && let Some(tx) = dashboard_tx
+    {
+        let _ = tx.try_send(());
+        return Ok(());
+    }
+    writer.write_all(bytes)?;
+    writer.flush()
 }
 
 #[cfg(unix)]

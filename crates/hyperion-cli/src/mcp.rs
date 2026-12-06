@@ -44,7 +44,7 @@ pub fn default_control_url() -> String {
 
 /// Runs the Hyperion MCP server over process stdin/stdout.
 ///
-/// `data_dir` is where the running daemon's `control.token` operator token is read from.
+/// `data_dir` is where the daemon's per-port audit credential is read from.
 pub async fn run_stdio_mcp_server(control_url: String, data_dir: PathBuf) -> Result<()> {
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
@@ -555,9 +555,9 @@ impl ControlPlaneClient {
         &self.base_url
     }
 
-    /// Re-read on every request: each daemon start generates a fresh operator token. The token
+    /// Re-read on every request: each daemon start generates a fresh audit credential. The credential
     /// is only ever attached for a loopback control URL, and is selected by its port.
-    fn load_operator_token(&self) -> Option<zeroize::Zeroizing<String>> {
+    fn load_audit_token(&self) -> Option<zeroize::Zeroizing<String>> {
         let (_, connect_addr, _) = parse_http_base_url(&self.base_url).ok()?;
         let (host, port) = connect_addr.rsplit_once(':')?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -575,12 +575,12 @@ impl ControlPlaneClient {
     }
 
     async fn list_pending(&self) -> Result<Vec<EscalationSummary>> {
-        let op_token = self.load_operator_token();
+        let audit_token = self.load_audit_token();
         let body = self
             .http_request(
                 "GET",
                 "/api/audit?limit=1",
-                op_token.as_deref().map(|s| s.as_str()),
+                audit_token.as_deref().map(|s| s.as_str()),
                 None,
             )
             .await?;
@@ -784,13 +784,13 @@ mod tests {
     }
 
     #[test]
-    fn operator_token_is_selected_by_port_and_only_sent_to_loopback() {
+    fn audit_token_is_selected_by_port_and_only_sent_to_loopback() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_control_token(dir.path(), 8788, "tok-8788").expect("write");
         write_control_token(dir.path(), 9000, "tok-9000").expect("write");
         let token_for = |url: &str| {
             ControlPlaneClient::new(url.to_owned(), dir.path().to_path_buf())
-                .load_operator_token()
+                .load_audit_token()
                 .map(|t| t.as_str().to_owned())
         };
 
@@ -803,7 +803,7 @@ mod tests {
             Some("tok-9000")
         );
         assert_eq!(token_for("http://[::1]:9000").as_deref(), Some("tok-9000"));
-        // Never attach the operator token to a non-loopback control URL.
+        // Never attach the audit credential to a non-loopback control URL.
         assert_eq!(token_for("http://evil.example:8788"), None);
         assert_eq!(token_for("http://10.0.0.5:8788"), None);
         // No daemon on this port: no token.

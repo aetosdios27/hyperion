@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::cli::GatewayArgs;
 use crate::commands::{
-    DaemonStartParams, ensure_initialized, start_daemon, wait_for_shutdown_signal, warn_auto_dotenv,
+    DaemonStartParams, ensure_initialized, has_operator_terminal, start_daemon, warn_auto_dotenv,
 };
 use crate::popup::{SurfaceContext, resolve_surface};
 use crate::storage::{load_env_file_vault_with_auto, open_vault};
@@ -17,7 +17,7 @@ use crate::term::{self, BOLD, DIM, LINK, OK, paint};
 /// proxy traffic (`Proxy-Authorization: Basic base64("lease:<token>")`), rejects host-local
 /// targets, and never exposes `/api/audit`, `/api/events`, or the vault. The control plane
 /// (`--control-addr`, default `127.0.0.1:8788`) stays strictly on host loopback.
-pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
+pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> Result<()> {
     // Enforce the split-plane invariant immediately before touching disk or sockets.
     if !args.control_addr.ip().is_loopback() {
         return Err(term::Hint::new(
@@ -80,90 +80,107 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs) -> Result<()> {
     })
     .await?;
 
-    let proxy_port = daemon.proxy_addr.port();
-    let data_plane = format!(
-        "http://{} {}",
-        daemon.proxy_addr,
-        paint(DIM, "· lease-authenticated proxy only")
-    );
-    let control = format!(
-        "{} {}",
-        paint(LINK, daemon.dashboard_url()),
-        paint(DIM, "· host loopback only")
-    );
-    let ca_cert = format!(
-        "{} {}",
-        term::tilde(&daemon.ca_cert_path),
-        paint(DIM, "· mount read-only into container")
-    );
-    daemon.print_banner_with(
-        &paint(OK, "gateway ready"),
-        &[
-            ("data plane", data_plane),
-            ("control", control),
-            ("ca cert", ca_cert),
-        ],
-        &loaded_env.bindings,
-        &[],
-        loaded_env.auto_loaded_dotenv,
-        None,
-    );
-
-    if let Some(public_url) = &args.public_url {
-        anstream::eprintln!(
-            "{}",
-            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+    let can_open_dashboard = has_operator_terminal();
+    if verbose {
+        let proxy_port = daemon.proxy_addr.port();
+        let data_plane = format!(
+            "http://{} {}",
+            daemon.proxy_addr,
+            paint(DIM, "· lease-authenticated proxy only")
         );
-    }
+        let control = format!(
+            "{} {}",
+            paint(LINK, daemon.dashboard_url()),
+            paint(DIM, "· host loopback only")
+        );
+        let ca_cert = format!(
+            "{} {}",
+            term::tilde(&daemon.ca_cert_path),
+            paint(DIM, "· mount read-only into container")
+        );
+        daemon.print_banner_with(
+            &paint(
+                OK,
+                if can_open_dashboard {
+                    "gateway ready · o: dashboard"
+                } else {
+                    "gateway ready"
+                },
+            ),
+            &[
+                ("data plane", data_plane),
+                ("control", control),
+                ("ca cert", ca_cert),
+            ],
+            &loaded_env.bindings,
+            &[],
+            loaded_env.auto_loaded_dotenv,
+            None,
+        );
 
-    let ca_display = daemon.ca_cert_path.display();
-    anstream::eprintln!("  {}", paint(BOLD, "Container wiring (Docker / sandbox)"));
-    anstream::eprintln!(
-        "  {}",
-        paint(
-            DIM,
-            "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
-        )
-    );
-    if daemon.proxy_addr.ip().is_loopback() {
+        if let Some(public_url) = &args.public_url {
+            anstream::eprintln!(
+                "{}",
+                term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+            );
+        }
+
+        let ca_display = daemon.ca_cert_path.display();
+        anstream::eprintln!("  {}", paint(BOLD, "Container wiring (Docker / sandbox)"));
         anstream::eprintln!(
             "  {}",
             paint(
                 DIM,
-                format!(
-                    "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
-                    daemon.proxy_addr
-                )
+                "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
             )
         );
+        if daemon.proxy_addr.ip().is_loopback() {
+            anstream::eprintln!(
+                "  {}",
+                paint(
+                    DIM,
+                    format!(
+                        "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
+                        daemon.proxy_addr
+                    )
+                )
+            );
+            anstream::eprintln!(
+                "  {}",
+                paint(
+                    DIM,
+                    format!(
+                        "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                    )
+                )
+            );
+        } else {
+            anstream::eprintln!(
+                "  {}",
+                paint(
+                    DIM,
+                    format!(
+                        "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                    )
+                )
+            );
+        }
+        anstream::eprintln!();
         anstream::eprintln!(
             "  {}",
-            paint(
-                DIM,
-                format!(
-                    "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
-                )
-            )
+            paint(DIM, "watching gateway traffic · ctrl-c to stop")
         );
+        anstream::eprintln!("{}", term::rule());
     } else {
-        anstream::eprintln!(
-            "  {}",
-            paint(
-                DIM,
-                format!(
-                    "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
-                )
-            )
+        let label = format!("gateway http://{}", daemon.proxy_addr);
+        daemon.print_compact_banner(
+            &loaded_env.bindings,
+            Some(&label),
+            can_open_dashboard.then_some("o"),
         );
     }
-    anstream::eprintln!();
-    anstream::eprintln!(
-        "  {}",
-        paint(DIM, "watching gateway traffic · ctrl-c to stop")
-    );
-    anstream::eprintln!("{}", term::rule());
 
-    wait_for_shutdown_signal().await;
+    daemon.wait_for_operator(can_open_dashboard).await;
 
     anstream::eprintln!();
     anstream::eprintln!("  {}", paint(DIM, "shutting down gateway…"));
@@ -248,7 +265,7 @@ mod tests {
         let Command::Gateway(args) = cli.command else {
             panic!("expected Gateway command");
         };
-        let err = cmd_gateway(dir.path(), args)
+        let err = cmd_gateway(dir.path(), args, false)
             .await
             .expect_err("non-loopback control_addr must be refused");
         let msg = format!("{err:#}");

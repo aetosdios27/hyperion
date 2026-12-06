@@ -14,10 +14,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hudsucker::rustls::crypto::aws_lc_rs;
-use hudsucker::tokio_tungstenite::{
-    Connector,
-    tungstenite::{Message, protocol::frame::coding::CloseCode},
-};
+use hudsucker::tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use hudsucker::{
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler,
     is_websocket_upgrade_request, websocket_hop_headers,
@@ -526,6 +523,14 @@ impl HttpHandler for HyperionProxyHandler {
 
     async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
         self.process_response(res).await
+    }
+
+    async fn handle_websocket_rejection(
+        &mut self,
+        _ctx: &HttpContext,
+        response: Response<Body>,
+    ) -> Response<Body> {
+        self.process_response_inner(response, true).await
     }
 
     async fn handle_websocket_status(&mut self, _ctx: &HttpContext, status: StatusCode) {
@@ -1612,6 +1617,14 @@ impl HyperionProxyHandler {
     /// Processes an inbound HTTP response (compression guard, header scrubbing,
     /// streaming or fixed-length secret redaction, and audit logging).
     pub async fn process_response(&mut self, res: Response<Body>) -> Response<Body> {
+        self.process_response_inner(res, false).await
+    }
+
+    async fn process_response_inner(
+        &mut self,
+        res: Response<Body>,
+        websocket_rejection: bool,
+    ) -> Response<Body> {
         let Some(in_flight) = self.take_in_flight() else {
             return res;
         };
@@ -1634,7 +1647,7 @@ impl HyperionProxyHandler {
             return res;
         }
 
-        let is_streaming = is_streaming_response(res.headers());
+        let is_streaming = !websocket_rejection && is_streaming_response(res.headers());
         let (mut parts, body) = res.into_parts();
         let resp_headers_vec = headers_to_vec(&parts.headers);
 
@@ -1706,11 +1719,16 @@ impl HyperionProxyHandler {
                     })
                     .cloned()
                     .collect();
+                let decoded_limit = if websocket_rejection {
+                    max_compressed
+                } else {
+                    MAX_FALLBACK_DECOMPRESSED_BYTES
+                };
                 let redacted = match self.shared.ghost.redact_response(
                     &decoded_headers,
                     &decompressed,
                     &in_flight.injected,
-                    MAX_FALLBACK_DECOMPRESSED_BYTES,
+                    decoded_limit,
                 ) {
                     Ok(redacted) => redacted,
                     Err(red_err) => {
@@ -2103,72 +2121,47 @@ pub async fn start_proxy_with_tls_config<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    if let Some(tls_config) = upstream_tls_config {
-        if handler.shared.is_gateway() {
-            let mut http_connector =
-                hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
-                    crate::gateway::GatewayDnsResolver::new(),
-                );
-            http_connector.enforce_http(false);
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls_config).clone())
-                .https_or_http()
-                .enable_http1()
-                .enable_http2()
-                .wrap_connector(http_connector);
-            start_proxy_with_connectors(
-                listener,
-                ca,
-                cache_size,
-                handler,
-                connector,
-                Some(tls_config),
-                shutdown,
-            )
-            .await
-        } else {
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls_config).clone())
-                .https_or_http()
-                .enable_http1()
-                .enable_http2()
-                .build();
-            start_proxy_with_connectors(
-                listener,
-                ca,
-                cache_size,
-                handler,
-                connector,
-                Some(tls_config),
-                shutdown,
-            )
-            .await
-        }
-    } else if handler.shared.is_gateway() {
-        // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
-        // host-local addresses (loopback, unspecified, link-local) fails closed.
+    use hyper_rustls::ConfigBuilderExt;
+    let tls_config = match upstream_tls_config {
+        Some(config) => (*config).clone(),
+        None => hudsucker::rustls::ClientConfig::builder_with_provider(
+            aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+        .with_webpki_roots()
+        .with_no_client_auth(),
+    };
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config.clone())
+        .https_or_http()
+        .enable_http1();
+
+    if handler.shared.is_gateway() {
+        // Leased sessions disallow protocol upgrades. Keep using the hardened resolver.
         let mut http_connector =
             hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
                 crate::gateway::GatewayDnsResolver::new(),
             );
         http_connector.enforce_http(false);
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http_connector);
+        let connector = connector.enable_http2().wrap_connector(http_connector);
         start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     } else {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+        let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
             .https_or_http()
             .enable_http1()
-            .enable_http2()
             .build();
-        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        start_proxy_with_connectors(
+            listener,
+            ca,
+            cache_size,
+            handler,
+            connector.enable_http2().build(),
+            Some(websocket_connector),
+            shutdown,
+        )
+        .await
     }
 }
 
@@ -2195,7 +2188,7 @@ async fn start_proxy_with_connectors<C, F>(
     cache_size: u64,
     handler: HyperionProxyHandler,
     connector: C,
-    websocket_tls: Option<Arc<hudsucker::rustls::ClientConfig>>,
+    websocket_connector: Option<C>,
     shutdown: F,
 ) -> Result<(), ProxyError>
 where
@@ -2214,8 +2207,8 @@ where
         .with_http_connector(connector)
         .with_http_handler(handler)
         .with_websocket_handler(websocket_handler);
-    let builder = match websocket_tls {
-        Some(tls_config) => builder.with_websocket_connector(Connector::Rustls(tls_config)),
+    let builder = match websocket_connector {
+        Some(connector) => builder.with_websocket_connector(connector),
         None => builder,
     };
     let proxy = builder

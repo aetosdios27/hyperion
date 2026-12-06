@@ -18,6 +18,10 @@ pub struct Cli {
     #[arg(long, global = true, env = "HYPERION_HOME", value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
+    /// Show proxy, dashboard, and policy details at startup.
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
