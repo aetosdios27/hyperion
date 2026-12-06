@@ -230,7 +230,7 @@ pub enum GhostError {
     UnsafeUriSecret { placeholder: String },
 
     #[error(
-        "secret for ghost placeholder '{placeholder}' contains ':' and cannot be placed in a Basic auth username"
+        "secret for ghost placeholder '{placeholder}' contains characters (':' in username or control characters) that are not safe in a Basic auth header"
     )]
     UnsafeBasicAuthSecret { placeholder: String },
 
@@ -271,10 +271,11 @@ pub struct SubstitutedRequest {
 
 impl SubstitutedRequest {
     pub fn injected_placeholders(&self) -> Vec<String> {
-        self.injected
-            .iter()
-            .map(|item| item.placeholder.clone())
-            .collect()
+        let mut seen = BTreeSet::new();
+        for item in &self.injected {
+            seen.insert(item.placeholder.clone());
+        }
+        seen.into_iter().collect()
     }
 }
 
@@ -527,6 +528,24 @@ impl GhostEngine {
         seen.into_iter().collect()
     }
 
+    /// Scans an HTTP header value for valid `HYP_GHOST_*` placeholders, including inside
+    /// Base64-encoded `Authorization: Basic ...` credentials so TOFU, broker blocks, and
+    /// escalation/audit metadata see Basic-auth placeholders before substitution.
+    pub fn find_header_placeholders(name: &str, value: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        for (_, _, placeholder) in scan_placeholder_spans(value) {
+            seen.insert(placeholder.to_owned());
+        }
+        if name.trim().eq_ignore_ascii_case("authorization")
+            && let Some((_, decoded)) = decode_basic_authorization(value)
+        {
+            for (_, _, placeholder) in scan_placeholder_spans(decoded.as_str()) {
+                seen.insert(placeholder.to_owned());
+            }
+        }
+        seen.into_iter().collect()
+    }
+
     /// Validates that an upstream response is not compressed when secrets were injected.
     pub fn validate_response_encoding(
         headers: &[(String, String)],
@@ -629,6 +648,7 @@ impl GhostEngine {
         }
 
         let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
+        let mut extra_scrub_secrets: Vec<InjectedSecret> = Vec::new();
         let mut out_headers = Vec::with_capacity(headers.len());
 
         for (name, value) in headers {
@@ -643,8 +663,13 @@ impl GhostEngine {
                 None => true,
             };
             if name.trim().eq_ignore_ascii_case("authorization")
-                && let Some(swapped) =
-                    substitute_basic_authorization(value, vault, &mut resolved, allow)?
+                && let Some(swapped) = substitute_basic_authorization(
+                    value,
+                    vault,
+                    &mut resolved,
+                    &mut extra_scrub_secrets,
+                    allow,
+                )?
             {
                 out_headers.push((name.clone(), swapped));
                 continue;
@@ -679,13 +704,14 @@ impl GhostEngine {
             }
         };
 
-        let injected: Vec<InjectedSecret> = resolved
+        let mut injected: Vec<InjectedSecret> = resolved
             .into_iter()
             .map(|(placeholder, secret)| InjectedSecret {
                 placeholder,
                 secret,
             })
             .collect();
+        injected.extend(extra_scrub_secrets);
 
         if !injected.is_empty() {
             out_headers.retain(|(name, _)| !name.trim().eq_ignore_ascii_case("accept-encoding"));
@@ -878,17 +904,43 @@ fn build_scrubber_rules(injected: &[InjectedSecret]) -> Vec<(Zeroizing<Vec<u8>>,
 /// Upper bound on the Base64 credential of a `Basic` Authorization header we will decode.
 const MAX_BASIC_CREDENTIAL_B64_BYTES: usize = 8 * 1024;
 
+/// Decodes an `Authorization: Basic <base64>` header value into `(scheme, "user:pass")`
+/// when it is well-formed UTF-8, contains a `:` separator, and is within the bounded cap.
+fn decode_basic_authorization(value: &str) -> Option<(&str, Zeroizing<String>)> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+
+    let trimmed = value.trim();
+    let (scheme, credential) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+    let credential = credential.trim();
+    if !scheme.eq_ignore_ascii_case("basic")
+        || credential.is_empty()
+        || credential.len() > MAX_BASIC_CREDENTIAL_B64_BYTES
+    {
+        return None;
+    }
+    let decoded = Zeroizing::new(B64_STD.decode(credential).ok()?);
+    let text = String::from_utf8(decoded.to_vec()).ok()?;
+    let text = Zeroizing::new(text);
+    if !text.contains(':') {
+        return None;
+    }
+    Some((scheme, text))
+}
+
 /// Swaps placeholders that clients Base64-encode inside `Authorization: Basic ...`
 /// (for example `curl -u HYP_GHOST_STRIPE_KEY:`).
 ///
-/// Returns `Ok(None)` when the header is not a decodable Basic credential containing a
-/// placeholder, so the caller falls back to plain-text substitution. Username and password
-/// are substituted separately; a secret containing `:` is refused in the username because it
-/// would move the username/password split (fail closed).
+/// Returns `Ok(None)` when the header is not a decodable Basic credential containing an
+/// allowed placeholder, so the caller falls back to plain-text substitution. Scans the
+/// unsplit `user:pass` text so `[REDACTED:HYP_GHOST_*]` markers are preserved intact, rejects
+/// `:` inside substituted usernames and ASCII control bytes anywhere in Basic secrets (fail
+/// closed), and records the full substituted `user:pass` credential for Base64 response scrubbing.
 fn substitute_basic_authorization<F>(
     value: &str,
     vault: &dyn SecretVault,
     resolved: &mut BTreeMap<String, SecretValue>,
+    extra_scrub_secrets: &mut Vec<InjectedSecret>,
     allow_placeholder: F,
 ) -> Result<Option<String>, GhostError>
 where
@@ -897,63 +949,81 @@ where
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64_STD;
 
-    let trimmed = value.trim();
-    let Some((scheme, credential)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) else {
+    let Some((scheme, text)) = decode_basic_authorization(value) else {
         return Ok(None);
     };
-    let credential = credential.trim();
-    if !scheme.eq_ignore_ascii_case("basic")
-        || credential.is_empty()
-        || credential.len() > MAX_BASIC_CREDENTIAL_B64_BYTES
-    {
-        return Ok(None);
-    }
-    let Ok(decoded) = B64_STD.decode(credential) else {
+    let Some(colon_pos) = text.find(':') else {
         return Ok(None);
     };
-    let decoded = Zeroizing::new(decoded);
-    let Ok(text) = std::str::from_utf8(&decoded) else {
-        return Ok(None);
-    };
-    let Some((user, pass)) = text.split_once(':') else {
-        return Ok(None);
-    };
-    if !scan_placeholder_spans(text)
+    let spans = scan_placeholder_spans(text.as_str());
+    if !spans
         .iter()
         .any(|(_, _, placeholder)| allow_placeholder(placeholder))
     {
         return Ok(None);
     }
 
-    let new_user = Zeroizing::new(replace_placeholders_in_str(
-        user,
-        vault,
-        resolved,
-        &allow_placeholder,
-    )?);
-    if new_user.contains(':') {
-        let placeholder = scan_placeholder_spans(user)
-            .into_iter()
-            .map(|(_, _, placeholder)| placeholder.to_owned())
-            .find(|placeholder| {
-                resolved
-                    .get(placeholder)
-                    .is_some_and(|secret| secret.expose().contains(':'))
-            })
-            .unwrap_or_default();
-        return Err(GhostError::UnsafeBasicAuthSecret { placeholder });
+    let mut joined = Zeroizing::new(String::with_capacity(text.len()));
+    let mut cursor = 0usize;
+    let mut first_non_empty_placeholder: Option<String> = None;
+
+    for (start, end, placeholder) in spans {
+        if !allow_placeholder(placeholder) {
+            continue;
+        }
+        let secret = resolve_placeholder_secret(placeholder, vault, resolved)?;
+        let secret_str = secret.expose();
+        if secret_str.bytes().any(|b| b.is_ascii_control())
+            || (end <= colon_pos && secret_str.contains(':'))
+        {
+            return Err(GhostError::UnsafeBasicAuthSecret {
+                placeholder: placeholder.to_owned(),
+            });
+        }
+        joined.push_str(&text[cursor..start]);
+        joined.push_str(secret_str);
+        if !secret_str.is_empty() && first_non_empty_placeholder.is_none() {
+            first_non_empty_placeholder = Some(placeholder.to_owned());
+        }
+        cursor = end;
     }
-    let new_pass = Zeroizing::new(replace_placeholders_in_str(
-        pass,
-        vault,
-        resolved,
-        &allow_placeholder,
-    )?);
-    let joined = Zeroizing::new(format!("{}:{}", new_user.as_str(), new_pass.as_str()));
+    joined.push_str(&text[cursor..]);
+
+    if let Some(placeholder) = first_non_empty_placeholder {
+        extra_scrub_secrets.push(InjectedSecret {
+            placeholder,
+            secret: SecretValue::new(joined.as_str()),
+        });
+    }
+
     Ok(Some(format!(
         "{scheme} {}",
         B64_STD.encode(joined.as_bytes())
     )))
+}
+
+fn resolve_placeholder_secret<'a>(
+    placeholder: &str,
+    vault: &dyn SecretVault,
+    resolved: &'a mut BTreeMap<String, SecretValue>,
+) -> Result<&'a SecretValue, GhostError> {
+    if !resolved.contains_key(placeholder) {
+        let fetched = vault.get(placeholder).map_err(|err| match err {
+            VaultError::NotFound(_) => GhostError::MissingSecret {
+                placeholder: placeholder.to_owned(),
+            },
+            other => GhostError::Vault {
+                placeholder: placeholder.to_owned(),
+                source: other,
+            },
+        })?;
+        resolved.insert(placeholder.to_owned(), fetched);
+    }
+    resolved
+        .get(placeholder)
+        .ok_or_else(|| GhostError::MissingSecret {
+            placeholder: placeholder.to_owned(),
+        })
 }
 
 fn replace_placeholders_in_str<F>(
@@ -1337,6 +1407,89 @@ mod tests {
             .substitute_request(&headers, b"", MAX_REQUEST_BODY_BYTES, &vault)
             .expect("substitute");
         assert_eq!(sub.headers[0].1, basic("user:a:b"));
+
+        // Control characters in Basic auth secrets fail closed.
+        vault
+            .set("HYP_GHOST_CTL", SecretValue::new("line1\r\nline2"))
+            .expect("set ctl secret");
+        let headers = vec![("Authorization".to_owned(), basic("user:HYP_GHOST_CTL"))];
+        let err = engine
+            .substitute_request(&headers, b"", MAX_REQUEST_BODY_BYTES, &vault)
+            .expect_err("control chars in Basic secret must fail closed");
+        assert!(
+            matches!(err, GhostError::UnsafeBasicAuthSecret { ref placeholder } if placeholder == "HYP_GHOST_CTL")
+        );
+    }
+
+    #[test]
+    fn find_header_placeholders_detects_basic_auth_and_preserves_redacted_markers_and_scrubs_phase_shifted_base64()
+     {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+
+        // P0 #1: find_header_placeholders sees Basic-encoded placeholders for TOFU & broker checks.
+        let auth = basic("x:HYP_GHOST_AWS");
+        assert_eq!(
+            GhostEngine::find_header_placeholders("Authorization", &auth),
+            vec!["HYP_GHOST_AWS".to_owned()]
+        );
+        assert!(GhostEngine::find_header_placeholders("X-Other", &auth).is_empty());
+
+        // P1 #2: phase-shifted `user:HYP_GHOST_*` Base64 credential is scrubbed from responses.
+        let vault = InMemoryVault::new();
+        vault
+            .set("HYP_GHOST_STRIPE_KEY", SecretValue::new("sk_test_real123"))
+            .expect("set secret");
+        let engine = GhostEngine::new();
+        let headers = vec![(
+            "Authorization".to_owned(),
+            basic("user:HYP_GHOST_STRIPE_KEY"),
+        )];
+        let sub = engine
+            .substitute_request_for_host(
+                "api.stripe.com",
+                &headers,
+                b"",
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &BTreeMap::new(),
+            )
+            .expect("substitute");
+        assert_eq!(
+            sub.injected_placeholders(),
+            vec!["HYP_GHOST_STRIPE_KEY".to_owned()]
+        );
+        let echoed_b64 = B64_STD.encode(b"user:sk_test_real123");
+        let response_body = format!("echoed Basic {echoed_b64}");
+        let redacted = engine
+            .redact_response(
+                &[],
+                response_body.as_bytes(),
+                &sub.injected,
+                MAX_RESPONSE_BODY_BYTES,
+            )
+            .expect("redact");
+        let redacted_text = String::from_utf8(redacted.body).expect("utf8");
+        assert!(
+            !redacted_text.contains(&echoed_b64),
+            "phase-shifted Base64 Basic credential must be scrubbed: {redacted_text}"
+        );
+
+        // P1 #3: `[REDACTED:HYP_GHOST_*]` marker before `:` is never re-substituted.
+        vault
+            .set("HYP_GHOST_OTHER", SecretValue::new("other_real_val"))
+            .expect("set other");
+        let headers = vec![(
+            "Authorization".to_owned(),
+            basic("[REDACTED:HYP_GHOST_STRIPE_KEY]:HYP_GHOST_OTHER"),
+        )];
+        let sub = engine
+            .substitute_request(&headers, b"", MAX_REQUEST_BODY_BYTES, &vault)
+            .expect("substitute");
+        assert_eq!(
+            sub.headers[0].1,
+            basic("[REDACTED:HYP_GHOST_STRIPE_KEY]:other_real_val")
+        );
     }
 
     #[test]
