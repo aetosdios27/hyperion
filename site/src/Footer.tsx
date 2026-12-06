@@ -46,10 +46,10 @@ export function Footer() {
           <div className="lg:col-span-5">
             <p className="eyebrow text-muted">
               <span className="tick mr-3 bg-violet-hi" aria-hidden="true" />
-              signing off
+              hyperion
             </p>
             <p className="mt-6 text-[clamp(40px,4.6vw,64px)] leading-[0.95] font-bold tracking-[-0.045em] text-fg">
-              Go to bed.
+              Keep the keys.
               <br />
               <span className="font-pixel font-normal tracking-[-0.02em] text-violet-hi">Let it run.</span>
             </p>
