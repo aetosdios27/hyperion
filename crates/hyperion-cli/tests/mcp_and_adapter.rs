@@ -45,6 +45,7 @@ async fn spawn_test_control_plane() -> (TempDir, Arc<EscalationCoordinator>, Str
 
 fn sample_freeze_request() -> FreezeRequest {
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: "/v1/transfers".to_owned(),

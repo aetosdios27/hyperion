@@ -194,6 +194,7 @@ fn spawn_notifier(
 
 fn freeze_request(path: &str, timeout_secs: u64) -> FreezeRequest {
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: path.to_owned(),
@@ -267,6 +268,7 @@ async fn escalation_notifier_delivers_signed_webhook_and_slack_block_kit() {
         );
         coord_for_freeze
             .freeze(FreezeRequest {
+                approval: Default::default(),
                 method: "POST".to_owned(),
                 host: "api.stripe.com".to_owned(),
                 path: "/v1/charges".to_owned(),
@@ -431,6 +433,7 @@ async fn hanging_and_failing_webhooks_timeout_cleanly_without_blocking_coordinat
     let freeze_handle = tokio::spawn(async move {
         coord_for_freeze
             .freeze(FreezeRequest {
+                approval: Default::default(),
                 method: "DELETE".to_owned(),
                 host: "api.github.com".to_owned(),
                 path: "/repos/acme/app".to_owned(),
@@ -494,6 +497,7 @@ async fn burst_beyond_concurrency_limit_queues_and_delivers_every_escalation() {
         freezes.push(tokio::spawn(async move {
             coord
                 .freeze(FreezeRequest {
+                    approval: Default::default(),
                     method: "POST".to_owned(),
                     host: "api.stripe.com".to_owned(),
                     path: format!("/v1/charges/{i}"),

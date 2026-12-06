@@ -91,7 +91,7 @@ pub enum Command {
     /// Trust, lock, or inspect a repo-local `hyperion.toml` (anti-tamper pinning).
     Policy(PolicyArgs),
 
-    /// Shorthand for `hyperion run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
+    /// Shorthand for `hyp run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -655,7 +655,11 @@ pub struct AuditArgs {
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
 
-    /// Output audit events as pretty-printed JSON.
+    /// Include CONNECT tunnel rows in the table.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Output audit events as pretty-printed JSON, including tunnels.
     #[arg(long)]
     pub json: bool,
 }

@@ -351,10 +351,13 @@ fn bell() {
 #[derive(Debug, Default, Clone)]
 pub struct SessionStats {
     pub requests: u64,
-    pub allowed: u64,
+    pub passed: u64,
     pub denied: u64,
-    pub frozen: u64,
-    pub approved: u64,
+    pub held_approved: u64,
+    pub held_denied: u64,
+    pub timed_out: u64,
+    pub held_cancelled: u64,
+    pub held_pending: u64,
     pub failed: u64,
     pub ghost_swaps: u64,
     pub tunnels_refused: u64,
@@ -417,7 +420,9 @@ impl Feed {
                         &task_stats,
                     ),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        if !agent_owns_terminal() {
+                        if surface != crate::popup::ResolvedSurface::Terminal
+                            && !agent_owns_terminal()
+                        {
                             anstream::eprintln!(
                                 "  {} {}",
                                 paint(WARN, SYM_WARN),
@@ -455,8 +460,9 @@ fn handle_event(
             render_audit(event, &mut s)
         }
         WsServerEvent::EscalationCreated { escalation } => {
-            if let Ok(mut s) = stats.lock() {
-                s.frozen += 1;
+            // The PTY owns escalation output even while switching terminal modes.
+            if surface == crate::popup::ResolvedSurface::Terminal {
+                return;
             }
             let url = escalation_url(base_url, escalation);
             // Only ring the bell or fire an OS desktop notification when Hyperion is running
@@ -497,6 +503,7 @@ fn handle_event(
         _ => None,
     };
     if let Some(line) = line
+        && surface != crate::popup::ResolvedSurface::Terminal
         && !agent_owns_terminal()
     {
         anstream::eprintln!("{line}");
@@ -514,6 +521,61 @@ fn display_host(host: &str) -> &str {
     host.strip_suffix(":443")
         .or_else(|| host.strip_suffix(":80"))
         .unwrap_or(host)
+}
+
+/// Fits a target into a terminal column while retaining its beginning and end.
+pub(crate) fn middle_truncate(text: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 1 {
+        return if width == 0 { "" } else { "…" }.to_owned();
+    }
+
+    let tail_budget = (width - 1) / 2;
+    let mut tail_len = 0;
+    let mut tail_width = 0;
+    for ch in text.chars().rev() {
+        let cells = ch.width().unwrap_or(0);
+        if tail_width + cells > tail_budget {
+            break;
+        }
+        tail_len += ch.len_utf8();
+        tail_width += cells;
+    }
+    let mut tail = &text[text.len() - tail_len..];
+    if let Some(start) = tail.find('/')
+        && tail.len() - start > tail.len() / 2
+    {
+        tail = &tail[start..];
+        tail_width = tail.width();
+    }
+    let mut head = String::new();
+    let mut head_width = 0;
+    for ch in text[..text.len() - tail.len()].chars() {
+        let cells = ch.width().unwrap_or(0);
+        if head_width + cells + 1 + tail_width > width {
+            break;
+        }
+        head.push(ch);
+        head_width += cells;
+    }
+    if tail.starts_with('/')
+        && !text[head.len()..].starts_with('/')
+        && let Some((parent, _)) = head.rsplit_once('/')
+        && !parent.is_empty()
+        && !parent.ends_with('/')
+    {
+        head.truncate(parent.len() + 1);
+    }
+    let mut truncated = format!("{head}…{tail}");
+    // Some emoji presentation sequences occupy more cells than their scalar widths.
+    while truncated.width() > width && head.pop().is_some() {
+        truncated = format!("{head}…{tail}");
+    }
+    truncated
 }
 
 fn target_cell_with_width(host: &str, path: &str, cols: usize) -> String {
@@ -598,7 +660,11 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
 
     // Before the escalation branch: a lease revoked mid-freeze denies an approved request.
     if ev.action == PolicyAction::Deny && ev.rule_id.as_deref() == Some(LEASE_AUDIT_RULE_ID) {
-        s.denied += 1;
+        if ev.escalation_id.is_some() || ev.escalation_status.is_some() {
+            s.held_denied += 1;
+        } else {
+            s.denied += 1;
+        }
         let reason = ev
             .error
             .as_deref()
@@ -623,8 +689,7 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
     if let Some(esc) = ev.escalation_status {
         let (sym, verdict) = match esc {
             EscalationStatus::Approved | EscalationStatus::EditedAndApproved => {
-                s.approved += 1;
-                s.allowed += 1;
+                s.held_approved += 1;
                 s.ghost_swaps += ev.ghost_placeholders.len() as u64;
                 let word = if esc == EscalationStatus::Approved {
                     "approved"
@@ -637,21 +702,24 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
                 )
             }
             EscalationStatus::Denied => {
-                s.denied += 1;
+                s.held_denied += 1;
                 (paint(ERR, SYM_DENY), paint(ERR, "denied by reviewer"))
             }
             EscalationStatus::TimedOut => {
-                s.denied += 1;
+                s.timed_out += 1;
                 (paint(ERR, SYM_DENY), paint(ERR, "timed out · no decision"))
             }
             EscalationStatus::Cancelled => {
-                s.denied += 1;
+                s.held_cancelled += 1;
                 (
                     paint(ERR, SYM_DENY),
                     paint(WARN, "cancelled · agent disconnected"),
                 )
             }
-            EscalationStatus::Pending => (paint(WARN, SYM_FROZEN), paint(WARN, "pending")),
+            EscalationStatus::Pending => {
+                s.held_pending += 1;
+                (paint(WARN, SYM_FROZEN), paint(WARN, "pending"))
+            }
         };
         let status = if matches!(
             esc,
@@ -736,7 +804,7 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
                 ))
             }
             None => {
-                s.allowed += 1;
+                s.passed += 1;
                 Some(format!(
                     "{}  {}{tail}",
                     line_prefix_with_width(
@@ -838,19 +906,19 @@ pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
             "requests"
         }
     )];
-    parts.push(format!("{} allowed", paint(OK, stats.allowed)));
-    if stats.frozen > 0 {
-        parts.push(format!(
-            "{} frozen ({} approved)",
-            paint(WARN, stats.frozen),
-            stats.approved
-        ));
-    }
-    if stats.denied > 0 {
-        parts.push(format!("{} denied", paint(ERR, stats.denied)));
-    }
-    if stats.failed > 0 {
-        parts.push(format!("{} failed", paint(WARN, stats.failed)));
+    parts.push(format!("{} passed", paint(OK, stats.passed)));
+    for (count, label, style) in [
+        (stats.held_approved, "held → approved", OK),
+        (stats.held_denied, "held → denied", ERR),
+        (stats.timed_out, "held → timed out", ERR),
+        (stats.held_cancelled, "held → cancelled", WARN),
+        (stats.held_pending, "held → pending", WARN),
+        (stats.denied, "denied", ERR),
+        (stats.failed, "failed", WARN),
+    ] {
+        if count > 0 {
+            parts.push(format!("{} {label}", paint(style, count)));
+        }
     }
     if stats.tunnels_refused > 0 {
         parts.push(format!(
@@ -863,9 +931,9 @@ pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
             "{} {}",
             paint(GHOST, stats.ghost_swaps),
             if stats.ghost_swaps == 1 {
-                "ghost swap"
+                "swap"
             } else {
-                "ghost swaps"
+                "swaps"
             }
         ));
     }
@@ -873,7 +941,7 @@ pub fn session_summary(stats: &SessionStats, end: &SessionEnd) -> String {
     out.push_str(&format!(
         "    {} {}  {}\n",
         paint(DIM, "→"),
-        paint(BOLD, "hyperion audit"),
+        paint(BOLD, "hyp audit"),
         paint(DIM, "for the full trail")
     ));
     out
@@ -922,6 +990,18 @@ mod tests {
     }
 
     #[test]
+    fn audit_target_middle_truncation_keeps_the_host_and_path_tail() {
+        use unicode_width::UnicodeWidthStr as _;
+
+        let target = "api.github.com/repos/aetosdios27/hyp-demo-target";
+        let shortened = middle_truncate(target, 40);
+        assert_eq!(shortened, "api.github.com/repos/…/hyp-demo-target");
+        assert!(shortened.width() <= 40);
+        assert_eq!(middle_truncate("short", 40), "short");
+        assert_eq!(middle_truncate("漢漢漢", 5), "漢…漢");
+    }
+
+    #[test]
     fn stats_track_each_outcome() {
         let mut s = SessionStats::default();
         assert!(render_audit(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s).is_some());
@@ -940,9 +1020,10 @@ mod tests {
         assert!(render_audit(&audit(PolicyAction::Deny, "CONNECT", None), &mut s).is_some());
 
         assert_eq!(s.requests, 4);
-        assert_eq!(s.allowed, 2);
-        assert_eq!(s.approved, 1);
-        assert_eq!(s.denied, 2);
+        assert_eq!(s.passed, 1);
+        assert_eq!(s.held_approved, 1);
+        assert_eq!(s.denied, 1);
+        assert_eq!(s.held_cancelled, 1);
         assert_eq!(s.ghost_swaps, 2);
         assert_eq!(s.tunnels_refused, 1);
     }
@@ -1004,8 +1085,9 @@ mod tests {
         let line = render_audit_with_width(&ev, &mut s, 100).expect("rendered");
         assert!(line.contains("lease ·"), "{line}");
         assert!(!line.contains("approved"), "{line}");
-        assert_eq!(s.denied, 2);
-        assert_eq!(s.approved, 0);
+        assert_eq!(s.denied, 1);
+        assert_eq!(s.held_denied, 1);
+        assert_eq!(s.held_approved, 0);
     }
 
     #[test]
@@ -1023,11 +1105,11 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_audit_hint() {
         let stats = SessionStats {
-            requests: 3,
-            allowed: 2,
+            requests: 5,
+            passed: 2,
             denied: 1,
-            frozen: 1,
-            approved: 1,
+            held_approved: 1,
+            timed_out: 1,
             ghost_swaps: 2,
             ..SessionStats::default()
         };
@@ -1038,10 +1120,13 @@ mod tests {
                 elapsed: Duration::from_secs(38),
             },
         );
-        assert!(text.contains("3"));
-        assert!(text.contains("requests"));
-        assert!(text.contains("frozen (1 approved)"));
-        assert!(text.contains("hyperion audit"));
+        assert!(text.contains(" requests"));
+        assert!(text.contains(" passed"));
+        assert!(text.contains(" held → approved"));
+        assert!(text.contains(" held → timed out"));
+        assert!(text.contains(" denied"));
+        assert!(text.contains(" swaps"));
+        assert!(text.contains("hyp audit"));
 
         let empty = session_summary(
             &SessionStats::default(),
@@ -1056,7 +1141,7 @@ mod tests {
     fn hint_attached_as_context_is_found() {
         let err = anyhow::Error::new(io::Error::other("secret not found")).context(Hint::new(
             "secret X is not in the vault",
-            "hyperion secret set X",
+            "hyp secret set X",
         ));
         assert!(err.downcast_ref::<Hint>().is_some());
     }
@@ -1080,7 +1165,7 @@ mod tests {
 
     #[test]
     fn hint_is_found_anywhere_in_error_chain() {
-        let err = anyhow::Error::new(Hint::new("secret X missing", "hyperion secret set X"))
+        let err = anyhow::Error::new(Hint::new("secret X missing", "hyp secret set X"))
             .context("while starting session");
         assert!(err.chain().find_map(|e| e.downcast_ref::<Hint>()).is_some());
     }

@@ -53,7 +53,7 @@ pub enum ApprovalSurface {
     /// Auto-detect the most native surface (tmux -> PTY terminal -> Hyprland floating -> browser).
     #[default]
     Auto,
-    /// In-process alternate-screen PTY overlay (interactive `hyperion run` only).
+    /// In-process inline PTY drawer (interactive `hyp run` only).
     Terminal,
     /// Centered `tmux display-popup` running `hyperion prompt`.
     Tmux,

@@ -37,6 +37,7 @@ fn sample_freeze_request(timeout_secs: u64) -> FreezeRequest {
         "Bearer HYP_GHOST_STRIPE".to_owned(),
     );
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: "/v1/charges".to_owned(),

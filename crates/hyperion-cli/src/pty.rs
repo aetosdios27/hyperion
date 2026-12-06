@@ -1,10 +1,9 @@
-//! Interactive PTY wrapper for `hyperion run` with in-terminal alternate-screen approval overlays.
+//! Interactive PTY wrapper for `hyp run` with inline approval drawers.
 //!
 //! When `hyperion run` runs on an interactive TTY (and not inside tmux), the child command is
 //! hosted inside a `portable-pty` pseudoterminal. When a policy rule freezes an outbound request,
-//! Hyperion pauses child stdin/stdout forwarding, switches to the terminal's alternate screen,
-//! renders the native permission card (`prompt::run_prompt_in_process`), resolves the escalation,
-//! restores the child screen, and resumes child I/O cleanly.
+//! Hyperion pauses child stdin/stdout forwarding while the approval drawer is open,
+//! prints the receipt, and resumes child I/O.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -24,7 +23,7 @@ use crate::commands::{
     ADDITIVE_CA_CERT_ENV_VARS, NO_PROXY_ENV_VARS, NODE_USE_ENV_PROXY_ENV,
     REPLACEMENT_CA_BUNDLE_ENV_VARS, STRIPPED_CHILD_ENV_VARS,
 };
-use crate::prompt::{extract_token_from_capability_path, run_prompt_in_process};
+use crate::prompt::{extract_token_from_capability_path, format_receipt, run_prompt_in_process};
 use crate::term;
 
 /// Configuration for running a child command inside an interactive PTY with approval overlays.
@@ -85,8 +84,7 @@ impl OverlayGate {
     }
 
     fn resume(&self) {
-        self.paused.store(false, Ordering::Release);
-        self.cv.notify_all();
+        let _busy = self.stdout_busy.lock();
         // Flush any child output that arrived while the overlay was displayed.
         if let Ok(mut buf) = self.buffered_output.lock()
             && !buf.is_empty()
@@ -96,10 +94,14 @@ impl OverlayGate {
             let _ = stdout.flush();
             buf.clear();
         }
+        let _waiters = self.lock.lock();
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
     }
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _waiters = self.lock.lock();
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -268,6 +270,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         }
     }
 
+    let mut events_rx = config.coordinator.subscribe();
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -294,27 +297,20 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
             match pty_reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let Ok(_busy) = out_gate.stdout_busy.lock() else {
+                        break;
+                    };
                     if out_gate.paused.load(Ordering::Acquire) {
                         if let Ok(mut pending) = out_gate.buffered_output.lock() {
-                            // Cap buffered output while overlay is up to 1 MiB.
-                            if pending.len() < 1_048_576 {
-                                pending.extend_from_slice(&buf[..n]);
-                            }
+                            let remaining = 1_048_576usize.saturating_sub(pending.len());
+                            pending.extend_from_slice(&buf[..n.min(remaining)]);
                         }
-                    } else if let Ok(_busy) = out_gate.stdout_busy.lock() {
-                        if out_gate.paused.load(Ordering::Acquire) {
-                            if let Ok(mut pending) = out_gate.buffered_output.lock()
-                                && pending.len() < 1_048_576
-                            {
-                                pending.extend_from_slice(&buf[..n]);
-                            }
-                        } else {
-                            let mut stdout = io::stdout();
-                            if stdout.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                            let _ = stdout.flush();
+                    } else {
+                        let mut stdout = io::stdout();
+                        if stdout.write_all(&buf[..n]).is_err() {
+                            break;
                         }
+                        let _ = stdout.flush();
                     }
                 }
                 Err(_) => break,
@@ -349,7 +345,6 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     });
 
     // Main async loop: listen for child exit, operator shortcuts, and frozen escalations.
-    let mut events_rx = config.coordinator.subscribe();
     let raw_code = loop {
         tokio::select! {
             res = &mut child_exit_rx => {
@@ -363,6 +358,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
             ev = events_rx.recv() => {
                 match ev {
                     Ok(WsServerEvent::EscalationCreated { escalation }) => {
+                        let overlay_rx = config.coordinator.subscribe();
                         if let Some(cap_path) = escalation.capability_path.as_deref()
                             && let Some(token) = extract_token_from_capability_path(cap_path)
                             && let Ok(detail) = config.coordinator.get_detail(
@@ -375,14 +371,23 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
                             gate.pause();
                             let _ = disable_raw_mode();
 
-                            let overlay_rx = config.coordinator.subscribe();
-                            let _ = run_prompt_in_process(
-                                detail,
+                            let outcome = run_prompt_in_process(
+                                &detail,
                                 Arc::clone(&config.coordinator),
                                 token,
                                 overlay_rx,
+                                config.dashboard,
                             )
                             .await;
+                            let receipt = format_receipt(
+                                &detail,
+                                outcome.ok(),
+                                term::now_ms(),
+                                usize::from(current_pty_size().cols),
+                            );
+                            // The prompt guard cleared the drawer. Commit a single
+                            // normal output line before allowing buffered child output through.
+                            anstream::eprintln!("\r{receipt}");
 
                             let _ = enable_raw_mode();
                             gate.resume();

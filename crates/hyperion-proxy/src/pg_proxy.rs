@@ -1791,6 +1791,7 @@ impl RelaySession<'_> {
         let path = format!("/{}/{}", self.upstream_database, risk.as_str());
 
         let freeze_req = FreezeRequest {
+            approval: Default::default(),
             method: "SQL".to_owned(),
             host: self.upstream_host_port.clone(),
             path: path.clone(),

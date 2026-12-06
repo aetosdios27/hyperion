@@ -37,6 +37,7 @@ fn sample_freeze_request(timeout_secs: u64) -> FreezeRequest {
         "Bearer HYP_GHOST_STRIPE".to_owned(),
     );
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: "/v1/charges".to_owned(),
@@ -1583,4 +1584,114 @@ async fn session_allow_bypasses_subsequent_policy_freezes_for_same_method_host_a
         RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
         RequestOrResponse::Request(_) => panic!("denied request on different path must return 403"),
     }
+}
+
+#[tokio::test]
+async fn destructive_policy_preserves_wire_request_and_refuses_session_bypass() {
+    let shared = make_shared(
+        r#"
+            version = 1
+            [[rules]]
+            id = "repo-deletes"
+            label = "Repository deletes"
+            destructive = true
+            action = "freeze"
+            hosts = ["api.github.com"]
+        "#,
+        &[("HYP_GHOST_GITHUB_TOKEN", "fake-vault-secret")],
+    );
+    let coordinator = Arc::clone(&shared.coordinator);
+    let mut events_rx = coordinator.subscribe();
+    let run_request = || {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::DELETE)
+                .uri("https://api.github.com/repos/example/demo")
+                .header(header::AUTHORIZATION, "Bearer HYP_GHOST_GITHUB_TOKEN")
+                .header(header::COOKIE, "session=private-cookie")
+                .header(
+                    hyperion_proxy::OPERATOR_TOKEN_HEADER,
+                    "private-operator-token",
+                )
+                .body(Body::from(r#"{"note":"fake-vault-secret"}"#))
+                .expect("request");
+            HyperionProxyHandler::new(shared).process_request(req).await
+        })
+    };
+
+    let task = run_request();
+    let created = recv_created(&mut events_rx).await;
+    let detail = coordinator
+        .get_detail_as_operator(&created.id)
+        .expect("detail");
+    assert!(detail.is_destructive());
+    assert_eq!(
+        detail.approval.rule_label.as_deref(),
+        Some("Repository deletes")
+    );
+    assert_eq!(detail.approval.scheme.as_deref(), Some("https"));
+    assert_eq!(
+        detail.headers["authorization"],
+        "Bearer HYP_GHOST_GITHUB_TOKEN"
+    );
+    assert_eq!(detail.headers["cookie"], "[REDACTED]");
+    assert!(
+        !detail
+            .headers
+            .contains_key(hyperion_proxy::OPERATOR_TOKEN_HEADER)
+    );
+    let preview = detail.body_preview.as_deref().expect("preview");
+    assert!(preview.contains("[REDACTED:HYP_GHOST_GITHUB_TOKEN]"));
+    assert!(!preview.contains("fake-vault-secret"));
+    assert!(detail.body_truncated);
+
+    coordinator
+        .decide_as_operator(
+            &created.id,
+            DecisionRequest {
+                action: DecisionAction::Edit,
+                edited_headers: Some(detail.headers),
+                edited_body: Some("{}".to_owned()),
+                reason: None,
+                remember_session: true,
+            },
+            now_ms(),
+        )
+        .expect("approve edit");
+
+    let RequestOrResponse::Request(request) = task.await.expect("join") else {
+        panic!("approved request should be ready to forward");
+    };
+    assert_eq!(
+        request.headers()[header::AUTHORIZATION],
+        "Bearer fake-vault-secret"
+    );
+    assert_eq!(request.headers()[header::COOKIE], "session=private-cookie");
+    assert!(
+        !request
+            .headers()
+            .contains_key(hyperion_proxy::OPERATOR_TOKEN_HEADER)
+    );
+    assert!(!shared.is_session_allowed("DELETE", "api.github.com", "/repos/example/demo"));
+
+    let task = run_request();
+    let created = recv_created(&mut events_rx).await;
+    coordinator
+        .decide_as_operator(
+            &created.id,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .expect("deny");
+    let RequestOrResponse::Response(response) = task.await.expect("join") else {
+        panic!("denied request should be blocked");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

@@ -305,6 +305,10 @@ pub struct PolicyRule {
     pub id: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destructive: bool,
     pub action: PolicyAction,
     pub hosts: Vec<String>,
     #[serde(default)]
@@ -335,6 +339,8 @@ pub struct PolicyMatch {
     pub action: PolicyAction,
     pub rule_id: Option<String>,
     pub rule_description: Option<String>,
+    pub rule_label: Option<String>,
+    pub destructive: bool,
     pub timeout_secs: u64,
 }
 
@@ -342,6 +348,8 @@ pub struct PolicyMatch {
 struct CompiledRule {
     id: String,
     description: Option<String>,
+    label: Option<String>,
+    destructive: bool,
     action: PolicyAction,
     host_matcher: GlobSet,
     methods: Option<Vec<String>>,
@@ -579,6 +587,8 @@ impl PolicyEngine {
             compiled_rules.push(CompiledRule {
                 id,
                 description: rule.description,
+                label: rule.label,
+                destructive: rule.destructive,
                 action: rule.action,
                 host_matcher,
                 methods,
@@ -706,6 +716,8 @@ impl PolicyEngine {
                 action: PolicyAction::Deny,
                 rule_id: None,
                 rule_description: Some("malformed request metadata".to_owned()),
+                rule_label: None,
+                destructive: false,
                 timeout_secs: self.defaults.escalation_timeout_secs,
             };
         }
@@ -721,6 +733,8 @@ impl PolicyEngine {
                     action,
                     rule_id: Some("path-normalization-ambiguous".to_owned()),
                     rule_description: Some(reason.to_owned()),
+                    rule_label: None,
+                    destructive: false,
                     timeout_secs: self.defaults.escalation_timeout_secs,
                 };
             }
@@ -776,6 +790,8 @@ impl PolicyEngine {
                 action: rule.action,
                 rule_id: Some(rule.id.clone()),
                 rule_description: rule.description.clone(),
+                rule_label: rule.label.clone(),
+                destructive: rule.destructive,
                 timeout_secs: rule
                     .timeout_secs
                     .unwrap_or(self.defaults.escalation_timeout_secs),
@@ -786,6 +802,8 @@ impl PolicyEngine {
             action: self.defaults.unmatched_action,
             rule_id: None,
             rule_description: None,
+            rule_label: None,
+            destructive: false,
             timeout_secs: self.defaults.escalation_timeout_secs,
         }
     }

@@ -1,18 +1,18 @@
 //! Native terminal permission card for frozen Hyperion escalations.
 //!
 //! Used both standalone via `hyperion prompt <ID> --url <CONTROL_URL>` (inside tmux popups or
-//! floating mini-terminals) and in-process as an alternate-screen overlay inside `hyperion run`'s
+//! floating mini-terminals) and in-process as an inline drawer inside `hyp run`'s
 //! PTY wrapper.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, Show};
+use crossterm::cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -26,9 +26,10 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyperion_core::{
     DecisionAction, DecisionRequest, DecisionResponse, EscalationDetail, EscalationStatus,
-    WsServerEvent,
+    GhostEngine, MAX_REQUEST_BODY_BYTES, WsServerEvent, is_valid_placeholder,
 };
 use hyperion_proxy::EscalationCoordinator;
+use hyperion_proxy::escalate::PROTOCOL_HEADER;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::Value;
@@ -36,6 +37,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
+use crate::commands::RunningDaemon;
 use crate::term::{self, BOLD, DIM, ERR_BOLD, GHOST, OK, WARN, WARN_BOLD, paint};
 
 /// Environment variable used to pass a capability token to `hyperion prompt` without
@@ -782,7 +784,7 @@ fn sanitize_headline(input: &str) -> String {
     hyperion_core::sanitize_untrusted_line(input, MAX_HEADLINE_CHARS)
 }
 
-fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> RequestIntent {
+fn intent_for_detail(detail: &EscalationDetail) -> RequestIntent {
     if detail.rule_id.as_deref() == Some("tofu-secret-host-pin")
         && !detail.ghost_placeholders.is_empty()
     {
@@ -808,7 +810,7 @@ fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> Re
         &detail.method,
         &detail.host,
         &detail.path,
-        edited_body.or(detail.body_preview.as_deref()),
+        detail.body_preview.as_deref(),
     );
     // The detail line is lifted from the agent's request body (e.g. a Stripe refund `reason`):
     // cap it, strip escapes, and label it so it cannot pose as Hyperion's own guidance.
@@ -817,6 +819,166 @@ fn intent_for_detail(detail: &EscalationDetail, edited_body: Option<&str>) -> Re
         .as_deref()
         .and_then(hyperion_core::label_untrusted_agent_text);
     intent
+}
+
+fn display_host<'a>(host: &'a str, scheme: Option<&str>) -> &'a str {
+    let default_suffix = match scheme {
+        Some("https" | "wss") => ":443",
+        Some("http" | "ws") => ":80",
+        _ => return host,
+    };
+    host.strip_suffix(default_suffix).unwrap_or(host)
+}
+
+fn display_target(detail: &EscalationDetail, with_scheme: bool) -> String {
+    let scheme = detail.approval.scheme.as_deref();
+    let host = display_host(&detail.host, scheme);
+    let target = format!("{host}{}", detail.path);
+    let target =
+        if let (true, Some(scheme @ ("http" | "https" | "ws" | "wss"))) = (with_scheme, scheme) {
+            format!("{scheme}://{target}")
+        } else {
+            target
+        };
+    sanitize_terminal_line(&target)
+}
+
+fn rule_label(detail: &EscalationDetail) -> &str {
+    detail
+        .approval
+        .rule_label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
+        .or(detail.rule_id.as_deref())
+        .or(detail.rule_description.as_deref())
+        .unwrap_or("unmatched policy default")
+}
+
+fn credential_lines(detail: &EscalationDetail, width: usize) -> Vec<String> {
+    let mut ghosts = detail
+        .ghost_placeholders
+        .iter()
+        .filter(|ghost| is_valid_placeholder(ghost));
+    let mut lines = Vec::new();
+    for ghost in ghosts.by_ref().take(3) {
+        let header = detail.headers.iter().find(|(name, value)| {
+            name.as_str() != PROTOCOL_HEADER
+                && GhostEngine::find_header_placeholders(name, value).contains(ghost)
+        });
+        let label = match header {
+            Some((name, value)) if name.eq_ignore_ascii_case("authorization") => {
+                let scheme = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|word| {
+                        ["Bearer ", "Basic ", "token "]
+                            .into_iter()
+                            .find(|known| word.eq_ignore_ascii_case(known.trim_end()))
+                    })
+                    .unwrap_or_default();
+                format!("Authorization: {scheme}{ghost}")
+            }
+            Some((name, _)) => format!("{name}: {ghost}"),
+            None => ghost.to_owned(),
+        };
+        let prefix = if detail.approval.scheme.is_some() {
+            "would send"
+        } else {
+            "credential"
+        };
+        let label = sanitize_terminal_line(&label);
+        let label = term::middle_truncate(&label, width.saturating_sub(prefix.len() + 4));
+        lines.push(format!("  {}  {}", paint(DIM, prefix), paint(GHOST, label)));
+    }
+    if ghosts.next().is_some() {
+        lines.push(format!("  {}", paint(DIM, "… more credentials")));
+    }
+    if !lines.is_empty() && detail.approval.scheme.is_some() {
+        lines.push(format!(
+            "  {}",
+            paint(
+                DIM,
+                clip_text(
+                    "Real credentials are swapped in only after approval",
+                    width.saturating_sub(2)
+                )
+            )
+        ));
+    }
+    lines
+}
+
+const ESC_LABEL: &str = "decide later (dashboard)";
+const SHIFT_APPROVE_HINT: &str = "destructive: press Shift+A to approve";
+const DESTRUCTIVE_SESSION_HINT: &str = "destructive: session approval is disabled";
+
+fn allow_session(detail: &EscalationDetail) -> bool {
+    !detail.is_destructive() && !detail.headers.contains_key(PROTOCOL_HEADER)
+}
+
+fn action_lines(detail: &EscalationDetail, state: &PromptViewState, cols: usize) -> Vec<String> {
+    let mut actions = vec![
+        ("[Enter/d]", "Deny", ERR_BOLD),
+        (
+            if detail.is_destructive() {
+                "[A]"
+            } else {
+                "[a]"
+            },
+            if state.edited_body.is_some() {
+                "Approve edited"
+            } else {
+                "Approve"
+            },
+            OK,
+        ),
+    ];
+    if allow_session(detail) {
+        actions.push(("[s]", "Allow for session", OK));
+    }
+    if !detail.headers.contains_key(PROTOCOL_HEADER) {
+        actions.push(("[e]", "Edit", WARN));
+    }
+    actions.push((
+        "[v]",
+        if state.show_payload {
+            "Hide details"
+        } else {
+            "Details"
+        },
+        DIM,
+    ));
+    actions.push(("[Esc]", ESC_LABEL, DIM));
+
+    let mut rows = Vec::new();
+    let mut line = String::new();
+    let mut cells = 2;
+    for (key, label, style) in actions {
+        let len = key.len() + 1 + label.len();
+        if !line.is_empty() && cells + 3 + len > cols {
+            rows.push(format!("  {line}"));
+            line.clear();
+            cells = 2;
+        }
+        if !line.is_empty() {
+            line.push_str("   ");
+            cells += 3;
+        }
+        let item = clip_text(&format!("{key} {label}"), cols.saturating_sub(2));
+        line.push_str(&paint(style, item));
+        cells += len;
+    }
+    rows.push(format!("  {line}"));
+    rows
+}
+
+fn clip_text(input: &str, cells: usize) -> String {
+    let (shown, clipped) = fit_display_cells(input, cells);
+    if clipped && cells > 0 {
+        format!("{}…", fit_display_cells(&shown, cells - 1).0)
+    } else {
+        shown
+    }
 }
 
 /// Renders the native terminal permission card as a string with `\n` line separators.
@@ -841,7 +1003,7 @@ pub fn render_card(
         paint(DIM, format!("{} left", term::duration_secs(remaining_secs)))
     };
 
-    let intent = intent_for_detail(detail, state.edited_body.as_deref());
+    let intent = intent_for_detail(detail);
 
     let mut lines: Vec<String> = Vec::with_capacity(24);
     lines.push(String::new());
@@ -867,65 +1029,26 @@ pub fn render_card(
     }
     lines.push(String::new());
 
-    // Target, rule, ghosts
-    let clean_host = detail
-        .host
-        .strip_suffix(":443")
-        .or_else(|| detail.host.strip_suffix(":80"))
-        .unwrap_or(&detail.host);
     let target = format!(
-        "{}{}",
-        sanitize_terminal_line(clean_host),
-        sanitize_terminal_line(&detail.path)
+        "{} {}",
+        sanitize_terminal_line(&detail.method),
+        display_target(detail, true)
     );
     lines.push(format!(
-        "  {}  {} {}",
-        paint(DIM, format!("{:<7}", "target")),
-        paint(WARN_BOLD, sanitize_terminal_line(&detail.method)),
-        truncate_text(&target, cols.saturating_sub(20))
+        "  {}",
+        paint(WARN_BOLD, term::middle_truncate(&target, cols - 2))
     ));
-
-    if detail.rule_id.is_some() || detail.rule_description.is_some() {
-        let rule_summary = match (&detail.rule_id, &detail.rule_description) {
-            (Some(id), Some(desc)) => format!("{id} · {desc}"),
-            (Some(id), None) => id.clone(),
-            (None, Some(desc)) => desc.clone(),
-            (None, None) => String::new(),
-        };
-        lines.push(format!(
-            "  {}  {}",
-            paint(DIM, format!("{:<7}", "rule")),
-            paint(
-                DIM,
-                truncate_text(
-                    &sanitize_terminal_line(&rule_summary),
-                    cols.saturating_sub(14)
-                )
-            )
-        ));
-    }
-
-    if !detail.ghost_placeholders.is_empty() {
-        let names: Vec<&str> = detail
-            .ghost_placeholders
-            .iter()
-            .map(|p| term::ghost_name(p))
-            .collect();
-        lines.push(format!(
-            "  {}  {}",
-            paint(DIM, format!("{:<7}", "ghosts")),
-            paint(GHOST, format!("⇄ {}", names.join(" ")))
-        ));
-    }
+    lines.push(format!(
+        "  {} {}",
+        paint(DIM, "rule:"),
+        clip_text(&sanitize_terminal_line(rule_label(detail)), cols - 8)
+    ));
+    lines.extend(credential_lines(detail, cols));
 
     if state.edited_body.is_some() {
         lines.push(format!(
-            "  {}  {}",
-            paint(WARN_BOLD, "edited"),
-            paint(
-                WARN,
-                "modified body ready · press [a] to approve with edits"
-            )
+            "  {}",
+            paint(WARN, "Edited body ready for approval")
         ));
     }
 
@@ -960,10 +1083,11 @@ pub fn render_card(
             "body"
         };
         lines.push(format!("  {}", paint(DIM, body_label)));
-        let active_body = state
-            .edited_body
-            .as_deref()
-            .or(detail.body_preview.as_deref());
+        let active_body = if state.edited_body.is_some() {
+            Some("<edited body omitted from terminal preview>")
+        } else {
+            detail.body_preview.as_deref()
+        };
         // Raw payload view. Payload text is escaped (never stripped), and every indicator
         // lives in a gutter column outside the payload, so distinct wire bodies never render
         // identically: `│` = full line, `›` = line clipped to the card width, and annotation
@@ -1024,25 +1148,7 @@ pub fn render_card(
 
     lines.push(String::new());
     lines.push(inner_rule);
-    let toggle_label = if state.show_payload {
-        "Hide"
-    } else {
-        "Details"
-    };
-    let approve_label = if state.edited_body.is_some() {
-        "Approve edited"
-    } else {
-        "Approve"
-    };
-    lines.push(format!(
-        "  {} {approve_label}   {} Session   {} Deny   {} Edit   {} {toggle_label}   {} Dismiss",
-        paint(OK, "[a]"),
-        paint(OK, "[s]"),
-        paint(ERR_BOLD, "[d]"),
-        paint(WARN_BOLD, "[e]"),
-        paint(BOLD, "[v]"),
-        paint(DIM, "[q]")
-    ));
+    lines.extend(action_lines(detail, state, cols));
     lines.push(String::new());
 
     lines.join("\n")
@@ -1162,10 +1268,110 @@ impl ControlClient {
 /// Result of running the native terminal permission card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptOutcome {
-    Decided(EscalationStatus),
-    ResolvedExternally(EscalationStatus),
+    Decided {
+        status: EscalationStatus,
+        at_ms: u64,
+        session: bool,
+    },
+    ResolvedExternally {
+        status: EscalationStatus,
+        at_ms: u64,
+    },
     Dismissed,
     Expired,
+}
+
+fn external_outcome(detail: &EscalationDetail) -> PromptOutcome {
+    PromptOutcome::ResolvedExternally {
+        status: detail.status,
+        at_ms: detail.decided_at_ms.unwrap_or(detail.expires_at_ms),
+    }
+}
+
+pub(crate) fn format_receipt(
+    detail: &EscalationDetail,
+    outcome: Option<PromptOutcome>,
+    now_ms: u64,
+    width: usize,
+) -> String {
+    use EscalationStatus as Status;
+    use PromptOutcome::{Decided, Dismissed, Expired, ResolvedExternally};
+
+    let (end, status, style) = match outcome {
+        Some(Decided {
+            status: Status::Approved,
+            at_ms,
+            session: true,
+        }) => (at_ms, "approved for session", OK),
+        Some(Decided {
+            status: Status::Approved,
+            at_ms,
+            ..
+        }) => (at_ms, "approved by you", OK),
+        Some(Decided {
+            status: Status::EditedAndApproved,
+            at_ms,
+            ..
+        }) => (at_ms, "edited and approved", OK),
+        Some(Decided {
+            status: Status::Denied,
+            at_ms,
+            ..
+        }) => (at_ms, "denied by you", ERR_BOLD),
+        Some(ResolvedExternally {
+            status: Status::Approved,
+            at_ms,
+        }) => (at_ms, "approved (dashboard)", OK),
+        Some(ResolvedExternally {
+            status: Status::EditedAndApproved,
+            at_ms,
+        }) => (at_ms, "edited and approved (dashboard)", OK),
+        Some(ResolvedExternally {
+            status: Status::Denied,
+            at_ms,
+        }) => (at_ms, "denied (dashboard)", ERR_BOLD),
+        Some(ResolvedExternally {
+            status: Status::TimedOut,
+            at_ms,
+        }) => (at_ms, "timed out → denied", ERR_BOLD),
+        Some(Expired) => (detail.expires_at_ms, "timed out → denied", ERR_BOLD),
+        Some(ResolvedExternally {
+            status: Status::Cancelled,
+            at_ms,
+        }) => (at_ms, "cancelled · agent disconnected", WARN),
+        Some(Dismissed) => (now_ms, "pending · check dashboard", WARN),
+        None => (now_ms, "prompt unavailable · decision pending", WARN),
+        Some(Decided { at_ms, .. } | ResolvedExternally { at_ms, .. }) => {
+            (at_ms, "decision pending", WARN)
+        }
+    };
+    let held = format!(
+        "⏸ held {}",
+        term::duration_ms(end.saturating_sub(detail.created_at_ms))
+    );
+    let target = format!(
+        "{} {}",
+        sanitize_terminal_line(&detail.method),
+        display_target(detail, false)
+    );
+    let target_width = width.saturating_sub(held.chars().count() + status.chars().count() + 7);
+    if target_width == 0 {
+        format!(
+            "{}{}{}",
+            paint(WARN, held),
+            paint(DIM, " · "),
+            paint(style, status)
+        )
+    } else {
+        format!(
+            "{}{}{}{}{}",
+            paint(WARN, held),
+            paint(DIM, " · "),
+            term::middle_truncate(&target, target_width),
+            paint(DIM, " · "),
+            paint(style, status),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1189,7 +1395,7 @@ impl TerminalPromptGuard {
         let mut out = io::stderr();
         let res = match mode {
             PromptDisplayMode::Standalone => execute!(out, EnterAlternateScreen, Hide),
-            PromptDisplayMode::InlineDrawer => execute!(out, SavePosition, Hide),
+            PromptDisplayMode::InlineDrawer => execute!(out, Hide),
         };
         if let Err(err) = res {
             let _ = disable_raw_mode();
@@ -1210,9 +1416,9 @@ impl TerminalPromptGuard {
                     let _ = execute!(out, Show, LeaveAlternateScreen);
                 }
                 PromptDisplayMode::InlineDrawer => {
-                    clear_bottom_rows(&mut out, self.drawn_rows);
+                    let _ = clear_drawer(&mut out, self.drawn_rows);
                     self.drawn_rows = 0;
-                    let _ = execute!(out, RestorePosition, Show);
+                    let _ = execute!(out, Show);
                 }
             }
             let _ = disable_raw_mode();
@@ -1226,7 +1432,7 @@ impl TerminalPromptGuard {
             let mut out = io::stderr();
             let res = match self.mode {
                 PromptDisplayMode::Standalone => execute!(out, EnterAlternateScreen, Hide),
-                PromptDisplayMode::InlineDrawer => execute!(out, SavePosition, Hide),
+                PromptDisplayMode::InlineDrawer => execute!(out, Hide),
             };
             if let Err(err) = res {
                 let _ = disable_raw_mode();
@@ -1244,16 +1450,18 @@ impl Drop for TerminalPromptGuard {
     }
 }
 
-fn clear_bottom_rows(out: &mut impl Write, count: u16) {
+// The cursor stays on the drawer's last row. Moving up to its first row
+// works even when the drawer scrolled the preceding child output into history.
+fn clear_drawer(out: &mut impl Write, count: u16) -> io::Result<()> {
     if count == 0 {
-        return;
+        return Ok(());
     }
-    let rows = terminal_size().map(|(_, r)| r).unwrap_or(24);
-    let start = rows.saturating_sub(count);
-    for row in start..rows {
-        let _ = execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine));
+    let rows = terminal_size().map_or(24, |(_, rows)| rows);
+    let previous_rows = count.min(rows).saturating_sub(1);
+    if previous_rows > 0 {
+        execute!(out, MoveUp(previous_rows))?;
     }
-    let _ = out.flush();
+    execute!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))
 }
 
 enum DecisionBackend {
@@ -1286,31 +1494,52 @@ impl DecisionBackend {
     }
 
     /// Checks whether the escalation has already been resolved externally.
-    async fn poll_external_resolution(
-        &mut self,
-        should_poll_remote: bool,
-    ) -> Option<EscalationStatus> {
+    async fn poll_external_resolution(&mut self, refresh: bool) -> Option<PromptOutcome> {
         match self {
-            Self::InProcess { id, events_rx, .. } => loop {
-                match events_rx.try_recv() {
-                    Ok(WsServerEvent::EscalationResolved {
-                        id: resolved_id,
-                        status,
-                        ..
-                    }) if resolved_id == *id => return Some(status),
-                    Ok(_) => continue,
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
+            Self::InProcess {
+                id,
+                events_rx,
+                coordinator,
+                ..
+            } => {
+                let mut refresh = refresh;
+                loop {
+                    match events_rx.try_recv() {
+                        Ok(WsServerEvent::EscalationResolved {
+                            id: resolved_id,
+                            status,
+                            decided_at_ms,
+                            ..
+                        }) if resolved_id == *id => {
+                            return Some(PromptOutcome::ResolvedExternally {
+                                status,
+                                at_ms: decided_at_ms,
+                            });
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => refresh = true,
+                        Err(_) => break,
+                    }
                 }
-            },
+                if refresh {
+                    return coordinator
+                        .get_detail_as_operator(id)
+                        .ok()
+                        .filter(|detail| detail.status.is_terminal())
+                        .map(|detail| external_outcome(&detail));
+                }
+                None
+            }
             Self::Remote { client, id, token } => {
-                if !should_poll_remote {
+                if !refresh {
                     return None;
                 }
-                if let Ok(detail) = client.get_escalation(id, token).await
+                if let Ok(Ok(detail)) =
+                    tokio::time::timeout(Duration::from_secs(1), client.get_escalation(id, token))
+                        .await
                     && detail.status.is_terminal()
                 {
-                    return Some(detail.status);
+                    return Some(external_outcome(&detail));
                 }
                 None
             }
@@ -1329,7 +1558,7 @@ pub async fn run_prompt_standalone(
     let detail = client.get_escalation(escalation_id, &token).await?;
 
     if detail.status.is_terminal() {
-        return Ok(PromptOutcome::ResolvedExternally(detail.status));
+        return Ok(external_outcome(&detail));
     }
 
     let backend = DecisionBackend::Remote {
@@ -1337,21 +1566,22 @@ pub async fn run_prompt_standalone(
         id: escalation_id.to_owned(),
         token,
     };
-    run_interactive_loop(detail, backend, PromptDisplayMode::Standalone).await
+    run_interactive_loop(&detail, backend, PromptDisplayMode::Standalone, None).await
 }
 
 /// Runs the native terminal permission card in-process (used by `hyperion run`'s PTY overlay).
 ///
 /// Renders as a compact bottom-docked inline drawer on the main screen so the wrapped agent's
 /// conversation remains visible above without switching to an alternate screen.
-pub async fn run_prompt_in_process(
-    detail: EscalationDetail,
+pub(crate) async fn run_prompt_in_process(
+    detail: &EscalationDetail,
     coordinator: Arc<EscalationCoordinator>,
     token: Zeroizing<String>,
     events_rx: broadcast::Receiver<WsServerEvent>,
+    dashboard: Option<&RunningDaemon>,
 ) -> Result<PromptOutcome> {
     if detail.status.is_terminal() {
-        return Ok(PromptOutcome::ResolvedExternally(detail.status));
+        return Ok(external_outcome(detail));
     }
 
     let id = detail.id.clone();
@@ -1361,181 +1591,213 @@ pub async fn run_prompt_in_process(
         token,
         events_rx,
     };
-    run_interactive_loop(detail, backend, PromptDisplayMode::InlineDrawer).await
+    run_interactive_loop(detail, backend, PromptDisplayMode::InlineDrawer, dashboard).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PromptInput {
+    Idle,
+    Redraw,
+    Details,
+    Edit,
+    Approve { session: bool },
+    Deny,
+    InputClosed,
+    Dismiss,
+    OpenDashboard,
+    Hint(&'static str),
+}
+
+fn prompt_input(
+    event: io::Result<Option<Event>>,
+    detail: &EscalationDetail,
+    can_open_dashboard: bool,
+) -> PromptInput {
+    use PromptInput::*;
+
+    let event = match event {
+        Ok(Some(event)) => event,
+        Ok(None) => return Idle,
+        Err(_) => return InputClosed,
+    };
+    let Event::Key(KeyEvent {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        ..
+    }) = event
+    else {
+        return if matches!(event, Event::Resize(..)) {
+            Redraw
+        } else {
+            Idle
+        };
+    };
+
+    if modifiers == KeyModifiers::CONTROL {
+        return match code {
+            KeyCode::Char('d' | 'D') => InputClosed,
+            KeyCode::Char('c' | 'C') => Dismiss,
+            KeyCode::Char(']') if can_open_dashboard => OpenDashboard,
+            // Crossterm maps the legacy Ctrl+] byte (0x1d) to Ctrl+5 on Unix.
+            #[cfg(unix)]
+            KeyCode::Char('5') if can_open_dashboard => OpenDashboard,
+            _ => Deny,
+        };
+    }
+    if !(modifiers - KeyModifiers::SHIFT).is_empty() {
+        return Deny;
+    }
+
+    match code {
+        KeyCode::Enter | KeyCode::Char('d' | 'D') => Deny,
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => Dismiss,
+        KeyCode::Char('v' | 'V') => Details,
+        KeyCode::Char('e' | 'E') if !detail.headers.contains_key(PROTOCOL_HEADER) => Edit,
+        KeyCode::Char('A') if modifiers == KeyModifiers::SHIFT => Approve { session: false },
+        KeyCode::Char('a' | 'A') if detail.is_destructive() => Hint(SHIFT_APPROVE_HINT),
+        KeyCode::Char('a' | 'A') => Approve { session: false },
+        KeyCode::Char('s' | 'S') if detail.is_destructive() => Hint(DESTRUCTIVE_SESSION_HINT),
+        KeyCode::Char('s' | 'S') if allow_session(detail) => Approve { session: true },
+        KeyCode::Char('s' | 'S') => Hint("session approval is unavailable for this protocol"),
+        _ => Deny,
+    }
+}
+
+fn read_prompt_event() -> io::Result<Option<Event>> {
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let stdin = io::stdin();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )?;
+        if fds[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    if event::poll(Duration::from_millis(160))? {
+        Ok(Some(event::read()?))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn run_interactive_loop(
-    detail: EscalationDetail,
+    detail: &EscalationDetail,
     mut backend: DecisionBackend,
     mode: PromptDisplayMode,
+    dashboard: Option<&RunningDaemon>,
 ) -> Result<PromptOutcome> {
     let mut guard = TerminalPromptGuard::enter(mode)?;
     let mut state = PromptViewState::default();
     let mut tick_count: u64 = 0;
 
-    draw_prompt(&detail, &state, &mut guard)?;
+    draw_prompt(detail, &state, &mut guard)?;
 
     loop {
-        let now = term::now_ms();
-        if now >= detail.expires_at_ms {
+        let expired = term::now_ms() >= detail.expires_at_ms;
+        if let Some(outcome) = backend
+            .poll_external_resolution(expired || tick_count.is_multiple_of(12))
+            .await
+        {
+            return Ok(outcome);
+        }
+        if expired {
             return Ok(PromptOutcome::Expired);
         }
 
-        // Poll external resolution (every tick for in-process broadcast, every ~2s for remote).
-        if let Some(status) = backend
-            .poll_external_resolution(tick_count > 0 && tick_count.is_multiple_of(12))
+        let event = tokio::task::spawn_blocking(read_prompt_event)
             .await
-        {
-            return Ok(PromptOutcome::ResolvedExternally(status));
-        }
-
-        // Poll keyboard events off the async runtime.
-        let maybe_event = tokio::task::spawn_blocking(|| -> io::Result<Option<Event>> {
-            if event::poll(Duration::from_millis(160))? {
-                Ok(Some(event::read()?))
-            } else {
-                Ok(None)
-            }
-        })
-        .await
-        .context("keyboard poll task panicked")?
-        .context("failed to read terminal input")?;
-
+            .unwrap_or_else(|_| Err(io::Error::other("terminal read task failed")));
         tick_count = tick_count.saturating_add(1);
-
-        let mut needs_redraw = tick_count.is_multiple_of(6); // refresh TTL countdown ~once per second
-
-        if let Some(ev) = maybe_event {
-            match ev {
-                Event::Resize(_, _) => {
-                    needs_redraw = true;
+        let input = prompt_input(event, detail, dashboard.is_some());
+        let redraw = input != PromptInput::Idle || tick_count.is_multiple_of(6);
+        match input {
+            PromptInput::Dismiss => return Ok(PromptOutcome::Dismissed),
+            PromptInput::OpenDashboard => {
+                if let Some(daemon) = dashboard {
+                    daemon.open_dashboard();
                 }
-                Event::Key(KeyEvent {
-                    code,
-                    modifiers,
-                    kind: KeyEventKind::Press,
-                    ..
-                }) => {
-                    if modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(code, KeyCode::Char('c' | 'C'))
-                    {
-                        return Ok(PromptOutcome::Dismissed);
-                    }
-
-                    match code {
-                        KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
-                            return Ok(PromptOutcome::Dismissed);
-                        }
-                        KeyCode::Char('v' | 'V') => {
-                            state.show_payload = !state.show_payload;
-                            needs_redraw = true;
-                        }
-                        KeyCode::Char('a' | 'A') | KeyCode::Enter => {
-                            let req = if let Some(edited) = state.edited_body.clone() {
-                                DecisionRequest {
-                                    action: DecisionAction::Edit,
-                                    edited_headers: None,
-                                    edited_body: Some(edited),
-                                    reason: None,
-                                    remember_session: false,
-                                }
-                            } else {
-                                DecisionRequest {
-                                    action: DecisionAction::Approve,
-                                    edited_headers: None,
-                                    edited_body: None,
-                                    reason: None,
-                                    remember_session: false,
-                                }
-                            };
-                            match backend.decide(req).await {
-                                Ok(resp) => return Ok(PromptOutcome::Decided(resp.status)),
-                                Err(err) => {
-                                    state.status_message = Some(format!("failed: {err}"));
-                                    state.status_is_error = true;
-                                    needs_redraw = true;
-                                }
-                            }
-                        }
-                        KeyCode::Char('s' | 'S') => {
-                            let req = if let Some(edited) = state.edited_body.clone() {
-                                DecisionRequest {
-                                    action: DecisionAction::Edit,
-                                    edited_headers: None,
-                                    edited_body: Some(edited),
-                                    reason: None,
-                                    remember_session: true,
-                                }
-                            } else {
-                                DecisionRequest {
-                                    action: DecisionAction::Approve,
-                                    edited_headers: None,
-                                    edited_body: None,
-                                    reason: None,
-                                    remember_session: true,
-                                }
-                            };
-                            match backend.decide(req).await {
-                                Ok(resp) => return Ok(PromptOutcome::Decided(resp.status)),
-                                Err(err) => {
-                                    state.status_message = Some(format!("failed: {err}"));
-                                    state.status_is_error = true;
-                                    needs_redraw = true;
-                                }
-                            }
-                        }
-                        KeyCode::Char('d' | 'D') => {
-                            let req = DecisionRequest {
-                                action: DecisionAction::Deny,
-                                edited_headers: None,
-                                edited_body: None,
-                                reason: Some("denied from terminal prompt".to_owned()),
-                                remember_session: false,
-                            };
-                            match backend.decide(req).await {
-                                Ok(resp) => return Ok(PromptOutcome::Decided(resp.status)),
-                                Err(err) => {
-                                    state.status_message = Some(format!("failed: {err}"));
-                                    state.status_is_error = true;
-                                    needs_redraw = true;
-                                }
-                            }
-                        }
-                        KeyCode::Char('e' | 'E') => {
-                            let current_body = state
-                                .edited_body
-                                .as_deref()
-                                .or(detail.body_preview.as_deref())
-                                .unwrap_or("");
-                            guard.suspend();
-                            let edit_result = edit_body_interactive(current_body);
-                            guard.resume()?;
-                            match edit_result {
-                                Ok(Some(new_body)) => {
-                                    state.edited_body = Some(new_body);
-                                    state.status_message = None;
-                                    state.status_is_error = false;
-                                }
-                                Ok(None) => {
-                                    state.status_message = Some("body unchanged".to_owned());
-                                    state.status_is_error = false;
-                                }
-                                Err(err) => {
-                                    state.status_message = Some(format!("edit failed: {err}"));
-                                    state.status_is_error = true;
-                                }
-                            }
-                            needs_redraw = true;
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
             }
+            PromptInput::Details => state.show_payload = !state.show_payload,
+            PromptInput::Edit => {
+                // A truncated or redacted preview cannot serve as the original body.
+                let initial = state
+                    .edited_body
+                    .as_deref()
+                    .or_else(|| {
+                        (!detail.body_truncated)
+                            .then_some(detail.body_preview.as_deref())
+                            .flatten()
+                    })
+                    .unwrap_or("");
+                guard.suspend();
+                let edited = edit_body_interactive(initial);
+                guard.resume()?;
+                if let Some(body) = edited? {
+                    state.edited_body = Some(body);
+                    state.status_message = None;
+                } else {
+                    state.status_message = Some("body unchanged".to_owned());
+                }
+            }
+            PromptInput::Approve { .. } | PromptInput::Deny | PromptInput::InputClosed => {
+                let session = matches!(input, PromptInput::Approve { session: true });
+                let approving = matches!(input, PromptInput::Approve { .. });
+                let edited_body = if approving {
+                    state.edited_body.clone()
+                } else {
+                    None
+                };
+                let action = if !approving {
+                    DecisionAction::Deny
+                } else if edited_body.is_some() {
+                    DecisionAction::Edit
+                } else {
+                    DecisionAction::Approve
+                };
+                let req = DecisionRequest {
+                    action,
+                    edited_headers: None,
+                    edited_body,
+                    reason: (!approving).then(|| "denied from terminal prompt".to_owned()),
+                    remember_session: session,
+                };
+                match backend.decide(req).await {
+                    Ok(resp) => {
+                        return Ok(PromptOutcome::Decided {
+                            status: resp.status,
+                            at_ms: resp.decided_at_ms,
+                            session,
+                        });
+                    }
+                    Err(_) if input == PromptInput::InputClosed => {
+                        bail!("terminal input closed while request was held")
+                    }
+                    Err(_) => {
+                        state.status_message = Some("Decision could not be submitted".to_owned());
+                        state.status_is_error = true;
+                    }
+                }
+            }
+            PromptInput::Hint(hint) => {
+                state.status_message = Some(hint.to_owned());
+                state.status_is_error = false;
+            }
+            PromptInput::Idle | PromptInput::Redraw => {}
         }
-
-        if needs_redraw {
-            draw_prompt(&detail, &state, &mut guard)?;
+        if redraw {
+            draw_prompt(detail, &state, &mut guard)?;
         }
     }
 }
@@ -1548,111 +1810,143 @@ pub fn render_inline_drawer(
     now_ms: u64,
     term_width: usize,
 ) -> Vec<String> {
-    let width = term_width.clamp(48, 100);
+    let width = term_width.saturating_sub(1).clamp(1, 120);
     let rule_line = paint(DIM, "─".repeat(width));
 
-    let remaining_secs = detail.expires_at_ms.saturating_sub(now_ms) / 1000;
-    let ttl_text = format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60);
-    let ttl_styled = if remaining_secs <= 30 {
-        paint(ERR_BOLD, &ttl_text)
-    } else {
-        paint(WARN, &ttl_text)
-    };
+    let remaining_secs = detail.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);
+    let ttl = format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60);
+    let ttl_style = if remaining_secs <= 30 { ERR_BOLD } else { WARN };
 
-    let intent = intent_for_detail(detail, state.edited_body.as_deref());
+    let intent = intent_for_detail(detail);
+    let target = format!(
+        "{} {}",
+        sanitize_terminal_line(&detail.method),
+        display_target(detail, true)
+    );
+    let rule = sanitize_terminal_line(rule_label(detail));
 
-    let safe_headline = sanitize_headline(&intent.headline);
-    let safe_method = sanitize_terminal_line(&detail.method);
-    let safe_host = sanitize_terminal_line(&detail.host);
-    let safe_path = sanitize_terminal_line(&detail.path);
-    let safe_rule = sanitize_terminal_line(detail.rule_id.as_deref().unwrap_or("policy"));
-
-    let mut lines = Vec::with_capacity(14);
-    lines.push(rule_line.clone());
-    lines.push(format!(
-        "  {} {}  {}",
-        paint(BOLD, "hyperion"),
-        paint(WARN, "· frozen"),
-        paint(DIM, format!("({ttl_styled})")),
-    ));
-    lines.push(format!("  {}", paint(BOLD, &safe_headline)));
-
-    let mut target_meta = format!("{safe_method} https://{safe_host}{safe_path}  ·  {safe_rule}");
-    if !detail.ghost_placeholders.is_empty() {
-        let ghosts = detail
-            .ghost_placeholders
-            .iter()
-            .map(|g| sanitize_terminal_line(g))
-            .collect::<Vec<_>>()
-            .join(", ");
-        target_meta.push_str(&format!("  ·  {}", paint(GHOST, &ghosts)));
-    }
-    lines.push(format!("  {}", paint(DIM, &target_meta)));
+    let mut lines = vec![
+        rule_line.clone(),
+        format!(
+            "  {}",
+            paint(
+                BOLD,
+                clip_text(
+                    &sanitize_headline(&intent.headline),
+                    width.saturating_sub(2)
+                )
+            )
+        ),
+        format!(
+            "  {}",
+            paint(
+                ttl_style,
+                clip_text(&format!("⏸ held · {ttl} left"), width.saturating_sub(2))
+            )
+        ),
+        format!(
+            "  {}",
+            paint(
+                WARN_BOLD,
+                term::middle_truncate(&target, width.saturating_sub(2))
+            )
+        ),
+        format!(
+            "  {} {}",
+            paint(DIM, "rule:"),
+            clip_text(&rule, width.saturating_sub(8))
+        ),
+    ];
+    lines.extend(credential_lines(detail, width));
 
     if let Some(sub) = intent.detail_line {
-        lines.push(format!("  {}", paint(DIM, sanitize_terminal_line(&sub))));
+        lines.push(format!(
+            "  {}",
+            paint(
+                DIM,
+                clip_text(&sanitize_terminal_line(&sub), width.saturating_sub(2))
+            )
+        ));
     }
 
-    if state.show_payload {
-        // Raw payload view: escaped (never stripped) and delimited by ⟨ ⟩, with the absent-body
-        // and clipping indicators outside the delimiters so they can't be confused with payload.
-        let body_src = state
-            .edited_body
-            .as_deref()
-            .or(detail.body_preview.as_deref());
-        // The proxy's preview may be incomplete (size cap or a non-UTF-8 placeholder); say so
-        // outside the delimiters so a literal body can't impersonate that state.
-        let flag_incomplete = state.edited_body.is_none() && detail.body_truncated;
-        // Budget the body row against the real terminal width (not the drawer's 48-col floor),
-        // so neither note ever wraps onto a row the drawer redraws (S42).
-        let row_width = term_width.min(width);
-        let mut incomplete_note = if flag_incomplete {
-            " (preview incomplete: truncated or binary)"
+    let body_src = detail.body_preview.as_deref();
+    if state.edited_body.is_some() {
+        lines.push(format!(
+            "  {}",
+            paint(WARN, "Edited body ready for approval")
+        ));
+    } else if state.show_payload || detail.body_truncated || body_src.is_some() {
+        let short_body = body_src.is_some_and(|body| {
+            body.len() <= 60
+                && !body.contains('\n')
+                && !detail.body_truncated
+                && !fit_display_cells(
+                    &hyperion_core::escape_for_display(body, false),
+                    width.saturating_sub(10),
+                )
+                .1
+        });
+        if !state.show_payload && !short_body {
+            lines.push(format!("  {}", paint(DIM, "Body preview in [v] Details")));
         } else {
-            ""
-        };
-        let mut compact_clip = false;
-        let rendered = match body_src {
-            None => paint(DIM, "(no body)"),
-            Some(body) => {
-                let preview = hyperion_core::escape_for_display(body, false);
-                let total = preview.chars().count();
-                // Budget in display cells: "  body: " + "⟨" + payload + "⟩" + notes must fit
-                // on one row, or the clipping note would wrap onto a row the drawer redraws.
-                // All notes are ASCII, so their byte length is their cell width. Degrade the
-                // notes (long → short incomplete flag, then a bare "+N" clip count) until at
-                // least a few payload cells fit; below ~30 columns the row may still wrap.
-                let budget_for = |note: &str, compact: bool| {
-                    let clip_cells = if compact {
-                        format!(" +{total}").len()
-                    } else {
-                        format!(" +{total} more chars").len()
+            // The proxy's preview may be incomplete (size cap or a non-UTF-8 placeholder); say so
+            // outside the delimiters so a literal body can't impersonate that state.
+            let flag_incomplete = detail.body_truncated;
+            // Budget the body row against the real terminal width (not the drawer's 48-col floor),
+            // so neither note ever wraps onto a row the drawer redraws (S42).
+            let row_width = width;
+            let mut incomplete_note = if flag_incomplete {
+                " (preview incomplete)"
+            } else {
+                ""
+            };
+            let mut compact_clip = false;
+            let rendered = match body_src {
+                None => paint(DIM, "(no body)"),
+                Some(body) => {
+                    let preview = hyperion_core::escape_for_display(body, false);
+                    let total = preview.chars().count();
+                    // Budget in display cells: "  body: " + "⟨" + payload + "⟩" + notes must fit
+                    // on one row, or the clipping note would wrap onto a row the drawer redraws.
+                    // All notes are ASCII, so their byte length is their cell width. Degrade the
+                    // notes (long → short incomplete flag, then a bare "+N" clip count) until at
+                    // least a few payload cells fit; below ~30 columns the row may still wrap.
+                    let budget_for = |note: &str, compact: bool| {
+                        let clip_cells = if compact {
+                            format!(" +{total}").len()
+                        } else {
+                            format!(" +{total} more chars").len()
+                        };
+                        row_width.saturating_sub(8 + 2 + clip_cells + note.len())
                     };
-                    row_width.saturating_sub(8 + 2 + clip_cells + note.len())
-                };
-                if flag_incomplete && budget_for(incomplete_note, false) < 16 {
-                    incomplete_note = " (incomplete)";
-                }
-                if budget_for(incomplete_note, false) < 8 {
-                    compact_clip = true;
-                }
-                let budget = budget_for(incomplete_note, compact_clip);
-                let (shown, clipped) = fit_display_cells(&preview, budget);
-                let mut out = format!("⟨{shown}⟩");
-                if clipped {
-                    let hidden = total - shown.chars().count();
-                    let note = if compact_clip {
-                        format!(" +{hidden}")
+                    if flag_incomplete && budget_for(incomplete_note, false) < 16 {
+                        incomplete_note = " (incomplete)";
+                    }
+                    if budget_for(incomplete_note, false) < 8 {
+                        compact_clip = true;
+                    }
+                    let budget = if short_body {
+                        row_width.saturating_sub(10)
                     } else {
-                        format!(" +{hidden} more chars")
+                        budget_for(incomplete_note, compact_clip)
                     };
-                    out.push_str(&paint(DIM, note));
+                    let (shown, clipped) = fit_display_cells(&preview, budget);
+                    let mut out = format!("⟨{shown}⟩");
+                    if clipped {
+                        let hidden = total - shown.chars().count();
+                        let note = if compact_clip {
+                            format!(" +{hidden}")
+                        } else {
+                            format!(" +{hidden} more chars")
+                        };
+                        out.push_str(&paint(DIM, note));
+                    }
+                    out
                 }
-                out
-            }
-        };
-        let rendered = format!("{rendered}{}", paint(DIM, incomplete_note));
-        lines.push(format!("  {} {rendered}", paint(DIM, "body:")));
+            };
+            let rendered = format!("{rendered}{}", paint(DIM, incomplete_note));
+            lines.push(format!("  {} {rendered}", paint(DIM, "body:")));
+        }
     }
 
     if let Some(msg) = state.status_message.as_deref() {
@@ -1664,20 +1958,7 @@ pub fn render_inline_drawer(
         lines.push(format!("  {styled}"));
     }
 
-    let details_label = if state.show_payload {
-        "Hide"
-    } else {
-        "Details"
-    };
-    lines.push(format!(
-        "  {} Approve   {} Session   {} Deny   {} Edit   {} {details_label}   {} Dismiss",
-        paint(OK, "[a]"),
-        paint(OK, "[s]"),
-        paint(ERR_BOLD, "[d]"),
-        paint(WARN, "[e]"),
-        paint(DIM, "[v]"),
-        paint(DIM, "[Esc]"),
-    ));
+    lines.extend(action_lines(detail, state, width));
     lines.push(rule_line);
     lines
 }
@@ -1703,31 +1984,27 @@ fn draw_prompt(
         }
         PromptDisplayMode::InlineDrawer => {
             let mut lines = render_inline_drawer(detail, state, term::now_ms(), width);
-            let max_drawer_rows = usize::from(rows.saturating_sub(2)).max(1);
-            if lines.len() > max_drawer_rows {
-                lines.truncate(max_drawer_rows);
-            }
-            let new_count = u16::try_from(lines.len()).unwrap_or(rows);
-            let start_row = rows.saturating_sub(new_count);
-
-            // If the drawer shrank (e.g. details toggled off), clear the freed rows above it.
-            if guard.drawn_rows > new_count {
-                let prev_start = rows.saturating_sub(guard.drawn_rows);
-                for row in prev_start..start_row {
-                    execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))
-                        .context("failed to clear shrunken drawer row")?;
-                }
+            let max_rows = usize::from(rows.saturating_sub(1)).max(1);
+            if lines.len() > max_rows {
+                let controls = action_lines(detail, state, width.saturating_sub(1)).len();
+                let start = max_rows.saturating_sub(controls);
+                let end = lines.len().saturating_sub(controls + 1);
+                lines.drain(start.min(end)..end);
+                lines.pop();
+                lines.truncate(max_rows);
             }
 
-            for (idx, line) in lines.iter().enumerate() {
-                let row = start_row.saturating_add(u16::try_from(idx).unwrap_or(0));
-                execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))
-                    .context("failed to position inline drawer row")?;
-                out.write_all(line.as_bytes())
-                    .context("failed to write inline drawer row")?;
+            if guard.drawn_rows == 0 {
+                out.write_all(b"\r\n")
+                    .context("failed to start inline drawer below child output")?;
+            } else {
+                clear_drawer(&mut out, guard.drawn_rows)
+                    .context("failed to clear previous drawer rows")?;
             }
+            guard.drawn_rows = u16::try_from(lines.len()).unwrap_or(rows);
+            out.write_all(lines.join("\r\n").as_bytes())
+                .context("failed to write inline drawer")?;
             out.flush().context("failed to flush inline drawer")?;
-            guard.drawn_rows = new_count;
         }
     }
     Ok(())
@@ -1770,8 +2047,14 @@ fn edit_body_interactive(initial_body: &str) -> Result<Option<String>> {
             bail!("editor exited with status {status}");
         }
 
-        let updated =
-            fs::read_to_string(&tmp_path).context("failed to read edited body from temp file")?;
+        let mut updated = String::new();
+        fs::File::open(&tmp_path)?
+            .take((MAX_REQUEST_BODY_BYTES + 1) as u64)
+            .read_to_string(&mut updated)
+            .context("failed to read edited body from temp file")?;
+        if updated.len() > MAX_REQUEST_BODY_BYTES {
+            bail!("edited body exceeds the request size limit");
+        }
         if updated == initial_body {
             Ok(None)
         } else {
@@ -1781,20 +2064,30 @@ fn edit_body_interactive(initial_body: &str) -> Result<Option<String>> {
         let mut err = io::stderr();
         writeln!(
             err,
-            "\n  Enter replacement body (finish with a single '.' line or Ctrl-D):"
+            "\n  Enter the replacement body and finish with a single '.' line:"
         )?;
         err.flush()?;
 
         let stdin = io::stdin();
-        let mut lines = Vec::new();
-        for line in stdin.lock().lines() {
-            let line = line.context("failed to read edited body from stdin")?;
-            if line == "." {
+        let mut reader = stdin.lock().take((MAX_REQUEST_BODY_BYTES + 3) as u64);
+        let mut updated = String::new();
+        let mut line = String::new();
+        loop {
+            if reader.read_line(&mut line)? == 0 {
+                bail!("terminal input closed before the edit finished");
+            }
+            if line.trim_end_matches(['\r', '\n']) == "." {
+                if updated.ends_with('\n') {
+                    updated.pop();
+                }
                 break;
             }
-            lines.push(line);
+            updated.push_str(&line);
+            line.clear();
+            if updated.len() > MAX_REQUEST_BODY_BYTES {
+                bail!("edited body exceeds the request size limit");
+            }
         }
-        let updated = lines.join("\n");
         if updated.is_empty() || updated == initial_body {
             Ok(None)
         } else {
@@ -1806,6 +2099,178 @@ fn edit_body_interactive(initial_body: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn github_delete() -> EscalationDetail {
+        EscalationDetail {
+            approval: hyperion_core::ApprovalMetadata {
+                scheme: Some("https".to_owned()),
+                rule_label: Some("GitHub repo deletes".to_owned()),
+                ..Default::default()
+            },
+            id: "esc_delete".to_owned(),
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            status: EscalationStatus::Pending,
+            method: "DELETE".to_owned(),
+            host: "api.github.com:443".to_owned(),
+            path: "/repos/acme/demo".to_owned(),
+            rule_id: Some("preset-github-deletes".to_owned()),
+            rule_description: None,
+            ghost_placeholders: vec!["HYP_GHOST_GITHUB_TOKEN".to_owned()],
+            headers: BTreeMap::from([(
+                "authorization".to_owned(),
+                "Bearer HYP_GHOST_GITHUB_TOKEN private-neighbor-value".to_owned(),
+            )]),
+            body_preview: None,
+            body_truncated: false,
+            decided_at_ms: None,
+            decision_reason: None,
+        }
+    }
+
+    #[test]
+    fn approval_url_strips_only_the_port_default_for_its_scheme() {
+        let mut detail = github_delete();
+        for (scheme, host, expected) in [
+            (
+                "https",
+                "api.github.com:443",
+                "https://api.github.com/repos/acme/demo",
+            ),
+            (
+                "https",
+                "api.github.com:80",
+                "https://api.github.com:80/repos/acme/demo",
+            ),
+            (
+                "http",
+                "api.github.com:80",
+                "http://api.github.com/repos/acme/demo",
+            ),
+            (
+                "http",
+                "api.github.com:443",
+                "http://api.github.com:443/repos/acme/demo",
+            ),
+            ("http", "[::1]:80", "http://[::1]/repos/acme/demo"),
+        ] {
+            detail.approval.scheme = Some(scheme.to_owned());
+            detail.host = host.to_owned();
+            assert_eq!(display_target(&detail, true), expected);
+        }
+    }
+
+    #[test]
+    fn drawer_shows_wire_request_and_esc_dashboard_label() {
+        let detail = github_delete();
+        let plain = strip_test_styles(
+            &render_inline_drawer(&detail, &PromptViewState::default(), 1_000, 100).join("\n"),
+        );
+        assert!(
+            plain
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.contains("Delete GitHub repo acme/demo"))
+        );
+        assert!(plain.contains("DELETE https://api.github.com/repos/acme/demo"));
+        assert!(plain.contains("rule: GitHub repo deletes"));
+        assert!(plain.contains("Authorization: Bearer HYP_GHOST_GITHUB_TOKEN"));
+        assert!(!plain.contains("private-neighbor-value"));
+        assert!(plain.contains("[Esc] decide later (dashboard)"));
+        assert!(plain.contains("[Enter/d] Deny"));
+        assert!(plain.contains("[A] Approve"));
+        assert!(!plain.contains("[s]"));
+    }
+
+    #[test]
+    fn prompt_keys_fail_closed_and_require_deliberate_destructive_approval() {
+        let mut detail = github_delete();
+        let press = |code, modifiers| Ok(Some(Event::Key(KeyEvent::new(code, modifiers))));
+        let key = |c| press(KeyCode::Char(c), KeyModifiers::NONE);
+        let input = |event, detail: &EscalationDetail| prompt_input(event, detail, false);
+        assert_eq!(
+            input(press(KeyCode::Enter, KeyModifiers::NONE), &detail),
+            PromptInput::Deny
+        );
+        assert_eq!(input(key('x'), &detail), PromptInput::Deny);
+        assert_eq!(
+            input(press(KeyCode::Esc, KeyModifiers::NONE), &detail),
+            PromptInput::Dismiss
+        );
+        assert_eq!(
+            input(key('a'), &detail),
+            PromptInput::Hint(SHIFT_APPROVE_HINT)
+        );
+        assert_eq!(
+            input(key('A'), &detail),
+            PromptInput::Hint(SHIFT_APPROVE_HINT)
+        );
+        assert_eq!(
+            input(key('s'), &detail),
+            PromptInput::Hint(DESTRUCTIVE_SESSION_HINT)
+        );
+        assert_eq!(
+            input(press(KeyCode::Char('A'), KeyModifiers::SHIFT), &detail),
+            PromptInput::Approve { session: false }
+        );
+        assert_eq!(
+            input(press(KeyCode::Char('d'), KeyModifiers::CONTROL), &detail),
+            PromptInput::InputClosed
+        );
+        let dashboard_key = || press(KeyCode::Char(']'), KeyModifiers::CONTROL);
+        assert_eq!(input(dashboard_key(), &detail), PromptInput::Deny);
+        assert_eq!(
+            prompt_input(dashboard_key(), &detail, true),
+            PromptInput::OpenDashboard
+        );
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::BrokenPipe] {
+            assert_eq!(input(Err(kind.into()), &detail), PromptInput::InputClosed);
+        }
+        detail.rule_id = None;
+        detail.approval.destructive = true;
+        assert_eq!(
+            input(key('a'), &detail),
+            PromptInput::Hint(SHIFT_APPROVE_HINT)
+        );
+        detail.approval.destructive = false;
+        assert_eq!(
+            input(key('a'), &detail),
+            PromptInput::Approve { session: false }
+        );
+        assert_eq!(
+            input(key('s'), &detail),
+            PromptInput::Approve { session: true }
+        );
+    }
+
+    #[test]
+    fn receipt_variants_use_the_decision_timestamp_and_preserve_the_target() {
+        use EscalationStatus::{Approved, Denied, EditedAndApproved, TimedOut};
+
+        let detail = github_delete();
+        let at_ms = 3_600;
+        let decided = |status, session| PromptOutcome::Decided {
+            status,
+            at_ms,
+            session,
+        };
+        let external = |status| PromptOutcome::ResolvedExternally { status, at_ms };
+        for (event, verdict) in [
+            (decided(Approved, false), "approved by you"),
+            (decided(Approved, true), "approved for session"),
+            (decided(EditedAndApproved, false), "edited and approved"),
+            (decided(Denied, false), "denied by you"),
+            (external(Denied), "denied (dashboard)"),
+            (external(TimedOut), "timed out → denied"),
+            (PromptOutcome::Dismissed, "pending · check dashboard"),
+        ] {
+            let receipt = strip_test_styles(&format_receipt(&detail, Some(event), at_ms, 100));
+            assert_eq!(
+                receipt,
+                format!("⏸ held 2.60s · DELETE api.github.com/repos/acme/demo · {verdict}")
+            );
+        }
+    }
 
     #[test]
     fn decode_stripe_charges_and_refunds() {
@@ -1990,6 +2455,10 @@ mod tests {
         headers.insert("content-type".to_owned(), "application/json".to_owned());
 
         let detail = EscalationDetail {
+            approval: hyperion_core::ApprovalMetadata {
+                scheme: Some("https".to_owned()),
+                ..Default::default()
+            },
             id: "esc_test".to_owned(),
             created_at_ms: 1_000,
             expires_at_ms: 61_000,
@@ -2014,7 +2483,7 @@ mod tests {
         assert!(compact.contains("api.stripe.com/v1/charges"));
         assert!(compact.contains("STRIPE"));
         assert!(compact.contains("[a]"));
-        assert!(compact.contains("[d]"));
+        assert!(compact.contains("[Enter/d]"));
         assert!(!compact.contains("content-type"));
 
         let expanded = render_card(
@@ -2029,11 +2498,11 @@ mod tests {
             72,
         );
         assert!(expanded.contains("content-type"));
-        assert!(expanded.contains("Charge $10.00 USD on Stripe"));
+        assert!(expanded.contains("Edited body ready for approval"));
         assert!(expanded.contains("Approve edited"));
         assert!(expanded.contains("Hide"));
         assert!(compact.contains("[s]"));
-        assert!(compact.contains("Session"));
+        assert!(compact.contains("Allow for session"));
     }
 
     #[test]
@@ -2044,6 +2513,7 @@ mod tests {
         );
         let body = serde_json::json!({ "amount": 500, "currency": "usd", "reason": hostile });
         let detail = EscalationDetail {
+            approval: Default::default(),
             id: "esc_refund".to_owned(),
             created_at_ms: 1_000,
             expires_at_ms: 61_000,
@@ -2080,6 +2550,7 @@ mod tests {
     #[test]
     fn payload_views_render_distinct_wire_bodies_distinctly() {
         let detail_with = |body: Option<&str>| EscalationDetail {
+            approval: Default::default(),
             id: "esc_p".to_owned(),
             created_at_ms: 1_000,
             expires_at_ms: 61_000,
@@ -2129,6 +2600,7 @@ mod tests {
     fn payload_views_fit_wide_text_and_flag_incomplete_previews() {
         use unicode_width::UnicodeWidthStr as _;
         let mk = |body: &str, truncated: bool| EscalationDetail {
+            approval: Default::default(),
             id: "esc_w".to_owned(),
             created_at_ms: 1_000,
             expires_at_ms: 61_000,
@@ -2227,6 +2699,7 @@ mod tests {
     #[test]
     fn render_card_and_inline_drawer_show_tofu_headline_and_session_key() {
         let detail = EscalationDetail {
+            approval: Default::default(),
             id: "esc_tofu".to_owned(),
             created_at_ms: 1_000,
             expires_at_ms: 61_000,
@@ -2247,12 +2720,12 @@ mod tests {
         let card = render_card(&detail, &PromptViewState::default(), 11_000, 80);
         assert!(card.contains("Send DEMO_API_KEY to httpbin.org for the first time?"));
         assert!(card.contains("[s]"));
-        assert!(card.contains("Session"));
+        assert!(card.contains("Allow for session"));
 
         let drawer =
             render_inline_drawer(&detail, &PromptViewState::default(), 11_000, 80).join("\n");
         assert!(drawer.contains("Send DEMO_API_KEY to httpbin.org for the first time?"));
         assert!(drawer.contains("[s]"));
-        assert!(drawer.contains("Session"));
+        assert!(drawer.contains("Allow for session"));
     }
 }

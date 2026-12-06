@@ -84,12 +84,12 @@ pub use policy_trust::{
 };
 pub use presets::PolicyPreset;
 pub use protocol::{
-    AuditEvent, AuditFeedResponse, CA_BUNDLE_ENV_VARS, DEFAULT_CONTROL_ADDR,
+    ApprovalMetadata, AuditEvent, AuditFeedResponse, CA_BUNDLE_ENV_VARS, DEFAULT_CONTROL_ADDR,
     DEFAULT_ESCALATION_TIMEOUT_SECS, DEFAULT_PROXY_ADDR, DecisionAction, DecisionRequest,
     DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail, EscalationStatus,
     EscalationSummary, HealthResponse, MAX_BODY_PREVIEW_BYTES, MAX_ESCALATION_TIMEOUT_SECS,
     MAX_PENDING_ESCALATIONS, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, PROXY_ENV_VARS,
-    PolicyAction, WsServerEvent, is_relay_allowed_path,
+    PolicyAction, WsServerEvent, is_destructive_rule, is_relay_allowed_path,
 };
 pub use redis_resp::{
     DEFAULT_REDIS_PORT, GHOST_REDIS_USER_PREFIX, REDIS_BULK_DELETE_THRESHOLD, RedisDsn,
