@@ -167,6 +167,7 @@ pub fn build_seatbelt_profile(spec: &MacosSeatbeltSpec<'_>) -> Result<String> {
   (global-name "com.apple.system.logger")
   (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-ioctl (literal "/dev/tty"))
+(allow file-read-data (literal "/"))
 (allow file-read-metadata (literal "/etc") (literal "/var") (literal "/tmp"))
 (deny network-outbound)
 "#,
