@@ -187,6 +187,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             crate::update_cmd::cmd_update(args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Uninstall(args) => {
+            crate::uninstall_cmd::cmd_uninstall(&data_dir, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Completion(args) => {
             crate::ux_cmd::cmd_completion(args)?;
             Ok(ExitCode::SUCCESS)

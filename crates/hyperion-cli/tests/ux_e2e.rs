@@ -45,6 +45,7 @@ fn no_arg_and_help_render_grouped_overview() {
             "status",
             "doctor",
             "update",
+            "uninstall",
             "completion",
         ] {
             assert!(

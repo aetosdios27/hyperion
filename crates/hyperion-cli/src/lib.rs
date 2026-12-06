@@ -26,6 +26,7 @@ pub mod storage;
 pub mod term;
 pub mod tunnel;
 pub mod ui;
+mod uninstall_cmd;
 pub mod update_cmd;
 pub mod ux_cmd;
 
