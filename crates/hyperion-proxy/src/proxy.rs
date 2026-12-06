@@ -19,6 +19,8 @@ use hudsucker::{
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler,
     is_websocket_upgrade_request, websocket_hop_headers,
 };
+use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
     MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta,
@@ -65,6 +67,7 @@ pub struct ProxyShared {
     pub ledger: Arc<AuditLedger>,
     lease_gate: LeaseGate,
     gateway: bool,
+    allow_push: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
     aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
@@ -87,6 +90,7 @@ impl ProxyShared {
             coordinator,
             lease_gate,
             gateway: false,
+            allow_push: false,
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
@@ -95,6 +99,12 @@ impl ProxyShared {
                 MAX_CONCURRENT_APPROVAL_SCRUBBERS,
             )),
         }
+    }
+
+    /// Requires one-request approval for sending a Ghost Credential to an unpinned host.
+    pub fn with_allow_push(mut self, allow_push: bool) -> Self {
+        self.allow_push = allow_push;
+        self
     }
 
     /// v0.4: enables the AWS credential broker (ghost SigV4 verification + real re-signing).
@@ -1074,6 +1084,7 @@ impl HyperionProxyHandler {
         }
 
         if effective_action == PolicyAction::Allow
+            && !self.shared.allow_push
             && self.shared.policy.defaults().tofu_pin_unscoped_secrets
             && !is_llm_api_host(&host)
         {
@@ -1110,6 +1121,29 @@ impl HyperionProxyHandler {
                 effective_rule_description = Some(hit.description);
                 rule_label = Some("Git force-push".to_owned());
             }
+            destructive = true;
+        }
+
+        let secret_scopes = self.shared.policy.secret_scopes();
+        let push_placeholders: Vec<_> =
+            if self.shared.allow_push && effective_action != PolicyAction::Deny {
+                placeholders
+                    .iter()
+                    .filter(|ph| !is_placeholder_host_pinned(ph, &host, secret_scopes))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let push_frozen = !push_placeholders.is_empty();
+        if push_frozen {
+            effective_action = PolicyAction::Freeze;
+            effective_rule_id = Some(PUSH_UNPINNED_SECRET_RULE_ID.to_owned());
+            rule_label = Some("Send secrets to an unpinned host".to_owned());
+            effective_rule_description = Some(format!(
+                "Send {} to {audit_host} for this request only",
+                push_placeholders.join(", ")
+            ));
             destructive = true;
         }
 
@@ -1167,6 +1201,14 @@ impl HyperionProxyHandler {
                     freeze_req.headers.insert(
                         crate::escalate::PROTOCOL_HEADER.to_owned(),
                         "aws-sigv4".to_owned(),
+                    );
+                }
+                if push_frozen {
+                    // Approval covers the exact request that prompted it. Reuse the
+                    // coordinator's edit lock for requests that must be forwarded intact.
+                    freeze_req.headers.insert(
+                        crate::escalate::PROTOCOL_HEADER.to_owned(),
+                        "secret-push".to_owned(),
                     );
                 }
 
@@ -1389,8 +1431,7 @@ impl HyperionProxyHandler {
         if pending_session_allow {
             self.shared.record_session_allow(&method, &host, &path);
         }
-        if pending_tofu_pin && !is_llm_api_host(&host) {
-            let secret_scopes = self.shared.policy.secret_scopes();
+        if pending_tofu_pin && !self.shared.allow_push && !is_llm_api_host(&host) {
             for ph in &placeholders {
                 if is_unscoped_custom_placeholder(ph, secret_scopes) {
                     self.shared.record_tofu_pin(ph, &host);
@@ -1423,14 +1464,35 @@ impl HyperionProxyHandler {
             return plain_error_response(StatusCode::FORBIDDEN, msg).into();
         }
 
-        let substituted = match self.shared.ghost.substitute_request_for_host(
-            &host,
-            &headers_vec,
-            &body_bytes,
-            max_request_body_bytes,
-            self.shared.vault.as_ref(),
-            self.shared.policy.secret_scopes(),
-        ) {
+        let ghost = &self.shared.ghost;
+        let vault = self.shared.vault.as_ref();
+        let push_scope = self.shared.allow_push.then(|| GhostPushScope {
+            host: &host,
+            secret_scopes,
+            approved: if escalation_status == Some(EscalationStatus::Approved) {
+                &push_placeholders
+            } else {
+                &[]
+            },
+        });
+        let substitution = match &push_scope {
+            Some(scope) => ghost.substitute_push_request(
+                &headers_vec,
+                &body_bytes,
+                max_request_body_bytes,
+                vault,
+                scope,
+            ),
+            None => ghost.substitute_request_for_host(
+                &host,
+                &headers_vec,
+                &body_bytes,
+                max_request_body_bytes,
+                vault,
+                secret_scopes,
+            ),
+        };
+        let substituted = match substitution {
             Ok(sub) => sub,
             Err(err) => {
                 let msg = format!("ghost substitution failed closed: {err}");
@@ -1500,16 +1562,15 @@ impl HyperionProxyHandler {
             new_headers.insert(header::CONTENT_LENGTH, len_val);
         }
 
-        // Also substitute host-pinned HYP_GHOST_* placeholders inside PathAndQuery (e.g.
+        // Also substitute allowed HYP_GHOST_* placeholders inside PathAndQuery (e.g.
         // `?key=HYP_GHOST_GEMINI_API_KEY`), with strict `http::uri::PathAndQuery` re-validation.
         let mut all_injected = substituted.injected;
         if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
-            match self.shared.ghost.substitute_path_and_query(
-                &orig_pq,
-                &host,
-                self.shared.vault.as_ref(),
-                self.shared.policy.secret_scopes(),
-            ) {
+            let substitution = match &push_scope {
+                Some(scope) => ghost.substitute_push_path_and_query(&orig_pq, vault, scope),
+                None => ghost.substitute_path_and_query(&orig_pq, &host, vault, secret_scopes),
+            };
+            match substitution {
                 Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
                     let parsed_pq = match new_pq.parse::<http::uri::PathAndQuery>() {
                         Ok(pq) => pq,
@@ -1678,7 +1739,11 @@ impl HyperionProxyHandler {
             path: audit_path,
             action: effective_action,
             rule_id: effective_rule_id,
-            ghost_placeholders: injected_placeholders,
+            ghost_placeholders: if push_frozen {
+                placeholders
+            } else {
+                injected_placeholders
+            },
             escalation_id,
             escalation_status,
             lease_id: active_lease_id,

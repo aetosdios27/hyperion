@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -17,6 +17,7 @@ use hudsucker::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8Ke
 use hudsucker::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest, DecisionResponse,
     EscalationStatus, InMemoryVault, PolicyAction, PolicyEngine, SecretValue, SecretVault,
@@ -38,6 +39,16 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const DEMO_PLACEHOLDER: &str = "HYP_GHOST_HTTPS_DEMO";
 const DEMO_SECRET: &str = "sk-live-https-secret-split-42";
+const PUSH_HEADER_GHOST: &str = "HYP_GHOST_GEMINI_API_KEY";
+const PUSH_HEADER_SECRET: &str = "fake-deploy-auth-246";
+const PUSH_BODY_GHOST: &str = "HYP_GHOST_DEPLOY_PAYLOAD";
+const PUSH_BODY_SECRET: &str = "fake-deploy-\"yaml\\path\nvalue\"";
+
+struct ObservedPush {
+    auth: String,
+    uri: String,
+    body: Bytes,
+}
 
 type BoxedBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
 
@@ -46,6 +57,7 @@ struct UpstreamServer {
     client_tls_config: Arc<ClientConfig>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    pushes: mpsc::Receiver<ObservedPush>,
 }
 
 impl UpstreamServer {
@@ -112,7 +124,10 @@ fn client_tls_config_trusting_only_pem(ca_cert_pem_path: &Path) -> Arc<ClientCon
     Arc::new(cfg)
 }
 
-async fn handle_upstream_request(req: Request<Incoming>) -> Result<Response<BoxedBody>, io::Error> {
+async fn handle_upstream_request(
+    req: Request<Incoming>,
+    pushes: mpsc::Sender<ObservedPush>,
+) -> Result<Response<BoxedBody>, io::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let auth = req
@@ -127,6 +142,28 @@ async fn handle_upstream_request(req: Request<Incoming>) -> Result<Response<Boxe
         .map(ToOwned::to_owned);
 
     match (method, path.as_str()) {
+        (Method::POST, "/deploy") => {
+            let auth = auth.expect("deploy auth");
+            let uri = req.uri().to_string();
+            let body = req
+                .into_body()
+                .collect()
+                .await
+                .map_err(io::Error::other)?
+                .to_bytes();
+            pushes
+                .try_send(ObservedPush {
+                    auth: auth.clone(),
+                    uri,
+                    body: body.clone(),
+                })
+                .expect("observe deploy request");
+            Ok(Response::builder()
+                .header("x-echo-authorization", auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(body).map_err(|never| match never {}).boxed())
+                .expect("echo deploy request"))
+        }
         (Method::GET, "/sse-echo") => {
             assert_eq!(
                 auth.as_deref(),
@@ -256,6 +293,7 @@ async fn start_https_upstream() -> UpstreamServer {
         .expect("bind upstream listener");
     let port = listener.local_addr().expect("upstream local addr").port();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (pushes_tx, pushes) = mpsc::channel(4);
 
     let task = tokio::spawn(async move {
         loop {
@@ -267,12 +305,15 @@ async fn start_https_upstream() -> UpstreamServer {
                     };
                     let _ = stream.set_nodelay(true);
                     let cfg = Arc::clone(&server_config);
+                    let pushes = pushes_tx.clone();
                     tokio::spawn(async move {
                         let Ok(tls) = TlsAcceptor::from(cfg).accept(stream).await else {
                             return;
                         };
                         let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(tls), service_fn(handle_upstream_request))
+                            .serve_connection(TokioIo::new(tls), service_fn(move |req| {
+                                handle_upstream_request(req, pushes.clone())
+                            }))
                             .await;
                     });
                 }
@@ -285,6 +326,7 @@ async fn start_https_upstream() -> UpstreamServer {
         client_tls_config,
         shutdown_tx: Some(shutdown_tx),
         task,
+        pushes,
     }
 }
 
@@ -300,6 +342,14 @@ struct RunningDaemon {
 
 impl RunningDaemon {
     async fn start(policy_toml: &str, upstream_tls_config: Arc<ClientConfig>) -> Self {
+        Self::start_with_push(policy_toml, upstream_tls_config, false).await
+    }
+
+    async fn start_with_push(
+        policy_toml: &str,
+        upstream_tls_config: Arc<ClientConfig>,
+        allow_push: bool,
+    ) -> Self {
         let ca_dir = tempdir().expect("tempdir for LocalCa");
         let ca = LocalCa::load_or_generate(ca_dir.path()).expect("generate LocalCa");
         let ca_cert_pem_path = ca.cert_pem_path().to_path_buf();
@@ -309,10 +359,20 @@ impl RunningDaemon {
         vault
             .set(DEMO_PLACEHOLDER, SecretValue::new(DEMO_SECRET))
             .expect("store demo secret");
+        for (name, value) in [
+            (PUSH_HEADER_GHOST, PUSH_HEADER_SECRET),
+            (PUSH_BODY_GHOST, PUSH_BODY_SECRET),
+        ] {
+            vault
+                .set(name, SecretValue::new(value))
+                .expect("store push secret");
+        }
         let ledger = Arc::new(AuditLedger::open_in_memory().expect("open ledger"));
         let tokens = Arc::new(CapabilityTokenService::generate());
         let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
-        let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
+        let shared = Arc::new(
+            ProxyShared::new(policy, vault, coordinator, ledger).with_allow_push(allow_push),
+        );
 
         let proxy_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -471,6 +531,322 @@ fn extract_token_from_path(capability_path: &str) -> String {
         .expect("capability_path must contain token=")
         .1
         .to_owned()
+}
+
+async fn send_push(
+    daemon: &RunningDaemon,
+    upstream: &UpstreamServer,
+) -> tokio::task::JoinHandle<(StatusCode, http::HeaderMap, Bytes)> {
+    send_push_body(
+        daemon,
+        upstream,
+        Bytes::from(format!(r#"{{"value":"{PUSH_BODY_GHOST}"}}"#)),
+    )
+    .await
+}
+
+async fn send_push_body(
+    daemon: &RunningDaemon,
+    upstream: &UpstreamServer,
+    body: Bytes,
+) -> tokio::task::JoinHandle<(StatusCode, http::HeaderMap, Bytes)> {
+    let (mut sender, driver) =
+        connect_https_via_mitm_proxy(daemon.proxy_addr, upstream.port, &daemon.ca_cert_pem_path)
+            .await;
+    tokio::spawn(async move {
+        let request = Request::post(format!("/deploy?key={PUSH_HEADER_GHOST}"))
+            .header(header::AUTHORIZATION, format!("Bearer {PUSH_HEADER_GHOST}"))
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(Full::new(body))
+            .expect("deploy request");
+        let res = tokio::time::timeout(Duration::from_secs(10), sender.send_request(request))
+            .await
+            .expect("deploy response timed out")
+            .expect("deploy response");
+        let (parts, body) = res.into_parts();
+        let body = body
+            .collect()
+            .await
+            .expect("collect deploy response")
+            .to_bytes();
+        driver.abort();
+        (parts.status, parts.headers, body)
+    })
+}
+
+async fn receive_push_escalation(
+    events: &mut tokio::sync::broadcast::Receiver<WsServerEvent>,
+) -> hyperion_core::EscalationSummary {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let WsServerEvent::EscalationCreated { escalation } =
+                events.recv().await.expect("event channel")
+            {
+                return escalation;
+            }
+        }
+    })
+    .await
+    .expect("push escalation")
+}
+
+fn push_decision(action: DecisionAction) -> DecisionRequest {
+    DecisionRequest {
+        action,
+        edited_headers: None,
+        edited_body: None,
+        reason: None,
+        remember_session: false,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn push_approval_is_request_bound_and_scrubs_https_reflections() {
+    let mut upstream = start_https_upstream().await;
+    let daemon = RunningDaemon::start_with_push(
+        "version = 1",
+        Arc::clone(&upstream.client_tls_config),
+        true,
+    )
+    .await;
+    let shared = &daemon.shared;
+    let mut events = shared.coordinator.subscribe();
+
+    let first = send_push(&daemon, &upstream).await;
+    let created = receive_push_escalation(&mut events).await;
+    let detail = shared
+        .coordinator
+        .get_detail_as_operator(&created.id)
+        .expect("push detail");
+    assert!(detail.is_destructive());
+    assert_eq!(
+        detail.rule_id.as_deref(),
+        Some(PUSH_UNPINNED_SECRET_RULE_ID)
+    );
+    assert_eq!(detail.approval.scheme.as_deref(), Some("https"));
+    assert_eq!(detail.host, format!("localhost:{}", upstream.port));
+    assert_eq!(detail.path, format!("/deploy?key={PUSH_HEADER_GHOST}"));
+    assert_eq!(
+        detail.ghost_placeholders,
+        [PUSH_BODY_GHOST, PUSH_HEADER_GHOST]
+    );
+    let detail_json = serde_json::to_string(&detail).expect("serialize detail");
+    assert!(!detail_json.contains("fake-deploy-"));
+    assert!(!first.is_finished());
+    assert!(upstream.pushes.try_recv().is_err());
+
+    for invalid in [
+        DecisionRequest {
+            remember_session: true,
+            ..push_decision(DecisionAction::Approve)
+        },
+        DecisionRequest {
+            edited_body: Some("{}".to_owned()),
+            ..push_decision(DecisionAction::Edit)
+        },
+    ] {
+        assert!(matches!(
+            shared
+                .coordinator
+                .decide_as_operator(&created.id, invalid, now_ms())
+                .await,
+            Err(hyperion_proxy::ProxyError::InvalidDecision(_))
+        ));
+    }
+    shared
+        .coordinator
+        .decide_as_operator(
+            &created.id,
+            push_decision(DecisionAction::Approve),
+            now_ms(),
+        )
+        .await
+        .expect("explicit approval");
+
+    let (status, headers, body) = first.await.expect("first response");
+    let observed = upstream
+        .pushes
+        .try_recv()
+        .expect("upstream received approved request");
+    assert_eq!(observed.auth, format!("Bearer {PUSH_HEADER_SECRET}"));
+    assert_eq!(observed.uri, format!("/deploy?key={PUSH_HEADER_SECRET}"));
+    let upstream_body: serde_json::Value =
+        serde_json::from_slice(&observed.body).expect("valid upstream JSON");
+    assert_eq!(upstream_body["value"], PUSH_BODY_SECRET);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["x-echo-authorization"],
+        format!("Bearer [REDACTED:{PUSH_HEADER_GHOST}]")
+    );
+    let client_body: serde_json::Value =
+        serde_json::from_slice(&body).expect("valid redacted JSON");
+    assert_eq!(
+        client_body["value"],
+        format!("[REDACTED:{PUSH_BODY_GHOST}]")
+    );
+    assert!(!shared.is_tofu_pinned(PUSH_BODY_GHOST, &detail.host));
+    assert!(!shared.policy.secret_scopes().contains_key(PUSH_BODY_GHOST));
+    let row = shared
+        .ledger
+        .list_audit_events(10)
+        .expect("audit rows")
+        .into_iter()
+        .find(|event| event.escalation_id.as_deref() == Some(created.id.as_str()))
+        .expect("approved audit row");
+    assert_eq!(row.escalation_status, Some(EscalationStatus::Approved));
+    assert_eq!(row.ghost_placeholders, detail.ghost_placeholders);
+    assert!(
+        !serde_json::to_string(&row)
+            .expect("serialize audit row")
+            .contains("fake-deploy-")
+    );
+
+    let second = send_push(&daemon, &upstream).await;
+    let next = receive_push_escalation(&mut events).await;
+    assert_ne!(next.id, created.id);
+    assert_eq!(next.rule_id, created.rule_id);
+    assert_eq!(next.ghost_placeholders, created.ghost_placeholders);
+    assert!(!second.is_finished());
+    assert!(upstream.pushes.try_recv().is_err());
+    shared
+        .coordinator
+        .decide_as_operator(&next.id, push_decision(DecisionAction::Deny), now_ms())
+        .await
+        .expect("deny second request");
+    assert_eq!(
+        second.await.expect("second response").0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(upstream.pushes.try_recv().is_err());
+    daemon.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_denial_and_timeout_return_403_without_forwarding() {
+    let mut upstream = start_https_upstream().await;
+    let daemon = RunningDaemon::start_with_push(
+        "version = 1\n[defaults]\nescalation_timeout_secs = 2",
+        Arc::clone(&upstream.client_tls_config),
+        true,
+    )
+    .await;
+    let shared = &daemon.shared;
+    let mut events = shared.coordinator.subscribe();
+
+    for decision in [EscalationStatus::Denied, EscalationStatus::TimedOut] {
+        let request = send_push(&daemon, &upstream).await;
+        let created = receive_push_escalation(&mut events).await;
+        assert_eq!(
+            created.rule_id.as_deref(),
+            Some(PUSH_UNPINNED_SECRET_RULE_ID)
+        );
+        if decision == EscalationStatus::Denied {
+            shared
+                .coordinator
+                .decide_as_operator(&created.id, push_decision(DecisionAction::Deny), now_ms())
+                .await
+                .expect("deny push");
+        }
+        assert_eq!(
+            request.await.expect("push response").0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(upstream.pushes.try_recv().is_err());
+        let row = shared
+            .ledger
+            .list_audit_events(10)
+            .expect("audit rows")
+            .into_iter()
+            .find(|event| event.escalation_id.as_deref() == Some(created.id.as_str()))
+            .expect("push audit row");
+        assert_eq!(row.escalation_status, Some(decision));
+        assert_eq!(row.ghost_placeholders, [PUSH_BODY_GHOST, PUSH_HEADER_GHOST]);
+    }
+    daemon.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_approval_cannot_forward_missing_secrets_or_ambiguous_binary_bodies() {
+    let mut upstream = start_https_upstream().await;
+    let daemon = RunningDaemon::start_with_push(
+        "version = 1",
+        Arc::clone(&upstream.client_tls_config),
+        true,
+    )
+    .await;
+    let coordinator = &daemon.shared.coordinator;
+    let mut events = coordinator.subscribe();
+
+    for (body, error) in [
+        (
+            br#"{"value":"HYP_GHOST_MISSING"}"#.as_slice(),
+            "missing secret for ghost placeholder 'HYP_GHOST_MISSING'",
+        ),
+        (
+            b"\xffHYP_GHOST_DEPLOY_PAYLOAD".as_slice(),
+            "non-UTF-8 request body contains ghost credential marker",
+        ),
+    ] {
+        let request = send_push_body(&daemon, &upstream, Bytes::from_static(body)).await;
+        let created = receive_push_escalation(&mut events).await;
+        coordinator
+            .decide_as_operator(
+                &created.id,
+                push_decision(DecisionAction::Approve),
+                now_ms(),
+            )
+            .await
+            .expect("approve push");
+        let (status, _, body) = request.await.expect("push response");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains(error));
+        assert!(upstream.pushes.try_recv().is_err());
+    }
+    daemon.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_off_leaves_credentials_literal_on_unpinned_https_host() {
+    let mut upstream = start_https_upstream().await;
+    let daemon = RunningDaemon::start(
+        "version = 1\n[secrets.DEPLOY_PAYLOAD]\nhosts = ['other.example']\nallow_body = true",
+        Arc::clone(&upstream.client_tls_config),
+    )
+    .await;
+    let (status, _, body) = send_push(&daemon, &upstream)
+        .await
+        .await
+        .expect("deploy response");
+    assert_eq!(status, StatusCode::OK);
+    let observed = upstream
+        .pushes
+        .try_recv()
+        .expect("literal request reached upstream");
+    assert_eq!(observed.auth, format!("Bearer {PUSH_HEADER_GHOST}"));
+    assert_eq!(observed.uri, format!("/deploy?key={PUSH_HEADER_GHOST}"));
+    assert_eq!(observed.body, body);
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("echoed JSON");
+    assert_eq!(value["value"], PUSH_BODY_GHOST);
+    assert!(
+        daemon
+            .shared
+            .ledger
+            .list_pending_escalations()
+            .expect("pending rows")
+            .is_empty()
+    );
+    daemon.shutdown().await;
+    upstream.shutdown().await;
 }
 
 #[tokio::test]

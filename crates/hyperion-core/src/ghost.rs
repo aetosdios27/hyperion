@@ -141,6 +141,22 @@ pub fn is_placeholder_allowed_for_host(
     !llm_host
 }
 
+/// Checks for an explicit or built-in host pin, excluding the default custom-secret fallback.
+pub fn is_placeholder_host_pinned(
+    placeholder: &str,
+    host: &str,
+    secret_scopes: &BTreeMap<String, SecretScopeConfig>,
+) -> bool {
+    if let Some(scope) = find_secret_scope(secret_scopes, placeholder) {
+        return scope
+            .hosts
+            .iter()
+            .any(|pin| host_matches_pattern(host, pin));
+    }
+    default_allowed_hosts_for_placeholder(placeholder)
+        .is_some_and(|pins| pins.iter().any(|pin| host_matches_pattern(host, pin)))
+}
+
 /// Returns `true` when `placeholder` is a valid `HYP_GHOST_*` placeholder that has
 /// neither an explicit `[secrets.*]` scope override nor a built-in provider default
 /// host allowlist.
@@ -223,6 +239,9 @@ pub enum GhostError {
 
     #[error("non-UTF-8 request body contains ghost credential marker; failing closed")]
     NonUtf8BodyWithPlaceholder,
+
+    #[error("failed to JSON-escape a ghost credential")]
+    JsonSecretEncoding,
 
     #[error(
         "secret for ghost placeholder '{placeholder}' contains characters that are not safe to place in a URI"
@@ -665,6 +684,32 @@ impl fmt::Debug for StreamScrubber {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GhostEngine;
 
+/// Host pins and exceptions approved for a single outbound push request.
+pub struct GhostPushScope<'a> {
+    pub host: &'a str,
+    pub secret_scopes: &'a BTreeMap<String, SecretScopeConfig>,
+    pub approved: &'a [String],
+}
+
+impl GhostPushScope<'_> {
+    fn allows(&self, placeholder: &str, in_body: bool) -> bool {
+        self.approved.iter().any(|approved| approved == placeholder)
+            || (is_placeholder_host_pinned(placeholder, self.host, self.secret_scopes)
+                && is_placeholder_allowed_for_host(
+                    placeholder,
+                    self.host,
+                    in_body,
+                    self.secret_scopes,
+                ))
+    }
+}
+
+enum RequestBodySubstitution {
+    Skip,
+    Raw,
+    Json,
+}
+
 impl GhostEngine {
     pub const fn new() -> Self {
         Self
@@ -718,11 +763,37 @@ impl GhostEngine {
         vault: &dyn SecretVault,
         secret_scopes: &BTreeMap<String, SecretScopeConfig>,
     ) -> Result<(String, Vec<InjectedSecret>), GhostError> {
+        self.substitute_path_and_query_inner(path_and_query, vault, |placeholder| {
+            is_placeholder_allowed_for_host(placeholder, host, false, secret_scopes)
+        })
+    }
+
+    /// Substitutes allowed URI placeholders in a push session with the usual URI safety checks.
+    pub fn substitute_push_path_and_query(
+        &self,
+        path_and_query: &str,
+        vault: &dyn SecretVault,
+        scope: &GhostPushScope<'_>,
+    ) -> Result<(String, Vec<InjectedSecret>), GhostError> {
+        self.substitute_path_and_query_inner(path_and_query, vault, |placeholder| {
+            scope.allows(placeholder, false)
+        })
+    }
+
+    fn substitute_path_and_query_inner(
+        &self,
+        path_and_query: &str,
+        vault: &dyn SecretVault,
+        allow_placeholder: impl Fn(&str) -> bool,
+    ) -> Result<(String, Vec<InjectedSecret>), GhostError> {
         let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
-        let replaced =
-            replace_placeholders_in_str(path_and_query, vault, &mut resolved, |placeholder| {
-                is_placeholder_allowed_for_host(placeholder, host, false, secret_scopes)
-            })?;
+        let replaced = replace_placeholders_in_str(
+            path_and_query,
+            vault,
+            &mut resolved,
+            allow_placeholder,
+            false,
+        )?;
 
         // Only allow characters that cannot change URI structure (no `/ ? # & = + %`, no
         // whitespace or controls), so the substituted URI is the one policy already evaluated.
@@ -754,7 +825,14 @@ impl GhostEngine {
         max_body_bytes: usize,
         vault: &dyn SecretVault,
     ) -> Result<SubstitutedRequest, GhostError> {
-        self.substitute_request_inner(headers, body, max_body_bytes, vault, None)
+        self.substitute_request_inner(
+            headers,
+            body,
+            max_body_bytes,
+            vault,
+            |_, _| true,
+            RequestBodySubstitution::Raw,
+        )
     }
 
     /// Substitutes ghost credential placeholders in headers and (when permitted) body
@@ -779,7 +857,45 @@ impl GhostEngine {
             body,
             max_body_bytes,
             vault,
-            Some((host, secret_scopes)),
+            |placeholder, in_body| {
+                is_placeholder_allowed_for_host(placeholder, host, in_body, secret_scopes)
+            },
+            if is_llm_api_host(host) {
+                RequestBodySubstitution::Skip
+            } else {
+                RequestBodySubstitution::Raw
+            },
+        )
+    }
+
+    /// Applies pins and request-specific push approvals. JSON bodies receive escaped values.
+    pub fn substitute_push_request(
+        &self,
+        headers: &[(String, String)],
+        body: &[u8],
+        max_body_bytes: usize,
+        vault: &dyn SecretVault,
+        scope: &GhostPushScope<'_>,
+    ) -> Result<SubstitutedRequest, GhostError> {
+        let body_substitution = if scope.approved.is_empty() && is_llm_api_host(scope.host) {
+            RequestBodySubstitution::Skip
+        } else if headers.iter().any(|(name, value)| {
+            let media_type = value.split(';').next().unwrap_or_default().trim();
+            name.eq_ignore_ascii_case("content-type")
+                && (media_type.eq_ignore_ascii_case("application/json")
+                    || media_type.to_ascii_lowercase().ends_with("+json"))
+        }) {
+            RequestBodySubstitution::Json
+        } else {
+            RequestBodySubstitution::Raw
+        };
+        self.substitute_request_inner(
+            headers,
+            body,
+            max_body_bytes,
+            vault,
+            |placeholder, in_body| scope.allows(placeholder, in_body),
+            body_substitution,
         )
     }
 
@@ -789,7 +905,8 @@ impl GhostEngine {
         body: &[u8],
         max_body_bytes: usize,
         vault: &dyn SecretVault,
-        host_scope: Option<(&str, &BTreeMap<String, SecretScopeConfig>)>,
+        allow_placeholder: impl Fn(&str, bool) -> bool,
+        body_substitution: RequestBodySubstitution,
     ) -> Result<SubstitutedRequest, GhostError> {
         if body.len() > max_body_bytes {
             return Err(GhostError::RequestBodyTooLarge {
@@ -807,12 +924,7 @@ impl GhostEngine {
                 out_headers.push((name.clone(), value.clone()));
                 continue;
             }
-            let allow = |placeholder: &str| match host_scope {
-                Some((host, scopes)) => {
-                    is_placeholder_allowed_for_host(placeholder, host, false, scopes)
-                }
-                None => true,
-            };
+            let allow = |placeholder: &str| allow_placeholder(placeholder, false);
             if name.trim().eq_ignore_ascii_case("authorization")
                 && let Some(swapped) = substitute_basic_authorization(
                     value,
@@ -825,25 +937,22 @@ impl GhostEngine {
                 out_headers.push((name.clone(), swapped));
                 continue;
             }
-            let replaced = replace_placeholders_in_str(value, vault, &mut resolved, allow)?;
+            let replaced = replace_placeholders_in_str(value, vault, &mut resolved, allow, false)?;
             out_headers.push((name.clone(), replaced));
         }
 
-        let skip_body_entirely = host_scope.is_some_and(|(host, _)| is_llm_api_host(host));
-        let out_body = if skip_body_entirely {
+        let out_body = if matches!(body_substitution, RequestBodySubstitution::Skip) {
             body.to_vec()
         } else {
             match std::str::from_utf8(body) {
                 Ok(text) => {
-                    let replaced =
-                        replace_placeholders_in_str(text, vault, &mut resolved, |placeholder| {
-                            match host_scope {
-                                Some((host, scopes)) => {
-                                    is_placeholder_allowed_for_host(placeholder, host, true, scopes)
-                                }
-                                None => true,
-                            }
-                        })?;
+                    let replaced = replace_placeholders_in_str(
+                        text,
+                        vault,
+                        &mut resolved,
+                        |placeholder| allow_placeholder(placeholder, true),
+                        matches!(body_substitution, RequestBodySubstitution::Json),
+                    )?;
                     replaced.into_bytes()
                 }
                 Err(_) => {
@@ -1169,6 +1278,7 @@ fn replace_placeholders_in_str<F>(
     vault: &dyn SecretVault,
     resolved: &mut BTreeMap<String, SecretValue>,
     allow_placeholder: F,
+    json_escape: bool,
 ) -> Result<String, GhostError>
 where
     F: Fn(&str) -> bool,
@@ -1188,22 +1298,16 @@ where
 
         out.push_str(&input[cursor..start]);
 
-        let secret = if let Some(existing) = resolved.get(placeholder) {
-            existing
+        let secret = resolve_placeholder_secret(placeholder, vault, resolved)?;
+        if json_escape {
+            let quoted = Zeroizing::new(
+                serde_json::to_string(secret.expose())
+                    .map_err(|_| GhostError::JsonSecretEncoding)?,
+            );
+            out.push_str(&quoted[1..quoted.len() - 1]);
         } else {
-            let fetched = vault.get(placeholder).map_err(|err| match err {
-                VaultError::NotFound(_) => GhostError::MissingSecret {
-                    placeholder: placeholder.to_owned(),
-                },
-                other => GhostError::Vault {
-                    placeholder: placeholder.to_owned(),
-                    source: other,
-                },
-            })?;
-            resolved.entry(placeholder.to_owned()).or_insert(fetched)
-        };
-
-        out.push_str(secret.expose());
+            out.push_str(secret.expose());
+        }
         cursor = end;
     }
 
