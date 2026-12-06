@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -64,56 +64,68 @@ function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-/** The hero's compact `$ hyp claude` button: HUD-bracketed copy action. */
+/** The hero's `$ hyp claude` copy CTA: one of the page's two HUD-bracketed buttons. */
 export function CopyPill({ command }: { command: string }) {
   const { copied, copy, ref } = useCopy(command);
   return (
-    <span className="hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
-      <button
-        type="button"
-        onClick={copy}
-        aria-label={`Copy ${command}`}
-        className="group inline-flex h-12 cursor-pointer items-center gap-3.5 bg-violet/10 pr-4 pl-5 font-mono text-[14px] font-medium tracking-[0.05em] text-fg transition-colors duration-150 ease-out hover:bg-violet/18"
-      >
-        <span className="text-violet-hi select-none" aria-hidden="true">
-          $
-        </span>
-        <code ref={ref}>{command}</code>
-        <span className="text-violet-hi/80 transition-colors group-hover:text-violet-hi">
-          <CopyGlyph copied={copied} />
-        </span>
-        <span className="sr-only" aria-live="polite">
-          {copied ? "Copied" : ""}
-        </span>
-      </button>
-    </span>
+    <button
+      type="button"
+      onClick={copy}
+      aria-label={`Copy ${command}`}
+      className="hud group inline-flex h-12 cursor-pointer items-center gap-3.5 bg-violet/12 pr-4 pl-5 font-mono text-[15px] font-medium tracking-[0.04em] text-fg hover:bg-violet/20"
+    >
+      <span className="text-violet-hi select-none" aria-hidden="true">
+        $
+      </span>
+      <code ref={ref}>{command}</code>
+      <span className="text-violet-hi/80 transition-colors group-hover:text-violet-hi">
+        <CopyGlyph copied={copied} />
+      </span>
+      <span className="sr-only" aria-live="polite">
+        {copied ? "Copied" : ""}
+      </span>
+    </button>
   );
 }
 
-/** A full-width command row with a copy button; long commands scroll and fade. */
+// Long URLs wrap after a slash, never mid-word. (<wbr> adds nothing to a copied selection.)
+function breakAfterSlashes(text: string) {
+  return text.split("/").map((part, i, parts) => (
+    <Fragment key={i}>
+      {part}
+      {i < parts.length - 1 && (
+        <>
+          /<wbr />
+        </>
+      )}
+    </Fragment>
+  ));
+}
+
+/** A command row with a quiet copy button. Long commands wrap, so the whole thing is readable and selectable. */
 export function InstallCommand({ command, comment }: { command: string; comment?: string }) {
   const { copied, copy, ref } = useCopy(command);
   return (
-    <div className="flex min-h-12 items-center gap-3 rounded-lg border border-border bg-surface pr-1.5 pl-4 font-mono text-[13px]">
-      <span aria-hidden="true" className="text-violet-hi select-none">
+    <div className="flex items-start gap-3 rounded-lg border border-border bg-surface py-1.5 pr-1.5 pl-4 font-mono text-[13.5px] leading-[1.6]">
+      <span aria-hidden="true" className="pt-[7px] text-violet-hi select-none">
         $
       </span>
-      <div className="min-w-0 flex-1 overflow-x-auto py-3 whitespace-nowrap [mask-image:linear-gradient(to_right,#000_calc(100%-32px),transparent)] [scrollbar-width:none]">
-        <code ref={ref}>{command}</code>
-        {comment && <span className="pr-8 pl-3 text-muted select-none"># {comment}</span>}
+      <div className="min-w-0 flex-1 py-[7px]">
+        <code ref={ref} className="block break-words whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {breakAfterSlashes(command)}
+        </code>
+        {comment && <span className="mt-0.5 block text-muted select-none"># {comment}</span>}
       </div>
       <Tooltip>
         <TooltipTrigger asChild>
-          <span className="hud-brackets hud-brackets-muted relative inline-flex shrink-0 transition-transform duration-150 ease-out active:scale-[0.96]">
-            <button
-              type="button"
-              onClick={copy}
-              aria-label={`Copy ${command}`}
-              className="relative grid size-9 cursor-pointer place-items-center bg-raised text-soft transition-colors duration-150 hover:bg-white/8 hover:text-fg"
-            >
-              <CopyGlyph copied={copied} />
-            </button>
-          </span>
+          <button
+            type="button"
+            onClick={copy}
+            aria-label={`Copy ${command}`}
+            className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-md text-muted transition-colors duration-150 hover:bg-white/6 hover:text-fg"
+          >
+            <CopyGlyph copied={copied} />
+          </button>
         </TooltipTrigger>
         <TooltipContent>Copy</TooltipContent>
       </Tooltip>
