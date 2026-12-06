@@ -17,9 +17,11 @@ const SYSTEM_READ_ROOTS: &[&str] = &[
     "/bin",
     "/sbin",
     "/System",
+    "/Library/Apple",
     "/Library/Frameworks",
     "/opt/homebrew",
     "/private/etc",
+    "/private/var/db/dyld",
 ];
 
 const SYSTEM_READ_ONLY_ROOTS: &[&str] = &[
@@ -155,7 +157,9 @@ pub fn build_seatbelt_profile(spec: &MacosSeatbeltSpec<'_>) -> Result<String> {
 (deny default)
 (allow process-exec)
 (allow process-fork)
+(allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))
+(allow system-fcntl)
 (allow sysctl-read
   (sysctl-name-prefix "hw.")
   (sysctl-name-prefix "machdep.cpu.")
@@ -1101,7 +1105,7 @@ mod tests {
         .expect("profile");
         let output = Command::new(SANDBOX_EXEC)
             .current_dir(&cwd)
-            .args(["-p", &profile, "--", "/bin/sh", "-ec"])
+            .args(["-p", &profile, "--", "/bin/sh", "-exc"])
             .arg(
                 r#"
                 /usr/bin/touch ./workspace-write "$2/temp-write"
@@ -1150,7 +1154,8 @@ mod tests {
             .expect("launch Seatbelt");
         assert!(
             output.status.success(),
-            "Seatbelt test: {}\n{}",
+            "Seatbelt test failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
