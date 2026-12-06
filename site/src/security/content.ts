@@ -2,16 +2,16 @@
 // on main. Copied (not imported) from Features.tsx and Limits.tsx so the home page
 // can drop those components without breaking this page.
 
-export const REPO_URL = "https://github.com/aetosdios27/hyperion";
-export const SECURITY_MD_URL = `${REPO_URL}/blob/main/SECURITY.md`;
+import { RED_TEAM_PR, RELEASE_URL, REPO_URL, SECURITY_URL, VERSION } from "../links";
+
+export { REPO_URL, RELEASE_URL, VERSION };
+export const SECURITY_MD_URL = SECURITY_URL;
 export const ADVISORY_URL = `${REPO_URL}/security/advisories/new`;
-export const RED_TEAM_PR_URL = `${REPO_URL}/pull/64`;
-export const RELEASE_URL = `${REPO_URL}/releases/tag/v0.3.0`;
-export const VERSION = "v0.3.0";
+export const RED_TEAM_PR_URL = RED_TEAM_PR;
 
 export const TOC = [
   ["threats", "Threat model"],
-  ["ships", "What ships in v0.3.0"],
+  ["ships", `What ships in ${VERSION}`],
   ["red-team", "Red team"],
   ["limits", "Not covered"],
   ["verify", "Verify a release"],
@@ -117,6 +117,8 @@ export const GROUPS: readonly { title: string; items: readonly Feature[] }[] = [
       { name: "--ssh-agent", body: "A private per-run socket. Signatures auto-approve only for verified, allowlisted hosts; the rest freeze." },
       { name: "hyp policy trust", body: "A repo-local hyperion.toml is pinned by SHA-256. Change it and Hyperion fails closed until you re-trust." },
       { name: "hyp mcp", body: "Notify-only. It lists what's frozen and has no decide path, so the agent can't approve itself." },
+      { name: "hyp --push", body: "Single-request high-risk wire swap for deploy CLIs (fly, vercel, wrangler), frozen until approved. hyp secret export is strictly TTY-gated." },
+      { name: "terminal drawer", body: "Destructive approvals require typing yes+Enter, guarded by a 150ms paste delay and scrubbed CONNECT/TOFU/edit previews." },
       { name: "hyp uninstall", body: "Removes the CA, vault, keyring entries, shell hooks and binaries. --dry-run shows every path first." },
     ],
   },

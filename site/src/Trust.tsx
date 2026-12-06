@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Scritto from "@scritto/react";
 import { InstallCommand } from "./InstallCommand";
-import { RED_TEAM_PR, SECURITY_PAGE, SECURITY_URL } from "./links";
+import { RED_TEAM_PR, SECURITY_PAGE, SECURITY_URL, VERSION } from "./links";
 import { Section } from "./Section";
 
 type Verdict = { v: "stopped" | "not" | "partial"; text: string };
@@ -142,7 +142,7 @@ export function Trust() {
         <div>
           <h3 className="eyebrow">verify a release archive · linux x86_64</h3>
           <div className="mt-3">
-            <InstallCommand command="gh attestation verify hyperion-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion" />
+            <InstallCommand command={`gh attestation verify hyperion-${VERSION}-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion`} />
           </div>
         </div>
 

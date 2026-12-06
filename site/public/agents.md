@@ -2,26 +2,27 @@
 
 Your agent calls real APIs holding **fake keys**. The real ones go on the wire outside the agent. Repo deletes, `DROP TABLE`, anything your policy names **freezes mid-flight** until you approve it.
 
-Hyperion is one Rust binary that runs on your machine. It works with Claude Code, `gh`, `curl` and `psql`, unmodified. Current release: **v0.3.0**.
+Hyperion is one Rust binary that runs on your machine. It works with Claude Code, `gh`, `curl` and `psql`, unmodified. Current release: **v0.3.1**.
 
 ## Install
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+curl -fsSL https://runhyperion.dev/install.sh | sh
 # or: brew install aetosdios27/tap/hyperion
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+irm https://runhyperion.dev/install.ps1 | iex
 ```
 
 ## Run
 
 ```bash
 hyp claude                    # no .env changes
-hyp run --strict -- claude    # the agent can't read the vault or route around the proxy
+hyp --strict claude           # shorthand: hyp -S claude (agent can't read the vault or route around the proxy)
+hyp --push fly deploy         # single-request high-risk wire swap for deploy CLIs
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```
 

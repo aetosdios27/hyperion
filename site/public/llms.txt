@@ -3,7 +3,7 @@
 > Let it run. Your agent calls real APIs holding fake keys (`HYP_GHOST_*`). Hyperion, a single-binary local Rust proxy, puts the real key on the wire outside the agent, pinned to the host it belongs to, and freezes policy-matched requests (repo deletes, `DROP TABLE`, Stripe refunds) mid-flight until a human approves.
 
 - Repository: https://github.com/aetosdios27/hyperion
-- Current release: v0.3.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.0)
+- Current release: v0.3.1 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.1)
 - License: Apache-2.0
 - Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`); release archives carry SLSA build provenance
 - Safety: `#![forbid(unsafe_code)]`, 6 Kani model-checking harnesses and 12 fuzz targets in CI, `cargo-deny`, 21 red-team findings fixed in v0.3.0, no cloud account, no telemetry
@@ -12,26 +12,27 @@
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+curl -fsSL https://runhyperion.dev/install.sh | sh
 # or: brew install aetosdios27/tap/hyperion
 
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+irm https://runhyperion.dev/install.ps1 | iex
 
-hyp claude          # same as: hyp run -- claude. Also: hyp codex, hyp opencode, hyp python agent.py
-hyp run --strict -- claude   # kernel-enforced: the agent cannot read the vault or bypass the proxy
+hyp claude                 # run Claude Code behind the local proxy
+hyp --strict claude        # shorthand: hyp -S claude (kernel-enforced sandbox)
+hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
 ```
 
 On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secrets become `HYP_GHOST_*` placeholders; config like `PORT` passes through; the file is not modified), applies the `default` policy preset, and runs the agent behind the local proxy.
 
-## What ships in v0.3.0
+## What ships in v0.3.1
 
 1. **Ghost Credentials:** host-pinned swap in headers and URIs over HTTP/1.1, HTTP/2, HTTPS and WebSocket upgrades; HTTP Basic auth (`curl -u`) decoded and swapped; responses and WebSocket server messages scrubbed for raw, percent, Base64 (incl. phase-shifted Basic), hex, JSON-escaped and reversed forms. TOFU host pinning for custom secrets. LLM request bodies never get substitution.
 2. **Protocol guards:** per-run Ghost Postgres and Ghost Redis loopback proxies (destructive SQL and commands freeze), AWS SigV4 broker (`--aws`), ssh-agent sign gate (`--ssh-agent`), git force-push guard, SNI-checked TLS with opt-in splicing.
-3. **Freeze-and-Escalate:** the exact request is held unsent. Approve, deny, edit (HTTP) or allow for session from an inline terminal drawer, tmux popup, floating terminal, embedded dashboard, `--tunnel` card, or Slack / HMAC webhooks. Links are signed and single-use. `hyp mcp` is notify-only and cannot approve.
+3. **Freeze-and-Escalate:** the exact request is held unsent. Approve, deny, edit (HTTP) or allow for session from an inline terminal drawer (with typed `yes`+Enter destructive gate and 150ms paste guard), tmux popup, floating terminal, embedded dashboard, `--tunnel` card, or Slack / HMAC webhooks. Links are signed and single-use. `hyp mcp` is notify-only and cannot approve.
 4. **`--strict`:** Linux (6.7+, Landlock ABI 4+) private user/network/PID/mount namespaces + Landlock + seccomp; macOS deny-by-default Seatbelt (`sandbox-exec`) that also makes `.git/config` and hooks read-only. Windows fails closed (use WSL 2).
-5. **Teams and containers:** `hyp lease share` / `hyp env hydrate` signed, encrypted, expiring secret bundles; capability leases; `hyp docker run`; `hyp gateway`.
-6. **Operations:** `hyp status`, `hyp doctor --deep|--fix`, `hyp audit`, `hyp update`, `hyp uninstall [--keep-vault]`, `hyp policy trust|lock`.
+5. **Deploy & teams:** `hyp --push <cmd>` single-request wire swap for deploy CLIs; TTY-gated `hyp secret export`; `hyp env share` / `hyp env import` signed, encrypted, expiring secret bundles; capability leases (`--scope`); `hyp docker run`; `hyp gateway`.
+6. **Operations:** `hyp status`, `hyp doctor --deep|--fix`, `hyp audit`, `hyp update`, `hyp uninstall [--keep-vault]`, `hyp policy trust|lock`, `hyp mcp install`, `hyp shell hook|completion|init`.
 
 ## Known limits
 
