@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security · Hyperion</title>
+  <meta name="description" content="Hyperion's threat model in full: what hyp run and hyp run --strict stop and don't, everything that ships in v0.3.0, the 21 red-team findings fixed, known limits, release verification and private vulnerability reporting.">
+  <link rel="canonical" href="https://runhyperion.dev/security">
+  <meta name="theme-color" content="#09090B">
+  <meta name="color-scheme" content="dark">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://runhyperion.dev/security">
+  <meta property="og:site_name" content="Hyperion">
+  <meta property="og:title" content="Security · Hyperion">
+  <meta property="og:description" content="The full threat model for Hyperion v0.3.0: default vs --strict, what ships, what's not covered, and how to verify a release.">
+  <meta property="og:image" content="https://runhyperion.dev/assets/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Security · Hyperion">
+  <meta name="twitter:description" content="The full threat model for Hyperion v0.3.0: default vs --strict, what ships, what's not covered, and how to verify a release.">
+  <meta name="twitter:image" content="https://runhyperion.dev/assets/og.png">
+  <link rel="icon" href="/assets/favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="preload" href="/fonts/GeistPixel-Square.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body style="background:#09090b;color:#fafafa">
+  <div id="root"></div>
+  <noscript>
+    <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
+      <h1>Hyperion security</h1>
+      <p>In default mode the agent never holds a real key and cannot send a policy-matched request without you. It can still read files your user can read. <code>hyp run --strict</code> closes that gap on Linux and macOS.</p>
+      <p>The full threat model is in <a href="https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md">SECURITY.md</a>. Report vulnerabilities privately at <a href="https://github.com/aetosdios27/hyperion/security/advisories/new">GitHub Security Advisories</a>.</p>
+    </main>
+  </noscript>
+  <script type="module" src="/src/security/main.tsx"></script>
+</body>
+</html>

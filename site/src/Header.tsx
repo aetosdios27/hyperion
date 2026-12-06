@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
-import { DOCS_URL, REPO_URL } from "./links";
+import { REPO_URL, SECURITY_PAGE } from "./links";
 import { Mark } from "./Mark";
 
 const NAV = [
   ["how it works", "#how"],
-  ["we tried to break it", "#break"],
-  ["docs", DOCS_URL],
-  ["github", REPO_URL],
+  ["catches", "#catches"],
+  ["security", SECURITY_PAGE],
+  ["teams", "#teams"],
 ] as const;
 
 export function Header() {
@@ -28,23 +28,40 @@ export function Header() {
       <div className="wrap grid h-16 grid-cols-[1fr_auto] items-center md:grid-cols-[1fr_auto_1fr]">
         <a href="#top" className="flex items-center gap-2.5 justify-self-start" aria-label="Hyperion home">
           <Mark size={18} />
-          <span className="font-pixel text-[21px] leading-none tracking-[-0.01em]">hyperion</span>
+          <span className="font-pixel text-[22px] leading-none tracking-[-0.01em]">hyperion</span>
         </a>
-        <nav aria-label="Primary" className="hidden items-center gap-8 font-mono text-[12.5px] text-soft md:flex">
-          {NAV.map(([label, href]) => (
-            <a key={label} href={href} className="transition-colors duration-150 hover:text-fg">
+        {/* Segmented nav, the house pattern shared with Scribe and Kiban. */}
+        <nav
+          aria-label="Primary"
+          className="hidden items-center border border-border bg-surface font-mono text-[13px] text-soft md:flex"
+        >
+          {NAV.map(([label, href], i) => (
+            <a
+              key={label}
+              href={href}
+              className={`px-3.5 py-[7px] transition-colors duration-150 hover:bg-raised hover:text-fg ${i > 0 ? "border-l border-border" : ""}`}
+            >
               {label}
             </a>
           ))}
         </nav>
-        <span className="hud-brackets relative inline-flex justify-self-end transition-transform duration-150 ease-out active:scale-[0.97]">
+        <div className="flex items-center gap-2 justify-self-end">
+          <a
+            href={REPO_URL}
+            className="hidden h-9 items-center gap-2 border border-border-strong px-3 font-mono text-[13px] text-fg transition-colors hover:bg-raised sm:inline-flex"
+          >
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+            </svg>
+            github
+          </a>
           <a
             href="#install"
-            className="inline-flex h-9 items-center justify-center bg-violet/12 px-5 font-mono text-[12.5px] font-medium tracking-[0.08em] text-violet-hi transition-colors duration-150 ease-out hover:bg-violet/22"
+            className="inline-flex h-9 items-center gap-2 bg-violet px-3.5 font-mono text-[13px] font-medium text-white transition-colors hover:bg-violet-hi"
           >
-            Install
+            install <span aria-hidden="true">→</span>
           </a>
-        </span>
+        </div>
       </div>
     </header>
   );
