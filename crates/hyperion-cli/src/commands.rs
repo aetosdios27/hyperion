@@ -1657,9 +1657,17 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
     let strict_support = if args.strict {
         let support = crate::sandbox::probe_support().map_err(|err| {
+            #[cfg(target_os = "linux")]
+            let remediation = "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)";
+            #[cfg(target_os = "macos")]
+            let remediation = "run as your normal user on macOS with /usr/bin/sandbox-exec available (see `hyp doctor`)";
+            #[cfg(windows)]
+            let remediation = "use WSL 2 with a Linux 6.7+ kernel and Landlock enabled, or run without --strict";
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            let remediation = "use Linux with Landlock or macOS with Seatbelt, or run without --strict";
             anyhow::Error::from(Hint::new(
                 format!("--strict cannot be enforced here: {err:#}"),
-                "run without --strict, or use Linux 6.7+ with Landlock enabled (see `hyp doctor`)",
+                remediation,
             ))
             .context(crate::sandbox::StrictSetupError)
         })?;
@@ -1670,6 +1678,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             ))
             .context(crate::sandbox::StrictSetupError)
         })?;
+        #[cfg(target_os = "linux")]
         crate::sandbox_net::probe_network_isolation().map_err(|err| {
             anyhow::Error::from(Hint::new(
                 format!("--strict cannot isolate the network here: {err:#}"),
@@ -1883,7 +1892,26 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         )
         .context(crate::sandbox::StrictSetupError));
     }
-    let strict_run = match strict_command(&daemon, data_dir, &args, strict_support, &env_files) {
+    #[cfg(target_os = "macos")]
+    let seatbelt_pty = match (strict_support.is_some() && surface == ResolvedSurface::Terminal)
+        .then(crate::pty::open_seatbelt_pty)
+        .transpose()
+    {
+        Ok(pty) => pty,
+        Err(err) => {
+            let _ = daemon.shutdown().await;
+            return Err(err.context(crate::sandbox::StrictSetupError));
+        }
+    };
+    let strict_run = match strict_command(
+        &daemon,
+        data_dir,
+        &args,
+        strict_support,
+        &env_files,
+        #[cfg(target_os = "macos")]
+        seatbelt_pty.as_ref().map(|(_, path)| path.as_path()),
+    ) {
         Ok(run) => run,
         Err(err) => {
             let _ = daemon.shutdown().await;
@@ -1913,6 +1941,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let mut child_env_remove: Vec<&str> = aws_env_remove.to_vec();
     child_env_remove.extend(ambient_secret_env_remove.iter().map(String::as_str));
 
+    let (ca_cert_path, ca_bundle_path) = (&daemon.ca_cert_path, &daemon.ca_bundle_path);
+    #[cfg(target_os = "macos")]
+    let (ca_cert_path, ca_bundle_path) = strict_run
+        .as_ref()
+        .map_or((ca_cert_path, ca_bundle_path), |run| {
+            (&run.ca_cert_path, &run.ca_bundle_path)
+        });
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
         let (program, child_args): (&str, &[String]) = if let Some(run) = &strict_run {
             (run.program.as_str(), run.args.as_slice())
@@ -1926,14 +1961,16 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             args: child_args,
             proxy_url: &proxy_url,
             no_proxy: &no_proxy,
-            ca_cert_path: &daemon.ca_cert_path,
-            ca_bundle_path: &daemon.ca_bundle_path,
+            ca_cert_path,
+            ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             env_remove: &child_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
-            strict_env_file: strict_run.as_ref().map(|run| run.env_file.as_path()),
+            strict_env_file: strict_run.as_ref().and_then(StrictRun::env_file),
+            #[cfg(target_os = "macos")]
+            seatbelt_pty: seatbelt_pty.map(|(pair, _)| pair),
         })
         .await
         {
@@ -1995,10 +2032,10 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             command.env(var, &no_proxy);
         }
         for var in REPLACEMENT_CA_BUNDLE_ENV_VARS {
-            command.env(var, &daemon.ca_bundle_path);
+            command.env(var, ca_bundle_path);
         }
         for var in ADDITIVE_CA_CERT_ENV_VARS {
-            command.env(var, &daemon.ca_cert_path);
+            command.env(var, ca_cert_path);
         }
         if let Some(sock) = &ssh_auth_sock {
             command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
@@ -2006,10 +2043,24 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             command.env_remove(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV);
         }
 
-        // --strict: the agent environment travels in a private file and is applied only at
-        // the final exec; the sandbox helpers start from a cleared, fixed environment.
-        let strict_env = match &strict_run {
-            Some(run) => strict_isolate_env(&mut command, &run.env_file),
+        #[cfg(target_os = "macos")]
+        if strict_run.is_some() {
+            if let Err(err) = crate::sandbox_macos::check_stdio() {
+                let _ = daemon.shutdown().await;
+                return Err(err.context(crate::sandbox::StrictSetupError));
+            }
+            let keys: Vec<_> = std::env::vars_os()
+                .map(|(key, _)| key)
+                .chain(command.as_std().get_envs().map(|(key, _)| key.to_owned()))
+                .filter(|key| crate::sandbox_macos::launcher_env_remove(key))
+                .collect();
+            for key in keys {
+                command.env_remove(key);
+            }
+        }
+        // Linux strict helpers receive a fixed environment until the final exec.
+        let strict_env = match strict_run.as_ref().and_then(StrictRun::env_file) {
+            Some(env_file) => strict_isolate_env(&mut command, env_file),
             None => Ok(()),
         };
         let spawned = strict_env.and_then(|()| command.spawn().map_err(anyhow::Error::from));
@@ -2084,23 +2135,40 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     Ok(exit_code)
 }
 
-/// v0.4 `--strict`: how the agent is spawned, plus the relays it reaches Hyperion through.
-#[cfg_attr(not(unix), allow(dead_code))] // never constructed off unix: --strict refuses
+/// The strict launcher and resources held for the lifetime of the agent.
 struct StrictRun {
     program: String,
     args: Vec<String>,
     /// Private file the agent environment is written to (read and deleted by the sandbox).
+    #[cfg(target_os = "linux")]
     env_file: PathBuf,
     /// Kept alive until the run ends; dropping it stops the relays.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     _relay: crate::sandbox_relay::StrictRelay,
     /// In-memory (tmpfs) 0700 dir holding `env_file`; removed when the run ends.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     _env_dir: tempfile::TempDir,
+    #[cfg(target_os = "macos")]
+    ca_cert_path: PathBuf,
+    #[cfg(target_os = "macos")]
+    ca_bundle_path: PathBuf,
+    #[cfg(target_os = "macos")]
+    _ca_dir: tempfile::TempDir,
 }
 
-/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`),
-/// absolute: they hold real secrets, so `--strict` hides them from the agent.
+impl StrictRun {
+    #[cfg(target_os = "linux")]
+    fn env_file(&self) -> Option<&Path> {
+        Some(&self.env_file)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn env_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`).
 fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: bool) -> Vec<PathBuf> {
     let mut files = explicit.to_vec();
     if auto_loaded_dotenv {
@@ -2138,7 +2206,7 @@ fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()>
 
 /// v0.4 `--strict`: the `(program, args)` that re-execs this binary as `__sandbox-exec`
 /// around the agent command, or `None` when strict mode is off.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn strict_command(
     daemon: &RunningDaemon,
     data_dir: &Path,
@@ -2195,7 +2263,65 @@ fn strict_command(
     }))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "macos")]
+fn strict_command(
+    daemon: &RunningDaemon,
+    data_dir: &Path,
+    args: &RunArgs,
+    support: Option<crate::sandbox::StrictSupport>,
+    env_files: &[PathBuf],
+    pty_slave_path: Option<&Path>,
+) -> Result<Option<StrictRun>> {
+    use crate::sandbox_macos::{SANDBOX_EXEC, wrap_command};
+
+    if support.is_none() {
+        return Ok(None);
+    }
+    let mut listener_addrs = vec![daemon.proxy_addr];
+    listener_addrs.extend(daemon.pg_proxies.iter().map(|(_, _, h)| h.local_addr));
+    listener_addrs.extend(daemon.redis_ghosts.listener_addrs());
+
+    // Seatbelt hides the entire data directory. Expose only the public trust material
+    // from a per-run directory that the child can read but cannot replace.
+    let ca_dir = tempfile::Builder::new()
+        .prefix("hyperion-ca-")
+        .tempdir_in("/private/tmp")
+        .context("strict sandbox: cannot stage proxy CA files")?;
+    let ca_cert_path = ca_dir.path().join("ca.pem");
+    let ca_bundle_path = ca_dir.path().join("ca-bundle.pem");
+    std::fs::copy(&daemon.ca_cert_path, &ca_cert_path)
+        .context("strict sandbox: cannot stage proxy CA certificate")?;
+    std::fs::copy(&daemon.ca_bundle_path, &ca_bundle_path)
+        .context("strict sandbox: cannot stage proxy CA bundle")?;
+    let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
+        ("sandbox-agent", &args.cmd)
+    } else {
+        (args.cmd[0].as_str(), &args.cmd[1..])
+    };
+    let wrapped_args = wrap_command(
+        data_dir,
+        daemon.policy.path.as_deref(),
+        env_files,
+        &listener_addrs,
+        ca_dir.path(),
+        pty_slave_path,
+        (program, child_args),
+    )?;
+    anstream::eprintln!(
+        "  {} {}",
+        paint(ACCENT, "▣"),
+        paint(DIM, "strict sandbox · macOS Seatbelt"),
+    );
+    Ok(Some(StrictRun {
+        program: SANDBOX_EXEC.to_owned(),
+        args: wrapped_args,
+        ca_cert_path,
+        ca_bundle_path,
+        _ca_dir: ca_dir,
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn strict_command(
     _daemon: &RunningDaemon,
     _data_dir: &Path,

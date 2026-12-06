@@ -18,6 +18,7 @@ pub mod prompt;
 pub mod pty;
 pub mod redis_ghost;
 pub mod sandbox;
+pub mod sandbox_macos;
 pub mod sandbox_net;
 #[cfg(unix)]
 pub mod sandbox_relay;
@@ -64,6 +65,13 @@ pub fn run_main() -> std::process::ExitCode {
     }
 
     let cli = cli::Cli::parse();
+    #[cfg(target_os = "macos")]
+    if matches!(&cli.command, cli::Command::Run(args) if args.strict)
+        && let Err(err) = sandbox_macos::protect_inherited_descriptors()
+    {
+        term::print_error(&err);
+        return ExitCode::from(sandbox::SANDBOX_SETUP_FAILED_EXIT);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

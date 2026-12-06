@@ -68,8 +68,8 @@ Hyperion operates across three explicit security tiers depending on platform and
 - Default-mode `HYPERION_ACTIVE` guards (blocking nested `hyp run` and `unghost --allow-secret` inside an active session) are accidental-use / defense-in-depth checks—a hostile same-UID process can unset environment variables—while `--strict` is the kernel-enforced boundary.
 - **Boundary:** Same-OS-user processes still share user-level filesystem privileges. Default mode protects against prompt injection, accidental secret echo/exfiltration, and unapproved writes, but cannot stop a hostile same-UID process from reading local user files or opening direct sockets that ignore `HTTP_PROXY`.
 
-### Tier 2 — Strict Mode (`hyp run --strict`, Linux 6.7+ Landlock ABI v4)
-- Kernel-enforced isolation without root (user + network + PID + mount namespaces, Landlock ABI v4+ for TCP socket scoping, seccomp):
+### Tier 2 — Strict Mode (`hyp run --strict`, Linux and macOS)
+- Linux 6.7+ enforces isolation without root through user, network, PID and mount namespaces, Landlock ABI v4+ and seccomp:
   - `$HOME` is mounted read-only.
   - Well-known credential paths (`~/.hyperion`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.npmrc`, `~/.kube`, `~/.docker`, etc.) are hidden, and loaded `.env` files are masked.
   - Ambient secret-named shell environment variables are stripped from the child environment.
@@ -77,10 +77,11 @@ Hyperion operates across three explicit security tiers depending on platform and
   - Outbound sockets are restricted to Hyperion's own loopback listeners (no direct external network route).
   - Unmatched hosts default to **Freeze**.
 
-### Tier 3 — macOS & Windows
-- There is **no kernel-enforced `--strict` sandbox on macOS or Windows yet** (`--strict` fails closed on unsupported OSes).
-- On Windows, the installer places binaries in `%LOCALAPPDATA%\hyperion\bin` (user-writable).
-- For hard isolation on macOS or Windows, use `hyp docker run` (sterile container with zero host secrets behind a split-plane gateway) or a remote Linux VM + `hyp gateway`.
+- macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt profile. It blocks the data directory, loaded env files, known credential paths, Keychains, and Unix-domain socket connections. Writes are limited to the project directory, temp directories, and selected devices. Outbound TCP is limited to this run's listener ports through Seatbelt's `localhost` filter.
+
+### Tier 3 — Windows
+- `--strict` fails closed on Windows. Run Hyperion in WSL 2 with a Linux 6.7+ kernel and Landlock enabled, use `hyp docker run`, or use a remote Linux VM with `hyp gateway`.
+- The Windows installer places binaries in `%LOCALAPPDATA%\hyperion\bin` (user-writable).
 
 ### Threat Matrix (Default Mode vs. Strict / Container Mode)
 
@@ -90,7 +91,7 @@ Hyperion operates across three explicit security tiers depending on platform and
 | Accidental secret echo or exfiltration into LLM context | **Yes** | **Yes** | Child sees only `HYP_GHOST_*`; body substitution is OFF by default; LLM host bodies never receive substitution; responses are scrubbed. |
 | Untrusted scripts or dependencies reading `environ` | **Yes** | **Yes** | Process environment contains placeholders only, never raw vault values; `SSH_AUTH_SOCK` stripped unless `--ssh-agent`. |
 | Host-hopping credential exfiltration to attacker domains | **Yes** | **Yes** | Built-in provider bindings, `[secrets.*]` scopes, and TOFU host pinning block substitution to unapproved hosts. |
-| Agent reading `~/.ssh`, `~/.aws`, `~/.hyperion`, or bypassing `HTTP_PROXY` | **No** | **Yes** | Requires `--strict` (Linux Landlock + netns) or `hyp docker run` / remote VM + `hyp gateway`. |
+| Agent reading `~/.ssh`, `~/.aws`, `~/.hyperion`, or bypassing `HTTP_PROXY` | **No** | **Yes** | Requires `--strict` (Linux Landlock + netns or macOS Seatbelt) or `hyp docker run` / remote VM + `hyp gateway`. |
 | Hostile `root` (or same-UID `ptrace`-capable) process on the **same OS kernel** | **No** | **No** | A privileged local attacker on the same kernel can read Hyperion's process memory or inspect local vault/CA material. |
 
 > **Approvals are out-of-band (`hyp mcp` is notify-only):** Each daemon mints a random operator token (`hyp run` keeps its token in memory; background daemons write `~/.hyperion/control-<port>.token`, `0600`, never in child env). The local control plane requires it (header/bearer only; no cookies, which browsers share across loopback ports) for the audit feed, and authenticates dashboard WebSockets with single-use, ~20 s tickets from `POST /api/ws-ticket`. Host/Origin are restricted to loopback. **`hyp mcp` is strictly notify-only: it never swaps credentials and never approves escalations.** Because the agent harness and its MCP client pipe sit inside the untrusted zone (a compromised client, rogue JSON-RPC script, or auto-accepting harness could forge any answer), the MCP server has no decide path at all, sends no elicitation prompts, and only lists pending escalations. Decisions come only from `hyp prompt`, the dashboard, or Slack/webhook. Agent-controlled text shown on those surfaces (request fields, body-derived descriptions such as a refund `reason`, MCP tool arguments) is stripped of ANSI/terminal escapes, control and bidi characters, length-capped, and labeled as untrusted agent context.
@@ -103,7 +104,7 @@ Hyperion does **not** attempt to cover the following cases:
 
 1. **Arbitrary client-side HMAC / custom-signed HTTP protocols:** Protocols other than AWS SigV4 (handled by the dedicated `--aws` broker) where the client must sign a request using a raw secret before sending it over HTTP cannot use transparent Ghost header substitution, because swapping the placeholder in the proxy invalidates client-computed signatures.
 2. **Arbitrary raw non-HTTP TCP/UDP protocols:** Aside from the dedicated loopback protocol guards (Postgres, Redis, MySQL, SSH-agent), raw TCP/UDP protocols are not inspected; non-TLS/non-HTTP `CONNECT` tunnels are closed fail-closed.
-3. **Binaries ignoring `HTTP_PROXY` / `HTTPS_PROXY` in default mode:** Default mode routes traffic via standard environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`). Binaries that ignore these variables bypass the proxy unless egress is enforced via `--strict` (Linux), `hyp docker run`, or network-layer isolation.
+3. **Binaries ignoring `HTTP_PROXY` / `HTTPS_PROXY` in default mode:** Default mode routes traffic via standard environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`). Binaries that ignore these variables bypass the proxy unless egress is enforced via `--strict` (Linux or macOS), `hyp docker run`, or network-layer isolation.
 4. **Hardcoded TLS certificate pinning:** Clients that pin specific upstream leaf/intermediate certificates or ignore custom CA bundles will fail TLS handshakes through the local MITM CA and cannot be inspected unless pinning is disabled or the host is explicitly spliced.
 
 ---

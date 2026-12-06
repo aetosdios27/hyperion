@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
 use hyperion_core::{PROXY_ENV_VARS, SecretValue, WsServerEvent};
 use hyperion_proxy::EscalationCoordinator;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::commands::{
@@ -47,6 +47,8 @@ pub struct PtyRunConfig<'a> {
     /// v0.4 `--strict`: the private file the assembled agent environment moves to; the
     /// spawned sandbox helper itself then gets only its fixed, trusted environment.
     pub strict_env_file: Option<&'a Path>,
+    #[cfg(target_os = "macos")]
+    pub seatbelt_pty: Option<PtyPair>,
 }
 
 /// Coordinates pausing raw stdin/stdout forwarding while the alternate-screen permission card
@@ -141,14 +143,43 @@ fn current_pty_size() -> PtySize {
     }
 }
 
+fn open_pty() -> Result<PtyPair> {
+    native_pty_system()
+        .openpty(current_pty_size())
+        .map_err(|err| anyhow::anyhow!("failed to open PTY: {err}"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_seatbelt_pty() -> Result<(PtyPair, std::path::PathBuf)> {
+    use std::fs::File;
+    use std::os::unix::ffi::OsStrExt;
+
+    let pair = open_pty()?;
+    let master_fd = pair
+        .master
+        .as_raw_fd()
+        .context("PTY has no master descriptor")?;
+    // Darwin's /dev/fd duplicates the descriptor. portable-pty exposes a raw fd,
+    // while rustix's ptsname needs a descriptor that implements AsFd.
+    let master =
+        File::open(format!("/dev/fd/{master_fd}")).context("cannot duplicate PTY master")?;
+    let slave = rustix::pty::ptsname(&master, Vec::new()).context("cannot identify PTY slave")?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(slave.as_bytes())).to_owned();
+    Ok((pair, path))
+}
+
 /// Runs the child command inside a PTY, forwarding I/O and window resizes, and displaying
 /// the native terminal permission card on the alternate screen whenever an escalation freezes.
 pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Option<i32>)> {
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(current_pty_size())
-        .map_err(|err| anyhow::anyhow!("failed to open PTY: {err}"))?;
-
+    #[cfg(target_os = "macos")]
+    let strict_seatbelt = config.seatbelt_pty.is_some();
+    #[cfg(target_os = "macos")]
+    let pair = match config.seatbelt_pty {
+        Some(pair) => pair,
+        None => open_pty()?,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let pair = open_pty()?;
     let mut cmd = CommandBuilder::new(config.program);
     cmd.args(config.args);
     cmd.env_remove(hyperion_core::NOTIFY_SIGNING_SECRET_KEY);
@@ -199,6 +230,31 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         cmd.env_remove(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV);
     }
 
+    #[cfg(target_os = "macos")]
+    if strict_seatbelt {
+        let remove: Vec<_> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| key)
+            .chain(config.config_env.iter().map(|(key, _)| key.as_str()))
+            .chain(
+                config
+                    .secret_env_bindings
+                    .iter()
+                    .map(|(key, _)| key.as_str()),
+            )
+            .filter(|key| crate::sandbox_macos::launcher_env_remove(key.as_ref()))
+            .map(str::to_owned)
+            .collect();
+        for key in remove {
+            cmd.env_remove(key);
+        }
+        // iter_full_env_as_str skips values that are not valid UTF-8.
+        for (key, _) in std::env::vars_os() {
+            if crate::sandbox_macos::launcher_env_remove(&key) {
+                cmd.env_remove(key);
+            }
+        }
+    }
     if let Some(env_file) = config.strict_env_file {
         let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
             .iter_full_env_as_str()
