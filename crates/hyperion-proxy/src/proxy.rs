@@ -2511,7 +2511,7 @@ fn collect_placeholders(
         if is_hop_by_hop_header(name) {
             continue;
         }
-        for ph in GhostEngine::find_placeholders(value) {
+        for ph in GhostEngine::find_header_placeholders(name, value) {
             seen.insert(ph);
         }
     }
