@@ -211,6 +211,56 @@
   border-right: 1.5px solid #0d0b18;
 }
 
+/* HUD corner-bracket buttons (matching the hero's violet reticle). */
+.hud-brackets {
+  --bracket-color: var(--violet-hi);
+  --bracket-size: 8px;
+  --bracket-weight: 1.5px;
+}
+.hud-brackets-muted {
+  --bracket-color: var(--muted);
+}
+.hud-brackets::before,
+.hud-brackets::after {
+  content: "";
+  pointer-events: none;
+  z-index: 1;
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  background-image:
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color));
+  background-size:
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size);
+  transition: background-size 200ms var(--ease-out);
+}
+.hud-brackets::before {
+  background-position: 0 0, 0 0, 100% 100%, 100% 100%;
+}
+.hud-brackets::after {
+  background-position: 100% 0, 100% 0, 0 100%, 0 100%;
+}
+@media (hover: hover) {
+  .hud-brackets:hover {
+    --bracket-size: 10px;
+  }
+  .hud-brackets-muted:hover {
+    --bracket-color: var(--soft);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hud-brackets::before,
+  .hud-brackets::after {
+    transition: none;
+  }
+}
+
 .tooltip[data-state="delayed-open"],
 .tooltip[data-state="instant-open"] {
   transform-origin: var(--radix-tooltip-content-transform-origin);

@@ -64,27 +64,29 @@ function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-/** The hero's compact `$ hyp claude` pill: the whole pill is the copy button. */
+/** The hero's compact `$ hyp claude` button: HUD-bracketed copy action. */
 export function CopyPill({ command }: { command: string }) {
   const { copied, copy, ref } = useCopy(command);
   return (
-    <button
-      type="button"
-      onClick={copy}
-      aria-label={`Copy ${command}`}
-      className="group inline-flex h-12 items-center gap-3 rounded-lg border border-border-strong bg-surface pr-3.5 pl-4 font-mono text-[14px] transition-[border-color,transform] duration-150 ease-out hover:border-violet/60 active:scale-[0.98]"
-    >
-      <span className="text-violet-hi select-none" aria-hidden="true">
-        $
-      </span>
-      <code ref={ref}>{command}</code>
-      <span className="text-muted transition-colors group-hover:text-fg">
-        <CopyGlyph copied={copied} />
-      </span>
-      <span className="sr-only" aria-live="polite">
-        {copied ? "Copied" : ""}
-      </span>
-    </button>
+    <span className="hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+      <button
+        type="button"
+        onClick={copy}
+        aria-label={`Copy ${command}`}
+        className="group inline-flex h-12 cursor-pointer items-center gap-3.5 bg-violet/10 pr-4 pl-5 font-mono text-[14px] font-medium tracking-[0.05em] text-fg transition-colors duration-150 ease-out hover:bg-violet/18"
+      >
+        <span className="text-violet-hi select-none" aria-hidden="true">
+          $
+        </span>
+        <code ref={ref}>{command}</code>
+        <span className="text-violet-hi/80 transition-colors group-hover:text-violet-hi">
+          <CopyGlyph copied={copied} />
+        </span>
+        <span className="sr-only" aria-live="polite">
+          {copied ? "Copied" : ""}
+        </span>
+      </button>
+    </span>
   );
 }
 
@@ -102,14 +104,16 @@ export function InstallCommand({ command, comment }: { command: string; comment?
       </div>
       <Tooltip>
         <TooltipTrigger asChild>
-          <button
-            type="button"
-            onClick={copy}
-            aria-label={`Copy ${command}`}
-            className="relative grid size-9 shrink-0 place-items-center rounded-md text-muted transition-colors duration-150 hover:bg-white/5 hover:text-fg"
-          >
-            <CopyGlyph copied={copied} />
-          </button>
+          <span className="hud-brackets hud-brackets-muted relative inline-flex shrink-0 transition-transform duration-150 ease-out active:scale-[0.96]">
+            <button
+              type="button"
+              onClick={copy}
+              aria-label={`Copy ${command}`}
+              className="relative grid size-9 cursor-pointer place-items-center bg-raised text-soft transition-colors duration-150 hover:bg-white/8 hover:text-fg"
+            >
+              <CopyGlyph copied={copied} />
+            </button>
+          </span>
         </TooltipTrigger>
         <TooltipContent>Copy</TooltipContent>
       </Tooltip>

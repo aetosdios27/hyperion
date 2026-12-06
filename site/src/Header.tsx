@@ -37,12 +37,14 @@ export function Header() {
             </a>
           ))}
         </nav>
-        <a
-          href="#install"
-          className="inline-flex h-9 items-center justify-self-end rounded-full bg-fg px-4 text-[13.5px] font-semibold text-bg transition-[opacity,transform] duration-150 ease-out hover:opacity-90 active:scale-[0.97]"
-        >
-          Install
-        </a>
+        <span className="hud-brackets relative inline-flex justify-self-end transition-transform duration-150 ease-out active:scale-[0.97]">
+          <a
+            href="#install"
+            className="inline-flex h-9 items-center justify-center bg-violet/12 px-5 font-mono text-[12.5px] font-medium tracking-[0.08em] text-violet-hi transition-colors duration-150 ease-out hover:bg-violet/22"
+          >
+            Install
+          </a>
+        </span>
       </div>
     </header>
   );

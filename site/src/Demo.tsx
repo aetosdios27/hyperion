@@ -251,7 +251,7 @@ function Keycap({ children }: { children: string }) {
 }
 
 const BTN =
-  "inline-flex h-8 items-center gap-2 rounded-md px-3 font-sans text-[13px] font-medium transition-[background-color,opacity,transform] duration-150 ease-out active:scale-[0.97]";
+  "inline-flex h-8 cursor-pointer items-center gap-2 px-3.5 font-mono text-[12px] font-medium tracking-[0.06em] transition-colors duration-150 ease-out";
 
 export function Demo() {
   // null until a tab is picked; a picked tab starts at once instead of waiting to scroll in.
@@ -348,24 +348,30 @@ function Session({
   return (
     <figure>
       {/* Scenario tabs. */}
-      <div role="tablist" aria-label="Scenario" className="mb-4 flex flex-wrap items-center gap-2 font-mono text-[12px]">
+      <div role="tablist" aria-label="Scenario" className="mb-4 flex flex-wrap items-center gap-2.5 font-mono text-[12px]">
         {SCENARIOS.map((s, i) => (
-          <button
+          <span
             key={s.id}
-            role="tab"
-            type="button"
-            aria-selected={i === active}
-            onClick={() => onPick(i)}
-            className={`inline-flex h-8 items-center gap-2 rounded-full border px-3.5 transition-colors duration-150 ${
-              i === active
-                ? "border-violet/60 bg-violet-wash text-fg"
-                : "border-border text-muted hover:border-border-strong hover:text-fg"
+            className={`hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97] ${
+              i === active ? "" : "hud-brackets-muted"
             }`}
           >
-            <span className={`tick ${i === active ? "bg-violet" : ""}`} aria-hidden="true" />
-            {s.tab}
-            <span className="text-muted">· {s.kind}</span>
-          </button>
+            <button
+              role="tab"
+              type="button"
+              aria-selected={i === active}
+              onClick={() => onPick(i)}
+              className={`inline-flex h-8 cursor-pointer items-center gap-2 px-3.5 tracking-[0.06em] transition-colors duration-150 ${
+                i === active
+                  ? "bg-violet/14 text-fg hover:bg-violet/22"
+                  : "bg-surface text-muted hover:bg-raised hover:text-fg"
+              }`}
+            >
+              <span className={`tick ${i === active ? "bg-violet" : ""}`} aria-hidden="true" />
+              {s.tab}
+              <span className="text-muted">· {s.kind}</span>
+            </button>
+          </span>
         ))}
       </div>
 
@@ -474,13 +480,17 @@ function Session({
                             <div className="text-soft">{scenario.edit.body}</div>
                           </div>
                           <div className="mt-1 text-muted">held, not sent · your version replaces it</div>
-                          <div className="mt-3 flex flex-wrap gap-2">
-                            <button type="button" className={`${BTN} bg-fg text-bg hover:opacity-90`} onClick={() => dispatch({ type: "decide", outcome: "edited" })}>
-                              Send edited <Keycap>↵</Keycap>
-                            </button>
-                            <button type="button" className={`${BTN} border border-border-strong text-soft hover:bg-white/5`} onClick={() => dispatch({ type: "edit", open: false })}>
-                              Back <Keycap>⎋</Keycap>
-                            </button>
+                          <div className="mt-3 flex flex-wrap gap-2.5">
+                            <span className="hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                              <button type="button" className={`${BTN} bg-violet/14 text-violet-hi hover:bg-violet/24`} onClick={() => dispatch({ type: "decide", outcome: "edited" })}>
+                                Send edited <Keycap>↵</Keycap>
+                              </button>
+                            </span>
+                            <span className="hud-brackets hud-brackets-muted relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                              <button type="button" className={`${BTN} bg-raised text-soft hover:bg-white/10 hover:text-fg`} onClick={() => dispatch({ type: "edit", open: false })}>
+                                Back <Keycap>⎋</Keycap>
+                              </button>
+                            </span>
                           </div>
                         </>
                       ) : (
@@ -490,17 +500,23 @@ function Session({
                           </div>
                           <div className="text-muted">{scenario.held.detail}</div>
                           <div className="text-muted">held, not sent · the agent is still waiting</div>
-                          <div className="mt-3 flex flex-wrap gap-2">
-                            <button type="button" className={`${BTN} bg-fg text-bg hover:opacity-90`} onClick={() => dispatch({ type: "decide", outcome: "approved" })}>
-                              Approve <Keycap>A</Keycap>
-                            </button>
-                            <button type="button" className={`${BTN} border border-border-strong text-fg hover:bg-white/5`} onClick={() => dispatch({ type: "decide", outcome: "denied" })}>
-                              Deny <Keycap>D</Keycap>
-                            </button>
-                            {scenario.edit ? (
-                              <button type="button" className={`${BTN} border border-violet/50 text-violet-hi hover:bg-violet-wash`} onClick={() => dispatch({ type: "edit", open: true })}>
-                                Edit <Keycap>E</Keycap>
+                          <div className="mt-3 flex flex-wrap gap-2.5">
+                            <span className="hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                              <button type="button" className={`${BTN} bg-violet/14 text-violet-hi hover:bg-violet/24`} onClick={() => dispatch({ type: "decide", outcome: "approved" })}>
+                                Approve <Keycap>A</Keycap>
                               </button>
+                            </span>
+                            <span className="hud-brackets hud-brackets-muted relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                              <button type="button" className={`${BTN} bg-raised text-fg hover:bg-white/10`} onClick={() => dispatch({ type: "decide", outcome: "denied" })}>
+                                Deny <Keycap>D</Keycap>
+                              </button>
+                            </span>
+                            {scenario.edit ? (
+                              <span className="hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                                <button type="button" className={`${BTN} bg-surface text-violet-hi hover:bg-violet/16`} onClick={() => dispatch({ type: "edit", open: true })}>
+                                  Edit <Keycap>E</Keycap>
+                                </button>
+                              </span>
                             ) : (
                               <span className="inline-flex h-8 items-center px-1 text-[11px] text-muted">sql: approve or deny</span>
                             )}
@@ -526,13 +542,15 @@ function Session({
                           : "sent once, then logged to the local audit ledger."}
                       </div>
                       {outcome.done && (
-                        <button
-                          type="button"
-                          onClick={() => dispatch({ type: "replay" })}
-                          className="mt-3 inline-flex h-8 items-center rounded-md border border-border-strong px-3 font-sans text-[13px] font-medium text-fg transition-colors hover:bg-white/5"
-                        >
-                          Replay
-                        </button>
+                        <span className="hud-brackets hud-brackets-muted relative mt-3 inline-flex transition-transform duration-150 ease-out active:scale-[0.97]">
+                          <button
+                            type="button"
+                            onClick={() => dispatch({ type: "replay" })}
+                            className={`${BTN} bg-raised text-fg hover:bg-white/10`}
+                          >
+                            Replay
+                          </button>
+                        </span>
                       )}
                     </motion.div>
                   ) : (

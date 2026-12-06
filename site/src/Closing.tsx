@@ -61,20 +61,28 @@ export function Closing() {
           </div>
 
           <div className="min-w-0">
-            <div role="tablist" aria-label="Install method" className="flex flex-wrap gap-1 border-b border-border font-mono text-[12px]">
+            <div role="tablist" aria-label="Install method" className="flex flex-wrap gap-2 font-mono text-[12px]">
               {METHODS.map((m) => (
-                <button
+                <span
                   key={m.id}
-                  role="tab"
-                  type="button"
-                  aria-selected={m.id === method}
-                  onClick={() => setMethod(m.id)}
-                  className={`-mb-px border-b px-3 pb-3 transition-colors duration-150 ${
-                    m.id === method ? "border-violet text-fg" : "border-transparent text-muted hover:text-fg"
+                  className={`hud-brackets relative inline-flex transition-transform duration-150 ease-out active:scale-[0.97] ${
+                    m.id === method ? "" : "hud-brackets-muted"
                   }`}
                 >
-                  {m.label}
-                </button>
+                  <button
+                    role="tab"
+                    type="button"
+                    aria-selected={m.id === method}
+                    onClick={() => setMethod(m.id)}
+                    className={`inline-flex h-8 cursor-pointer items-center px-3.5 tracking-[0.06em] transition-colors duration-150 ${
+                      m.id === method
+                        ? "bg-violet/14 text-violet-hi hover:bg-violet/22"
+                        : "bg-surface text-muted hover:bg-raised hover:text-fg"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                </span>
               ))}
             </div>
             <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-2">
