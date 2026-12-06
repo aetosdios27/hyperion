@@ -406,15 +406,14 @@
   }
 }
 
-/* The violet chapter break. Brand violet up top, deepening toward the rail and footnote so white ink
-   stays legible: white 5.7:1 at the top edge, white/85 4.8:1 at the lede, white/80 4.8:1 at the footnote. */
+/* The violet chapter break: luminous electric violet with crisp obsidian (#09090b) ink and black monochrome logos. */
 .band {
-  --band-top: #6a3cff;
-  --band-bottom: #5a2eec;
+  --band-top: #9b7eff;
+  --band-bottom: #8665ff;
   position: relative;
   isolation: isolate;
   background: linear-gradient(180deg, var(--band-top) 0%, var(--band-bottom) 100%);
-  color: #fff;
+  color: #09090b;
 }
 .band::before {
   content: "";
@@ -423,19 +422,20 @@
   z-index: -1;
   pointer-events: none;
   background-image:
-    radial-gradient(rgb(255 255 255 / 0.16) 1px, transparent 1px),
-    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.09), transparent 60%),
-    radial-gradient(ellipse 70% 80% at 100% 100%, rgb(9 9 11 / 0.2), transparent 70%);
+    radial-gradient(rgb(9 9 11 / 0.14) 1px, transparent 1px),
+    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.18), transparent 60%),
+    radial-gradient(ellipse 70% 80% at 100% 100%, rgb(9 9 11 / 0.08), transparent 70%);
   background-size: 24px 24px, 100% 100%, 100% 100%;
 }
 .band ::selection {
   background: #09090b;
-  color: #fff;
+  color: #fafafa;
 }
 .band :focus-visible {
-  outline-color: #fff;
+  outline-color: #09090b;
 }
 .band .logo {
+  filter: brightness(0);
   opacity: 0.85;
 }
 .band .logo:hover {
