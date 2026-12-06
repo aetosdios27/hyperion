@@ -58,22 +58,63 @@ pub const SANDBOX_EXEC_FAILED_EXIT: u8 = 127;
 /// Upper bound on allowed loopback TCP ports in one plan.
 pub const MAX_ALLOWED_PORTS: usize = 256;
 /// Upper bound on protected (hidden / read-only) paths in one plan.
-pub const MAX_PROTECTED_PATHS: usize = 64;
+pub const MAX_PROTECTED_PATHS: usize = 128;
+/// Upper bound on writable root paths in one plan.
+pub const MAX_WRITABLE_PATHS: usize = 64;
 /// Upper bound on entries read from any single ancestor directory while building grants.
 pub const MAX_DIR_ENTRIES: usize = 16_384;
 /// Upper bound on the total number of filesystem grants (kernel rule count).
 pub const MAX_FS_GRANTS: usize = 65_536;
 /// Upper bound on the encoded argument count of `__sandbox-exec` before `--`.
-const MAX_PLAN_ARGS: usize = 2 * (2 * MAX_ALLOWED_PORTS + 2 * MAX_PROTECTED_PATHS + 3);
+const MAX_PLAN_ARGS: usize =
+    2 * (2 * MAX_ALLOWED_PORTS + 2 * MAX_PROTECTED_PATHS + MAX_WRITABLE_PATHS + 4);
 
 const ARG_ALLOW_PORT: &str = "--allow-tcp-port";
 const ARG_HIDE: &str = "--hide";
 const ARG_READ_ONLY: &str = "--read-only";
+const ARG_WRITABLE: &str = "--writable";
+const ARG_HOME_DIR: &str = "--home-dir";
 const ARG_FORWARD_DIR: &str = "--forward-dir";
 const ARG_SUPERVISOR_PID: &str = "--supervisor-pid";
 const ARG_FORWARD: &str = "--forward";
 const ARG_AGENT_ENV: &str = "--agent-env";
 const ARG_MASK: &str = "--mask";
+
+/// Top-level entries under `$HOME` that hold credentials or sensitive configuration and are
+/// omitted (never readable) in `--strict` mode.
+pub const SENSITIVE_HOME_ENTRIES: &[&str] = &[
+    ".hyperion",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".kube",
+    ".docker",
+    ".git-credentials",
+    ".cargo",
+    ".azure",
+    ".gcloud",
+    ".boto",
+    ".s3cfg",
+    ".vault-token",
+    ".env",
+    ".env.local",
+];
+
+/// Entries under `$HOME/.config` that hold credentials or sensitive configuration and are
+/// omitted (never readable) in `--strict` mode.
+pub const SENSITIVE_CONFIG_ENTRIES: &[&str] = &[
+    "gh",
+    "gcloud",
+    "aws",
+    "op",
+    "1Password",
+    "hub",
+    "sops",
+    "hyperion",
+];
 
 /// What the sandboxed child may do with a protected path (and everything beneath it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,6 +131,12 @@ pub enum PathAccess {
 pub struct StrictPlan {
     pub allow_tcp_ports: BTreeSet<u16>,
     pub protected: BTreeMap<PathBuf, PathAccess>,
+    /// Explicit directories/devices granted read+write access (cwd, temp dirs, safe `/dev/*`).
+    /// Everything else outside `protected` is at most read-only; `$HOME` is never writable.
+    pub writable: BTreeSet<PathBuf>,
+    /// User home directory (`$HOME`), whose sensitive credential entries are omitted from grants
+    /// and which is never permitted in `writable`.
+    pub home_dir: Option<PathBuf>,
     /// Directory holding `<port>.sock` UNIX sockets that reach the real listeners.
     pub forward_dir: Option<PathBuf>,
     /// Pid of the outer supervisor (inner process only).
@@ -153,6 +200,22 @@ impl StrictPlan {
         Ok(())
     }
 
+    /// Grants read+write access to `path` (must be absolute and not the filesystem root).
+    pub fn allow_write(&mut self, path: impl Into<PathBuf>) -> Result<()> {
+        let path = path.into();
+        if !path.is_absolute() || path.parent().is_none() {
+            bail!(
+                "strict sandbox: writable path {} must be absolute and not the root",
+                path.display()
+            );
+        }
+        self.writable.insert(path);
+        if self.writable.len() > MAX_WRITABLE_PATHS {
+            bail!("strict sandbox: more than {MAX_WRITABLE_PATHS} writable paths");
+        }
+        Ok(())
+    }
+
     /// Masks the file at `path` (absolute) inside the sandbox.
     pub fn mask(&mut self, path: impl Into<PathBuf>) -> Result<()> {
         let path = path.into();
@@ -180,6 +243,13 @@ impl StrictPlan {
             out.push(ARG_FORWARD_DIR.to_owned());
             out.push(s.to_owned());
         }
+        if let Some(home) = &self.home_dir {
+            let Some(s) = home.to_str() else {
+                bail!("strict sandbox: home dir is not valid UTF-8");
+            };
+            out.push(ARG_HOME_DIR.to_owned());
+            out.push(s.to_owned());
+        }
         if let Some(pid) = self.supervisor_pid {
             out.push(ARG_SUPERVISOR_PID.to_owned());
             out.push(pid.to_string());
@@ -198,6 +268,13 @@ impl StrictPlan {
         for port in &self.allow_tcp_ports {
             out.push(ARG_ALLOW_PORT.to_owned());
             out.push(port.to_string());
+        }
+        for path in &self.writable {
+            let Some(s) = path.to_str() else {
+                bail!("strict sandbox: writable path is not valid UTF-8");
+            };
+            out.push(ARG_WRITABLE.to_owned());
+            out.push(s.to_owned());
         }
         for path in &self.masked {
             let Some(s) = path.to_str() else {
@@ -273,11 +350,39 @@ pub struct RunPlanInputs<'a> {
     pub env_files: &'a [PathBuf],
     /// Private file carrying the agent environment (inside the forward dir).
     pub agent_env: Option<&'a Path>,
+    /// Current working directory (project workspace) granted read+write access.
+    /// When `None`, resolves `std::env::current_dir()`.
+    pub cwd: Option<&'a Path>,
+    /// User home directory (`$HOME`), never writable and whose sensitive entries are omitted.
+    /// When `None`, resolves `std::env::var_os("HOME")`.
+    pub home_dir: Option<&'a Path>,
+}
+
+/// Safe device nodes granted read+write access inside `--strict`.
+const WRITABLE_DEV_NODES: &[&str] = &["/dev/null", "/dev/tty", "/dev/zero", "/dev/urandom"];
+
+/// Ensures `path` is neither `$HOME` nor an ancestor of `$HOME` (e.g. `/` or `/home`).
+fn check_writable_not_home(writable: &Path, home: Option<&Path>) -> Result<()> {
+    let Some(home) = home else {
+        return Ok(());
+    };
+    let w = std::fs::canonicalize(writable).unwrap_or_else(|_| writable.to_path_buf());
+    let h = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if h.starts_with(&w) {
+        bail!(
+            "strict sandbox: refusing to grant write access to $HOME (path {} equals or contains {}); \
+             cd into a project directory before running `hyp run --strict`",
+            w.display(),
+            h.display()
+        );
+    }
+    Ok(())
 }
 
 /// Builds the strict plan for a run: hide the data dir (except the CA certs and the loaded
-/// policy, which stay read-only), make the policy read-only wherever it lives, and allow
-/// TCP connect only to this run's listeners.
+/// policy, which stay read-only), make the policy read-only wherever it lives, restrict write
+/// access strictly to `cwd`, temp dirs, and safe `/dev/*` nodes (never `$HOME`), hide sensitive
+/// `$HOME` credential files, and allow TCP connect only to this run's listeners.
 pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
     let mut plan = StrictPlan::default();
     for addr in inputs.listener_addrs {
@@ -303,6 +408,46 @@ pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
     if let Some(env) = inputs.agent_env {
         plan.agent_env = Some(absolutize(env)?);
     }
+
+    let home = match inputs.home_dir {
+        Some(h) => Some(absolutize(h)?),
+        None => std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| absolutize(&p))
+            .transpose()?,
+    };
+    let cwd = match inputs.cwd {
+        Some(c) => absolutize(c)?,
+        None => {
+            std::env::current_dir().context("strict sandbox: cannot resolve the current dir")?
+        }
+    };
+    check_writable_not_home(&cwd, home.as_deref())?;
+    plan.allow_write(cwd)?;
+
+    // Temp directories: only include existing dirs that do not equal or contain `$HOME`.
+    let temp_candidates = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+        std::env::temp_dir(),
+    ];
+    for candidate in temp_candidates {
+        if candidate.is_absolute()
+            && candidate.parent().is_some()
+            && candidate.exists()
+            && check_writable_not_home(&candidate, home.as_deref()).is_ok()
+        {
+            plan.allow_write(candidate)?;
+        }
+    }
+    for dev in WRITABLE_DEV_NODES {
+        let p = Path::new(dev);
+        if p.exists() {
+            plan.allow_write(p)?;
+        }
+    }
+    plan.home_dir = home;
     Ok(plan)
 }
 
@@ -353,6 +498,16 @@ pub fn parse_sandbox_exec_args(args: &[OsString]) -> Result<(StrictPlan, Vec<OsS
                     PathAccess::ReadOnly
                 };
                 plan.protect(PathBuf::from(value), access)?;
+            }
+            ARG_WRITABLE => {
+                plan.allow_write(PathBuf::from(value))?;
+            }
+            ARG_HOME_DIR => {
+                let dir = PathBuf::from(value);
+                if !dir.is_absolute() || dir.parent().is_none() || plan.home_dir.is_some() {
+                    bail!("strict sandbox: invalid or repeated home dir");
+                }
+                plan.home_dir = Some(dir);
             }
             ARG_FORWARD_DIR => {
                 let dir = PathBuf::from(value);
@@ -411,37 +566,191 @@ pub struct FsGrant {
     pub grant: Grant,
 }
 
-/// Effective level of a path: `None` = hidden, otherwise the maximal grant.
-fn level_of(rules: &BTreeMap<PathBuf, PathAccess>, path: &Path) -> Option<Grant> {
-    for ancestor in path.ancestors() {
-        if let Some(access) = rules.get(ancestor) {
-            return access_to_grant(*access);
-        }
-    }
-    Some(Grant::Full)
+/// Access level in the unified filesystem policy tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FsLevel {
+    /// No read, write, exec or create access at all.
+    Hidden,
+    /// Read/list/execute only.
+    ReadOnly,
+    /// Read, write, create, remove, execute (no path UNIX sockets).
+    ReadWrite,
 }
 
-fn access_to_grant(access: PathAccess) -> Option<Grant> {
-    match access {
-        PathAccess::Hidden => None,
-        PathAccess::ReadOnly => Some(Grant::Read),
+impl From<PathAccess> for FsLevel {
+    fn from(access: PathAccess) -> Self {
+        match access {
+            PathAccess::Hidden => Self::Hidden,
+            PathAccess::ReadOnly => Self::ReadOnly,
+        }
     }
+}
+
+fn fs_level_to_grant(level: FsLevel) -> Option<Grant> {
+    match level {
+        FsLevel::Hidden => None,
+        FsLevel::ReadOnly => Some(Grant::Read),
+        FsLevel::ReadWrite => Some(Grant::Full),
+    }
+}
+
+/// Returns `true` when `path` lies at or beneath a sensitive credential/config entry of `home`.
+pub fn is_sensitive_home_path(home: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(home) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    let Some(first_str) = first.to_str() else {
+        return false;
+    };
+    if SENSITIVE_HOME_ENTRIES.contains(&first_str) {
+        return true;
+    }
+    if first_str == ".config"
+        && let Some(Component::Normal(second)) = comps.next()
+        && let Some(second_str) = second.to_str()
+        && SENSITIVE_CONFIG_ENTRIES.contains(&second_str)
+    {
+        return true;
+    }
+    false
+}
+
+/// Enumerates existing sensitive credential/config entries under `home` (and `home/.config`)
+/// that must be omitted from `--strict` Landlock grants.
+pub fn collect_sensitive_home_paths(home: &Path) -> Vec<PathBuf> {
+    let mut hidden = Vec::new();
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return hidden;
+    };
+    for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if SENSITIVE_HOME_ENTRIES.contains(&name_str) {
+            if let Ok(real) = std::fs::canonicalize(&path)
+                && real.parent().is_some()
+            {
+                hidden.push(real);
+            }
+            if path.parent().is_some() {
+                hidden.push(path);
+            }
+        } else if name_str == ".config"
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+            && let Ok(cfg_entries) = std::fs::read_dir(&path)
+        {
+            for cfg_entry in cfg_entries.flatten().take(MAX_DIR_ENTRIES) {
+                let cfg_name = cfg_entry.file_name();
+                let Some(cfg_str) = cfg_name.to_str() else {
+                    continue;
+                };
+                if SENSITIVE_CONFIG_ENTRIES.contains(&cfg_str) {
+                    let cfg_path = cfg_entry.path();
+                    if let Ok(real) = std::fs::canonicalize(&cfg_path)
+                        && real.parent().is_some()
+                    {
+                        hidden.push(real);
+                    }
+                    if cfg_path.parent().is_some() {
+                        hidden.push(cfg_path);
+                    }
+                }
+            }
+        }
+    }
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
+/// Builds the unified canonical filesystem level map for `--strict`:
+/// - Filesystem root `/` defaults to read-only (`Grant::Read`).
+/// - Only explicitly allowed `writable` roots receive `FsLevel::ReadWrite` (never `$HOME`).
+/// - Existing sensitive `$HOME` credential/config entries receive `FsLevel::Hidden`.
+/// - Hyperion's `protected` paths (`data_dir`, `ca_paths`, `policy_path`, `forward_dir`) apply
+///   last and always take precedence over `writable` (e.g. `cwd/hyperion.toml` stays `ReadOnly`).
+pub fn build_fs_rules(
+    protected: &BTreeMap<PathBuf, PathAccess>,
+    writable: &BTreeSet<PathBuf>,
+    home_dir: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, FsLevel>> {
+    let canon_home = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
+    let mut rules: BTreeMap<PathBuf, FsLevel> = BTreeMap::new();
+
+    for path in writable {
+        check_writable_not_home(path, canon_home.as_deref().or(home_dir))?;
+        let Ok(real) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        if real.parent().is_none() || !real.is_absolute() {
+            bail!("strict sandbox: refusing to grant write access to the filesystem root");
+        }
+        check_writable_not_home(&real, canon_home.as_deref().or(home_dir))?;
+        rules.insert(real, FsLevel::ReadWrite);
+    }
+
+    if let Some(ref home) = canon_home {
+        for sensitive in collect_sensitive_home_paths(home) {
+            rules.insert(sensitive, FsLevel::Hidden);
+        }
+    }
+
+    for (path, access) in protected {
+        let level = FsLevel::from(*access);
+        rules
+            .entry(path.clone())
+            .and_modify(|existing| *existing = (*existing).min(level))
+            .or_insert(level);
+    }
+
+    Ok(rules)
+}
+
+/// Effective level of a path: `None` = hidden, otherwise the maximal grant.
+fn level_of_fs(rules: &BTreeMap<PathBuf, FsLevel>, path: &Path) -> Option<Grant> {
+    for ancestor in path.ancestors() {
+        if let Some(level) = rules.get(ancestor) {
+            return fs_level_to_grant(*level);
+        }
+    }
+    // Fail-closed default: anything not explicitly granted `ReadWrite` is read-only.
+    Some(Grant::Read)
 }
 
 /// `true` when `path` is a strict ancestor of at least one rule path.
-fn is_rule_ancestor(rules: &BTreeMap<PathBuf, PathAccess>, path: &Path) -> bool {
+fn is_fs_rule_ancestor(rules: &BTreeMap<PathBuf, FsLevel>, path: &Path) -> bool {
     rules.keys().any(|p| p != path && p.starts_with(path))
 }
 
 /// Whether granting `grant` on the object whose real path is `real` would expose a protected
-/// path beyond its allowed access.
-pub fn grant_is_safe(rules: &BTreeMap<PathBuf, PathAccess>, real: &Path, grant: Grant) -> bool {
-    if level_of(rules, real).is_none_or(|lvl| lvl < grant) {
+/// or read-only path beyond its allowed access.
+pub fn grant_is_safe_for_levels(
+    rules: &BTreeMap<PathBuf, FsLevel>,
+    real: &Path,
+    grant: Grant,
+) -> bool {
+    if level_of_fs(rules, real).is_none_or(|lvl| lvl < grant) {
         return false;
     }
-    !rules.iter().any(|(p, access)| {
-        p.starts_with(real) && access_to_grant(*access).is_none_or(|l| l < grant)
+    !rules.iter().any(|(p, level)| {
+        p.starts_with(real) && fs_level_to_grant(*level).is_none_or(|l| l < grant)
     })
+}
+
+/// Whether granting `grant` on the object whose real path is `real` would expose a protected
+/// path beyond its allowed access (legacy `PathAccess` wrapper, where root defaults to `Read`).
+pub fn grant_is_safe(rules: &BTreeMap<PathBuf, PathAccess>, real: &Path, grant: Grant) -> bool {
+    let fs_rules: BTreeMap<PathBuf, FsLevel> = rules
+        .iter()
+        .map(|(p, a)| (p.clone(), FsLevel::from(*a)))
+        .collect();
+    grant_is_safe_for_levels(&fs_rules, real, grant)
 }
 
 /// Canonicalizes protected paths. Every protected path is mandatory: a path that does not
@@ -479,23 +788,37 @@ pub trait Resolver {
     fn open(&mut self, path: &Path) -> std::io::Result<(Self::Handle, PathBuf, bool)>;
 }
 
-/// Computes the filesystem grants for `rules` (already canonical), opening each granted
-/// object through `resolver`. Grants whose real target fails [`grant_is_safe`] are dropped.
-pub fn compute_fs_grants<R: Resolver>(
-    rules: &BTreeMap<PathBuf, PathAccess>,
+/// Computes the filesystem grants for `rules` (already canonical `FsLevel` map), opening each
+/// granted object through `resolver`. Grants whose real target fails [`grant_is_safe_for_levels`]
+/// are dropped. Root `/` defaults to `Grant::Read` (never writable unless explicitly `ReadWrite`).
+pub fn compute_fs_grants_for_levels<R: Resolver>(
+    rules: &BTreeMap<PathBuf, FsLevel>,
     resolver: &mut R,
 ) -> Result<Vec<(R::Handle, FsGrant, bool)>> {
     let mut out = Vec::new();
     if rules.is_empty() {
-        push_grant(rules, resolver, Path::new("/"), Grant::Full, &mut out)?;
+        push_grant(rules, resolver, Path::new("/"), Grant::Read, &mut out)?;
         return Ok(out);
     }
-    visit_dir(rules, resolver, Path::new("/"), Some(Grant::Full), &mut out)?;
+    visit_dir(rules, resolver, Path::new("/"), Some(Grant::Read), &mut out)?;
     Ok(out)
 }
 
-fn push_grant<R: Resolver>(
+/// Computes the filesystem grants for `rules` (already canonical `PathAccess` map), opening each
+/// granted object through `resolver`.
+pub fn compute_fs_grants<R: Resolver>(
     rules: &BTreeMap<PathBuf, PathAccess>,
+    resolver: &mut R,
+) -> Result<Vec<(R::Handle, FsGrant, bool)>> {
+    let fs_rules: BTreeMap<PathBuf, FsLevel> = rules
+        .iter()
+        .map(|(p, a)| (p.clone(), FsLevel::from(*a)))
+        .collect();
+    compute_fs_grants_for_levels(&fs_rules, resolver)
+}
+
+fn push_grant<R: Resolver>(
+    rules: &BTreeMap<PathBuf, FsLevel>,
     resolver: &mut R,
     path: &Path,
     grant: Grant,
@@ -506,7 +829,7 @@ fn push_grant<R: Resolver>(
         // Dangling symlinks, races and permission errors: grant nothing (fail closed).
         Err(_) => return Ok(()),
     };
-    if !grant_is_safe(rules, &real, grant) {
+    if !grant_is_safe_for_levels(rules, &real, grant) {
         return Ok(());
     }
     if out.len() >= MAX_FS_GRANTS {
@@ -517,7 +840,7 @@ fn push_grant<R: Resolver>(
 }
 
 fn visit_dir<R: Resolver>(
-    rules: &BTreeMap<PathBuf, PathAccess>,
+    rules: &BTreeMap<PathBuf, FsLevel>,
     resolver: &mut R,
     dir: &Path,
     level: Option<Grant>,
@@ -529,7 +852,7 @@ fn visit_dir<R: Resolver>(
     if let Some(level) = level {
         let hidden_beneath = rules
             .iter()
-            .any(|(p, a)| p != dir && p.starts_with(dir) && *a == PathAccess::Hidden);
+            .any(|(p, a)| p != dir && p.starts_with(dir) && *a == FsLevel::Hidden);
         if !hidden_beneath {
             push_grant(rules, resolver, dir, level.min(Grant::Read), out)?;
         }
@@ -575,19 +898,19 @@ fn visit_dir<R: Resolver>(
 }
 
 fn visit_entry<R: Resolver>(
-    rules: &BTreeMap<PathBuf, PathAccess>,
+    rules: &BTreeMap<PathBuf, FsLevel>,
     resolver: &mut R,
     child: &Path,
     parent_level: Option<Grant>,
     out: &mut Vec<(R::Handle, FsGrant, bool)>,
 ) -> Result<()> {
     let level = match rules.get(child) {
-        Some(access) => access_to_grant(*access),
+        Some(access) => fs_level_to_grant(*access),
         None => parent_level,
     };
     // Rule paths are canonical, so only real directories (never symlinks) are walked into.
     let is_real_dir = std::fs::symlink_metadata(child).is_ok_and(|m| m.file_type().is_dir());
-    if is_rule_ancestor(rules, child) && is_real_dir {
+    if is_fs_rule_ancestor(rules, child) && is_real_dir {
         return visit_dir(rules, resolver, child, level, out);
     }
     match level {
@@ -765,7 +1088,12 @@ pub fn parse_forward_args(args: &[OsString]) -> Result<ForwardArgs> {
     tail.push("--".into());
     tail.push("forward".into());
     let (plan, _) = parse_sandbox_exec_args(&tail)?;
-    if !plan.protected.is_empty() || plan.supervisor_pid.is_some() || plan.agent_env.is_some() {
+    if !plan.protected.is_empty()
+        || !plan.writable.is_empty()
+        || plan.home_dir.is_some()
+        || plan.supervisor_pid.is_some()
+        || plan.agent_env.is_some()
+    {
         bail!("strict sandbox: the forwarder takes only --forward-dir and --forward");
     }
     let forwarded_ports: BTreeSet<u16> = plan.forwards.iter().map(|a| a.port()).collect();
@@ -1074,14 +1402,21 @@ mod imp {
         type Handle = OwnedFd;
 
         fn open(&mut self, path: &Path) -> std::io::Result<(OwnedFd, PathBuf, bool)> {
-            use rustix::fs::{Mode, OFlags};
+            use rustix::fs::{FileType, Mode, OFlags};
             let fd: OwnedFd =
                 rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
             // What the kernel actually opened, after every symlink: TOCTOU-free.
             let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
-            let is_dir = rustix::fs::fstat(&fd)
-                .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())?;
-            Ok((fd, real, is_dir))
+            if !real.is_absolute() {
+                // Pipes, sockets, or anonymous inodes (e.g. /dev/stdin -> pipe:[...]) cannot
+                // be added as Landlock PathBeneath rules (kernel returns EBADFD).
+                return Err(std::io::Error::other("non-filesystem descriptor"));
+            }
+            let file_type = rustix::fs::fstat(&fd).map(|st| FileType::from_raw_mode(st.st_mode))?;
+            if matches!(file_type, FileType::Socket | FileType::Fifo) {
+                return Err(std::io::Error::other("non-landlockable file type"));
+            }
+            Ok((fd, real, file_type.is_dir()))
         }
     }
 
@@ -1100,7 +1435,30 @@ mod imp {
             stdio_rules.insert(path.clone(), super::PathAccess::Hidden);
         }
         check_stdio(&stdio_rules)?;
-        let grants = super::compute_fs_grants(&rules, &mut ProcResolver)?;
+        let mut writable = plan.writable.clone();
+        if writable.is_empty() {
+            for candidate in [
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+                std::env::temp_dir(),
+            ] {
+                if candidate.is_absolute()
+                    && candidate.parent().is_some()
+                    && candidate.exists()
+                    && super::check_writable_not_home(&candidate, plan.home_dir.as_deref()).is_ok()
+                {
+                    writable.insert(candidate);
+                }
+            }
+            for dev in super::WRITABLE_DEV_NODES {
+                let p = Path::new(dev);
+                if p.exists() {
+                    writable.insert(p.to_path_buf());
+                }
+            }
+        }
+        let fs_rules = super::build_fs_rules(&rules, &writable, plan.home_dir.as_deref())?;
+        let grants = super::compute_fs_grants_for_levels(&fs_rules, &mut ProcResolver)?;
 
         let all = handled_fs(abi);
         // Connecting to path UNIX sockets is never granted (keyring/docker bypass).
@@ -1907,14 +2265,6 @@ mod tests {
         }
     }
 
-    fn grants_for(rules: &BTreeMap<PathBuf, PathAccess>) -> Vec<FsGrant> {
-        compute_fs_grants(rules, &mut CanonResolver)
-            .expect("grants")
-            .into_iter()
-            .map(|(_, g, _)| g)
-            .collect()
-    }
-
     fn grant_on(grants: &[FsGrant], path: &Path) -> Option<Grant> {
         grants.iter().find(|g| g.path == path).map(|g| g.grant)
     }
@@ -2017,6 +2367,8 @@ mod tests {
             forward_dir: None,
             env_files: &[],
             agent_env: None,
+            cwd: Some(Path::new("/home/u/project")),
+            home_dir: Some(Path::new("/home/u")),
         })
         .expect("plan");
         assert_eq!(
@@ -2033,41 +2385,76 @@ mod tests {
             Some(&PathAccess::ReadOnly)
         );
         assert_eq!(plan.protected.len(), 4);
+        assert!(plan.writable.contains(Path::new("/home/u/project")));
+        assert!(!plan.writable.contains(Path::new("/home/u")));
+        assert_eq!(plan.home_dir.as_deref(), Some(Path::new("/home/u")));
     }
 
     #[test]
     fn grant_safety_rejects_widening_onto_protected_paths() {
         let mut rules = BTreeMap::new();
-        rules.insert(PathBuf::from("/h/.hyperion"), PathAccess::Hidden);
-        rules.insert(PathBuf::from("/h/.hyperion/ca.pem"), PathAccess::ReadOnly);
-        rules.insert(PathBuf::from("/w/hyperion.toml"), PathAccess::ReadOnly);
+        rules.insert(PathBuf::from("/h/.hyperion"), FsLevel::Hidden);
+        rules.insert(PathBuf::from("/h/.hyperion/ca.pem"), FsLevel::ReadOnly);
+        rules.insert(PathBuf::from("/w"), FsLevel::ReadWrite);
+        rules.insert(PathBuf::from("/w/hyperion.toml"), FsLevel::ReadOnly);
+        rules.insert(PathBuf::from("/h/src"), FsLevel::ReadWrite);
 
-        assert!(grant_is_safe(&rules, Path::new("/h/src"), Grant::Full));
-        assert!(!grant_is_safe(
+        assert!(grant_is_safe_for_levels(
+            &rules,
+            Path::new("/h/src"),
+            Grant::Full
+        ));
+        assert!(!grant_is_safe_for_levels(
+            &rules,
+            Path::new("/h/.bashrc"),
+            Grant::Full
+        ));
+        assert!(grant_is_safe_for_levels(
+            &rules,
+            Path::new("/h/.bashrc"),
+            Grant::Read
+        ));
+        assert!(!grant_is_safe_for_levels(
             &rules,
             Path::new("/h/.hyperion"),
             Grant::Read
         ));
-        assert!(!grant_is_safe(
+        assert!(!grant_is_safe_for_levels(
             &rules,
             Path::new("/h/.hyperion/vault"),
             Grant::Read
         ));
-        assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Full));
-        assert!(!grant_is_safe(&rules, Path::new("/h"), Grant::Read));
-        assert!(grant_is_safe(
+        assert!(!grant_is_safe_for_levels(
+            &rules,
+            Path::new("/h"),
+            Grant::Full
+        ));
+        assert!(!grant_is_safe_for_levels(
+            &rules,
+            Path::new("/h"),
+            Grant::Read
+        ));
+        assert!(grant_is_safe_for_levels(
             &rules,
             Path::new("/h/.hyperion/ca.pem"),
             Grant::Read
         ));
-        assert!(!grant_is_safe(
+        assert!(!grant_is_safe_for_levels(
             &rules,
             Path::new("/h/.hyperion/ca.pem"),
             Grant::Full
         ));
-        assert!(grant_is_safe(&rules, Path::new("/w"), Grant::Read));
-        assert!(!grant_is_safe(&rules, Path::new("/w"), Grant::Full));
-        assert!(!grant_is_safe(
+        assert!(grant_is_safe_for_levels(
+            &rules,
+            Path::new("/w"),
+            Grant::Read
+        ));
+        assert!(!grant_is_safe_for_levels(
+            &rules,
+            Path::new("/w"),
+            Grant::Full
+        ));
+        assert!(!grant_is_safe_for_levels(
             &rules,
             Path::new("/w/hyperion.toml"),
             Grant::Full
@@ -2075,24 +2462,38 @@ mod tests {
     }
 
     #[test]
-    fn fs_grants_hide_data_dir_but_keep_siblings_usable() {
+    fn fs_grants_hide_data_dir_and_keep_home_read_only_while_cwd_writable() {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = std::fs::canonicalize(tmp.path()).expect("canon");
         let home = root.join("home");
         let data = home.join(".hyperion");
         let project = home.join("project");
+        let local_bin = home.join(".local").join("bin");
+        let ssh_dir = home.join(".ssh");
+        let config_gh = home.join(".config").join("gh");
+        let config_starship = home.join(".config").join("starship.toml");
         std::fs::create_dir_all(&data).expect("mkdir");
         std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::create_dir_all(&local_bin).expect("mkdir");
+        std::fs::create_dir_all(&ssh_dir).expect("mkdir");
+        std::fs::create_dir_all(&config_gh).expect("mkdir");
         std::fs::write(data.join("vault.age"), "secret").expect("write");
         std::fs::write(data.join("ca.pem"), "cert").expect("write");
         std::fs::write(project.join("hyperion.toml"), "version = 1").expect("write");
         std::fs::write(project.join("main.rs"), "fn main() {}").expect("write");
         std::fs::write(home.join(".bashrc"), "").expect("write");
-        // A symlink pointing into the data dir must never receive a grant.
+        std::fs::write(home.join(".netrc"), "machine api password secret").expect("write");
+        std::fs::write(local_bin.join("hyp"), "#!/bin/sh").expect("write");
+        std::fs::write(ssh_dir.join("id_ed25519"), "PRIVATE").expect("write");
+        std::fs::write(config_gh.join("hosts.yml"), "oauth_token: ghp_xxx").expect("write");
+        std::fs::write(&config_starship, "format = '$all'").expect("write");
+        // A symlink pointing into the data dir or .bashrc must never widen access.
         #[cfg(unix)]
         std::os::unix::fs::symlink(&data, home.join("sneaky")).expect("symlink");
         #[cfg(unix)]
         std::os::unix::fs::symlink(data.join("vault.age"), project.join("v")).expect("symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join(".bashrc"), project.join("rc-link")).expect("symlink");
 
         let mut plan = StrictPlan::default();
         plan.protect(&data, PathAccess::Hidden).expect("hide");
@@ -2100,17 +2501,43 @@ mod tests {
             .expect("ro");
         plan.protect(project.join("hyperion.toml"), PathAccess::ReadOnly)
             .expect("ro");
-        let rules = canonicalize_rules(&plan.protected).expect("rules");
-        let grants = grants_for(&rules);
+        plan.allow_write(&project).expect("cwd writable");
+        plan.home_dir = Some(home.clone());
 
-        // Ancestors of the hidden dir get nothing: Landlock ReadDir would be recursive.
+        let protected = canonicalize_rules(&plan.protected).expect("rules");
+        let fs_rules =
+            build_fs_rules(&protected, &plan.writable, plan.home_dir.as_deref()).expect("fs_rules");
+        let grants: Vec<FsGrant> = compute_fs_grants_for_levels(&fs_rules, &mut CanonResolver)
+            .expect("grants")
+            .into_iter()
+            .map(|(_, g, _)| g)
+            .collect();
+
+        // Ancestors of hidden dirs get nothing: Landlock ReadDir would be recursive.
         assert_eq!(grant_on(&grants, Path::new("/")), None);
         assert_eq!(grant_on(&grants, &home), None);
         assert_eq!(grant_on(&grants, &root), None);
         assert_eq!(grant_on(&grants, &data), None);
         assert_eq!(grant_on(&grants, &data.join("vault.age")), None);
         assert_eq!(grant_on(&grants, &data.join("ca.pem")), Some(Grant::Read));
-        assert_eq!(grant_on(&grants, &home.join(".bashrc")), Some(Grant::Full));
+
+        // $HOME entries are NEVER writable: .bashrc and .local/bin get Read only.
+        assert_eq!(grant_on(&grants, &home.join(".bashrc")), Some(Grant::Read));
+        assert_eq!(grant_on(&grants, &home.join(".local")), Some(Grant::Read));
+        // Symlink inside writable project pointing to ~/.bashrc must NOT get Grant::Full.
+        assert_ne!(
+            grant_on(&grants, &project.join("rc-link")),
+            Some(Grant::Full)
+        );
+
+        // Sensitive $HOME and ~/.config entries are completely omitted (no Read or Full).
+        assert_eq!(grant_on(&grants, &ssh_dir), None);
+        assert_eq!(grant_on(&grants, &home.join(".netrc")), None);
+        assert_eq!(grant_on(&grants, &config_gh), None);
+        // Non-sensitive ~/.config entries remain readable (never writable).
+        assert_eq!(grant_on(&grants, &config_starship), Some(Grant::Read));
+
+        // Project workspace (cwd) is writable except its read-only hyperion.toml.
         assert_eq!(grant_on(&grants, &project), Some(Grant::Read));
         assert_eq!(
             grant_on(&grants, &project.join("main.rs")),
@@ -2120,6 +2547,7 @@ mod tests {
             grant_on(&grants, &project.join("hyperion.toml")),
             Some(Grant::Read)
         );
+
         // No grant may land on, or contain, the hidden data dir except the CA cert.
         for g in &grants {
             assert!(
@@ -2129,7 +2557,110 @@ mod tests {
             if g.path.starts_with(&data) {
                 assert_eq!(g.path, data.join("ca.pem"));
             }
+            // Neither $HOME, ~/.local/bin, nor ~/.bashrc may ever have Grant::Full.
+            if g.grant == Grant::Full {
+                assert!(
+                    !home.starts_with(&g.path),
+                    "grant {g:?} makes $HOME writable"
+                );
+                assert_ne!(g.path, home.join(".bashrc"));
+                assert_ne!(g.path, home.join(".local"));
+                assert_ne!(g.path, local_bin);
+            }
         }
+    }
+
+    #[test]
+    fn strict_refuses_cwd_equal_to_or_containing_home() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = home.join(".hyperion");
+        std::fs::create_dir_all(&data).expect("mkdir");
+
+        // cwd == $HOME must fail closed.
+        let err = build_run_plan(&RunPlanInputs {
+            data_dir: &data,
+            listener_addrs: &[],
+            ca_paths: &[],
+            policy_path: None,
+            forward_dir: None,
+            env_files: &[],
+            agent_env: None,
+            cwd: Some(&home),
+            home_dir: Some(&home),
+        })
+        .expect_err("cwd == $HOME must be refused");
+        assert!(format!("{err:#}").contains("$HOME"), "{err:#}");
+
+        // cwd == parent of $HOME must also fail closed.
+        let err = build_run_plan(&RunPlanInputs {
+            data_dir: &data,
+            listener_addrs: &[],
+            ca_paths: &[],
+            policy_path: None,
+            forward_dir: None,
+            env_files: &[],
+            agent_env: None,
+            cwd: Some(tmp.path()),
+            home_dir: Some(&home),
+        })
+        .expect_err("ancestor of $HOME must be refused");
+        assert!(format!("{err:#}").contains("$HOME"), "{err:#}");
+    }
+
+    #[test]
+    fn sensitive_home_blocklist_covers_all_required_paths() {
+        let home = Path::new("/home/alice");
+        for entry in [
+            ".hyperion",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".kube",
+            ".docker",
+            ".git-credentials",
+            ".cargo",
+            ".azure",
+            ".gcloud",
+            ".boto",
+            ".s3cfg",
+            ".vault-token",
+            ".env",
+            ".env.local",
+        ] {
+            assert!(
+                is_sensitive_home_path(home, &home.join(entry)),
+                "must block ~/{entry}"
+            );
+            assert!(
+                is_sensitive_home_path(home, &home.join(entry).join("nested")),
+                "must block ~/{entry}/nested"
+            );
+        }
+        for cfg in [
+            "gh",
+            "gcloud",
+            "aws",
+            "op",
+            "1Password",
+            "hub",
+            "sops",
+            "hyperion",
+        ] {
+            assert!(
+                is_sensitive_home_path(home, &home.join(".config").join(cfg)),
+                "must block ~/.config/{cfg}"
+            );
+        }
+        assert!(!is_sensitive_home_path(home, &home.join(".bashrc")));
+        assert!(!is_sensitive_home_path(home, &home.join("project")));
+        assert!(!is_sensitive_home_path(
+            home,
+            &home.join(".config").join("starship.toml")
+        ));
     }
 
     #[test]
@@ -2284,6 +2815,8 @@ mod tests {
                 PathBuf::from("/srv/prod.env"),
             ],
             agent_env: Some(Path::new("/home/u/.hyperion/fwd-x/agent.env")),
+            cwd: Some(Path::new("/work/app")),
+            home_dir: Some(Path::new("/home/u")),
         })
         .expect("plan");
         for env in ["/work/app/.env", "/srv/prod.env"] {
@@ -2504,6 +3037,8 @@ mod tests {
             forward_dir: Some(Path::new("/home/u/.hyperion/fwd-x")),
             env_files: &[],
             agent_env: None,
+            cwd: Some(Path::new("/home/u/project")),
+            home_dir: Some(Path::new("/home/u")),
         })
         .expect("plan");
         assert_eq!(

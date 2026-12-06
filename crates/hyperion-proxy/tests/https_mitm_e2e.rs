@@ -481,6 +481,10 @@ async fn https_mitm_streaming_sse_freeze_relay_and_fail_closed_gzip_e2e() {
         [defaults]
         tofu_pin_unscoped_secrets = false
 
+        [secrets.HYP_GHOST_HTTPS_DEMO]
+        hosts = ["localhost"]
+        allow_body = true
+
         [[rules]]
         id = "freeze-https-charge"
         description = "Require operator approval for HTTPS charges"

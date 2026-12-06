@@ -35,6 +35,9 @@ pub enum TokenError {
     #[error("capability token already consumed")]
     Replayed,
 
+    #[error("capability token replay cache is at capacity")]
+    ReplayCacheFull,
+
     #[error("capability token nonce cache lock poisoned")]
     LockPoisoned,
 }
@@ -178,13 +181,8 @@ impl CapabilityTokenService {
             return Err(TokenError::Replayed);
         }
 
-        if cache.len() >= self.max_consumed_cache
-            && let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, exp)| **exp)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
+        if cache.len() >= self.max_consumed_cache {
+            return Err(TokenError::ReplayCacheFull);
         }
 
         cache.insert(verified.nonce.clone(), verified.expires_at_ms);
@@ -298,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn prunes_expired_and_bounds_nonce_cache() {
+    fn prunes_expired_and_fails_closed_when_nonce_cache_is_full() {
         let svc = CapabilityTokenService::with_max_cache([9u8; 32], 2);
         let t1 = svc.mint("esc_1", 100).expect("t1");
         let t2 = svc.mint("esc_2", 200).expect("t2");
@@ -306,8 +304,26 @@ mod tests {
 
         svc.verify_and_consume(&t1, "esc_1", 50).expect("c1");
         svc.verify_and_consume(&t2, "esc_2", 50).expect("c2");
-        // Cache is at capacity (2); consuming t3 evicts oldest exp (t1)
-        svc.verify_and_consume(&t3, "esc_3", 50).expect("c3");
+
+        // Cache is at capacity (2) with unexpired nonces; consuming t3 MUST fail closed
+        // instead of evicting t1 (which would allow t1 to be replayed).
+        assert_eq!(
+            svc.verify_and_consume(&t3, "esc_3", 50),
+            Err(TokenError::ReplayCacheFull)
+        );
+        // Unexpired t1 and t2 remain tracked and still reject replays.
+        assert_eq!(
+            svc.verify_and_consume(&t1, "esc_1", 50),
+            Err(TokenError::Replayed)
+        );
+        assert_eq!(
+            svc.verify_and_consume(&t2, "esc_2", 50),
+            Err(TokenError::Replayed)
+        );
+
+        // Once t1 expires (now = 101 > 100), pruning frees a slot and t3 succeeds.
+        svc.verify_and_consume(&t3, "esc_3", 101)
+            .expect("c3 after prune");
 
         let cache = svc.consumed_nonces.lock().expect("lock");
         assert_eq!(cache.len(), 2);

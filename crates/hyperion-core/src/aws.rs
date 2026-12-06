@@ -35,10 +35,11 @@ pub const CREDENTIAL_RETURNING_ACTIONS: &[&str] = &[
     "sts:GetFederationToken",
     "sts:AssumeRoot",
     "iam:CreateAccessKey",
+    "iam:CreateLoginProfile",
     "iam:CreateServiceSpecificCredential",
     "iam:ResetServiceSpecificCredential",
     "sts:GetWebIdentityToken",
-    "sso:GetRoleCredentials",
+    "sso:*",
     "awsssoportal:GetRoleCredentials",
     "sso-oidc:CreateToken*",
     "cognito-identity:GetCredentialsForIdentity",
@@ -53,9 +54,56 @@ pub const CREDENTIAL_RETURNING_ACTIONS: &[&str] = &[
     "rds-db:connect",
 ];
 
-/// Default `allow` patterns: read-only identity calls that return no credentials.
+/// Default `allow` patterns: strict allowlist of non-secret read-only operations.
+/// Every action not matched here freezes by default (`unmatched_action = "freeze"`).
 pub fn default_aws_allow() -> Vec<String> {
-    vec!["sts:GetCallerIdentity".to_owned()]
+    [
+        "sts:GetCallerIdentity",
+        "s3:GetObject",
+        "s3:HeadObject",
+        "s3:ListBucket",
+        "s3:ListAllMyBuckets",
+        "s3:GetBucketLocation",
+        "s3:HeadBucket",
+        "ec2:Describe*",
+        "rds:Describe*",
+        "ecs:Describe*",
+        "ecs:List*",
+        "eks:Describe*",
+        "eks:List*",
+        "iam:List*",
+        "iam:Get*",
+        "logs:Describe*",
+        "logs:GetLogEvents",
+        "logs:FilterLogEvents",
+        "lambda:List*",
+        "lambda:GetFunctionConfiguration",
+        "dynamodb:GetItem",
+        "dynamodb:BatchGetItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTables",
+        "cloudformation:Describe*",
+        "cloudformation:List*",
+        "cloudwatch:GetMetric*",
+        "cloudwatch:ListMetrics",
+        "cloudwatch:DescribeAlarms",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+/// Default action for AWS operations that match neither `deny`, `allow`, nor `escalate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwsUnmatchedAction {
+    /// Freeze-and-Escalate any operation not explicitly allowlisted (default, fail-closed).
+    #[default]
+    Freeze,
+    /// Defer to the regular HTTP policy engine.
+    Allow,
 }
 
 fn default_placeholder() -> String {
@@ -120,6 +168,10 @@ pub struct AwsConfig {
     /// Off by default: a foreign key in the child means it found real credentials.
     #[serde(default)]
     pub allow_foreign_credentials: bool,
+    /// Action when an operation matches neither `deny`, `allow`, nor `escalate`.
+    /// Defaults to `freeze` (strict read-only allowlist).
+    #[serde(default)]
+    pub unmatched_action: AwsUnmatchedAction,
 }
 
 impl Default for AwsConfig {
@@ -133,6 +185,7 @@ impl Default for AwsConfig {
             deny: Vec::new(),
             extra_hosts: Vec::new(),
             allow_foreign_credentials: false,
+            unmatched_action: AwsUnmatchedAction::Freeze,
         }
     }
 }
@@ -878,14 +931,25 @@ impl AwsConfig {
                 ),
             };
         }
-        let allowed = any(self.allow.iter().map(String::as_str).collect()).is_some();
-        if !allowed && let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
+        let allowed = services
+            .iter()
+            .all(|s| self.allow.iter().any(|p| pattern_matches(p, s, action)));
+        if allowed {
+            return AwsVerdict::Defer;
+        }
+        if let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
             return AwsVerdict::Freeze {
                 rule_id: format!("aws:{label}"),
                 description: format!("AWS {label} requires approval (matched {p})"),
             };
         }
-        AwsVerdict::Defer
+        match self.unmatched_action {
+            AwsUnmatchedAction::Freeze => AwsVerdict::Freeze {
+                rule_id: format!("aws:{label}"),
+                description: format!("AWS {label} is not in [aws] allow and requires approval"),
+            },
+            AwsUnmatchedAction::Allow => AwsVerdict::Defer,
+        }
     }
 }
 
@@ -1630,6 +1694,7 @@ mod tests {
     #[test]
     fn default_policy_verdicts() {
         let cfg = AwsConfig::default();
+        assert_eq!(cfg.unmatched_action, AwsUnmatchedAction::Freeze);
         assert!(matches!(
             cfg.evaluate(&op("sts", "sts.amazonaws.com", Some("AssumeRole"))),
             AwsVerdict::Deny { .. }
@@ -1659,7 +1724,25 @@ mod tests {
             AwsVerdict::Deny { .. }
         ));
         assert!(matches!(
+            cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("CreateLoginProfile"))),
+            AwsVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            cfg.evaluate(&op(
+                "sso",
+                "sso.us-east-1.amazonaws.com",
+                Some("ListAccounts")
+            )),
+            AwsVerdict::Deny { .. }
+        ));
+        // Read-only IAM queries are on the strict read-only allowlist.
+        assert_eq!(
             cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("ListUsers"))),
+            AwsVerdict::Defer
+        );
+        // Mutating IAM actions still freeze.
+        assert!(matches!(
+            cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("CreateUser"))),
             AwsVerdict::Freeze { .. }
         ));
         assert!(matches!(
@@ -1691,6 +1774,116 @@ mod tests {
             cfg.evaluate(&op("s3", "iam.amazonaws.com", Some("ListUsers"))),
             AwsVerdict::Freeze { .. }
         ));
+    }
+
+    #[test]
+    fn finding_18_aws_allowlist_freezes_all_bypasses() {
+        let cfg = AwsConfig::default();
+
+        // Explicit read-only allowlisted actions defer cleanly.
+        for (svc, host, action) in [
+            ("sts", "sts.amazonaws.com", "GetCallerIdentity"),
+            ("s3", "b.s3.amazonaws.com", "GetObject"),
+            ("s3", "b.s3.amazonaws.com", "HeadObject"),
+            ("s3", "b.s3.amazonaws.com", "ListBucket"),
+            ("s3", "s3.amazonaws.com", "ListAllMyBuckets"),
+            ("s3", "b.s3.amazonaws.com", "GetBucketLocation"),
+            ("s3", "b.s3.amazonaws.com", "HeadBucket"),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "DescribeInstances"),
+            ("rds", "rds.us-east-1.amazonaws.com", "DescribeDBInstances"),
+            ("ecs", "ecs.us-east-1.amazonaws.com", "ListClusters"),
+            ("eks", "eks.us-east-1.amazonaws.com", "DescribeCluster"),
+            ("iam", "iam.amazonaws.com", "GetRole"),
+            ("logs", "logs.us-east-1.amazonaws.com", "FilterLogEvents"),
+            (
+                "lambda",
+                "lambda.us-east-1.amazonaws.com",
+                "GetFunctionConfiguration",
+            ),
+            ("dynamodb", "dynamodb.us-east-1.amazonaws.com", "GetItem"),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "DescribeStacks",
+            ),
+            (
+                "cloudwatch",
+                "cloudwatch.us-east-1.amazonaws.com",
+                "DescribeAlarms",
+            ),
+        ] {
+            assert_eq!(
+                cfg.evaluate(&op(svc, host, Some(action))),
+                AwsVerdict::Defer,
+                "{svc}:{action} should be allowed"
+            );
+        }
+
+        // Every Finding 18 secret-reading, RCE/persistence, tamper, deletion, and compute
+        // mutation action MUST freeze (never defer).
+        for (svc, host, action) in [
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParameter"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParameters"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParametersByPath"),
+            (
+                "secretsmanager",
+                "secretsmanager.us-east-1.amazonaws.com",
+                "BatchGetSecretValue",
+            ),
+            (
+                "secretsmanager",
+                "secretsmanager.us-east-1.amazonaws.com",
+                "GetSecretValue",
+            ),
+            ("kms", "kms.us-east-1.amazonaws.com", "Decrypt"),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "GetPasswordData"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "SendCommand"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "StartSession"),
+            (
+                "ec2-instance-connect",
+                "ec2-instance-connect.us-east-1.amazonaws.com",
+                "SendSSHPublicKey",
+            ),
+            (
+                "lambda",
+                "lambda.us-east-1.amazonaws.com",
+                "UpdateFunctionCode",
+            ),
+            ("eks", "eks.us-east-1.amazonaws.com", "CreateAccessEntry"),
+            ("rds", "rds.us-east-1.amazonaws.com", "ModifyDBInstance"),
+            (
+                "cloudtrail",
+                "cloudtrail.us-east-1.amazonaws.com",
+                "StopLogging",
+            ),
+            (
+                "cloudtrail",
+                "cloudtrail.us-east-1.amazonaws.com",
+                "DeleteTrail",
+            ),
+            (
+                "guardduty",
+                "guardduty.us-east-1.amazonaws.com",
+                "DeleteDetector",
+            ),
+            ("logs", "logs.us-east-1.amazonaws.com", "DeleteLogGroup"),
+            ("s3", "b.s3.amazonaws.com", "DeleteObject"),
+            ("s3", "b.s3.amazonaws.com", "PutLifecycleConfiguration"),
+            ("s3", "b.s3.amazonaws.com", "PutBucketVersioning"),
+            ("dynamodb", "dynamodb.us-east-1.amazonaws.com", "DeleteItem"),
+            (
+                "backup",
+                "backup.us-east-1.amazonaws.com",
+                "DeleteRecoveryPoint",
+            ),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "RunInstances"),
+        ] {
+            let verdict = cfg.evaluate(&op(svc, host, Some(action)));
+            assert!(
+                matches!(verdict, AwsVerdict::Freeze { .. }),
+                "{svc}:{action} must freeze, got {verdict:?}"
+            );
+        }
     }
 
     #[test]

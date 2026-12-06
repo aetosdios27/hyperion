@@ -30,8 +30,9 @@ use zeroize::Zeroizing;
 
 use crate::cli::{DockerArgs, DockerCommand, DockerRunArgs};
 use crate::commands::{
-    DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS, display_command,
-    ensure_initialized, exit_code_from_status, start_daemon, warn_auto_dotenv,
+    DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS,
+    display_command, ensure_initialized, exit_code_from_status, start_daemon_with_options,
+    warn_auto_dotenv,
 };
 use crate::gateway_cmd::validate_public_url;
 use crate::lease_cmd::SessionLease;
@@ -315,26 +316,38 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
         args.lease_ttl,
     )?;
 
+    // Avoid binding 0.0.0.0 on LAN interfaces by default: auto-detect the Docker bridge gateway
+    // IP (`docker network inspect bridge`) and fall back to host loopback `127.0.0.1:<port>` if
+    // the bridge IP cannot be resolved or bound on this host.
+    let (resolved_listen_addr, resolved_proxy_listener) =
+        resolve_docker_listen_addr(&args.docker_bin, daemon_pin, args.listen).await;
+
     let started = Instant::now();
-    let daemon_fut = start_daemon(DaemonStartParams {
-        data_dir,
-        config_path: args.config.as_deref(),
-        presets: &args.presets,
-        no_default_preset: args.no_default_preset,
-        proxy_addr: args.listen,
-        proxy_listener: None,
-        control_addr: args.control_addr,
-        relay_addr: args.relay_addr,
-        public_url: args.public_url.as_deref(),
-        tunnel: args.tunnel,
-        surface,
-        vault,
-        session_lease_id: Some(session_lease.id()),
-        gateway: true,
-        pg_grants: std::collections::BTreeSet::new(),
-        redis_grants: std::collections::BTreeSet::new(),
-        aws: None,
-    });
+    let daemon_fut = start_daemon_with_options(
+        DaemonStartParams {
+            data_dir,
+            config_path: args.config.as_deref(),
+            presets: &args.presets,
+            no_default_preset: args.no_default_preset,
+            proxy_addr: resolved_listen_addr,
+            proxy_listener: resolved_proxy_listener,
+            control_addr: args.control_addr,
+            relay_addr: args.relay_addr,
+            public_url: args.public_url.as_deref(),
+            tunnel: args.tunnel,
+            surface,
+            vault,
+            session_lease_id: Some(session_lease.id()),
+            gateway: true,
+            pg_grants: std::collections::BTreeSet::new(),
+            redis_grants: std::collections::BTreeSet::new(),
+            aws: None,
+        },
+        DaemonStartOptions {
+            write_control_token: false,
+            strict_unmatched_freeze: false,
+        },
+    );
     let daemon = tokio::select! {
         res = daemon_fut => match res {
             Ok(daemon) => daemon,
@@ -419,6 +432,11 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     command.arg(format!(
         "--add-host={DOCKER_HOST_GATEWAY_HOST}:host-gateway"
     ));
+    // Prevent external DNS exfiltration from containers unless the caller explicitly passed --dns.
+    if !has_user_dns_flag(&args.docker_args) {
+        command.arg("--dns");
+        command.arg("127.0.0.1");
+    }
     command.arg("--label");
     command.arg(format!("{DOCKER_RUN_ID_LABEL}={run_id}"));
     command.arg("-v");
@@ -519,6 +537,114 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
         return Ok(ExitCode::FAILURE);
     }
     Ok(exit_code)
+}
+
+/// Parses the Docker bridge gateway IP returned by
+/// `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'`.
+fn parse_docker_bridge_gateway_ip(stdout: &str) -> Option<std::net::IpAddr> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed.contains("<no value>") {
+        return None;
+    }
+    let ip: std::net::IpAddr = trimmed.parse().ok()?;
+    if ip.is_unspecified() {
+        return None;
+    }
+    Some(ip)
+}
+
+/// Resolves the proxy data-plane bind address for `hyp docker run`.
+///
+/// When `--listen` is unspecified (`0.0.0.0:<port>` or `[::]:<port>`), auto-detects the Docker
+/// bridge gateway IP and attempts to bind it directly so the gateway is reachable by bridged
+/// containers without exposing it on LAN interfaces. If the bridge IP cannot be resolved or bound
+/// locally (e.g. Docker Desktop VM or test stub), falls back to `127.0.0.1:<port>`.
+async fn resolve_docker_listen_addr(
+    docker_bin: &str,
+    daemon_pin: Option<&DockerDaemonPin>,
+    requested: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Option<tokio::net::TcpListener>) {
+    if !requested.ip().is_unspecified() {
+        return (requested, None);
+    }
+    let port = requested.port();
+    let args = [
+        "network",
+        "inspect",
+        "bridge",
+        "--format",
+        "{{(index .IPAM.Config 0).Gateway}}",
+    ];
+    if let Ok(out) = docker_cli(docker_bin, daemon_pin, &args, DOCKER_CLI_TIMEOUT).await
+        && out.status.success()
+        && let Some(ip) = parse_docker_bridge_gateway_ip(&String::from_utf8_lossy(&out.stdout))
+    {
+        let candidate = std::net::SocketAddr::new(ip, port);
+        if let Ok(listener) = tokio::net::TcpListener::bind(candidate).await {
+            let bound = listener.local_addr().unwrap_or(candidate);
+            return (bound, Some(listener));
+        }
+    }
+    (std::net::SocketAddr::from(([127, 0, 0, 1], port)), None)
+}
+
+/// Returns `true` if `docker_args` already specifies a `--dns` flag before the container image.
+fn has_user_dns_flag(docker_args: &[String]) -> bool {
+    let mut i = 0;
+    while i < docker_args.len() {
+        let arg = docker_args[i].as_str();
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            // Reached the image name (or end of docker flags).
+            return false;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (flag, inline_val) = match long.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (long, None),
+            };
+            if flag == "dns" {
+                return true;
+            }
+            let takes_value = matches!(
+                flag,
+                "env"
+                    | "volume"
+                    | "mount"
+                    | "label"
+                    | "workdir"
+                    | "user"
+                    | "name"
+                    | "publish"
+                    | "entrypoint"
+                    | "platform"
+                    | "cpus"
+                    | "memory"
+                    | "hostname"
+                    | "tmpfs"
+                    | "pull"
+            );
+            i += if takes_value && inline_val.is_none() {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // Short flags: if the last short flag takes a value and has no attached rest, skip next arg.
+        let shorts = &arg[1..];
+        let mut chars = shorts.chars().peekable();
+        let mut consumed_next = false;
+        while let Some(ch) = chars.next() {
+            if matches!(ch, 'e' | 'v' | 'l' | 'w' | 'u' | 'p' | 'm' | 'h') {
+                if chars.peek().is_none() {
+                    consumed_next = true;
+                }
+                break;
+            }
+        }
+        i += if consumed_next { 2 } else { 1 };
+    }
+    false
 }
 
 /// Private `0o700` temp directory holding the `--cidfile` Hyperion passes to `docker run`.
@@ -2503,5 +2629,42 @@ mod tests {
             docker_lease_subject(&["--rm".to_owned(), "--".to_owned(), "alpine".to_owned()]),
             "docker"
         );
+    }
+
+    #[test]
+    fn parse_docker_bridge_gateway_ip_handles_valid_and_invalid_outputs() {
+        assert_eq!(
+            parse_docker_bridge_gateway_ip("172.17.0.1\n"),
+            Some("172.17.0.1".parse().expect("ip"))
+        );
+        assert_eq!(parse_docker_bridge_gateway_ip(""), None);
+        assert_eq!(parse_docker_bridge_gateway_ip("0.0.0.0\n"), None);
+        assert_eq!(parse_docker_bridge_gateway_ip("<no value>\n"), None);
+        assert_eq!(parse_docker_bridge_gateway_ip("not-an-ip"), None);
+    }
+
+    #[test]
+    fn has_user_dns_flag_detects_dns_before_image_only() {
+        assert!(!has_user_dns_flag(&[
+            "--rm".to_owned(),
+            "alpine:3.20".to_owned(),
+            "--dns".to_owned(),
+            "8.8.8.8".to_owned(),
+        ]));
+        assert!(!has_user_dns_flag(&[
+            "-e".to_owned(),
+            "--dns".to_owned(),
+            "alpine:3.20".to_owned(),
+        ]));
+        assert!(has_user_dns_flag(&[
+            "--rm".to_owned(),
+            "--dns".to_owned(),
+            "10.0.0.53".to_owned(),
+            "alpine:3.20".to_owned(),
+        ]));
+        assert!(has_user_dns_flag(&[
+            "--dns=10.0.0.53".to_owned(),
+            "alpine:3.20".to_owned(),
+        ]));
     }
 }

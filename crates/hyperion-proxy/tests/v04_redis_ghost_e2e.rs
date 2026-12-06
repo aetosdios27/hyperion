@@ -991,7 +991,7 @@ async fn redis_local_auth_ok_is_not_scrubbed_when_password_is_ok() {
     assert_eq!(read_replies(&mut client, 1).await[0], b"+PONG\r\n");
     // MULTI's raw `+OK` confirms the transaction even though the scrubbed reply is rewritten.
     let mut batch = encode(&["MULTI"]);
-    batch.extend(encode(&["SET", "k", "v"]));
+    batch.extend(encode(&["GET", "k"]));
     batch.extend(encode(&["EXEC"]));
     client.write_all(&batch).await.expect("w");
     let replies = read_replies(&mut client, 3).await;

@@ -787,6 +787,10 @@ async fn proxy_freeze_edit_applies_before_ghost_substitution_and_redacts_fixed_r
     let policy_toml = r#"
         version = 1
 
+        [secrets.HYP_GHOST_STRIPE]
+        hosts = ["api.stripe.com"]
+        allow_body = true
+
         [[rules]]
         id = "freeze-stripe"
         action = "freeze"

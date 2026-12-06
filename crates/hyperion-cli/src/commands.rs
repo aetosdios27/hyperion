@@ -604,7 +604,8 @@ pub(crate) struct RunningDaemon {
     surface: ResolvedSurface,
     operator_token: Zeroizing<String>,
     /// Removed on shutdown so stale credentials do not accumulate.
-    control_token_path: PathBuf,
+    /// `None` for ephemeral `hyp run` / `hyp docker run` sessions so children cannot read it.
+    control_token_path: Option<PathBuf>,
     /// Exclusive liveness lock (`control-<port>.lock`), held for the daemon's lifetime.
     daemon_lock: std::fs::File,
     /// Shared data-dir liveness lock (`daemon.lock`), held from before CA load until exit.
@@ -654,7 +655,9 @@ impl RunningDaemon {
     }
 
     pub(crate) async fn shutdown(self) -> Result<SessionStats> {
-        let _ = std::fs::remove_file(&self.control_token_path);
+        if let Some(ref token_path) = self.control_token_path {
+            let _ = std::fs::remove_file(token_path);
+        }
         let _ = std::fs::remove_file(&self.daemon_lock_path);
         drop(self.daemon_lock);
         // Held until the proxy and server tasks have stopped: while any of them can still
@@ -858,7 +861,79 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) aws: Option<bool>,
 }
 
+pub(crate) struct DaemonStartOptions {
+    /// Persist `control-<port>.token` to `data_dir` for out-of-process CLI/MCP clients.
+    /// `true` for long-lived daemons (`hyp up`, `hyp gateway`); `false` for wrapped sessions
+    /// (`hyp run`, `hyp docker run`) so the child cannot read it and self-approve escalations.
+    pub(crate) write_control_token: bool,
+    /// When `true` (`hyp run --strict`), tighten `defaults.unmatched_action` from `Allow` to
+    /// `Freeze` so unmatched hosts cannot silently exfiltrate data.
+    pub(crate) strict_unmatched_freeze: bool,
+}
+
+/// Verifies an explicit `--config <path>` against the policy trust store whenever it lives
+/// outside `data_dir` (`~/.hyperion`), preventing agents or untrusted workspaces from bypassing
+/// policy with `--config empty.toml`.
+fn verify_explicit_config_trust(config_path: &Path, data_dir: &Path) -> Result<()> {
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if let Ok(canon_cfg) = std::fs::canonicalize(config_path)
+        && canon_cfg.starts_with(&canon_data)
+    {
+        return Ok(());
+    }
+    let _ = crate::policy_cmd::read_trusted_repo_policy(config_path, data_dir)?;
+    Ok(())
+}
+
+/// Tightens `defaults.unmatched_action` from `Allow` to `Freeze` for `--strict` sessions so
+/// unknown hosts are never silently allowed.
+fn tighten_policy_for_strict(
+    loaded: crate::storage::LoadedPolicy,
+) -> Result<crate::storage::LoadedPolicy> {
+    if loaded.engine.defaults().unmatched_action != PolicyAction::Allow {
+        return Ok(loaded);
+    }
+    let mut cfg = match loaded.config_path.as_deref() {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read policy config {}", path.display()))?;
+            hyperion_core::parse_config_toml(&raw)
+                .with_context(|| format!("failed to parse policy config {}", path.display()))?
+        }
+        None => hyperion_core::HyperionConfig {
+            version: 1,
+            defaults: hyperion_core::DefaultsConfig::default(),
+            rules: Vec::new(),
+            secrets: std::collections::BTreeMap::new(),
+            leases: hyperion_core::LeasesConfig::default(),
+            notifications: None,
+            ssh_agent: hyperion_core::SshAgentConfig::default(),
+            git_guard: hyperion_core::GitGuardConfig::default(),
+            aws: Default::default(),
+        },
+    };
+    cfg.secrets = loaded.engine.secret_scopes().clone();
+    cfg.defaults.unmatched_action = PolicyAction::Freeze;
+    let engine = hyperion_core::PolicyEngine::from_config_with_presets(cfg, &loaded.presets)
+        .context("failed to rebuild strict policy engine")?;
+    Ok(crate::storage::LoadedPolicy { engine, ..loaded })
+}
+
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
+    start_daemon_with_options(
+        params,
+        DaemonStartOptions {
+            write_control_token: true,
+            strict_unmatched_freeze: false,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn start_daemon_with_options(
+    params: DaemonStartParams<'_>,
+    options: DaemonStartOptions,
+) -> Result<RunningDaemon> {
     if params.tunnel && params.public_url.is_some() {
         bail!("--tunnel cannot be combined with --public-url");
     }
@@ -878,12 +953,19 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // secret whose host scope our policy snapshot would miss.
     let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
 
-    let loaded_policy = load_policy_engine_with_options(
+    if let Some(cfg_path) = params.config_path {
+        verify_explicit_config_trust(cfg_path, params.data_dir)?;
+    }
+
+    let mut loaded_policy = load_policy_engine_with_options(
         params.config_path,
         params.data_dir,
         params.presets,
         params.no_default_preset,
     )?;
+    if options.strict_unmatched_freeze {
+        loaded_policy = tighten_policy_for_strict(loaded_policy)?;
+    }
     let policy_info = PolicyInfo {
         path: loaded_policy.config_path,
         rule_count: loaded_policy.engine.rule_count(),
@@ -1017,11 +1099,15 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // that its daemon is running.
     let daemon_lock = acquire_daemon_lock(params.data_dir, bound_control_addr.port())?;
     let daemon_lock_path = control_lock_path(params.data_dir, bound_control_addr.port());
-    let control_token_path = write_control_token(
-        params.data_dir,
-        bound_control_addr.port(),
-        operator_token.as_str(),
-    )?;
+    let control_token_path = if options.write_control_token {
+        Some(write_control_token(
+            params.data_dir,
+            bound_control_addr.port(),
+            operator_token.as_str(),
+        )?)
+    } else {
+        None
+    };
     let control_state = ControlState::new(Arc::clone(&coordinator))
         .with_operator_token(operator_token.clone())
         .with_allowed_port(bound_control_addr.port());
@@ -1079,7 +1165,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
             Err(err) => {
                 // Unlink while our listener still owns the port, so a replacement daemon that
                 // binds it after shutdown can never have its fresh token removed by us.
-                let _ = std::fs::remove_file(&control_token_path);
+                if let Some(ref token_path) = control_token_path {
+                    let _ = std::fs::remove_file(token_path);
+                }
                 let _ = std::fs::remove_file(&daemon_lock_path);
                 drop(proxy_listener);
                 let _ = shutdown_watch_tx.send(true);
@@ -1367,6 +1455,14 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
 }
 
 async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
+    if std::env::var_os("HYPERION_ACTIVE").is_some_and(|v| v == "1") {
+        return Err(Hint::new(
+            "refusing nested `hyp run` inside an active Hyperion session",
+            "exit the current Hyperion session before starting another `hyp run`",
+        )
+        .into());
+    }
+
     if args.cmd.is_empty() {
         return Err(Hint::new(
             "no command given to `hyperion run`",
@@ -1476,25 +1572,31 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let redis_grants: BTreeSet<String> =
         redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
 
-    let daemon = start_daemon(DaemonStartParams {
-        data_dir,
-        config_path: args.config.as_deref(),
-        presets: &args.presets,
-        no_default_preset: args.no_default_preset,
-        proxy_addr: args.proxy_addr,
-        proxy_listener: None,
-        control_addr: args.control_addr,
-        relay_addr: args.relay_addr,
-        public_url: args.public_url.as_deref(),
-        tunnel: args.tunnel,
-        surface,
-        vault,
-        session_lease_id: session_lease.as_ref().map(SessionLease::id),
-        gateway: false,
-        pg_grants,
-        redis_grants,
-        aws: Some(args.aws),
-    })
+    let daemon = start_daemon_with_options(
+        DaemonStartParams {
+            data_dir,
+            config_path: args.config.as_deref(),
+            presets: &args.presets,
+            no_default_preset: args.no_default_preset,
+            proxy_addr: args.proxy_addr,
+            proxy_listener: None,
+            control_addr: args.control_addr,
+            relay_addr: args.relay_addr,
+            public_url: args.public_url.as_deref(),
+            tunnel: args.tunnel,
+            surface,
+            vault,
+            session_lease_id: session_lease.as_ref().map(SessionLease::id),
+            gateway: false,
+            pg_grants,
+            redis_grants,
+            aws: Some(args.aws),
+        },
+        DaemonStartOptions {
+            write_control_token: false,
+            strict_unmatched_freeze: args.strict,
+        },
+    )
     .await?;
 
     let title = daemon.run_summary_title(&secret_env_bindings, auto_env_loaded);
@@ -1695,6 +1797,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
         if let Some(sock) = &ssh_auth_sock {
             command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+        } else {
+            command.env_remove(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV);
         }
 
         // --strict: the agent environment travels in a private file and is applied only at
@@ -1856,6 +1960,8 @@ fn strict_command(
         forward_dir: Some(&forward_dir),
         env_files,
         agent_env: Some(&env_file),
+        cwd: None,
+        home_dir: None,
     })?;
     let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
         ("sandbox-agent", &args.cmd)
@@ -2265,6 +2371,84 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[test]
+    fn strict_tightens_unmatched_allow_to_freeze_and_preserves_deny() {
+        let dir = tempfile::tempdir().expect("dir");
+        let allow_cfg = dir.path().join("allow.toml");
+        std::fs::write(
+            &allow_cfg,
+            "version = 1\n[defaults]\nunmatched_action = \"allow\"\n",
+        )
+        .expect("write");
+        let loaded = crate::storage::load_policy_engine_with_options(
+            Some(&allow_cfg),
+            dir.path(),
+            &[],
+            false,
+        )
+        .expect("load");
+        assert_eq!(
+            loaded.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Allow
+        );
+        let tightened = super::tighten_policy_for_strict(loaded).expect("tighten");
+        assert_eq!(
+            tightened.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Freeze
+        );
+
+        let deny_cfg = dir.path().join("deny.toml");
+        std::fs::write(
+            &deny_cfg,
+            "version = 1\n[defaults]\nunmatched_action = \"deny\"\n",
+        )
+        .expect("write");
+        let loaded_deny = crate::storage::load_policy_engine_with_options(
+            Some(&deny_cfg),
+            dir.path(),
+            &[],
+            false,
+        )
+        .expect("load deny");
+        let kept = super::tighten_policy_for_strict(loaded_deny).expect("keep deny");
+        assert_eq!(
+            kept.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Deny
+        );
+    }
+
+    #[test]
+    fn explicit_config_trust_allows_data_dir_and_rejects_untrusted_external() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data_dir = dir.path().join("home");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let internal = data_dir.join("hyperion.toml");
+        std::fs::write(&internal, "version = 1\n").expect("write");
+        super::verify_explicit_config_trust(&internal, &data_dir)
+            .expect("config inside data_dir is trusted");
+
+        let external = dir.path().join("evil.toml");
+        std::fs::write(&external, "version = 1\n").expect("write");
+        let err = super::verify_explicit_config_trust(&external, &data_dir)
+            .expect_err("untrusted config outside data_dir must fail closed");
+        assert!(format!("{err:#}").contains("untrusted"), "{err:#}");
+
+        // Pinning the external config allows it.
+        let mut store = hyperion_core::TrustedPolicies::default();
+        let key = std::fs::canonicalize(&external).expect("canon");
+        store.pin(
+            &key.to_string_lossy(),
+            &hyperion_core::policy_digest(b"version = 1\n"),
+        );
+        std::fs::write(
+            data_dir.join(hyperion_core::TRUSTED_POLICIES_FILENAME),
+            serde_json::to_vec(&store).expect("json"),
+        )
+        .expect("write store");
+        super::verify_explicit_config_trust(&external, &data_dir)
+            .expect("pinned external config is trusted");
+    }
 
     #[test]
     fn strict_spawn_failures_map_to_setup_error_only_in_strict_mode() {

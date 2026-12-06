@@ -288,6 +288,7 @@ pub fn relay_router(state: ControlState, static_fallback: Option<Router>) -> Rou
     router
         .fallback(relay_forbidden_handler)
         .layer(middleware::from_fn(relay_path_guard))
+        .layer(middleware::from_fn(security_headers))
 }
 
 async fn local_origin_host_guard(
@@ -724,5 +725,60 @@ mod tests {
         }
         assert!(state.mint_ws_ticket(now).is_none(), "cap must hold");
         assert!(state.mint_ws_ticket(now + WS_TICKET_TTL_MS + 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn relay_router_sets_security_headers() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let app = super::relay_router(state(), None);
+
+        // Allowed relay path (missing token -> 401) still carries security headers
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/escalations/esc_1")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            res.headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("frame-ancestors 'none'"))
+        );
+        assert_eq!(
+            res.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            res.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Blocked relay path (403) also carries security headers
+        let forbidden = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/audit")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(forbidden.headers().contains_key("content-security-policy"));
+        assert!(forbidden.headers().contains_key("referrer-policy"));
+        assert!(forbidden.headers().contains_key("x-content-type-options"));
     }
 }

@@ -63,6 +63,25 @@ sha256_file() {
   fi
 }
 
+verify_provenance() {
+  archive_path="$1"
+  require_provenance="${HYPERION_REQUIRE_PROVENANCE:-0}"
+
+  if command -v gh >/dev/null 2>&1 && gh attestation --help >/dev/null 2>&1; then
+    echo "Verifying GitHub SLSA build provenance for ${archive}..."
+    if gh attestation verify "$archive_path" --repo "$REPO"; then
+      echo "Verified SLSA build provenance for ${archive} via gh attestation."
+    else
+      fail "SLSA provenance verification failed for ${archive}"
+    fi
+  elif [ "$require_provenance" = "1" ]; then
+    fail "HYPERION_REQUIRE_PROVENANCE=1 is set, but 'gh' CLI with 'gh attestation' support is not installed"
+  else
+    echo "Note: 'gh' CLI (with 'gh attestation' support) not found; skipping SLSA provenance verification (SHA-256 verified)."
+    echo "      Install GitHub CLI ('gh') and set HYPERION_REQUIRE_PROVENANCE=1 to require provenance verification."
+  fi
+}
+
 main() {
   need_cmd curl
   need_cmd tar
@@ -91,6 +110,8 @@ main() {
   if [ "$actual_sha" != "$expected_sha" ]; then
     fail "SHA-256 checksum mismatch for ${archive} (expected ${expected_sha}, got ${actual_sha})"
   fi
+
+  verify_provenance "${tmpdir}/${archive}"
 
   tar -xzf "${tmpdir}/${archive}" -C "$tmpdir" hyperion
   mkdir -p "$INSTALL_DIR"

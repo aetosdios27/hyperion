@@ -406,7 +406,7 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
             if let Ok(WsServerEvent::EscalationCreated { escalation }) = rx.recv().await {
                 let path = escalation.capability_path.clone().expect("capability path");
                 let token = path.split_once("token=").expect("token").1.to_owned();
-                assert_eq!(escalation.rule_id.as_deref(), Some("aws:iam:ListUsers"));
+                assert_eq!(escalation.rule_id.as_deref(), Some("aws:iam:CreateUser"));
                 // Brokered AWS escalations are not editable (E3).
                 let edit = coordinator.decide(
                     &escalation.id,
@@ -443,7 +443,7 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
     let (status, headers, body) = send_signed(
         &h,
         Method::GET,
-        "/?Action=ListUsers&Version=2010-05-08",
+        "/?Action=CreateUser&UserName=bob&Version=2010-05-08",
         "iam",
         &[],
         b"",

@@ -4,6 +4,9 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = 'aetosdios27/hyperion'
 $Target = 'x86_64-pc-windows-msvc'
+# Note: On Windows, Hyperion installs by default into %LOCALAPPDATA%\hyperion\bin,
+# which is user-writable. Windows does not yet have a kernel-enforced --strict sandbox;
+# use `hyp docker run` or a remote VM + `hyp gateway` for hard isolation.
 $InstallDir = if ($env:HYPERION_INSTALL_DIR) {
     $env:HYPERION_INSTALL_DIR
 } else {
@@ -63,6 +66,30 @@ try {
         throw "SHA-256 checksum mismatch for $Archive (expected $ExpectedSha, got $ActualSha)."
     }
 
+    $RequireProvenance = $env:HYPERION_REQUIRE_PROVENANCE -eq '1'
+    $GhCmd = Get-Command gh -ErrorAction SilentlyContinue
+    $GhSupportsAttestation = $false
+    if ($GhCmd) {
+        & $GhCmd.Source attestation --help *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $GhSupportsAttestation = $true
+        }
+    }
+
+    if ($GhSupportsAttestation) {
+        Write-Host "Verifying GitHub SLSA build provenance for $Archive..."
+        & $GhCmd.Source attestation verify $ArchivePath --repo $Repo
+        if ($LASTEXITCODE -ne 0) {
+            throw "SLSA provenance verification failed for $Archive."
+        }
+        Write-Host "Verified SLSA build provenance for $Archive via gh attestation."
+    } elseif ($RequireProvenance) {
+        throw "HYPERION_REQUIRE_PROVENANCE=1 is set, but 'gh' CLI with 'gh attestation' support was not found."
+    } else {
+        Write-Host "Note: 'gh' CLI (with 'gh attestation' support) not found; skipping SLSA provenance verification (SHA-256 verified)."
+        Write-Host "      Install GitHub CLI ('gh') and set `$env:HYPERION_REQUIRE_PROVENANCE='1' to require provenance verification."
+    }
+
     $ExtractDir = Join-Path $TempDir 'extracted'
     Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
@@ -74,6 +101,8 @@ try {
     Copy-Item -Path $ExeSrc -Destination $HypDst -Force
 
     Write-Host "Installed hyperion $Version to $ExeDst (alias: hyp.exe)"
+    Write-Host "Note: Installed to $InstallDir (user-writable; default %LOCALAPPDATA%\hyperion\bin)."
+    Write-Host '      Windows does not yet have a kernel-enforced --strict sandbox; use `hyp docker run` or a remote VM + `hyp gateway` for hard isolation.'
 
     $UserPath = [System.Environment]::GetEnvironmentVariable('Path', 'User')
     $Entries = if ($UserPath) { $UserPath -split ';' } else { @() }

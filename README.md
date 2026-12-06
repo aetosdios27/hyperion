@@ -63,7 +63,7 @@ hyp doctor --deep
 
 > **Shorthand:** `hyp <agent>` is equivalent to `hyp run -- <agent>` (e.g. `hyp codex`, `hyp opencode`, `hyp claude`, `hyp python agent.py`).
 >
-> **macOS note for Go CLIs (`gh`, `kubectl`):** Linux Go reads `SSL_CERT_FILE` automatically; on macOS, Go's `crypto/x509` reads the system Keychain, so trust `~/.hyperion/ca.pem` in your login keychain if wrapping Go binaries on macOS.
+> **CA trust scope (env vars only — never system/keychain trust):** Hyperion injects its local MITM CA exclusively via per-process environment variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`). **Do not** add `~/.hyperion/ca.pem` to the macOS login keychain or OS system trust store: trusting a local agent MITM CA system-wide exposes every browser and non-agent application on the host to that CA key. For macOS Go binaries (`gh`, `kubectl`) that ignore `SSL_CERT_FILE` in favor of the macOS Keychain, run them inside a Linux container via `hyp docker run` instead.
 
 ---
 
@@ -73,7 +73,7 @@ Clear boundary between what works in the binary today and what is queued next:
 
 | Capability | Status | Command / Notes |
 | --- | --- | --- |
-| **Ghost Credentials (`HYP_GHOST_*`) + `.env` smart ghosting** | **Shipped (`v0.2`)** | `hyp env ghost`, `hyp secret set`, host-pinned header/body/URI swap, zeroized memory |
+| **Ghost Credentials (`HYP_GHOST_*`) + `.env` smart ghosting** | **Shipped (`v0.2`)** | `hyp env ghost`, `hyp secret set`, host-pinned header/URI swap (body substitution OFF by default unless explicitly opted in), zeroized memory |
 | **Mid-flight TLS Freeze-and-Escalate + native surfaces** | **Shipped (`v0.2`)** | Inline PTY drawer, `tmux` popup, operator-authenticated local UI, `--tunnel` relay, Slack & HMAC webhooks |
 | **Cross-runtime CA bundle + `hyp doctor --deep` / `--fix`** | **Shipped (`v0.2`)** | Merged `ca-bundle.pem`, `NODE_USE_ENV_PROXY=1`, `ALL_PROXY` strip, live loopback probe across `curl`/`python3`/`node`/`bun`/`deno` |
 | **Revocable Capability Leases (`hyp lease`)** | **Shipped (`v0.2`)** | Time-bounded scoped leases (`github:read`, `stripe:write`, declarative `policy:<name>`) |
@@ -121,8 +121,17 @@ Hyperion is engineered fail-closed with deterministic wire guarantees—not prob
 - **Memory & secret hygiene:** `#![forbid(unsafe_code)]` across all workspace crates; zero `.unwrap()`/`.expect()` in proxy request paths; secrets wrapped in `zeroize::Zeroizing` and compared in constant time (`subtle`); never logged to stdout, errors, or SQLite.
 - **Host-pinned substitution & LLM body protection:** Built-in provider host bindings (`api.github.com`, `api.stripe.com`, `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, etc.), Trust-On-First-Use (TOFU) host pinning for custom `.env` secrets, and hard blocking of secret substitution inside LLM inference request bodies.
 - **Streaming response scrubbing & bounded compression fallback:** Rolling-window `StreamScrubber` scrubs raw, percent-encoded, standard/URL-safe Base64, HTTP Basic Auth, and JSON-escaped secret forms across chunked/SSE responses. Forces `Accept-Encoding: identity` and falls back to bounded `gzip`/`deflate` decompression + scrubbing (16 MiB / 20× ratio cap) if an upstream ignores `Accept-Encoding`.
-- **Locked-down local control plane:** `127.0.0.1:8788` requires a 32-byte per-session operator token (`~/.hyperion/control.token`, `0600`) with strict `Origin`/`Host` loopback allowlisting (blocking agent self-approval and browser CSWSH) and `HttpOnly; SameSite=Strict` cookie bootstrap for the browser dashboard. Public `--relay` isolates strictly to single-use HMAC-SHA256 capability URLs.
-- **Honest trust boundaries:** See [`SECURITY.md`](./SECURITY.md) for the full threat model distinguishing local same-UID `hyp run` ergonomics from sterile container isolation via `hyp docker run` / `hyp gateway`.
+- **Locked-down local control plane:** `127.0.0.1:8788` requires a 32-byte per-session operator token (kept strictly in memory for `hyp run`, or `0600` token files for daemon mode) with strict `Origin`/`Host` loopback allowlisting (blocking agent self-approval and browser CSWSH). Public `--tunnel` / `--relay` isolates strictly to single-use HMAC-SHA256 capability URLs and routes redacted escalation metadata (never real secrets) through Cloudflare's `trycloudflare.com` relay.
+
+### Three-Tier Security Model
+
+Hyperion draws an explicit boundary between cooperative ergonomic isolation and kernel-enforced containment:
+
+1. **Default mode (`hyp run`, Linux / macOS / Windows):** Keeps real secrets out of agent environment variables, prompts, and logs; intercepts cooperative HTTP/S, Postgres, Redis, MySQL, AWS, and SSH-agent traffic; body substitution is **OFF by default** (header-only unless explicitly opted in); `hyp run` keeps its operator token in memory; and `SSH_AUTH_SOCK` is stripped unless `--ssh-agent` is enabled. Same-OS-user processes still share user-level filesystem privileges.
+2. **Strict mode (`hyp run --strict`, Linux 5.13+ Landlock):** Kernel-enforced isolation without root — `$HOME` is read-only, well-known credential paths (`~/.hyperion`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.npmrc`, `~/.kube`, `~/.docker`, etc.) are hidden, writes are restricted to the workspace and `/tmp`, outbound sockets are restricted to Hyperion's own loopback listeners, and unmatched hosts default to Freeze.
+3. **macOS & Windows:** No kernel-enforced `--strict` sandbox yet (`--strict` fails closed on unsupported OSes). For hard isolation on macOS or Windows, use `hyp docker run` or a remote VM + `hyp gateway`.
+
+See [`SECURITY.md`](./SECURITY.md) for the full threat model, protocol guard guarantees, and vulnerability disclosure policy.
 
 ---
 
