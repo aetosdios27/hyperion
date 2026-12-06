@@ -689,6 +689,9 @@ pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
         EnvCommand::Hydrate(hydrate_args) => {
             crate::hydrate_cmd::run_env_hydrate(data_dir, hydrate_args).await
         }
+        EnvCommand::Share(share_args) => {
+            crate::hydrate_cmd::run_lease_share(data_dir, share_args).await
+        }
     }
 }
 

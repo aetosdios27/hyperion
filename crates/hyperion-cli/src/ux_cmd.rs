@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,8 +27,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::cli::{Cli, CompletionArgs, DoctorArgs, StatusArgs, VersionArgs};
+use crate::cli::{Cli, CompletionArgs, DoctorArgs, HookArgs, StatusArgs, VersionArgs};
 use crate::env_cmd::{Classification, classify};
+use crate::hook_cmd::{HookShell, render_hook_script};
 use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, DEFAULT_DOTENV_FILENAME, DISABLE_KEYRING_ENV,
@@ -87,106 +88,29 @@ pub fn print_root_help(argv0: Option<&str>) {
 
     anstream::println!("{}", paint(BOLD, "USAGE"));
     anstream::println!("  {bin} [flags] <subcommand> [command flags]");
-    anstream::println!(
-        "  {bin} <agent-cmd>...    {}",
-        paint(
-            DIM,
-            format!("Shorthand for \"{bin} run -- <agent-cmd>...\"")
-        )
-    );
+    anstream::println!("  {bin} [run flags] <agent-cmd> [args...]");
     anstream::println!();
 
     anstream::println!("{}", paint(BOLD, "QUICK START"));
     anstream::println!(
-        "  {}        {}",
-        paint(GHOST, format!("{bin} <agent>")),
-        "Run any agent behind Hyperion (codex, opencode, claude, python agent.py)"
+        "  {}        Run an agent behind Hyperion",
+        paint(GHOST, format!("{bin} claude"))
     );
     anstream::println!(
-        "  {}        {}",
-        paint(GHOST, format!("{bin} doctor")),
-        "Verify local CA, vault, policy, and integrations"
+        "  {}   Run with the strict sandbox",
+        paint(GHOST, format!("{bin} -S claude"))
+    );
+    anstream::println!(
+        "  {}        Verify your setup",
+        paint(GHOST, format!("{bin} doctor"))
     );
     anstream::println!();
 
-    print_group(
-        "RUN",
-        &[
-            (
-                "run",
-                "Run a command inside an ephemeral proxy with Ghost Credentials",
-            ),
-            ("up", "Start the long-running proxy and approval dashboard"),
-            (
-                "docker",
-                "Run a Docker container behind a lease-gated egress gateway",
-            ),
-            (
-                "gateway",
-                "Run a split-plane egress gateway for containers and sandboxes",
-            ),
-        ],
-    );
-
-    print_group(
-        "SECRETS & POLICY",
-        &[
-            ("secret", "Store, list, and remove Ghost Credential secrets"),
-            (
-                "env",
-                "Convert .env files into committable HYP_GHOST_* placeholders",
-            ),
-            ("lease", "Mint, list, and revoke scoped Capability Leases"),
-            ("notify", "Manage the webhook HMAC signing secret"),
-        ],
-    );
-
-    print_group(
-        "APPROVALS & INTEGRATIONS",
-        &[
-            (
-                "audit",
-                "Inspect recorded requests and decisions from the SQLite ledger",
-            ),
-            (
-                "prompt",
-                "Open a native terminal permission card for a frozen request",
-            ),
-            ("mcp", "Run Hyperion's stdio MCP server"),
-            (
-                "adapter",
-                "Detect AI harnesses and install Hyperion MCP configs",
-            ),
-        ],
-    );
-
-    print_group(
-        "SETUP & DIAGNOSTICS",
-        &[
-            (
-                "status",
-                "Show active config, vault, CA, leases, and ledger state",
-            ),
-            (
-                "doctor",
-                "Diagnose setup, permissions, and integrations with fix hints",
-            ),
-            (
-                "init",
-                "Initialize data dir, local MITM CA, starter policy, and ledger",
-            ),
-            ("version", "Print Hyperion version and build target info"),
-            (
-                "update",
-                "Check for and install the latest verified release",
-            ),
-            (
-                "uninstall",
-                "Remove local CA, data, shell hooks, and binaries",
-            ),
-            ("completion", "Generate shell tab-completion scripts"),
-        ],
-    );
+    let cli = Cli::command();
+    print_group(&cli, "RUN", &["run", "up", "docker"]);
+    print_group(&cli, "SECRETS & LEASES", &["env", "secret", "lease"]);
+    print_group(&cli, "APPROVALS & INTEGRATIONS", &["audit", "mcp"]);
+    print_group(&cli, "SETUP & DIAGNOSTICS", &["doctor", "shell", "system"]);
 
     anstream::println!("{}", paint(BOLD, "FLAGS"));
     anstream::println!(
@@ -200,12 +124,18 @@ pub fn print_root_help(argv0: Option<&str>) {
         format!("Show help (use \"{bin} <subcommand> --help\" for subcommand flags)")
     );
     anstream::println!("  {:<18} {}", "-V, --version", "Print version");
+    anstream::println!();
+    anstream::println!("Run {bin} run --help for flags such as --strict, --scope, and --ttl.");
 }
 
-fn print_group(title: &str, entries: &[(&str, &str)]) {
+fn print_group(cli: &clap::Command, title: &str, names: &[&str]) {
     anstream::println!("{}", paint(ACCENT, title));
-    for (name, desc) in entries {
-        anstream::println!("  {}  {desc}", paint(BOLD, format!("{name:<12}")));
+    for name in names {
+        if let Some(command) = cli.find_subcommand(name).filter(|cmd| !cmd.is_hide_set())
+            && let Some(about) = command.get_about()
+        {
+            anstream::println!("  {}  {about}", paint(BOLD, format!("{name:<12}")));
+        }
     }
     anstream::println!();
 }
@@ -263,9 +193,26 @@ pub fn cmd_completion(args: CompletionArgs) -> Result<()> {
         );
     }
 
-    let mut cmd = Cli::command();
-    clap_complete::generate(args.shell, &mut cmd, bin_name, &mut io::stdout());
+    write_completion(args.shell, bin_name, &mut io::stdout());
     Ok(())
+}
+
+pub fn cmd_shell_init(args: HookArgs) -> Result<()> {
+    let completion_shell = match args.shell {
+        HookShell::Zsh => clap_complete::Shell::Zsh,
+        HookShell::Bash => clap_complete::Shell::Bash,
+        HookShell::Fish => clap_complete::Shell::Fish,
+    };
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(render_hook_script(args.shell).as_bytes())?;
+    stdout.write_all(b"\n")?;
+    write_completion(completion_shell, "hyp", &mut stdout);
+    stdout.flush()?;
+    Ok(())
+}
+
+fn write_completion(shell: clap_complete::Shell, bin_name: &str, out: &mut dyn Write) {
+    clap_complete::generate(shell, &mut Cli::command(), bin_name, out);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1110,7 +1057,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                     id: "policy".to_owned(),
                     status: CheckStatus::Fail,
                     message: "policy configures [notifications].webhook_url without a vault signing secret".to_owned(),
-                    remediation: Some("hyp notify set-secret".to_owned()),
+                    remediation: Some("hyp secret set --webhook".to_owned()),
                 });
             } else {
                 checks.push(DoctorCheck {
@@ -1481,7 +1428,7 @@ fn check_default_ports() -> DoctorCheck {
                 busy.join(", ")
             ),
             remediation: Some(
-                "pass --proxy-addr / --control-addr if running a second instance".to_owned(),
+                "pass --listen / --control-addr if running a second instance".to_owned(),
             ),
         }
     }

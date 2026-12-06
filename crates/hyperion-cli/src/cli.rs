@@ -1,8 +1,11 @@
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{
+    ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind,
+};
 use hyperion_core::CapabilityScope;
 use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
 
@@ -26,9 +29,61 @@ pub struct Cli {
     pub command: Command,
 }
 
+impl Cli {
+    /// Parse the full CLI, including run options supplied before an external command.
+    pub fn try_parse_invocation(mut argv: Vec<OsString>) -> Result<Self, clap::Error> {
+        // A leading --dir belongs to Hyperion in either form. Stop before the first
+        // other token so arguments following the child command stay untouched.
+        let mut first = 1;
+        while let Some(arg) = argv.get(first).and_then(|arg| arg.to_str()) {
+            if arg == "--dir" {
+                first += 2;
+            } else if arg.starts_with("--dir=") {
+                first += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(arg) = argv.get(first).and_then(|arg| arg.to_str())
+            && is_run_option(arg)
+        {
+            argv.insert(1, "run".into());
+            let mut matches = Self::command()
+                .mut_subcommand("run", |run| {
+                    // The shorthand must reject misspelled flags before the child.
+                    // Once its name is seen, trailing_var_arg forwards every token.
+                    run.mut_arg("cmd", |child| child.allow_hyphen_values(false))
+                })
+                .try_get_matches_from(argv)?;
+            return Self::from_arg_matches_mut(&mut matches);
+        }
+        Self::try_parse_from(argv)
+    }
+}
+
+fn is_run_option(token: &str) -> bool {
+    if !token.starts_with('-') {
+        return false;
+    }
+    let run = RunArgs::augment_args(clap::Command::new("run"));
+    if let Some(long) = token.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or_default();
+        return run.get_arguments().any(|arg| {
+            arg.get_long() == Some(name)
+                || arg
+                    .get_all_aliases()
+                    .is_some_and(|aliases| aliases.contains(&name))
+        });
+    }
+    let short = token.chars().nth(1);
+    run.get_arguments()
+        .any(|arg| short.is_some() && arg.get_short() == short)
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize Hyperion data directory, local MITM CA, starter policy, and audit ledger.
+    /// Initialize the data directory, local CA, and starter policy.
+    #[command(hide = true)]
     Init(InitArgs),
 
     /// Manage Ghost Credential secrets in the encrypted vault.
@@ -38,9 +93,10 @@ pub enum Command {
     Env(EnvArgs),
 
     /// Manage the vault-held secret that signs escalation webhooks.
+    #[command(hide = true)]
     Notify(NotifyArgs),
 
-    /// Start the long-running Hyperion proxy and control-plane dashboard.
+    /// Start the proxy and approval dashboard.
     Up(UpArgs),
 
     /// Run a command inside an ephemeral Hyperion proxy session with Ghost Credentials.
@@ -53,47 +109,93 @@ pub enum Command {
     Lease(LeaseArgs),
 
     /// Run a split-plane, lease-authenticated egress gateway for containers and sandboxes.
+    #[command(hide = true)]
     Gateway(GatewayArgs),
 
     /// Run a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
     Docker(DockerArgs),
 
-    /// Run Hyperion's stdio MCP server (notify-only: lists pending escalations; approvals stay out-of-band).
+    /// Serve MCP or configure AI harness integrations.
     Mcp(McpArgs),
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
+    #[command(hide = true)]
     Adapter(AdapterArgs),
 
     /// Open a native terminal permission card for a frozen escalation.
+    #[command(hide = true)]
     Prompt(PromptArgs),
 
     /// Show active Hyperion state: CA, vault, policy, leases, and ledger.
+    #[command(hide = true)]
     Status(StatusArgs),
 
     /// Diagnose Hyperion setup, permissions, and integrations with actionable fix hints.
     Doctor(DoctorArgs),
 
     /// Print Hyperion version and build target metadata.
+    #[command(hide = true)]
     Version(VersionArgs),
 
     /// Check for and (on Linux/macOS) install the latest verified Hyperion release.
+    #[command(hide = true)]
     Update(UpdateArgs),
 
     /// Remove Hyperion's local CA, data, shell hooks, and binaries.
+    #[command(hide = true)]
     Uninstall(UninstallArgs),
 
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
+    #[command(hide = true)]
     Completion(CompletionArgs),
 
     /// Output a lightweight shell hook (zsh, bash, fish) that auto-routes ghosted directories.
+    #[command(hide = true)]
     Hook(HookArgs),
 
     /// Trust, lock, or inspect a repo-local `hyperion.toml` (anti-tamper pinning).
+    #[command(hide = true)]
     Policy(PolicyArgs),
+
+    /// Generate shell hooks and completions.
+    Shell {
+        #[command(subcommand)]
+        command: ShellCommand,
+    },
+
+    /// Set up Hyperion, inspect its state, and manage the installation.
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
 
     /// Shorthand for `hyp run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SystemCommand {
+    /// Initialize the data directory, local CA, and starter policy.
+    Init(InitArgs),
+    /// Show local CA, vault, policy, leases, and ledger state.
+    Status(StatusArgs),
+    /// Trust, lock, or inspect a repo-local policy.
+    Policy(PolicyArgs),
+    /// Check for and install the latest verified release.
+    Update(UpdateArgs),
+    /// Remove local Hyperion data, hooks, and binaries.
+    Uninstall(UninstallArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShellCommand {
+    /// Generate a hook that auto-routes commands in ghosted directories.
+    Hook(HookArgs),
+    /// Generate tab completions.
+    Completion(CompletionArgs),
+    /// Generate both the hook and tab completions.
+    Init(HookArgs),
 }
 
 #[derive(Debug, Args)]
@@ -130,20 +232,31 @@ pub struct SecretArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SecretCommand {
-    /// Store a secret under HYP_GHOST_<NAME>.
+    /// Store a Ghost Credential or the webhook signing secret.
     Set(SecretSetArgs),
 
     /// List configured secret names and HYP_GHOST_<NAME> placeholders.
+    #[command(visible_alias = "ls")]
     List,
 
-    /// Remove a secret from the vault.
+    /// Remove a Ghost Credential or the webhook signing secret.
     Rm(SecretRmArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
     /// Secret name (normalized to uppercase, e.g. STRIPE_API_KEY).
+    #[arg(
+        default_value = "",
+        hide_default_value = true,
+        required_unless_present = "webhook",
+        conflicts_with = "webhook"
+    )]
     pub name: String,
+
+    /// Store the HMAC secret that signs escalation webhooks.
+    #[arg(long, conflicts_with = "value")]
+    pub webhook: bool,
 
     /// Read the secret value from stdin (trailing newline trimmed).
     #[arg(long, conflicts_with = "value")]
@@ -157,7 +270,17 @@ pub struct SecretSetArgs {
 #[derive(Debug, Args)]
 pub struct SecretRmArgs {
     /// Secret name (e.g. STRIPE_API_KEY or HYP_GHOST_STRIPE_API_KEY).
+    #[arg(
+        default_value = "",
+        hide_default_value = true,
+        required_unless_present = "webhook",
+        conflicts_with = "webhook"
+    )]
     pub name: String,
+
+    /// Remove the HMAC secret that signs escalation webhooks.
+    #[arg(long)]
+    pub webhook: bool,
 }
 
 #[derive(Debug, Args)]
@@ -207,8 +330,12 @@ pub enum EnvCommand {
     /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.
     Status(EnvStatusArgs),
 
-    /// Hydrate missing HYP_GHOST_* secrets in .env into ~/.hyperion from an encrypted bundle, Doppler, or 1Password.
+    /// Import missing Ghost Credentials from an encrypted bundle, Doppler, or 1Password.
+    #[command(name = "import", alias = "hydrate")]
     Hydrate(crate::hydrate_cmd::EnvHydrateArgs),
+
+    /// Encrypt selected vault secrets for a recipient's SSH public key with an expiration.
+    Share(crate::hydrate_cmd::LeaseShareArgs),
 }
 
 #[derive(Debug, Args)]
@@ -246,37 +373,127 @@ pub struct EnvGhostArgs {
     pub skip: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug)]
 pub struct EnvUnghostArgs {
-    /// Keys to restore (space- or comma-separated). Required unless --config is given.
-    #[arg(
-        value_name = "KEY",
-        value_delimiter = ',',
-        value_parser = crate::env_cmd::parse_env_key_arg,
-        conflicts_with = "config"
-    )]
     pub keys: Vec<String>,
+    pub config: bool,
+    pub allow_secret: bool,
+    pub dry_run: bool,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct EnvUnghostInput {
+    /// Keys to restore (space- or comma-separated). Required unless --config is given.
+    ///
+    /// An optional PATH can be given alongside keys or with --config. Use a filename
+    /// with a dot, a path such as ./envfile, or --file to distinguish it from a key.
+    #[arg(value_name = "KEY|PATH")]
+    positional: Vec<OsString>,
 
     /// Restore every ghosted key whose vault value classifies as non-secret config.
-    #[arg(long, conflicts_with_all = ["keys", "allow_secret"])]
-    pub config: bool,
+    #[arg(long, conflicts_with = "allow_secret")]
+    config: bool,
 
     /// Also restore named keys whose values look like secrets, writing them to disk in plaintext.
-    #[arg(long, requires = "keys")]
-    pub allow_secret: bool,
+    #[arg(long)]
+    allow_secret: bool,
 
     /// Preview planned restores without modifying the file.
     #[arg(long)]
-    pub dry_run: bool,
+    dry_run: bool,
 
     /// Path to the .env file to rewrite (defaults to .env).
-    #[arg(
-        short = 'f',
-        long = "file",
-        default_value = ".env",
-        value_name = "PATH"
-    )]
-    pub path: PathBuf,
+    #[arg(short, long, value_name = "PATH")]
+    file: Option<PathBuf>,
+}
+
+impl Args for EnvUnghostArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        EnvUnghostInput::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        EnvUnghostInput::augment_args_for_update(cmd)
+    }
+}
+
+impl FromArgMatches for EnvUnghostArgs {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        EnvUnghostInput::from_arg_matches(matches)?.try_into()
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        EnvUnghostInput::from_arg_matches_mut(matches)?.try_into()
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        let mut input = EnvUnghostInput {
+            positional: self.keys.iter().map(OsString::from).collect(),
+            config: self.config,
+            allow_secret: self.allow_secret,
+            dry_run: self.dry_run,
+            file: (self.path != Path::new(".env")).then(|| self.path.clone()),
+        };
+        if matches.contains_id("positional") {
+            input.file = None;
+        }
+        input.update_from_arg_matches(matches)?;
+        *self = input.try_into()?;
+        Ok(())
+    }
+}
+
+impl TryFrom<EnvUnghostInput> for EnvUnghostArgs {
+    type Error = clap::Error;
+
+    fn try_from(input: EnvUnghostInput) -> Result<Self, Self::Error> {
+        let mut keys = Vec::new();
+        let mut path = input.file;
+        for token in input.positional {
+            let bytes = token.as_encoded_bytes();
+            if bytes.contains(&b'.')
+                || bytes.contains(&b'/')
+                || (cfg!(windows) && bytes.contains(&b'\\'))
+            {
+                if path.replace(token.into()).is_some() {
+                    return Err(clap::Error::raw(
+                        ErrorKind::ArgumentConflict,
+                        "pass one env file path, either as a positional PATH or with --file",
+                    ));
+                }
+            } else {
+                let raw = token.to_str().ok_or_else(|| {
+                    clap::Error::raw(ErrorKind::InvalidUtf8, "env key names must be UTF-8")
+                })?;
+                for key in raw.split(',') {
+                    keys.push(
+                        crate::env_cmd::parse_env_key_arg(key)
+                            .map_err(|err| clap::Error::raw(ErrorKind::ValueValidation, err))?,
+                    );
+                }
+            }
+        }
+        if input.config && (!keys.is_empty() || input.allow_secret) {
+            return Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "--config cannot be combined with KEY arguments or --allow-secret",
+            ));
+        }
+        if input.allow_secret && keys.is_empty() {
+            return Err(clap::Error::raw(
+                ErrorKind::MissingRequiredArgument,
+                "--allow-secret requires at least one KEY",
+            ));
+        }
+        Ok(Self {
+            keys,
+            config: input.config,
+            allow_secret: input.allow_secret,
+            dry_run: input.dry_run,
+            path: path.unwrap_or_else(|| PathBuf::from(".env")),
+        })
+    }
 }
 
 #[derive(Debug, Args)]
@@ -288,6 +505,10 @@ pub struct EnvStatusArgs {
 
 #[derive(Debug, Args)]
 pub struct UpArgs {
+    /// Serve a lease-authenticated egress gateway for containers.
+    #[arg(long)]
+    pub gateway: bool,
+
     /// Path to hyperion.toml policy configuration.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -315,7 +536,7 @@ pub struct UpArgs {
     pub no_env_file: bool,
 
     /// Address to bind the MITM HTTP/S proxy listener.
-    #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
+    #[arg(long = "listen", alias = "proxy-addr", default_value = DEFAULT_PROXY_ADDR)]
     pub proxy_addr: SocketAddr,
 
     /// Address to bind the localhost control-plane dashboard & API.
@@ -380,7 +601,7 @@ pub struct GatewayArgs {
 
     /// Address to bind the lease-authenticated proxy data plane (defaults to loopback; pass a
     /// trusted bridge IP like 172.17.0.1:8787 for containers).
-    #[arg(long, default_value = DEFAULT_PROXY_ADDR)]
+    #[arg(long, alias = "proxy-addr", default_value = DEFAULT_PROXY_ADDR)]
     pub listen: SocketAddr,
 
     /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
@@ -417,6 +638,25 @@ pub struct GatewayArgs {
     pub no_popup: bool,
 }
 
+impl From<UpArgs> for GatewayArgs {
+    fn from(args: UpArgs) -> Self {
+        Self {
+            config: args.config,
+            presets: args.presets,
+            no_default_preset: args.no_default_preset,
+            env_files: args.env_files,
+            no_env_file: args.no_env_file,
+            listen: args.proxy_addr,
+            control_addr: args.control_addr,
+            relay_addr: args.relay_addr,
+            public_url: args.public_url,
+            tunnel: args.tunnel,
+            surface: args.surface,
+            no_popup: args.no_popup,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct DockerArgs {
     #[command(subcommand)]
@@ -433,8 +673,8 @@ pub enum DockerCommand {
 pub struct DockerRunArgs {
     /// Capability scope(s) granted to the container's ephemeral lease (repeatable, required).
     #[arg(
-        long = "lease-scope",
-        visible_alias = "scope",
+        long = "scope",
+        alias = "lease-scope",
         value_name = "SCOPE",
         required = true,
         value_parser = parse_scope_arg
@@ -444,7 +684,8 @@ pub struct DockerRunArgs {
     /// Lifetime of the container's ephemeral lease, e.g. 15m, 1h, 8h (default 8h, max 7d).
     /// The lease is always revoked when the container exits; the TTL bounds a crash of `hyp`.
     #[arg(
-        long = "lease-ttl",
+        long = "ttl",
+        alias = "lease-ttl",
         value_name = "DURATION",
         default_value = "8h",
         value_parser = parse_lease_ttl
@@ -453,7 +694,7 @@ pub struct DockerRunArgs {
 
     /// Address to bind the lease-authenticated proxy data plane (default 0.0.0.0:0 so
     /// host.docker.internal:host-gateway reaches it on an ephemeral port).
-    #[arg(long, default_value = "0.0.0.0:0")]
+    #[arg(long, alias = "proxy-addr", default_value = "0.0.0.0:0")]
     pub listen: SocketAddr,
 
     /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
@@ -569,7 +810,7 @@ pub struct RunArgs {
     pub secrets: Vec<String>,
 
     /// Address to bind the ephemeral MITM proxy listener.
-    #[arg(long, default_value = "127.0.0.1:0")]
+    #[arg(long = "listen", alias = "proxy-addr", default_value = "127.0.0.1:0")]
     pub proxy_addr: SocketAddr,
 
     /// Address to bind the ephemeral control-plane server.
@@ -589,7 +830,7 @@ pub struct RunArgs {
     pub tunnel: bool,
 
     /// Wrap the target command with `sandbox-agent`.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub sandbox_agent: bool,
 
     /// Disable wrapping the child command in a PTY (skips the in-terminal overlay).
@@ -604,13 +845,14 @@ pub struct RunArgs {
 
     /// Bind an ephemeral Capability Lease to this session: every outbound request must fit
     /// one of these scopes (repeatable). The lease is revoked when the command exits.
-    #[arg(long = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
+    #[arg(long = "scope", alias = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
     pub lease_scopes: Vec<CapabilityScope>,
 
     /// Lifetime of the session lease, e.g. 15m, 1h, 24h (default 8h, max 7d). The lease is
     /// revoked when the command exits; the TTL bounds a crash of `hyp` itself.
     #[arg(
-        long = "lease-ttl",
+        long = "ttl",
+        alias = "lease-ttl",
         value_name = "DURATION",
         value_parser = parse_lease_ttl,
         requires = "lease_scopes"
@@ -641,8 +883,12 @@ pub struct RunArgs {
     /// Kernel-enforced sandbox (Linux Landlock ABI 4+ or macOS Seatbelt): the command may only open TCP
     /// connections to this run's Hyperion listeners and cannot read the Hyperion data dir or
     /// write the policy. Refuses to start where it cannot be enforced.
-    #[arg(long)]
+    #[arg(short = 'S', long)]
     pub strict: bool,
+
+    /// Run without a kernel sandbox or the legacy sandbox-agent wrapper.
+    #[arg(long, conflicts_with_all = ["strict", "sandbox_agent"])]
+    pub no_sandbox: bool,
 
     /// Command and arguments to execute.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -676,12 +922,14 @@ pub enum LeaseCommand {
     Mint(LeaseMintArgs),
 
     /// List leases (active only unless --all).
+    #[command(visible_alias = "ls")]
     List(LeaseListArgs),
 
     /// Revoke a lease; the proxy denies it from the next request on.
     Revoke(LeaseRevokeArgs),
 
     /// Encrypt selected vault secrets with a UTC TTL directly to a recipient's SSH public key.
+    #[command(hide = true)]
     Share(crate::hydrate_cmd::LeaseShareArgs),
 }
 
@@ -726,11 +974,11 @@ pub struct LeaseMintArgs {
     /// Capability scope (repeatable): github:read, github:pr, stripe:read, stripe:write,
     /// vercel:preview, vercel:prod, cloudflare:read, resend:send, or
     /// custom:<host>:<METHODS>[:<path_prefix>].
-    #[arg(long = "scope", value_name = "SCOPE", required = true, value_parser = parse_scope_arg)]
+    #[arg(long = "scope", alias = "lease-scope", value_name = "SCOPE", required = true, value_parser = parse_scope_arg)]
     pub scopes: Vec<CapabilityScope>,
 
     /// Lease lifetime, e.g. 30s, 15m, 1h, 24h (max 7d).
-    #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = parse_lease_ttl)]
+    #[arg(long, alias = "lease-ttl", value_name = "DURATION", default_value = "30m", value_parser = parse_lease_ttl)]
     pub ttl: Duration,
 
     /// Print the lease (including its one-time token) as JSON.
@@ -758,14 +1006,41 @@ pub struct LeaseRevokeArgs {
 
 #[derive(Debug, Args)]
 pub struct McpArgs {
+    #[command(subcommand)]
+    pub command: Option<McpCommand>,
+
     /// Base URL of the running Hyperion localhost control plane.
     #[arg(
         long,
+        global = true,
         env = "HYPERION_CONTROL_URL",
         default_value = "http://127.0.0.1:8788",
         value_name = "URL"
     )]
     pub control_url: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Serve pending escalations over stdio. Approvals stay out of band.
+    Serve,
+    /// Detect installed AI harnesses and their approval surfaces.
+    Detect,
+    /// Print the MCP or hook configuration for a harness.
+    Print {
+        /// Target AI harness or ADE.
+        #[arg(value_enum)]
+        harness: HarnessKind,
+    },
+    /// Preview or apply a Hyperion MCP entry in a harness configuration file.
+    Install {
+        /// Target AI harness or ADE.
+        #[arg(value_enum)]
+        harness: HarnessKind,
+        /// Write the configuration and back up any existing file.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -887,3 +1162,6 @@ pub struct CompletionArgs {
     #[arg(long = "bin", default_value = "hyp", value_name = "NAME")]
     pub bin_name: String,
 }
+
+#[cfg(test)]
+mod tests;

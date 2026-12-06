@@ -543,23 +543,40 @@ fn run_strict_refuses_to_start_when_unsupported() {
     let work = tempdir().expect("work");
     let marker = work.path().join("child-ran");
 
-    let out = cli_cmd(home.path(), work.path())
-        .args(["run", "--no-pty", "--strict", "--", "touch"])
-        .arg(&marker)
-        .env(SIMULATE_UNSUPPORTED_ENV, "1")
-        .output()
-        .expect("hyperion run --strict");
-    assert_eq!(
-        out.status.code(),
-        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
-        "must refuse to start with the setup-failure code"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("--strict cannot be enforced"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(!marker.exists(), "child must never run unsandboxed");
+    for args in [
+        &["run", "--no-pty", "--strict", "--", "touch"][..],
+        &["--strict", "touch"][..],
+        &["-S", "touch"][..],
+    ] {
+        let out = cli_cmd(home.path(), work.path())
+            .args(args)
+            .arg(&marker)
+            .env(SIMULATE_UNSUPPORTED_ENV, "1")
+            .output()
+            .expect("hyperion strict invocation");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(SANDBOX_SETUP_FAILED_EXIT)),
+            "{args:?} must refuse to start with the setup-failure code"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--strict cannot be enforced"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!marker.exists(), "{args:?} must never run unsandboxed");
+    }
+
+    for args in [&["touch"][..], &["--no-sandbox", "touch"][..]] {
+        let out = cli_cmd(home.path(), work.path())
+            .args(args)
+            .arg(&marker)
+            .env(SIMULATE_UNSUPPORTED_ENV, "1")
+            .output()
+            .expect("hyperion regular invocation");
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        fs::remove_file(&marker).expect("child ran");
+    }
 }
 
 #[test]

@@ -843,8 +843,8 @@ fn e2e_notify_signing_secret_vault_lifecycle_and_fail_closed() {
     );
     let missing_stderr = String::from_utf8_lossy(&missing_secret_out.stderr);
     assert!(
-        missing_stderr.contains("hyp notify set-secret"),
-        "expected hint to run hyp notify set-secret; stderr:\n{missing_stderr}"
+        missing_stderr.contains("hyp secret set --webhook"),
+        "expected hint to run hyp secret set --webhook; stderr:\n{missing_stderr}"
     );
 
     // 2. Store the signing secret via `notify set-secret --from-stdin`; it must stay hidden
