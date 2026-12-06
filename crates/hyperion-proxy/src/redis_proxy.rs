@@ -1719,6 +1719,7 @@ async fn escalate(
     let request_id = generate_id("redis");
     let path = format!("/{db}/{}", kind.as_str());
     let freeze_req = FreezeRequest {
+        approval: Default::default(),
         method: "REDIS".to_owned(),
         host: host_port.clone(),
         path: path.clone(),

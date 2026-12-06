@@ -731,7 +731,7 @@ fn e2e_run_tunnel_binds_strictly_to_relay_and_handles_errors() {
 
     let run_out = cli_cmd(&home)
         .env(CLOUDFLARED_BIN_ENV, &fake_bin)
-        .args(["run", "--tunnel", "--", "sh", "-c", "echo tunnel-ok"])
+        .args(["run", "-v", "--tunnel", "--", "sh", "-c", "echo tunnel-ok"])
         .output()
         .expect("run --tunnel");
     let stdout = String::from_utf8_lossy(&run_out.stdout);
@@ -1523,6 +1523,184 @@ fn cli_parsing_zero_flag_opt_out_flags() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_session_output_has_no_dashboard_credentials() {
+    let tmp = tempdir().expect("tempdir");
+    let session = |options: &[&str]| {
+        cli_cmd(tmp.path())
+            .arg("run")
+            .args(options)
+            .args(["--no-env-file", "--", "sh", "-c", "printf child-output"])
+            .output()
+            .expect("run")
+    };
+
+    for (options, verbose) in [(&[][..], false), (&["--verbose"][..], true)] {
+        let output = session(options);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"child-output");
+        let stderr = String::from_utf8(output.stderr).expect("terminal output");
+        assert!(!stderr.contains("token=") && !stderr.contains("#code="));
+        if verbose {
+            let url = banner_value(&stderr, "dashboard").expect("dashboard URL");
+            assert!(url.starts_with("http://127.0.0.1:"));
+            assert!(!url.contains('#'));
+        } else {
+            let banner = stderr.lines().next().expect("compact banner");
+            assert_eq!(banner, "◆ hyperion · default preset");
+            assert!(banner_value(&stderr, "dashboard").is_none());
+            assert!(banner_value(&stderr, "policy").is_none());
+        }
+        assert!(hyperion_cli::storage::list_control_token_paths(tmp.path()).is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let tmp = tempdir().expect("tempdir");
+    let browser_arg = tmp.path().join("launch-path");
+    write_executable_script(
+        &tmp.path().join("xdg-open"),
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$BROWSER_TEST_ARG\"\nprintf '%s' \"$1\" >&2\n",
+    );
+    let path = std::env::join_paths(std::iter::once(tmp.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("PATH");
+
+    let pair = native_pty_system()
+        .openpty(PtySize::default())
+        .expect("test PTY");
+    let mut command = CommandBuilder::new(hyperion_bin());
+    command.env_clear();
+    command.env("PATH", path);
+    command.env("HOME", tmp.path());
+    command.env("HYPERION_HOME", tmp.path().join("data"));
+    command.env(DISABLE_KEYRING_ENV, "1");
+    command.env("BROWSER_TEST_ARG", &browser_arg);
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir(&runtime).expect("runtime dir");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("private runtime");
+    command.env("XDG_RUNTIME_DIR", &runtime);
+    command.env("NO_COLOR", "1");
+    command.args([
+        "run",
+        "--surface",
+        "terminal",
+        "--no-env-file",
+        "--",
+        "timeout",
+        "8s",
+        "sh",
+        "-c",
+        "printf 'child-ready\\n'; read -r answer",
+    ]);
+    let mut child = pair.slave.spawn_command(command).expect("start hyp");
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("PTY input");
+    let reader = pair.master.try_clone_reader().expect("PTY output");
+    let (line_tx, lines) = std::sync::mpsc::channel();
+    let output_task = std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut output = Vec::new();
+    loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("child output");
+        let ready = line == "child-ready";
+        output.push(line);
+        if ready {
+            break;
+        }
+    }
+    writer.write_all(b"\x1d").expect("dashboard shortcut");
+    writer.flush().expect("flush shortcut");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let handoff = loop {
+        if let Ok(value) = fs::read_to_string(&browser_arg)
+            && value.ends_with(".html")
+        {
+            break std::path::PathBuf::from(value);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser did not receive a file path"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let parent = runtime.join("hyperion");
+    assert_eq!(handoff.parent(), Some(parent.as_path()));
+    for (path, expected) in [(&handoff, 0o600), (&parent, 0o700)] {
+        let permissions = fs::metadata(path).expect("handoff metadata").permissions();
+        assert_eq!(permissions.mode() & 0o777, expected);
+    }
+    let html = fs::read_to_string(&handoff).expect("handoff page");
+    let launch_url = html
+        .split_once(r#"location.replace(""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(url, _)| url)
+        .expect("dashboard redirect");
+    let (base, code) = launch_url.split_once("/#code=").expect("code fragment");
+    assert_eq!(code.len(), 64);
+    assert!(!handoff.to_string_lossy().contains(code));
+    let address = base.strip_prefix("http://").expect("loopback URL");
+    let exchange = serde_json::json!({ "code": code }).to_string();
+    let mut stream = TcpStream::connect(address).expect("control connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("socket timeout");
+    write!(
+        stream,
+        "POST /api/dashboard-session HTTP/1.1\r\nHost: {address}\r\nOrigin: {base}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{exchange}",
+        exchange.len(),
+    ).expect("exchange request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("exchange response");
+    assert!(
+        response.starts_with("HTTP/1.1 200 "),
+        "dashboard exchange failed"
+    );
+    assert!(!handoff.exists(), "redemption removes the handoff file");
+    let (_, body) = response.split_once("\r\n\r\n").expect("response body");
+    let credential: serde_json::Value = serde_json::from_str(body).expect("credential JSON");
+    let token = credential["token"].as_str().expect("operator token");
+
+    writer.write_all(b"done\n").expect("finish wrapped command");
+    writer.flush().expect("flush child input");
+    assert!(child.wait().expect("wait for hyp").success());
+    drop(writer);
+    drop(pair.master);
+    output_task.join().expect("capture session output");
+    output.extend(lines.try_iter());
+
+    assert!(output[0].starts_with("◆ hyperion"));
+    assert!(output[0].contains("Ctrl+]: dashboard"));
+    assert!(
+        !output
+            .iter()
+            .any(|line| line.contains(token) || line.contains(code) || line.contains("token="))
+    );
+    assert!(hyperion_cli::storage::list_control_token_paths(&tmp.path().join("data")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_run_auto_initializes_fresh_dir_and_applies_default_preset() {
     let temp = tempdir().expect("tempdir");
     let fresh_home = temp.path().join("fresh-hyperion-home");
@@ -1537,6 +1715,7 @@ fn e2e_run_auto_initializes_fresh_dir_and_applies_default_preset() {
             "--dir",
             fresh_home.to_str().expect("utf8 path"),
             "run",
+            "-v",
             "--",
             "sh",
             "-c",
@@ -1588,6 +1767,7 @@ fn e2e_run_auto_initializes_fresh_dir_and_applies_default_preset() {
     let no_preset_out = cli_cmd(&fresh_home)
         .args([
             "run",
+            "-v",
             "--no-default-preset",
             "--",
             "sh",
@@ -1625,7 +1805,7 @@ fn e2e_run_auto_detects_cwd_dotenv_and_respects_no_env_file() {
     let run_out = cli_cmd(&home)
         .env_remove(NO_ENV_FILE_ENV)
         .current_dir(&workdir)
-        .args(["run", "--", "sh", "-c", "env"])
+        .args(["run", "-v", "--", "sh", "-c", "env"])
         .output()
         .expect("run auto-detect .env");
     let stdout = String::from_utf8_lossy(&run_out.stdout);
@@ -1701,6 +1881,7 @@ fn e2e_run_explicit_config_skips_auto_default_preset() {
     let run_out = cli_cmd(&home)
         .args([
             "run",
+            "-v",
             "--config",
             custom_cfg.to_str().expect("utf8 path"),
             "--",
@@ -2090,7 +2271,7 @@ fn e2e_lease_mint_list_revoke_lifecycle() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no matching lease found"), "{err}");
     assert!(!err.contains("lease_doesnotexist"), "{err}");
-    assert!(err.contains("hyperion lease list --all"), "{err}");
+    assert!(err.contains("hyp lease list --all"), "{err}");
 
     // Default list hides the revoked lease; --all shows it as revoked.
     let active = lease_list_json(home, false);
@@ -2175,7 +2356,7 @@ fn e2e_run_lease_scope_binds_session_lease_and_revokes_after_child_exits() {
         .env("LEASE_DURING", &during)
         .env("LEASE_CHILD_ENV", &child_env)
         .args([
-            "run",
+            "run", "-v",
             "--lease-scope",
             "github:read",
             "--lease-scope",

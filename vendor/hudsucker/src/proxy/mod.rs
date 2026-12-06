@@ -3,10 +3,7 @@ mod internal;
 pub mod builder;
 
 use crate::{
-    Error,
-    HttpHandler,
-    WebSocketHandler,
-    builder::ProxyBuilder,
+    Error, HttpHandler, WebSocketHandler, builder::ProxyBuilder,
     certificate_authority::CertificateAuthority,
 };
 use builder::{AddrOrListener, WantsAddr};
@@ -21,7 +18,6 @@ pub use internal::websocket_hop_headers;
 use std::{error::Error as StdError, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_graceful::Shutdown;
-use tokio_tungstenite::Connector;
 use tracing::error;
 
 /// A proxy server. This must be constructed with a [`ProxyBuilder`].
@@ -78,7 +74,7 @@ pub struct Proxy<C, CA, H, W, F> {
     client: Option<ClientBuilder>,
     http_handler: H,
     websocket_handler: W,
-    websocket_connector: Option<Connector>,
+    websocket_connector: Option<C>,
     server: Option<ServerBuilder<TokioExecutor>>,
     graceful_shutdown: F,
 }
@@ -104,6 +100,9 @@ where
     ///
     /// This will return an error if the proxy server is unable to be started.
     pub async fn start(self) -> Result<(), Error> {
+        let websocket_client = self
+            .websocket_connector
+            .map(|connector| Client::builder(TokioExecutor::new()).build(connector));
         let client = self
             .client
             .unwrap_or_else(|| {
@@ -148,7 +147,7 @@ where
                     let ca = Arc::clone(&self.ca);
                     let http_handler = self.http_handler.clone();
                     let websocket_handler = self.websocket_handler.clone();
-                    let websocket_connector = self.websocket_connector.clone();
+                    let websocket_client = websocket_client.clone();
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let conn = server.serve_connection_with_upgrades(
@@ -160,7 +159,7 @@ where
                                     server: server.clone(),
                                     http_handler: http_handler.clone(),
                                     websocket_handler: websocket_handler.clone(),
-                                    websocket_connector: websocket_connector.clone(),
+                                    websocket_client: websocket_client.clone(),
                                     client_addr,
                                     // Hyperion patch: upgraded tasks are tracked by shutdown.
                                     shutdown_guard: Some(guard.clone()),

@@ -1,5 +1,5 @@
-//! `hyperion lease mint|list|revoke` and the ephemeral session lease behind
-//! `hyperion run --lease-scope`.
+//! `hyp lease mint|list|revoke` and the ephemeral session lease behind
+//! `hyp run --lease-scope`.
 //!
 //! Raw lease tokens are printed exactly once (by `mint`) and never stored, logged, or
 //! traced; the ledger keeps only their SHA-256 hash.
@@ -107,7 +107,7 @@ pub fn parse_scope_arg(raw: &str) -> Result<CapabilityScope, String> {
     CapabilityScope::parse(raw).map_err(|err| format!("{err} ({SCOPE_HELP})"))
 }
 
-/// Dispatches `hyperion lease <subcommand>`.
+/// Dispatches `hyp lease <subcommand>`.
 pub async fn cmd_lease(data_dir: &Path, args: LeaseArgs) -> Result<ExitCode> {
     match args.command {
         LeaseCommand::Mint(mint) => cmd_lease_mint(data_dir, mint).map(|()| ExitCode::SUCCESS),
@@ -235,7 +235,7 @@ fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
             "token below is shown once; hyperion keeps only its hash. send it as X-Hyperion-Lease"
         )
     );
-    // The token alone on stdout, so `TOKEN=$(hyperion lease mint ...)` captures exactly it.
+    // The token alone on stdout, so `TOKEN=$(hyp lease mint ...)` captures exactly it.
     println!("{token}");
     Ok(())
 }
@@ -269,10 +269,7 @@ fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
         anstream::println!(
             "  {}  {}",
             paint(DIM, what),
-            paint(
-                DIM,
-                "→ hyperion lease mint --subject <name> --scope github:read"
-            )
+            paint(DIM, "→ hyp lease mint --subject <name> --scope github:read")
         );
         return Ok(());
     }
@@ -354,7 +351,7 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
         // token here, and echoing it would leak the credential to stderr or logs.
         return Err(Hint::new(
             "invalid lease id (expected format: lease_<id>, not a bearer token)",
-            "find the lease id with: hyperion lease list --all",
+            "find the lease id with: hyp lease list --all",
         )
         .into());
     }
@@ -398,13 +395,13 @@ fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> 
         }
         None => Err(Hint::new(
             "no matching lease found",
-            "list every lease with: hyperion lease list --all",
+            "list every lease with: hyp lease list --all",
         )
         .into()),
     }
 }
 
-/// An ephemeral lease bound to one `hyperion run` session.
+/// An ephemeral lease bound to one `hyp run` session.
 ///
 /// Its token is discarded at mint time: the proxy enforces the lease by ID, so nothing the
 /// child can read would let it reuse the lease elsewhere. The lease is revoked by

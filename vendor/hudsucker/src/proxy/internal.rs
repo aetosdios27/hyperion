@@ -1,9 +1,5 @@
 use crate::{
-    HttpContext,
-    HttpHandler,
-    RequestOrResponse,
-    WebSocketContext,
-    WebSocketHandler,
+    HttpContext, HttpHandler, RequestOrResponse, WebSocketContext, WebSocketHandler,
     body::Body,
     certificate_authority::CertificateAuthority,
     rewind::{ArrayPrefix, Rewind},
@@ -12,12 +8,9 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use http::uri::{Authority, Scheme};
+use http_body_util::{BodyExt, Limited};
 use hyper::{
-    Method,
-    Request,
-    Response,
-    StatusCode,
-    Uri,
+    Method, Request, Response, StatusCode, Uri,
     body::Incoming,
     header::{self, Entry, HeaderMap, HeaderName, HeaderValue},
     service::service_fn,
@@ -31,10 +24,10 @@ use std::{convert::Infallible, error::Error as StdError, io, net::SocketAddr, sy
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
 use tokio_tungstenite::{
-    Connector,
+    WebSocketStream,
     tungstenite::{
         self, Message,
-        protocol::{CloseFrame, WebSocketConfig},
+        protocol::{CloseFrame, Role, WebSocketConfig},
     },
 };
 use tracing::instrument::WithSubscriber;
@@ -42,10 +35,16 @@ use tracing::{Dispatch, Instrument, Span, error, info_span, instrument, warn};
 
 /// Hyperion patch: maximum time to wait for the first bytes of a CONNECT tunnel.
 const CONNECT_PREFIX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DEFAULT_WEBSOCKET_ERROR_BODY_BYTES: usize = 4 * 1024 * 1024;
 const WEBSOCKET_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WEBSOCKET_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 // Tungstenite's default maximum message size is 64 MiB. Leave room for frame overhead.
 const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 65 * 1024 * 1024;
+
+enum WebSocketHandshake {
+    Rejected(Response<Body>),
+    Finished(Response<Body>),
+}
 
 /// Hyperion patch: reads up to `buf.len()` bytes, stopping early only on EOF or when
 /// `CONNECT_PREFIX_TIMEOUT` elapses (returning whatever was read so far).
@@ -63,50 +62,6 @@ async fn read_prefix<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     Ok(filled)
-}
-
-/// Hyperion patch: whether a 4-byte tunnel prefix looks like the start of an HTTP/1
-/// request line (an uppercase method token, optionally followed by a space).
-fn redact_uri_userinfo(uri: &Uri) -> String {
-    let Some(authority) = uri.authority() else {
-        return uri.to_string();
-    };
-    let auth_str = authority.as_str();
-    let Some((_, host_part)) = auth_str.rsplit_once('@') else {
-        return uri.to_string();
-    };
-    let mut out = String::new();
-    if let Some(scheme) = uri.scheme_str() {
-        out.push_str(scheme);
-        out.push_str("://");
-    }
-    out.push_str("<redacted>@");
-    out.push_str(host_part);
-    if let Some(pq) = uri.path_and_query() {
-        out.push_str(pq.as_str());
-    }
-    out
-}
-
-fn websocket_log_uri(uri: &Uri) -> String {
-    let mut target = String::new();
-    if let Some(scheme) = uri.scheme_str() {
-        target.push_str(scheme);
-        target.push_str("://");
-    }
-    if let Some(authority) = uri.authority() {
-        target.push_str(authority.as_str().rsplit('@').next().unwrap_or_default());
-    }
-    target.push_str(uri.path());
-    target
-}
-
-fn request_log_uri<T>(req: &Request<T>) -> String {
-    if hyper_tungstenite::is_upgrade_request(req) {
-        websocket_log_uri(req.uri())
-    } else {
-        redact_uri_userinfo(req.uri())
-    }
 }
 
 /// Hyperion patch: identifies headers scoped to the inbound WebSocket handshake.
@@ -142,6 +97,45 @@ fn valid_websocket_key(headers: &HeaderMap) -> bool {
     keys.next().is_none()
         && key.as_bytes().len() == 24
         && matches!(STANDARD.decode_slice(key.as_bytes(), &mut [0; 16]), Ok(16))
+}
+
+/// Validates the upstream 101 before Hyperion switches the downstream connection.
+fn validate_websocket_upgrade(
+    headers: &HeaderMap,
+    downstream: &HeaderMap,
+    offered_protocols: &[Vec<u8>],
+) -> Result<Option<HeaderValue>, ()> {
+    let contains_token = |name: HeaderName, token: &[u8]| {
+        headers
+            .get_all(name)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+            .any(|value| value.trim_ascii().eq_ignore_ascii_case(token))
+    };
+    let mut keys = headers.get_all("sec-websocket-accept").iter();
+    let key = keys.next().ok_or(())?;
+    if keys.next().is_some()
+        || Some(key) != downstream.get("sec-websocket-accept")
+        || !contains_token(header::CONNECTION, b"upgrade")
+        || !headers
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        || headers.contains_key("sec-websocket-extensions")
+    {
+        return Err(());
+    }
+
+    let mut protocols = headers.get_all("sec-websocket-protocol").iter();
+    match protocols.next() {
+        None if offered_protocols.is_empty() => Ok(None),
+        Some(protocol)
+            if protocols.next().is_none()
+                && offered_protocols.iter().any(|p| p == protocol.as_bytes()) =>
+        {
+            Ok(Some(protocol.clone()))
+        }
+        _ => Err(()),
+    }
 }
 
 fn looks_like_http_method(prefix: &[u8]) -> bool {
@@ -221,7 +215,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub server: ServerBuilder<TokioExecutor>,
     pub http_handler: H,
     pub websocket_handler: W,
-    pub websocket_connector: Option<Connector>,
+    pub websocket_client: Option<Client<C, Body>>,
     pub client_addr: SocketAddr,
     /// Hyperion patch: guard of the connection that spawned this proxy. Tasks spawned for
     /// upgraded connections (CONNECT tunnels, WebSockets) hold it and are cancelled on
@@ -242,7 +236,7 @@ where
             server: self.server.clone(),
             http_handler: self.http_handler.clone(),
             websocket_handler: self.websocket_handler.clone(),
-            websocket_connector: self.websocket_connector.clone(),
+            websocket_client: self.websocket_client.clone(),
             client_addr: self.client_addr,
             shutdown_guard: self.shutdown_guard.clone(),
         }
@@ -267,7 +261,6 @@ where
         fields(
             version = ?req.version(),
             method = %req.method(),
-            uri = %request_log_uri(&req),
             client_addr = %self.client_addr,
         )
     )]
@@ -291,11 +284,27 @@ where
         if req.method() == Method::CONNECT {
             Ok(self.process_connect(req))
         } else if hyper_tungstenite::is_upgrade_request(&req) {
-            let res = self.upgrade_websocket(req, original_uri).await;
+            // Hyper and Tungstenite diagnostics can include injected credentials.
+            let handshake = tokio::time::timeout(
+                WEBSOCKET_HANDSHAKE_TIMEOUT,
+                self.upgrade_websocket(req, original_uri),
+            )
+            .with_subscriber(Dispatch::none())
+            .await;
+            let response = match handshake {
+                Ok(WebSocketHandshake::Rejected(response)) => {
+                    return Ok(self
+                        .http_handler
+                        .handle_websocket_rejection(&ctx, response)
+                        .await);
+                }
+                Ok(WebSocketHandshake::Finished(response)) => response,
+                Err(_) => empty_response(StatusCode::GATEWAY_TIMEOUT),
+            };
             self.http_handler
-                .handle_websocket_status(&ctx, res.status())
+                .handle_websocket_status(&ctx, response.status())
                 .await;
-            Ok(res)
+            Ok(response)
         } else {
             let res = self
                 .client
@@ -524,27 +533,26 @@ where
 
     /// Hyperion patch: negotiate upstream first so a rejected handshake is never reported
     /// as 101, and carry request extensions to the message handlers for this connection.
-    #[instrument(skip_all)]
-    async fn upgrade_websocket(&self, req: Request<Body>, original_uri: Uri) -> Response<Body> {
+    async fn upgrade_websocket(&self, req: Request<Body>, original_uri: Uri) -> WebSocketHandshake {
         let (mut parts, _) = req.into_parts();
         let mut uri_parts = parts.uri.into_parts();
         let Some(authority) = uri_parts.authority.as_ref() else {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         };
         let scheme = match uri_parts.scheme.as_ref().map(Scheme::as_str) {
-            None | Some("http" | "ws") => "ws",
-            Some("https" | "wss") => "wss",
-            _ => return bad_request(),
+            None | Some("http" | "ws") => "http",
+            Some("https" | "wss") => "https",
+            _ => return WebSocketHandshake::Finished(bad_request()),
         };
         let Ok(scheme) = scheme.parse() else {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         };
         let Ok(host) = hyper::header::HeaderValue::from_str(authority.as_str()) else {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         };
         uri_parts.scheme = Some(scheme);
         let Ok(uri) = Uri::from_parts(uri_parts) else {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         };
         if parts.method != Method::GET
             || parts.version != hyper::Version::HTTP_11
@@ -554,7 +562,7 @@ where
                 .get(hyper::header::CONTENT_LENGTH)
                 .is_some_and(|value| value.as_bytes() != b"0")
         {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         }
         parts.uri = uri;
         let hop_headers: Vec<_> = websocket_hop_headers(&parts.headers).collect();
@@ -576,7 +584,7 @@ where
             .websocket_handler
             .clone()
             .with_upgrade_extensions(req.extensions());
-        let span = info_span!("websocket", uri = %websocket_log_uri(&original_uri));
+        let span = info_span!("websocket");
         let from_client = WebSocketContext::ClientToServer {
             src: self.client_addr,
             dst: original_uri.clone(),
@@ -598,37 +606,88 @@ where
         let Ok((mut response, client_socket)) =
             hyper_tungstenite::upgrade(&mut req, Some(config(&from_client)))
         else {
-            return bad_request();
+            return WebSocketHandshake::Finished(bad_request());
         };
-        let upstream_config = Some(config(&from_server));
+        let offered_protocols = req
+            .headers()
+            .get_all("sec-websocket-protocol")
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+            .map(|token| token.trim_ascii().to_vec())
+            .collect::<Vec<_>>();
 
-        #[cfg(any(feature = "rustls-client", feature = "native-tls-client"))]
-        let connect = tokio_tungstenite::connect_async_tls_with_config(
-            req,
-            upstream_config,
-            false,
-            self.websocket_connector.clone(),
-        );
-        #[cfg(not(any(feature = "rustls-client", feature = "native-tls-client")))]
-        let connect = tokio_tungstenite::connect_async_with_config(req, upstream_config, false);
-
-        // Tungstenite can log the complete handshake, including injected credentials.
-        let connect = connect.with_subscriber(Dispatch::none());
-        let (server_socket, upstream) =
-            match tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, connect).await {
-                Ok(Ok(upgraded)) => upgraded,
-                Ok(Err(tungstenite::Error::Http(res))) => return empty_response(res.status()),
-                Ok(Err(_)) => return empty_response(StatusCode::BAD_GATEWAY),
-                Err(_) => return empty_response(StatusCode::GATEWAY_TIMEOUT),
+        // Use Hyper for the upstream handshake so that Content-Length, chunked and
+        // close-delimited error bodies are read to completion. Tungstenite exposes only
+        // the bytes co-read with the response head when the upgrade fails.
+        let client = self.websocket_client.as_ref().unwrap_or(&self.client);
+        let Ok(mut upstream) = client.request(req.map(|()| Body::empty())).await else {
+            return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
+        };
+        if upstream.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let max = handler
+                .max_websocket_message_size(&from_server)
+                .unwrap_or(DEFAULT_WEBSOCKET_ERROR_BODY_BYTES);
+            let (mut parts, body) = upstream.into_parts();
+            let mut transfer = parts.headers.get_all(header::TRANSFER_ENCODING).iter();
+            if let Some(encoding) = transfer.next()
+                && (!encoding
+                    .as_bytes()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"chunked")
+                    || transfer.next().is_some()
+                    || parts.headers.contains_key(header::CONTENT_LENGTH))
+            {
+                return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
+            }
+            let Ok(collected) = Limited::new(body, max).collect().await else {
+                return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
             };
-        if upstream.headers().contains_key("sec-websocket-extensions") {
-            return empty_response(StatusCode::BAD_GATEWAY);
+            let hop: Vec<_> = websocket_hop_headers(&parts.headers).collect();
+            for name in hop {
+                // The scrubber must still inspect Content-Encoding, even when nominated
+                // by Connection. Hyper already removed the transfer framing from the body.
+                if name != header::CONTENT_ENCODING {
+                    parts.headers.remove(name);
+                }
+            }
+            parts.headers.remove(header::CONNECTION);
+            parts.headers.remove(header::UPGRADE);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            let handshake_headers: Vec<_> = parts
+                .headers
+                .keys()
+                .filter(|name| name.as_str().starts_with("sec-websocket-"))
+                .cloned()
+                .collect();
+            for name in handshake_headers {
+                parts.headers.remove(name);
+            }
+            // Drop upstream metadata such as a custom HTTP reason phrase, which bypasses scrubbing.
+            parts.extensions.clear();
+            return WebSocketHandshake::Rejected(Response::from_parts(
+                parts,
+                Body::from(collected.to_bytes()),
+            ));
         }
-        if let Some(protocol) = upstream.headers().get("sec-websocket-protocol") {
+        let Ok(protocol) =
+            validate_websocket_upgrade(upstream.headers(), response.headers(), &offered_protocols)
+        else {
+            return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
+        };
+        if let Some(protocol) = protocol {
             response
                 .headers_mut()
-                .insert("sec-websocket-protocol", protocol.clone());
+                .insert("sec-websocket-protocol", protocol);
         }
+        let Ok(stream) = hyper::upgrade::on(&mut upstream).await else {
+            return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
+        };
+        let server_socket = WebSocketStream::from_raw_socket(
+            TokioIo::new(stream),
+            Role::Client,
+            Some(config(&from_server)),
+        )
+        .await;
 
         spawn_guarded(
             self.shutdown_guard.as_ref(),
@@ -654,7 +713,7 @@ where
             span,
         );
 
-        response.map(Body::from)
+        WebSocketHandshake::Finished(response.map(Body::from))
     }
 
     #[instrument(skip_all)]
@@ -776,7 +835,7 @@ mod tests {
             server: ServerBuilder::new(TokioExecutor::new()),
             http_handler: crate::NoopHandler::new(),
             websocket_handler: crate::NoopHandler::new(),
-            websocket_connector: None,
+            websocket_client: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
             shutdown_guard: None,
         }

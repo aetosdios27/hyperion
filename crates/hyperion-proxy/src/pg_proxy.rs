@@ -1791,6 +1791,7 @@ impl RelaySession<'_> {
         let path = format!("/{}/{}", self.upstream_database, risk.as_str());
 
         let freeze_req = FreezeRequest {
+            approval: Default::default(),
             method: "SQL".to_owned(),
             host: self.upstream_host_port.clone(),
             path: path.clone(),
@@ -2138,19 +2139,20 @@ mod tests {
                                 req(DecisionAction::Edit),
                                 current_time_ms()
                             )
+                            .await
                             .is_err()
                     );
-                    let _ = coordinator.decide_as_operator(
-                        &escalation.id,
-                        req(DecisionAction::Deny),
-                        current_time_ms(),
-                    );
+                    let _ = coordinator
+                        .decide_as_operator(
+                            &escalation.id,
+                            req(DecisionAction::Deny),
+                            current_time_ms(),
+                        )
+                        .await;
                 } else {
-                    let _ = coordinator.decide_as_operator(
-                        &escalation.id,
-                        req(action),
-                        current_time_ms(),
-                    );
+                    let _ = coordinator
+                        .decide_as_operator(&escalation.id, req(action), current_time_ms())
+                        .await;
                 }
                 ids.push(escalation.id);
             }

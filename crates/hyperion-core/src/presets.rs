@@ -79,6 +79,8 @@ impl FromStr for PolicyPreset {
 fn stripe_rules() -> Vec<PolicyRule> {
     vec![PolicyRule {
         id: "preset-stripe-mutations".to_owned(),
+        label: Some("Stripe writes".to_owned()),
+        destructive: false,
         description: Some(
             "Require human approval for Stripe charges, refunds, transfers, payouts, payment intents, and subscriptions"
                 .to_owned(),
@@ -108,6 +110,8 @@ fn github_rules() -> Vec<PolicyRule> {
     vec![
         PolicyRule {
             id: "preset-github-deletes".to_owned(),
+            label: Some("GitHub repo deletes".to_owned()),
+            destructive: true,
             description: Some("Require human approval for GitHub DELETE requests".to_owned()),
             action: PolicyAction::Freeze,
             hosts: vec!["api.github.com".to_owned()],
@@ -119,6 +123,8 @@ fn github_rules() -> Vec<PolicyRule> {
         },
         PolicyRule {
             id: "preset-github-mutations".to_owned(),
+            label: Some("GitHub writes".to_owned()),
+            destructive: false,
             description: Some(
                 "Require human approval for GitHub releases, PR merges, git ref mutations, branch protection changes, repo transfers, hooks, deploy keys, and collaborators"
                     .to_owned(),
@@ -146,6 +152,8 @@ fn github_rules() -> Vec<PolicyRule> {
         },
         PolicyRule {
             id: "preset-github-repo-settings".to_owned(),
+            label: Some("GitHub repo settings".to_owned()),
+            destructive: false,
             description: Some(
                 "Require human approval for GitHub repository visibility and settings changes"
                     .to_owned(),
@@ -160,6 +168,8 @@ fn github_rules() -> Vec<PolicyRule> {
         },
         PolicyRule {
             id: "preset-github-graphql-mutations".to_owned(),
+            label: Some("GitHub GraphQL writes".to_owned()),
+            destructive: false,
             description: Some(
                 "Require human approval for GitHub GraphQL mutations".to_owned(),
             ),
@@ -177,6 +187,8 @@ fn github_rules() -> Vec<PolicyRule> {
 fn cloud_rules() -> Vec<PolicyRule> {
     vec![PolicyRule {
         id: "preset-cloud-mutations".to_owned(),
+        label: Some("Cloud infrastructure writes".to_owned()),
+        destructive: false,
         description: Some(
             "Require human approval for mutating requests to Vercel, Fly Machines, and Cloudflare"
                 .to_owned(),
@@ -203,6 +215,8 @@ fn messaging_rules() -> Vec<PolicyRule> {
     vec![
         PolicyRule {
             id: "preset-messaging-slack".to_owned(),
+            label: Some("Slack messages".to_owned()),
+            destructive: false,
             description: Some("Require human approval for posting Slack messages".to_owned()),
             action: PolicyAction::Freeze,
             hosts: vec!["slack.com".to_owned()],
@@ -214,6 +228,8 @@ fn messaging_rules() -> Vec<PolicyRule> {
         },
         PolicyRule {
             id: "preset-messaging-resend".to_owned(),
+            label: Some("Resend emails".to_owned()),
+            destructive: false,
             description: Some("Require human approval for sending emails via Resend".to_owned()),
             action: PolicyAction::Freeze,
             hosts: vec!["api.resend.com".to_owned()],
@@ -225,6 +241,8 @@ fn messaging_rules() -> Vec<PolicyRule> {
         },
         PolicyRule {
             id: "preset-messaging-sendgrid".to_owned(),
+            label: Some("SendGrid emails".to_owned()),
+            destructive: false,
             description: Some("Require human approval for sending emails via SendGrid".to_owned()),
             action: PolicyAction::Freeze,
             hosts: vec!["api.sendgrid.com".to_owned()],
@@ -240,6 +258,8 @@ fn messaging_rules() -> Vec<PolicyRule> {
 fn demo_rules() -> Vec<PolicyRule> {
     vec![PolicyRule {
         id: "preset-demo-httpbin".to_owned(),
+        label: Some("httpbin demo requests".to_owned()),
+        destructive: false,
         description: Some(
             "Require human approval for mutating requests to httpbin.org (safe demo preset)"
                 .to_owned(),
@@ -351,6 +371,8 @@ mod tests {
 
         let gh_delete = engine.evaluate(&req("DELETE", "api.github.com", "/repos/org/repo"));
         assert_eq!(gh_delete.action, PolicyAction::Freeze);
+        assert_eq!(gh_delete.rule_label.as_deref(), Some("GitHub repo deletes"));
+        assert!(gh_delete.destructive);
 
         let gh_merge = engine.evaluate(&req(
             "PUT",
@@ -358,6 +380,7 @@ mod tests {
             "/repos/org/repo/pulls/42/merge",
         ));
         assert_eq!(gh_merge.action, PolicyAction::Freeze);
+        assert!(!gh_merge.destructive);
 
         let gh_get = engine.evaluate(&req("GET", "api.github.com", "/repos/org/repo"));
         assert_eq!(gh_get.action, PolicyAction::Allow);
@@ -399,6 +422,8 @@ mod tests {
             defaults: DefaultsConfig::default(),
             rules: vec![PolicyRule {
                 id: "allow-stripe-charges-test".to_owned(),
+                label: None,
+                destructive: false,
                 description: Some("Allow charges in test".to_owned()),
                 action: PolicyAction::Allow,
                 hosts: vec!["api.stripe.com".to_owned()],
@@ -440,6 +465,8 @@ mod tests {
             defaults: DefaultsConfig::default(),
             rules: vec![PolicyRule {
                 id: "preset-demo-httpbin".to_owned(),
+                label: None,
+                destructive: false,
                 description: Some("User override".to_owned()),
                 action: PolicyAction::Deny,
                 hosts: vec!["httpbin.org".to_owned()],

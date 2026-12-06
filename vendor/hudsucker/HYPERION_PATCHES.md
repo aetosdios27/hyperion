@@ -40,7 +40,10 @@ breaks Hyperion's fail-closed rule.
    forward traffic. Upstream spawns them detached.
 8. **WebSocket handshake results and request extensions reach the handlers.** The proxy
    negotiates upstream before replying with `101` and passes the selected subprotocol through.
-   `HttpHandler::handle_websocket_status` receives the status for auditing.
+   Hyper reads failed upgrade responses to completion under the handshake timeout and the
+   response byte cap. `HttpHandler::handle_websocket_rejection` processes these responses
+   before forwarding. `HttpHandler::handle_websocket_status` audits successful upgrades
+   and transport or protocol errors.
    `WebSocketHandler::with_upgrade_extensions` receives connection-local state for message
    redaction. The frame relay declines WebSocket extensions, including payload compression.
    The upstream handshake and frame I/O suppress tracing because Tungstenite can log raw

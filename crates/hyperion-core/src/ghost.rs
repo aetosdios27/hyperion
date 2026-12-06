@@ -42,7 +42,7 @@ pub fn default_allowed_hosts_for_placeholder(placeholder: &str) -> Option<&'stat
     let suffix = placeholder.strip_prefix(GHOST_PLACEHOLDER_PREFIX)?;
     if matches_prefix_token(suffix, "ANTHROPIC") {
         Some(&["api.anthropic.com"])
-    } else if matches_prefix_token(suffix, "OPENAI") {
+    } else if matches_prefix_token(suffix, "OPENAI") || matches_prefix_token(suffix, "CODEX") {
         Some(&["api.openai.com"])
     } else if matches_prefix_token(suffix, "GEMINI") || suffix == "GOOGLE_API_KEY" {
         Some(&["generativelanguage.googleapis.com"])
@@ -349,6 +349,138 @@ pub fn validate_response_encoding(
     Ok(())
 }
 
+// Bound the lookahead even if an upstream sends a stream of mask characters. This
+// accommodates provider fingerprints that use a fixed mask as well as per-character masks.
+const MAX_MASK_CHARS: usize = 256;
+const MAX_MASK_CHAR_BYTES: usize = 6; // A JSON Unicode escape.
+const ENCODED_MASKS: &[(&[u8], bool)] = &[
+    ("•".as_bytes(), false),
+    ("…".as_bytes(), true),
+    (br"\u002a", false),
+    (br"\u002e", false),
+    (br"\u0078", false),
+    (br"\u0058", false),
+    (br"\u2022", false),
+    (br"\u2026", true),
+];
+
+struct MaskedRule {
+    secret: SecretValue,
+    min_prefix_bytes: usize,
+    min_suffix_bytes: usize,
+    marker: Vec<u8>,
+}
+
+impl MaskedRule {
+    fn new(item: &InjectedSecret) -> Option<Self> {
+        let secret = item.secret.expose();
+        let (min_prefix_bytes, _) = secret.char_indices().nth(3)?;
+        let (suffix_start, _) = secret.char_indices().rev().nth(1)?;
+        (min_prefix_bytes < suffix_start).then(|| Self {
+            secret: item.secret.clone(),
+            min_prefix_bytes,
+            min_suffix_bytes: secret.len() - suffix_start,
+            marker: format!("[REDACTED:{}]", item.placeholder).into_bytes(),
+        })
+    }
+
+    /// Returns the longest match and whether looking at more bytes could extend it.
+    fn match_start(&self, input: &[u8], at_eof: bool) -> (usize, bool) {
+        let secret = self.secret.expose();
+        let common = input
+            .iter()
+            .zip(secret.as_bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut length = 0;
+        let mut partial = false;
+        let mut prefix = self.min_prefix_bytes;
+        let max_prefix = common.min(secret.len() - self.min_suffix_bytes - 1);
+
+        while prefix <= max_prefix {
+            if !secret.is_char_boundary(prefix) {
+                prefix += 1;
+                continue;
+            }
+
+            let mut end = prefix;
+            let mut has_ellipsis = false;
+            for count in 1..=MAX_MASK_CHARS {
+                let Some((size, ellipsis)) = mask_char(&input[end..]) else {
+                    partial |= !at_eof && is_partial_mask(&input[end..]);
+                    break;
+                };
+                end += size;
+                has_ellipsis |= ellipsis;
+
+                if count >= 3 || has_ellipsis {
+                    let max_suffix = secret.len() - prefix - 1;
+                    let (suffix_len, suffix_partial) =
+                        self.match_suffix(&input[end..], max_suffix, at_eof);
+                    if suffix_len != 0 {
+                        length = length.max(end + suffix_len);
+                    }
+                    partial |= suffix_partial;
+                }
+            }
+
+            // Every later eligible prefix in this same run has fewer mask characters
+            // and leaves less of the secret available for the suffix.
+            prefix = (prefix + 1).max(end);
+        }
+
+        (length, partial)
+    }
+
+    fn match_suffix(&self, input: &[u8], max: usize, at_eof: bool) -> (usize, bool) {
+        let secret = self.secret.expose();
+        let shorter_suffixes = self.min_suffix_bytes..=max.min(input.len());
+        let length = shorter_suffixes
+            .rev()
+            .find(|&len| {
+                let start = secret.len() - len;
+                secret.is_char_boundary(start)
+                    && (at_eof || len < input.len())
+                    && !input
+                        .get(len)
+                        .is_some_and(|&byte| fingerprint_word_byte(byte))
+                    && input[..len]
+                        .ends_with(&secret.as_bytes()[secret.len() - self.min_suffix_bytes..])
+                    && input.starts_with(&secret.as_bytes()[start..])
+            })
+            .unwrap_or(0);
+        let partial = !at_eof
+            && (self.min_suffix_bytes.max(input.len())..=max).any(|len| {
+                let start = secret.len() - len;
+                secret.is_char_boundary(start) && secret.as_bytes()[start..].starts_with(input)
+            });
+        (length, partial)
+    }
+}
+
+fn mask_char(input: &[u8]) -> Option<(usize, bool)> {
+    if matches!(input, [b'*' | b'.' | b'x' | b'X', ..]) {
+        return Some((1, false));
+    }
+    ENCODED_MASKS.iter().find_map(|(mask, ellipsis)| {
+        input
+            .get(..mask.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(mask))
+            .map(|_| (mask.len(), *ellipsis))
+    })
+}
+
+fn is_partial_mask(input: &[u8]) -> bool {
+    ENCODED_MASKS.iter().any(|(mask, _)| {
+        mask.get(..input.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(input))
+    })
+}
+
+fn fingerprint_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
 /// Pure, deterministic rolling sliding-window scrubber for streaming responses
 /// (such as chunked HTTP bodies and `text/event-stream` SSE streams).
 ///
@@ -358,6 +490,8 @@ pub fn validate_response_encoding(
 pub struct StreamScrubber {
     rules: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
     first_bytes: [bool; 256],
+    masked_rules: Vec<MaskedRule>,
+    previous_byte: Option<u8>,
     holdback: usize,
     buf: Zeroizing<Vec<u8>>,
     redacted_count: usize,
@@ -378,10 +512,17 @@ impl StreamScrubber {
             }
         }
 
-        let holdback = max_needle_len.saturating_sub(1);
+        let masked_rules: Vec<_> = secrets.iter().filter_map(MaskedRule::new).collect();
+        let holdback = masked_rules
+            .iter()
+            .fold(max_needle_len.saturating_sub(1), |max, rule| {
+                max.max(rule.secret.expose().len() + MAX_MASK_CHARS * MAX_MASK_CHAR_BYTES)
+            });
         Self {
             rules,
             first_bytes,
+            masked_rules,
+            previous_byte: None,
             holdback,
             buf: Zeroizing::new(Vec::with_capacity(holdback)),
             redacted_count: 0,
@@ -405,109 +546,98 @@ impl StreamScrubber {
             return None;
         }
 
-        let mut out = Vec::with_capacity(message.len());
-        let mut remaining = message;
-        while let Some(&byte) = remaining.first() {
-            let (consumed, replacement) = match self.match_at_start(remaining) {
-                Some((needle, replacement)) => (needle.len(), replacement.as_slice()),
-                None => (1, std::slice::from_ref(&byte)),
-            };
+        self.scrub(message, None, true, max_bytes)
+            .ok()
+            .map(|(out, _, _)| out)
+    }
+
+    fn scrub(
+        &self,
+        bytes: &[u8],
+        previous_byte: Option<u8>,
+        at_eof: bool,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, usize, usize), GhostError> {
+        let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+        let mut pos = 0;
+        let mut count = 0;
+        while let Some(&byte) = bytes.get(pos) {
+            let input = &bytes[pos..];
+            let mut matched = None;
+            if self.first_bytes[byte as usize] {
+                for (needle, marker) in &self.rules {
+                    if input.starts_with(needle.as_slice()) {
+                        matched = Some((needle.len(), marker.as_slice()));
+                        break;
+                    }
+                    if !at_eof && needle.starts_with(input) {
+                        return Ok((out, pos, count));
+                    }
+                }
+                // Match a fingerprint at a token boundary, even if the real secret
+                // contains mask characters that are also part of the visible prefix/suffix.
+                let preceding = if pos == 0 {
+                    previous_byte
+                } else {
+                    Some(bytes[pos - 1])
+                };
+                if !preceding.is_some_and(fingerprint_word_byte) {
+                    for rule in &self.masked_rules {
+                        if rule.secret.expose().as_bytes()[0] != byte {
+                            continue;
+                        }
+                        let (len, partial) = rule.match_start(input, at_eof);
+                        if partial {
+                            return Ok((out, pos, count));
+                        }
+                        if len > matched.map_or(0, |(len, _)| len) {
+                            matched = Some((len, rule.marker.as_slice()));
+                        }
+                    }
+                }
+            }
+
+            let (consumed, replacement) = matched.unwrap_or((1, std::slice::from_ref(&byte)));
             if replacement.len() > max_bytes - out.len() {
-                return None;
+                return Err(GhostError::ResponseBodyTooLarge {
+                    size: out.len().saturating_add(replacement.len()),
+                    max: max_bytes,
+                });
             }
             out.extend_from_slice(replacement);
-            remaining = &remaining[consumed..];
+            pos += consumed;
+            count += usize::from(matched.is_some());
         }
-        Some(out)
+        Ok((out, pos, count))
     }
 
-    fn match_at_start(&self, bytes: &[u8]) -> Option<&(Zeroizing<Vec<u8>>, Vec<u8>)> {
-        if !self.first_bytes[*bytes.first()? as usize] {
-            return None;
-        }
-        self.rules
-            .iter()
-            .find(|(needle, _)| bytes.starts_with(needle))
-    }
-
-    /// Appends `chunk`, scrubs all complete matches, and flushes everything except
-    /// the trailing `holdback` bytes immediately.
+    /// Appends a chunk, retaining only a trailing candidate that could still match.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.rules.is_empty() {
             return chunk.to_vec();
         }
-        if chunk.is_empty() && self.buf.len() <= self.holdback {
+        if chunk.is_empty() {
             return Vec::new();
         }
-
         self.buf.extend_from_slice(chunk);
-
-        // Hold back only the longest trailing suffix that could still grow into a needle
-        // (bounded by `holdback`), so a complete SSE event is flushed immediately instead of
-        // waiting for the next chunk.
-        let safe_end = self.buf.len() - self.partial_match_suffix_len();
-        let mut out = Vec::with_capacity(safe_end);
-        let mut pos = 0usize;
-
-        while pos < safe_end {
-            if let Some((needle, replacement)) = self.match_at_start(&self.buf[pos..]) {
-                out.extend_from_slice(replacement);
-                pos += needle.len();
-                self.redacted_count += 1;
-                continue;
-            }
-            out.push(self.buf[pos]);
-            pos += 1;
+        let Ok((out, consumed, count)) =
+            self.scrub(&self.buf, self.previous_byte, false, usize::MAX)
+        else {
+            return Vec::new();
+        };
+        if consumed != 0 {
+            self.previous_byte = self.buf.get(consumed - 1).copied();
+            self.buf.drain(..consumed);
         }
-
-        self.buf.drain(..pos);
+        self.redacted_count += count;
         out
-    }
-
-    /// Length of the longest suffix of `buf` (at most `holdback`) that is a proper prefix of
-    /// some needle and therefore may complete into a secret once more bytes arrive.
-    fn partial_match_suffix_len(&self) -> usize {
-        let max = self.holdback.min(self.buf.len());
-        (1..=max)
-            .rev()
-            .find(|&len| {
-                let suffix = &self.buf[self.buf.len() - len..];
-                self.first_bytes[suffix[0] as usize]
-                    && self
-                        .rules
-                        .iter()
-                        .any(|(needle, _)| needle.len() > len && needle.starts_with(suffix))
-            })
-            .unwrap_or(0)
     }
 
     /// Scrubs and flushes any remaining held-back tail bytes on EOF.
-    pub fn finish(mut self) -> Vec<u8> {
-        if self.buf.is_empty() {
-            return Vec::new();
-        }
-        if self.rules.is_empty() {
-            let out = self.buf.to_vec();
-            self.buf.clear();
-            return out;
-        }
-
-        let mut out = Vec::with_capacity(self.buf.len());
-        let mut pos = 0usize;
-
-        while pos < self.buf.len() {
-            if let Some((needle, replacement)) = self.match_at_start(&self.buf[pos..]) {
-                out.extend_from_slice(replacement);
-                pos += needle.len();
-                self.redacted_count += 1;
-                continue;
-            }
-            out.push(self.buf[pos]);
-            pos += 1;
-        }
-
-        self.buf.clear();
-        out
+    pub fn finish(self) -> Vec<u8> {
+        self.scrub(&self.buf, self.previous_byte, true, usize::MAX)
+            .map(|(out, _, _)| out)
+            .unwrap_or_default()
     }
 }
 
@@ -770,33 +900,20 @@ impl GhostEngine {
             });
         }
 
-        let rules = build_scrubber_rules(injected);
-
+        let scrubber = StreamScrubber::new(injected);
         let mut total_redactions = 0usize;
         let mut out_headers = Vec::with_capacity(headers.len());
 
         for (name, value) in headers {
-            let mut bytes = value.as_bytes().to_vec();
-            for (needle, replacement) in &rules {
-                let (next, count) = replace_bytes(&bytes, needle.as_slice(), replacement);
-                if count > 0 {
-                    bytes = next;
-                    total_redactions += count;
-                }
-            }
+            let (bytes, _, count) = scrubber.scrub(value.as_bytes(), None, true, usize::MAX)?;
+            total_redactions += count;
             let scrubbed_value = String::from_utf8(bytes)
                 .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
             out_headers.push((name.clone(), scrubbed_value));
         }
 
-        let mut out_body = body.to_vec();
-        for (needle, replacement) in &rules {
-            let (next, count) = replace_bytes(&out_body, needle.as_slice(), replacement);
-            if count > 0 {
-                out_body = next;
-                total_redactions += count;
-            }
-        }
+        let (out_body, _, count) = scrubber.scrub(body, None, true, max_body_bytes)?;
+        total_redactions += count;
 
         Ok(RedactedResponse {
             headers: out_headers,
@@ -1236,35 +1353,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, usize) {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return (haystack.to_vec(), 0);
-    }
-
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    let mut count = 0usize;
-
-    while cursor <= haystack.len().saturating_sub(needle.len()) {
-        if let Some(rel) = find_subslice(&haystack[cursor..], needle) {
-            let match_start = cursor + rel;
-            out.extend_from_slice(&haystack[cursor..match_start]);
-            out.extend_from_slice(replacement);
-            cursor = match_start + needle.len();
-            count += 1;
-        } else {
-            break;
-        }
-    }
-
-    if count == 0 {
-        return (haystack.to_vec(), 0);
-    }
-
-    out.extend_from_slice(&haystack[cursor..]);
-    (out, count)
 }
 
 #[cfg(test)]
@@ -1717,6 +1805,136 @@ mod tests {
             err,
             GhostError::CompressedResponseRejected { ref encoding } if encoding == "gzip"
         ));
+    }
+
+    fn fingerprint_secrets() -> [InjectedSecret; 2] {
+        [
+            InjectedSecret {
+                placeholder: "HYP_GHOST_CODEX_API_KEY".to_owned(),
+                secret: SecretValue::new("sk-proj-example-key-0000"),
+            },
+            InjectedSecret {
+                placeholder: "HYP_GHOST_STRIPE".to_owned(),
+                secret: SecretValue::new("sk_test_another_fake_key_0000"),
+            },
+        ]
+    }
+
+    #[test]
+    fn scrubber_redacts_openai_and_stripe_masked_fingerprints() {
+        let openai = "Incorrect API key provided: sk-proj-****…0000.";
+        let stripe = "Invalid API Key provided: sk_test_************0000";
+        let body = format!("{openai}\n{stripe}");
+        let secrets = fingerprint_secrets();
+        let response = GhostEngine::new()
+            .redact_response(
+                &[("x-echo".to_owned(), stripe.to_owned())],
+                body.as_bytes(),
+                &secrets,
+                4096,
+            )
+            .expect("scrub response");
+        assert_eq!(response.redacted_count, 3);
+        assert_eq!(
+            response.headers[0].1,
+            "Invalid API Key provided: [REDACTED:HYP_GHOST_STRIPE]"
+        );
+        assert_eq!(
+            response.body,
+            b"Incorrect API key provided: [REDACTED:HYP_GHOST_CODEX_API_KEY].\nInvalid API Key provided: [REDACTED:HYP_GHOST_STRIPE]"
+        );
+    }
+
+    #[test]
+    fn streaming_scrubber_redacts_masked_fingerprints_across_all_chunk_boundaries() {
+        let input = "data: sk-proj-*•xX.…0000\n\n".as_bytes();
+        let expected = b"data: [REDACTED:HYP_GHOST_CODEX_API_KEY]\n\n";
+        for boundary in 0..=input.len() {
+            let mut scrubber = StreamScrubber::new(&fingerprint_secrets());
+            let mut out = scrubber.push_chunk(&input[..boundary]);
+            out.extend(scrubber.push_chunk(&input[boundary..]));
+            assert_eq!(out, expected, "complete event at chunk boundary {boundary}");
+            assert_eq!(scrubber.finish(), b"");
+        }
+        let mut scrubber = StreamScrubber::new(&fingerprint_secrets());
+        let mut out = Vec::new();
+        for byte in input {
+            out.extend(scrubber.push_chunk(std::slice::from_ref(byte)));
+        }
+        out.extend(scrubber.finish());
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn streaming_scrubber_redacts_single_ellipsis_and_json_escaped_masks() {
+        let expected = br#"{"key":"[REDACTED:HYP_GHOST_CODEX_API_KEY]"}"#;
+        for mask in ["…", r"\u2026", r"\u002a\u002A\u002a", r"*\u2022\u0058"] {
+            let input = format!(r#"{{"key":"sk-proj-{mask}0000"}}"#);
+            for boundary in 0..=input.len() {
+                let mut scrubber = StreamScrubber::new(&fingerprint_secrets());
+                let input = input.as_bytes();
+                let mut out = scrubber.push_chunk(&input[..boundary]);
+                out.extend(scrubber.push_chunk(&input[boundary..]));
+                out.extend(scrubber.finish());
+                assert_eq!(out, expected, "mask {mask} split after {boundary} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn scrubber_preserves_fingerprint_near_misses() {
+        let secrets = fingerprint_secrets();
+        let scrubber = StreamScrubber::new(&secrets);
+        for input in [
+            "sk-proj-***9000",
+            "sk-proj-**0000",
+            "sk-proj-***0",
+            "sk***0000",
+            "sk-proj-###0000",
+            "key_****0000",
+            "normal-sk-proj-****0000",
+            "sk-proj-****00001",
+            "sk-proj-****0000_extra",
+        ] {
+            assert_eq!(
+                scrubber
+                    .scrub_message(input.as_bytes(), 4096)
+                    .expect("scrub"),
+                input.as_bytes()
+            );
+            let mut stream = StreamScrubber::new(&secrets);
+            let mut out = Vec::new();
+            for chunk in input.as_bytes().chunks(2) {
+                out.extend(stream.push_chunk(chunk));
+            }
+            out.extend(stream.finish());
+            assert_eq!(out, input.as_bytes());
+        }
+    }
+
+    #[test]
+    fn codex_bindings_match_openai_and_never_pin_chatgpt() {
+        for placeholder in ["HYP_GHOST_CODEX", "HYP_GHOST_CODEX_API_KEY"] {
+            let allowed = default_allowed_hosts_for_placeholder(placeholder).expect("Codex scope");
+            assert_eq!(
+                Some(allowed),
+                default_allowed_hosts_for_placeholder("HYP_GHOST_OPENAI_API_KEY")
+            );
+            assert!(
+                allowed
+                    .iter()
+                    .any(|host| host_matches_pattern("api.openai.com:443", host))
+            );
+            assert!(
+                !allowed
+                    .iter()
+                    .any(|host| host_matches_pattern("chatgpt.com", host))
+            );
+        }
+        assert_eq!(
+            default_allowed_hosts_for_placeholder("HYP_GHOST_CODEXTOOLS_KEY"),
+            None
+        );
     }
 
     #[test]

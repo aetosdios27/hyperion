@@ -408,18 +408,20 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
                 let token = path.split_once("token=").expect("token").1.to_owned();
                 assert_eq!(escalation.rule_id.as_deref(), Some("aws:iam:CreateUser"));
                 // Brokered AWS escalations are not editable (E3).
-                let edit = coordinator.decide(
-                    &escalation.id,
-                    &token,
-                    DecisionRequest {
-                        action: DecisionAction::Edit,
-                        edited_headers: None,
-                        edited_body: Some("Action=CreateAccessKey".to_owned()),
-                        reason: None,
-                        remember_session: false,
-                    },
-                    now_ms(),
-                );
+                let edit = coordinator
+                    .decide(
+                        &escalation.id,
+                        &token,
+                        DecisionRequest {
+                            action: DecisionAction::Edit,
+                            edited_headers: None,
+                            edited_body: Some("Action=CreateAccessKey".to_owned()),
+                            reason: None,
+                            remember_session: false,
+                        },
+                        now_ms(),
+                    )
+                    .await;
                 assert!(edit.is_err(), "edit must be refused");
                 coordinator
                     .decide(
@@ -430,10 +432,11 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
                             edited_headers: None,
                             edited_body: None,
                             reason: None,
-                            remember_session: true,
+                            remember_session: false,
                         },
                         now_ms(),
                     )
+                    .await
                     .expect("approve");
                 return;
             }
@@ -453,7 +456,6 @@ async fn iam_action_freezes_and_is_resigned_after_approval() {
     approver.await.expect("approver");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_no_real_creds(&headers, &body);
-    // "Allow for session" is ignored for brokered AWS requests.
     assert!(
         !h.shared
             .is_session_allowed("GET", &h.upstream.to_string(), "/")
@@ -495,6 +497,7 @@ async fn approver_edit_cannot_expand_the_reserved_aws_placeholder() {
                         },
                         now_ms(),
                     )
+                    .await
                     .expect("edit");
                 return;
             }

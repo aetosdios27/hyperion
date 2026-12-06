@@ -145,6 +145,15 @@ pub trait HttpHandler: Clone + Send + Sync + 'static {
         async {}
     }
 
+    /// Hyperion patch: processes a bounded HTTP response that rejected a WebSocket upgrade.
+    fn handle_websocket_rejection(
+        &mut self,
+        ctx: &HttpContext,
+        res: Response<Body>,
+    ) -> impl Future<Output = Response<Body>> + Send {
+        self.handle_response(ctx, res)
+    }
+
     /// This handler will be called if a proxy request fails. Default response
     /// is a 502 Bad Gateway.
     fn handle_error(

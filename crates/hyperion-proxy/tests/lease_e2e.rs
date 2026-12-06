@@ -526,7 +526,7 @@ fn capability_token(summary: &hyperion_core::EscalationSummary) -> String {
         .expect("capability token")
 }
 
-fn decide(h: &Harness, summary: &hyperion_core::EscalationSummary, action: DecisionAction) {
+async fn decide(h: &Harness, summary: &hyperion_core::EscalationSummary, action: DecisionAction) {
     h.shared
         .coordinator
         .decide(
@@ -541,6 +541,7 @@ fn decide(h: &Harness, summary: &hyperion_core::EscalationSummary, action: Decis
             },
             now_ms(),
         )
+        .await
         .expect("decide escalation");
 }
 
@@ -597,7 +598,7 @@ async fn lease_never_overrides_policy_deny_or_freeze() {
     );
     assert!(!persisted_json.contains(GITHUB_SECRET));
 
-    decide(&h, &created, DecisionAction::Deny);
+    decide(&h, &created, DecisionAction::Deny).await;
     match task.await.expect("join") {
         RequestOrResponse::Response(res) => assert_eq!(res.status(), StatusCode::FORBIDDEN),
         RequestOrResponse::Request(_) => panic!("denied escalation must not forward"),
@@ -632,7 +633,7 @@ async fn lease_revoked_while_frozen_fails_closed_even_if_approved() {
     let created = recv_created(&mut rx).await;
 
     assert!(h.ledger.revoke_lease(&lease_id, now_ms()).expect("revoke"));
-    decide(&h, &created, DecisionAction::Approve);
+    decide(&h, &created, DecisionAction::Approve).await;
 
     let (mut handler, res) = task.await.expect("join");
     let RequestOrResponse::Response(res) = res else {
@@ -953,6 +954,7 @@ async fn lease_revoked_while_frozen_does_not_record_session_allow() {
             },
             now_ms(),
         )
+        .await
         .expect("decide");
 
     match req_task.await.expect("join") {

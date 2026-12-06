@@ -576,6 +576,7 @@ async fn escalate_sign(
         decision.reason,
     );
     let req = FreezeRequest {
+        approval: Default::default(),
         method: SSH_SIGN_METHOD.to_owned(),
         host: display_host(decision),
         path: format!("/{}", decision.key_fingerprint),

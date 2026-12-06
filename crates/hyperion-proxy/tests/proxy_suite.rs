@@ -37,6 +37,7 @@ fn sample_freeze_request(timeout_secs: u64) -> FreezeRequest {
         "Bearer HYP_GHOST_STRIPE".to_owned(),
     );
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: "/v1/charges".to_owned(),
@@ -150,6 +151,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
             },
             now_ms(),
         )
+        .await
         .expect("approve");
     assert_eq!(resp.status, EscalationStatus::Approved);
 
@@ -195,6 +197,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
             },
             now_ms(),
         )
+        .await
         .expect("edit");
     let edit_outcome = edit_handle.await.expect("join").expect("freeze edit");
     assert_eq!(edit_outcome.status, EscalationStatus::EditedAndApproved);
@@ -234,6 +237,7 @@ async fn freeze_coordinator_approve_edit_deny_timeout_and_queue_full() {
             },
             now_ms(),
         )
+        .await
         .expect("deny");
     let deny_outcome = deny_handle.await.expect("join").expect("freeze deny");
     assert_eq!(deny_outcome.status, EscalationStatus::Denied);
@@ -844,6 +848,7 @@ async fn proxy_freeze_edit_applies_before_ghost_substitution_and_redacts_fixed_r
             },
             now_ms(),
         )
+        .await
         .expect("decide edit");
 
     let (mut handler, result) = req_task.await.expect("join");
@@ -1034,6 +1039,7 @@ async fn freeze_future_dropped_mid_wait_cancels_escalation_and_kills_capability_
             },
             now_ms(),
         )
+        .await
         .expect_err("approving an abandoned escalation must fail");
     assert!(
         matches!(err, ProxyError::EscalationAlreadyResolved { .. }),
@@ -1230,6 +1236,68 @@ async fn proxy_never_leaks_ghost_secret_into_anthropic_request_body() {
 }
 
 #[tokio::test]
+async fn credential_bearing_connect_and_tofu_hosts_are_scrubbed() {
+    let fixture = "fake-fixture-key";
+    let shared = make_shared("version = 1", &[("HYP_GHOST_TEST_KEY", fixture)]);
+    let mut events = shared.coordinator.subscribe();
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let target = format!("{fixture}.example:443");
+    let connect = Request::connect(&target)
+        .body(Body::empty())
+        .expect("CONNECT");
+    assert!(matches!(
+        handler.process_request(connect).await,
+        RequestOrResponse::Request(_)
+    ));
+    let row = shared
+        .ledger
+        .list_audit_events(1)
+        .expect("audit row")
+        .remove(0);
+    let display_host = "[REDACTED:HYP_GHOST_TEST_KEY].example:443";
+    assert_eq!(row.host, display_host);
+
+    let request = Request::get(format!("https://{target}/"))
+        .header("x-api-key", "HYP_GHOST_TEST_KEY")
+        .body(Body::empty())
+        .expect("request");
+    let task = tokio::spawn(async move { handler.process_request(request).await });
+    let created = recv_created(&mut events).await;
+    let detail = shared
+        .ledger
+        .get_escalation(&created.id)
+        .expect("detail")
+        .expect("escalation");
+    assert_eq!(detail.host, display_host);
+    assert_eq!(
+        detail.rule_description.as_deref(),
+        Some(format!("First time sending unscoped secret to {display_host}").as_str())
+    );
+
+    let token = extract_token_from_path(created.capability_path.as_deref().expect("capability"));
+    shared
+        .coordinator
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .await
+        .expect("deny");
+    assert!(matches!(
+        task.await.expect("join"),
+        RequestOrResponse::Response(response) if response.status() == StatusCode::FORBIDDEN
+    ));
+}
+
+#[tokio::test]
 async fn tofu_freezes_unscoped_custom_secret_and_pins_host_on_approve() {
     let shared = make_shared(
         "version = 1",
@@ -1274,6 +1342,7 @@ async fn tofu_freezes_unscoped_custom_secret_and_pins_host_on_approve() {
             },
             now_ms(),
         )
+        .await
         .expect("approve tofu");
 
     let (_, res1) = req1_task.await.expect("join req1");
@@ -1344,6 +1413,7 @@ async fn tofu_freezes_unscoped_custom_secret_and_pins_host_on_approve() {
             },
             now_ms(),
         )
+        .await
         .expect("deny tofu on different host");
 
     let res3 = req3_task.await.expect("join req3");
@@ -1396,6 +1466,7 @@ async fn tofu_deny_does_not_pin_so_second_request_still_freezes() {
             },
             now_ms(),
         )
+        .await
         .expect("deny first tofu");
 
     match req1_task.await.expect("join req1") {
@@ -1438,6 +1509,7 @@ async fn tofu_deny_does_not_pin_so_second_request_still_freezes() {
             },
             now_ms(),
         )
+        .await
         .expect("deny second tofu");
 
     match req2_task.await.expect("join req2") {
@@ -1497,6 +1569,7 @@ async fn session_allow_bypasses_subsequent_policy_freezes_for_same_method_host_a
             },
             now_ms(),
         )
+        .await
         .expect("session approve");
 
     let (mut handler1, res1) = req1_task.await.expect("join req1");
@@ -1577,10 +1650,258 @@ async fn session_allow_bypasses_subsequent_policy_freezes_for_same_method_host_a
             },
             now_ms(),
         )
+        .await
         .expect("deny different path");
 
     match req3_task.await.expect("join req3") {
         RequestOrResponse::Response(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
         RequestOrResponse::Request(_) => panic!("denied request on different path must return 403"),
     }
+}
+
+#[tokio::test]
+async fn destructive_policy_preserves_wire_request_and_refuses_session_bypass() {
+    let shared = make_shared(
+        r#"
+            version = 1
+            [[rules]]
+            id = "repo-deletes"
+            label = "Repository deletes"
+            destructive = true
+            action = "freeze"
+            hosts = ["api.github.com"]
+        "#,
+        &[("HYP_GHOST_GITHUB_TOKEN", "fake-vault-secret")],
+    );
+    let coordinator = Arc::clone(&shared.coordinator);
+    let mut events_rx = coordinator.subscribe();
+    let run_request = || {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::DELETE)
+                .uri("https://api.github.com/repos/example/demo")
+                .header(header::AUTHORIZATION, "Bearer HYP_GHOST_GITHUB_TOKEN")
+                .header(header::COOKIE, "session=private-cookie")
+                .header(
+                    hyperion_proxy::OPERATOR_TOKEN_HEADER,
+                    "private-operator-token",
+                )
+                .body(Body::from(r#"{"note":"fake-vault-secret"}"#))
+                .expect("request");
+            HyperionProxyHandler::new(shared).process_request(req).await
+        })
+    };
+
+    let task = run_request();
+    let created = recv_created(&mut events_rx).await;
+    let detail = coordinator
+        .get_detail_as_operator(&created.id)
+        .expect("detail");
+    assert!(detail.is_destructive());
+    assert_eq!(
+        detail.approval.rule_label.as_deref(),
+        Some("Repository deletes")
+    );
+    assert_eq!(detail.approval.scheme.as_deref(), Some("https"));
+    assert_eq!(
+        detail.headers["authorization"],
+        "Bearer HYP_GHOST_GITHUB_TOKEN"
+    );
+    assert_eq!(detail.headers["cookie"], "[REDACTED]");
+    assert!(
+        !detail
+            .headers
+            .contains_key(hyperion_proxy::OPERATOR_TOKEN_HEADER)
+    );
+    let preview = detail.body_preview.as_deref().expect("preview");
+    assert!(preview.contains("[REDACTED:HYP_GHOST_GITHUB_TOKEN]"));
+    assert!(!preview.contains("fake-vault-secret"));
+    assert!(detail.body_truncated);
+
+    let token = extract_token_from_path(created.capability_path.as_deref().expect("path"));
+    let decision = DecisionRequest {
+        action: DecisionAction::Edit,
+        edited_headers: Some(detail.headers),
+        edited_body: Some("{}".to_owned()),
+        reason: None,
+        remember_session: true,
+    };
+    assert!(matches!(
+        coordinator
+            .decide(&created.id, &token, decision.clone(), now_ms())
+            .await,
+        Err(ProxyError::InvalidDecision(_))
+    ));
+    assert!(coordinator.is_pending(&created.id));
+    coordinator
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                remember_session: false,
+                ..decision
+            },
+            now_ms(),
+        )
+        .await
+        .expect("approve edit without consuming capability on refused session request");
+
+    let RequestOrResponse::Request(request) = task.await.expect("join") else {
+        panic!("approved request should be ready to forward");
+    };
+    assert_eq!(
+        request.headers()[header::AUTHORIZATION],
+        "Bearer fake-vault-secret"
+    );
+    assert_eq!(request.headers()[header::COOKIE], "session=private-cookie");
+    assert!(
+        !request
+            .headers()
+            .contains_key(hyperion_proxy::OPERATOR_TOKEN_HEADER)
+    );
+    assert!(!shared.is_session_allowed("DELETE", "api.github.com", "/repos/example/demo"));
+
+    let task = run_request();
+    let created = recv_created(&mut events_rx).await;
+    coordinator
+        .decide_as_operator(
+            &created.id,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .await
+        .expect("deny");
+    let RequestOrResponse::Response(response) = task.await.expect("join") else {
+        panic!("denied request should be blocked");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn frozen_delete_is_destructive_before_session_lookup() {
+    let shared = make_shared(
+        r#"
+            version = 1
+            [[rules]]
+            id = "freeze-mutations"
+            action = "freeze"
+            hosts = ["api.example.com"]
+            methods = ["DELETE"]
+        "#,
+        &[],
+    );
+    shared.record_session_allow("DELETE", "api.example.com", "/objects/42");
+    let mut events = shared.coordinator.subscribe();
+    for method in [
+        Method::DELETE,
+        Method::from_bytes(b"delete").expect("method"),
+    ] {
+        let task = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri("https://api.example.com/objects/42")
+                    .body(Body::empty())
+                    .expect("request");
+                HyperionProxyHandler::new(shared)
+                    .process_request(request)
+                    .await
+            })
+        };
+        let created = recv_created(&mut events).await;
+        let detail = shared
+            .coordinator
+            .get_detail_as_operator(&created.id)
+            .expect("detail");
+        assert!(detail.approval.destructive);
+        shared
+            .coordinator
+            .decide_as_operator(
+                &created.id,
+                DecisionRequest {
+                    action: DecisionAction::Deny,
+                    edited_headers: None,
+                    edited_body: None,
+                    reason: None,
+                    remember_session: false,
+                },
+                now_ms(),
+            )
+            .await
+            .expect("deny");
+        let RequestOrResponse::Response(response) = task.await.expect("join") else {
+            panic!("DELETE bypassed its freeze");
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn literal_credentials_are_scrubbed_from_escalation_and_audit_targets() {
+    let shared = make_shared(
+        r#"
+            version = 1
+            [[rules]]
+            id = "freeze-fixture"
+            action = "freeze"
+            hosts = ["api.example.com"]
+        "#,
+        &[("HYP_GHOST_FIXTURE", "fixture:key-0123")],
+    );
+    let uri = "https://api.example.com/objects/fixture:key-0123?key=fixture%3Akey-0123";
+    let mut events = shared.coordinator.subscribe();
+    let task = {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let mut handler = HyperionProxyHandler::new(shared);
+            let request = Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request");
+            let outbound = handler.process_request(request).await;
+            handler.process_response(Response::new(Body::empty())).await;
+            outbound
+        })
+    };
+    let created = recv_created(&mut events).await;
+    let expected = "/objects/[REDACTED:HYP_GHOST_FIXTURE]?key=[REDACTED:HYP_GHOST_FIXTURE]";
+    assert_eq!(created.path, expected);
+    assert_eq!(
+        shared
+            .coordinator
+            .get_detail_as_operator(&created.id)
+            .expect("detail")
+            .path,
+        expected
+    );
+    shared
+        .coordinator
+        .decide_as_operator(
+            &created.id,
+            DecisionRequest {
+                action: DecisionAction::Approve,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .await
+        .expect("approve");
+    let RequestOrResponse::Request(outbound) = task.await.expect("join") else {
+        panic!("approval did not forward the request");
+    };
+    assert_eq!(outbound.uri(), uri);
+    let events = shared.ledger.list_audit_events(10).expect("audit");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].path, expected);
 }

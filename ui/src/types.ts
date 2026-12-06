@@ -66,6 +66,7 @@ export const EscalationDetailSchema = Schema.Struct({
   headers: HeadersRecordSchema,
   body_preview: Schema.NullOr(Schema.String),
   body_truncated: Schema.Boolean,
+  destructive: Schema.optional(Schema.Boolean),
   decided_at_ms: Schema.NullOr(Schema.Number),
   decision_reason: Schema.NullOr(Schema.String),
 });

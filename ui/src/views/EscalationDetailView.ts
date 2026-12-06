@@ -487,6 +487,7 @@ function renderDecisionControls<M>(
   headersValidation: ReturnType<typeof validateHeadersJson> | null,
   editValid: boolean
 ) {
+  const destructive = props.detail?.destructive === true;
   return h.div.class("space-y-3 pt-1").children(
     // Primary action row
     h.div.class("flex flex-wrap items-center gap-2").children(
@@ -499,7 +500,7 @@ function renderDecisionControls<M>(
         .on("click", props.onApprove)
         .children(
           props.submitting ? "Submitting…" : "Approve",
-          !props.submitting ? KeyHint(h, "a", true) : null
+          !props.submitting ? KeyHint(h, destructive ? "Shift+A" : "a", true) : null
         ),
       h.button
         .attr("type", "button")
@@ -522,16 +523,18 @@ function renderDecisionControls<M>(
     ),
 
     // Quiet secondary session-scoped approval action
-    h.div.class("flex items-center").children(
-      h.button
-        .attr("type", "button")
-        .attr("disabled", props.submitting ? "true" : undefined)
-        .class(
-          "w-full inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-transparent px-3.5 py-2 text-xs font-medium text-[#8B909A] hover:border-[#363A45] hover:bg-[#171A1F] hover:text-[#ECEAE4] disabled:opacity-50 transition cursor-pointer"
-        )
-        .on("click", props.onApproveSession)
-        .children("Allow for session", KeyHint(h, "s"))
-    ),
+    destructive
+      ? null
+      : h.div.class("flex items-center").children(
+            h.button
+              .attr("type", "button")
+              .attr("disabled", props.submitting ? "true" : undefined)
+              .class(
+                "w-full inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-transparent px-3.5 py-2 text-xs font-medium text-[#8B909A] hover:border-[#363A45] hover:bg-[#171A1F] hover:text-[#ECEAE4] disabled:opacity-50 transition cursor-pointer"
+              )
+              .on("click", props.onApproveSession)
+              .children("Allow for session", KeyHint(h, "s"))
+        ),
 
     // Expandable Edit & Reason panel
     props.editMode

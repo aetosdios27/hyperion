@@ -4,14 +4,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{HeaderName, HeaderValue};
 use hyperion_core::{
-    AuditEvent, AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest,
-    DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail, EscalationStatus,
-    EscalationSummary, LedgerError, MAX_BODY_PREVIEW_BYTES, MAX_PENDING_ESCALATIONS,
-    MAX_REQUEST_BODY_BYTES, WsServerEvent, is_hop_by_hop_header,
+    ApprovalMetadata, AuditEvent, AuditLedger, CapabilityTokenService, DecisionAction,
+    DecisionRequest, DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail,
+    EscalationStatus, EscalationSummary, LedgerError, MAX_BODY_PREVIEW_BYTES,
+    MAX_PENDING_ESCALATIONS, MAX_REQUEST_BODY_BYTES, WsServerEvent, is_hop_by_hop_header,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::sync::{broadcast, oneshot};
+use tokio::time::Instant;
 
 use crate::error::ProxyError;
 
@@ -24,6 +25,7 @@ const MAX_DECISION_REASON_BYTES: usize = 2_048;
 /// Must contain only pre-substitution headers and body (placeholder names, never real secrets).
 #[derive(Debug, Clone)]
 pub struct FreezeRequest {
+    pub approval: ApprovalMetadata,
     pub method: String,
     pub host: String,
     pub path: String,
@@ -85,16 +87,29 @@ impl FreezeOutcome {
 
 #[derive(Debug)]
 struct DeliveredDecision {
-    decision: FreezeDecision,
-    remember_session: bool,
+    request: DecisionRequest,
+    reply: oneshot::Sender<DecisionResponse>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Deadline {
+    expires_at_ms: u64,
+    instant: Instant,
+}
+
+impl Deadline {
+    fn expired(self, now_ms: u64) -> bool {
+        now_ms.max(current_time_ms()) >= self.expires_at_ms || Instant::now() >= self.instant
+    }
 }
 
 #[derive(Debug)]
 struct PendingEntry {
-    tx: oneshot::Sender<DeliveredDecision>,
-    /// Only HTTP escalations can be edited. Non-HTTP protocols (SQL) cannot forward an edited
-    /// payload, so an Edit decision is rejected before it consumes a token or touches the ledger.
+    tx: Option<oneshot::Sender<DeliveredDecision>>,
+    /// Only HTTP escalations can be edited.
     editable: bool,
+    destructive: bool,
+    deadline: Deadline,
 }
 
 /// Header marking a non-HTTP escalation (e.g. `postgres`); such escalations are not editable.
@@ -188,17 +203,26 @@ impl EscalationCoordinator {
         on_abandon: Option<AbandonHook>,
     ) -> Result<FreezeOutcome, ProxyError> {
         let id = generate_id("esc");
+        let started_at = Instant::now();
         let created_at_ms = current_time_ms();
         let editable = !req.headers.contains_key(PROTOCOL_HEADER);
-        let timeout_ms = req.timeout_secs.saturating_mul(1_000);
-        let expires_at_ms = created_at_ms.saturating_add(timeout_ms);
+        let timeout_secs = req
+            .timeout_secs
+            .min(hyperion_core::MAX_ESCALATION_TIMEOUT_SECS);
+        let expires_at_ms = created_at_ms.saturating_add(timeout_secs * 1_000);
+        let deadline = Deadline {
+            expires_at_ms,
+            instant: started_at + Duration::from_secs(timeout_secs),
+        };
 
         let token = self.token_service.mint(&id, expires_at_ms)?;
         let capability_path = format!("/escalate/{id}?token={token}");
 
         let (body_preview, body_truncated) = build_body_preview(&req.body);
+        let body_truncated = body_truncated || req.approval.body_redacted;
 
-        let detail = EscalationDetail {
+        let mut detail = EscalationDetail {
+            approval: req.approval,
             id: id.clone(),
             created_at_ms,
             expires_at_ms,
@@ -215,6 +239,9 @@ impl EscalationCoordinator {
             decided_at_ms: None,
             decision_reason: None,
         };
+
+        // Expose the same classification to dashboard clients and the decision gate.
+        detail.approval.destructive = detail.is_destructive();
 
         let summary = EscalationSummary {
             id: id.clone(),
@@ -239,7 +266,15 @@ impl EscalationCoordinator {
                     max: self.max_pending,
                 });
             }
-            guard.insert(id.clone(), PendingEntry { tx, editable });
+            guard.insert(
+                id.clone(),
+                PendingEntry {
+                    tx: Some(tx),
+                    editable,
+                    destructive: detail.is_destructive(),
+                    deadline,
+                },
+            );
         }
 
         if let Err(err) = self
@@ -264,8 +299,7 @@ impl EscalationCoordinator {
             on_abandon,
         };
 
-        let wait_duration = Duration::from_secs(req.timeout_secs);
-        let result = self.await_decision(id, wait_duration, &mut rx).await;
+        let result = self.await_decision(id, deadline, &mut rx).await;
         guard.disarm();
         result
     }
@@ -273,56 +307,38 @@ impl EscalationCoordinator {
     async fn await_decision(
         &self,
         id: String,
-        wait_duration: Duration,
+        deadline: Deadline,
         rx: &mut oneshot::Receiver<DeliveredDecision>,
     ) -> Result<FreezeOutcome, ProxyError> {
-        match tokio::time::timeout(wait_duration, &mut *rx).await {
-            Ok(Ok(delivered)) => Ok(outcome_from_decision(id, delivered, current_time_ms())),
-            Ok(Err(_closed)) => {
-                self.remove_pending(&id);
-                let decided_at_ms = current_time_ms();
-                let reason = Some("escalation cancelled".to_owned());
-                self.finalize_terminal_status(
-                    &id,
-                    EscalationStatus::Cancelled,
-                    decided_at_ms,
-                    reason.as_deref(),
-                )?;
-                Ok(FreezeOutcome {
-                    escalation_id: id,
-                    status: EscalationStatus::Cancelled,
-                    resolution: FreezeResolution::Cancelled,
-                    decided_at_ms,
-                    reason,
-                    remember_session: false,
-                })
-            }
-            Err(_elapsed) => {
-                let removed = self.remove_pending(&id);
-                if removed.is_none() {
-                    // `decide()` raced with the timeout and already took the sender.
-                    if let Ok(delivered) = rx.try_recv() {
-                        return Ok(outcome_from_decision(id, delivered, current_time_ms()));
-                    }
-                }
-                let decided_at_ms = current_time_ms();
-                let reason = Some("escalation timed out".to_owned());
-                self.finalize_terminal_status(
-                    &id,
-                    EscalationStatus::TimedOut,
-                    decided_at_ms,
-                    reason.as_deref(),
-                )?;
-                Ok(FreezeOutcome {
-                    escalation_id: id,
-                    status: EscalationStatus::TimedOut,
-                    resolution: FreezeResolution::TimedOut,
-                    decided_at_ms,
-                    reason,
-                    remember_session: false,
-                })
-            }
-        }
+        let received = tokio::time::timeout_at(deadline.instant, rx).await;
+        let pending = self.remove_pending(&id);
+        let decided_at_ms = current_time_ms();
+        let (status, resolution, reason) = if deadline.expired(decided_at_ms) {
+            (
+                EscalationStatus::TimedOut,
+                FreezeResolution::TimedOut,
+                "escalation timed out",
+            )
+        } else if let Ok(Ok(delivered)) = received
+            && pending.is_some()
+        {
+            return self.deliver_decision(id, delivered, decided_at_ms);
+        } else {
+            (
+                EscalationStatus::Cancelled,
+                FreezeResolution::Cancelled,
+                "escalation cancelled",
+            )
+        };
+        self.finalize_terminal_status(&id, status, decided_at_ms, Some(reason))?;
+        Ok(FreezeOutcome {
+            escalation_id: id,
+            status,
+            resolution,
+            decided_at_ms,
+            reason: Some(reason.to_owned()),
+            remember_session: false,
+        })
     }
 
     /// Fetches escalation details after verifying a capability token (non-consuming).
@@ -343,117 +359,147 @@ impl EscalationCoordinator {
             .ok_or_else(|| ProxyError::EscalationNotFound(id.to_owned()))
     }
 
-    /// Verifies and consumes a single-use capability token, validates any edit payload,
-    /// atomically transitions the escalation state, and resumes the parked request.
-    pub fn decide(
+    /// Verifies a single-use capability and waits for the parked request to accept the decision.
+    pub async fn decide(
         &self,
         id: &str,
         token: &str,
         req: DecisionRequest,
         now_ms: u64,
     ) -> Result<DecisionResponse, ProxyError> {
-        // Reject an unsupported Edit before consuming the single-use capability.
-        self.reject_unsupported_edit(id, &req)?;
-        // Single-use HMAC verification and nonce consumption.
-        self.token_service.verify_and_consume(token, id, now_ms)?;
-        self.decide_verified(id, req, now_ms)
+        self.submit_decision(id, Some(token), req, now_ms).await
     }
 
     /// Decides an escalation on behalf of an already-authenticated local operator.
-    pub fn decide_as_operator(
+    pub async fn decide_as_operator(
         &self,
         id: &str,
         req: DecisionRequest,
         now_ms: u64,
     ) -> Result<DecisionResponse, ProxyError> {
-        self.decide_verified(id, req, now_ms)
+        self.submit_decision(id, None, req, now_ms).await
     }
 
-    fn reject_unsupported_edit(&self, id: &str, req: &DecisionRequest) -> Result<(), ProxyError> {
-        if req.action != DecisionAction::Edit {
-            return Ok(());
-        }
-        let editable = self
-            .pending
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(id).map(|entry| entry.editable))
-            // No live pending entry (timed out, cancelled, or unknown): there is nothing an
-            // edit could apply to, so refuse before the capability is consumed.
-            .unwrap_or(false);
-        if editable {
-            Ok(())
-        } else {
-            Err(ProxyError::InvalidDecision(
-                "this escalation cannot be edited; approve or deny it".to_owned(),
-            ))
-        }
-    }
-
-    fn decide_verified(
+    async fn submit_decision(
         &self,
         id: &str,
+        token: Option<&str>,
         req: DecisionRequest,
         now_ms: u64,
     ) -> Result<DecisionResponse, ProxyError> {
-        // Validate decision payload bounds before mutating ledger state.
+        let reply = self.queue_decision(id, token, req, now_ms)?;
+        match reply.await {
+            Ok(response) => Ok(response),
+            Err(_) => Err(self.resolution_error(id)),
+        }
+    }
+
+    fn queue_decision(
+        &self,
+        id: &str,
+        token: Option<&str>,
+        req: DecisionRequest,
+        now_ms: u64,
+    ) -> Result<oneshot::Receiver<DecisionResponse>, ProxyError> {
         validate_decision_request(&req, self.max_edit_body_bytes)?;
-        self.reject_unsupported_edit(id, &req)?;
+        let mut pending = self.pending.lock().map_err(|_| ProxyError::LockPoisoned)?;
+        let entry = pending.get_mut(id);
+        // Reject unsupported actions before consuming the single-use capability.
+        if req.action == DecisionAction::Edit && !entry.as_ref().is_some_and(|entry| entry.editable)
+        {
+            return Err(ProxyError::InvalidDecision(
+                "this escalation cannot be edited; approve or deny it".to_owned(),
+            ));
+        }
+        if req.remember_session && entry.as_ref().is_some_and(|entry| entry.destructive) {
+            return Err(ProxyError::InvalidDecision(
+                "session approval is disabled for destructive requests".to_owned(),
+            ));
+        }
+        if let Some(token) = token {
+            self.token_service.verify_and_consume(token, id, now_ms)?;
+        }
+        let Some(entry) = entry else {
+            drop(pending);
+            return Err(self.resolution_error(id));
+        };
+        if entry.deadline.expired(now_ms) {
+            return Err(ProxyError::EscalationAlreadyResolved {
+                id: id.to_owned(),
+                status: EscalationStatus::TimedOut,
+            });
+        }
+        let Some(tx) = entry.tx.take() else {
+            drop(pending);
+            return Err(self.resolution_error(id));
+        };
+        let (reply, response) = oneshot::channel();
+        if tx
+            .send(DeliveredDecision {
+                request: req,
+                reply,
+            })
+            .is_err()
+        {
+            drop(pending);
+            return Err(self.resolution_error(id));
+        }
+        Ok(response)
+    }
 
-        let (new_status, decision, remember_session) = match req.action {
-            DecisionAction::Approve => (
-                EscalationStatus::Approved,
-                FreezeDecision::Approve,
-                req.remember_session,
-            ),
+    fn resolution_error(&self, id: &str) -> ProxyError {
+        match self.get_detail_as_operator(id) {
+            Ok(detail) => ProxyError::EscalationAlreadyResolved {
+                id: detail.id,
+                status: detail.status,
+            },
+            Err(err) => err,
+        }
+    }
+
+    /// The parked request commits the outcome after checking the deadline. A decision
+    /// queued before expiry can still time out if the receiver isn't scheduled in time.
+    fn deliver_decision(
+        &self,
+        id: String,
+        delivered: DeliveredDecision,
+        decided_at_ms: u64,
+    ) -> Result<FreezeOutcome, ProxyError> {
+        let req = delivered.request;
+        let (status, resolution) = match req.action {
+            DecisionAction::Approve => (EscalationStatus::Approved, FreezeResolution::Approve),
             DecisionAction::Deny => (
                 EscalationStatus::Denied,
-                FreezeDecision::Deny {
+                FreezeResolution::Deny {
                     reason: req.reason.clone(),
                 },
-                false,
             ),
             DecisionAction::Edit => (
                 EscalationStatus::EditedAndApproved,
-                FreezeDecision::Edit {
+                FreezeResolution::Edit {
                     headers: req.edited_headers,
                     body: req.edited_body,
                 },
-                req.remember_session,
             ),
         };
 
-        self.ledger
-            .update_escalation_status(id, new_status, now_ms, req.reason.as_deref())
-            .map_err(|err| match err {
-                LedgerError::EscalationNotFound(missing) => ProxyError::EscalationNotFound(missing),
-                LedgerError::InvalidTransition { id, current, .. } => {
-                    ProxyError::EscalationAlreadyResolved {
-                        id,
-                        status: current,
-                    }
-                }
-                other => ProxyError::Ledger(other),
-            })?;
-
-        if let Some(entry) = self.remove_pending(id) {
-            let _ = entry.tx.send(DeliveredDecision {
-                decision,
-                remember_session,
-            });
+        if !self.finalize_terminal_status(&id, status, decided_at_ms, req.reason.as_deref())? {
+            return Err(self.resolution_error(&id));
         }
-
-        let _ = self.events_tx.send(WsServerEvent::EscalationResolved {
-            id: id.to_owned(),
-            status: new_status,
-            decided_at_ms: now_ms,
-            reason: req.reason,
+        let _ = delivered.reply.send(DecisionResponse {
+            id: id.clone(),
+            status,
+            decided_at_ms,
         });
-
-        Ok(DecisionResponse {
-            id: id.to_owned(),
-            status: new_status,
-            decided_at_ms: now_ms,
+        Ok(FreezeOutcome {
+            escalation_id: id,
+            status,
+            resolution,
+            decided_at_ms,
+            reason: (req.action == DecisionAction::Deny)
+                .then_some(req.reason)
+                .flatten(),
+            remember_session: req.action != DecisionAction::Deny && req.remember_session,
         })
     }
 
@@ -533,41 +579,6 @@ impl Drop for AbandonGuard<'_> {
         if transitioned && let Some(hook) = self.on_abandon.take() {
             hook(&self.id);
         }
-    }
-}
-
-fn outcome_from_decision(
-    escalation_id: String,
-    delivered: DeliveredDecision,
-    decided_at_ms: u64,
-) -> FreezeOutcome {
-    match delivered.decision {
-        FreezeDecision::Approve => FreezeOutcome {
-            escalation_id,
-            status: EscalationStatus::Approved,
-            resolution: FreezeResolution::Approve,
-            decided_at_ms,
-            reason: None,
-            remember_session: delivered.remember_session,
-        },
-        FreezeDecision::Edit { headers, body } => FreezeOutcome {
-            escalation_id,
-            status: EscalationStatus::EditedAndApproved,
-            resolution: FreezeResolution::Edit { headers, body },
-            decided_at_ms,
-            reason: None,
-            remember_session: delivered.remember_session,
-        },
-        FreezeDecision::Deny { reason } => FreezeOutcome {
-            escalation_id,
-            status: EscalationStatus::Denied,
-            resolution: FreezeResolution::Deny {
-                reason: reason.clone(),
-            },
-            decided_at_ms,
-            reason,
-            remember_session: false,
-        },
     }
 }
 
@@ -687,6 +698,78 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn deadline_rejects_submissions_and_decisions_delivered_too_late() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+        let coordinator = EscalationCoordinator::new(
+            Arc::clone(&ledger),
+            Arc::new(CapabilityTokenService::generate()),
+        );
+        let request = FreezeRequest {
+            approval: Default::default(),
+            method: "POST".to_owned(),
+            host: "example.com".to_owned(),
+            path: "/".to_owned(),
+            rule_id: None,
+            rule_description: None,
+            ghost_placeholders: Vec::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            timeout_secs: 1,
+        };
+        let approve = DecisionRequest {
+            action: DecisionAction::Approve,
+            edited_headers: None,
+            edited_body: None,
+            reason: None,
+            remember_session: false,
+        };
+        let mut events = coordinator.subscribe();
+        let mut frozen = std::pin::pin!(coordinator.freeze(request));
+        // Leave the freeze future unpolled after it registers its pending entry.
+        poll_fn(|cx| {
+            assert!(matches!(frozen.as_mut().poll(cx), Poll::Pending));
+            Poll::Ready(())
+        })
+        .await;
+        let WsServerEvent::EscalationCreated { escalation } = events.try_recv().expect("created")
+        else {
+            panic!("expected escalation");
+        };
+        assert!(matches!(
+            coordinator
+                .decide_as_operator(&escalation.id, approve.clone(), escalation.expires_at_ms)
+                .await,
+            Err(ProxyError::EscalationAlreadyResolved {
+                status: EscalationStatus::TimedOut,
+                ..
+            })
+        ));
+        let deadline = coordinator.pending.lock().expect("pending")[&escalation.id].deadline;
+        let reply = coordinator
+            .queue_decision(&escalation.id, None, approve, current_time_ms())
+            .expect("queue before deadline");
+        tokio::time::sleep_until(deadline.instant).await;
+
+        let outcome = frozen.await.expect("freeze outcome");
+        assert_eq!(outcome.resolution, FreezeResolution::TimedOut);
+        assert!(
+            reply.await.is_err(),
+            "late decision must never receive approval"
+        );
+        assert_eq!(
+            ledger
+                .get_escalation(&escalation.id)
+                .expect("lookup")
+                .expect("row")
+                .status,
+            EscalationStatus::TimedOut
+        );
+    }
+
     #[test]
     fn abandon_guard_does_not_fire_hook_after_escalation_already_approved() {
         let ledger = Arc::new(AuditLedger::open_in_memory().expect("in-memory ledger"));
@@ -697,6 +780,7 @@ mod tests {
         let now = current_time_ms();
         let exp = now + 60_000;
         let detail = EscalationDetail {
+            approval: Default::default(),
             id: id.to_owned(),
             created_at_ms: now,
             expires_at_ms: exp,
@@ -714,7 +798,6 @@ mod tests {
             decision_reason: None,
         };
         ledger.upsert_escalation(&detail, None).expect("upsert");
-        let token = tokens.mint(id, exp).expect("mint");
 
         let fired = Arc::new(AtomicBool::new(false));
         let fired_clone = Arc::clone(&fired);
@@ -726,21 +809,10 @@ mod tests {
             })),
         };
 
-        // Operator approves before the guard drops (simulating disconnect right after decide).
+        // The parked request commits approval before the guard drops.
         coord
-            .decide(
-                id,
-                &token,
-                DecisionRequest {
-                    action: DecisionAction::Approve,
-                    edited_headers: None,
-                    edited_body: None,
-                    reason: None,
-                    remember_session: false,
-                },
-                now + 10,
-            )
-            .expect("decide approve");
+            .finalize_terminal_status(id, EscalationStatus::Approved, now + 10, None)
+            .expect("record approval");
 
         drop(guard);
 
@@ -768,6 +840,7 @@ mod tests {
         ledger
             .upsert_escalation(
                 &EscalationDetail {
+                    approval: Default::default(),
                     id: id.to_owned(),
                     created_at_ms: now,
                     expires_at_ms: exp,
@@ -796,7 +869,7 @@ mod tests {
             remember_session: false,
         };
         assert!(matches!(
-            coord.decide(id, &token, edit, now + 10),
+            coord.queue_decision(id, Some(&token), edit, now + 10),
             Err(ProxyError::InvalidDecision(_))
         ));
         assert_eq!(

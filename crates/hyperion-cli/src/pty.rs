@@ -1,12 +1,11 @@
-//! Interactive PTY wrapper for `hyperion run` with in-terminal alternate-screen approval overlays.
+//! Interactive PTY wrapper for `hyp run` with inline approval drawers.
 //!
 //! When `hyperion run` runs on an interactive TTY (and not inside tmux), the child command is
 //! hosted inside a `portable-pty` pseudoterminal. When a policy rule freezes an outbound request,
-//! Hyperion pauses child stdin/stdout forwarding, switches to the terminal's alternate screen,
-//! renders the native permission card (`prompt::run_prompt_in_process`), resolves the escalation,
-//! restores the child screen, and resumes child I/O cleanly.
+//! Hyperion pauses child stdin/stdout forwarding while the approval drawer is open,
+//! prints the receipt, and resumes child I/O.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
 use hyperion_core::{PROXY_ENV_VARS, SecretValue, WsServerEvent};
-use hyperion_proxy::EscalationCoordinator;
+use hyperion_proxy::ProxyShared;
 use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
@@ -24,7 +23,7 @@ use crate::commands::{
     ADDITIVE_CA_CERT_ENV_VARS, NO_PROXY_ENV_VARS, NODE_USE_ENV_PROXY_ENV,
     REPLACEMENT_CA_BUNDLE_ENV_VARS, STRIPPED_CHILD_ENV_VARS,
 };
-use crate::prompt::{extract_token_from_capability_path, run_prompt_in_process};
+use crate::prompt::{extract_token_from_capability_path, format_receipt, run_prompt_in_process};
 use crate::term;
 
 /// Configuration for running a child command inside an interactive PTY with approval overlays.
@@ -41,7 +40,8 @@ pub struct PtyRunConfig<'a> {
     pub secret_env_bindings: &'a [(String, String)],
     /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
     pub env_remove: &'a [&'a str],
-    pub coordinator: Arc<EscalationCoordinator>,
+    pub shared: &'a Arc<ProxyShared>,
+    pub(crate) dashboard: Option<&'a crate::commands::RunningDaemon>,
     /// v0.4: per-run ssh-agent proxy socket, when enabled.
     pub ssh_auth_sock: Option<&'a Path>,
     /// v0.4 `--strict`: the private file the assembled agent environment moves to; the
@@ -84,8 +84,7 @@ impl OverlayGate {
     }
 
     fn resume(&self) {
-        self.paused.store(false, Ordering::Release);
-        self.cv.notify_all();
+        let _busy = self.stdout_busy.lock();
         // Flush any child output that arrived while the overlay was displayed.
         if let Ok(mut buf) = self.buffered_output.lock()
             && !buf.is_empty()
@@ -95,10 +94,14 @@ impl OverlayGate {
             let _ = stdout.flush();
             buf.clear();
         }
+        let _waiters = self.lock.lock();
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
     }
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _waiters = self.lock.lock();
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -118,10 +121,10 @@ impl OverlayGate {
     }
 }
 
-struct RawModeGuard;
+pub(crate) struct RawModeGuard;
 
 impl RawModeGuard {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         enable_raw_mode().context("failed to enable raw mode for PTY session")?;
         Ok(Self)
     }
@@ -267,6 +270,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         }
     }
 
+    let mut events_rx = config.shared.coordinator.subscribe();
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -293,27 +297,20 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
             match pty_reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let Ok(_busy) = out_gate.stdout_busy.lock() else {
+                        break;
+                    };
                     if out_gate.paused.load(Ordering::Acquire) {
                         if let Ok(mut pending) = out_gate.buffered_output.lock() {
-                            // Cap buffered output while overlay is up to 1 MiB.
-                            if pending.len() < 1_048_576 {
-                                pending.extend_from_slice(&buf[..n]);
-                            }
+                            let remaining = 1_048_576usize.saturating_sub(pending.len());
+                            pending.extend_from_slice(&buf[..n.min(remaining)]);
                         }
-                    } else if let Ok(_busy) = out_gate.stdout_busy.lock() {
-                        if out_gate.paused.load(Ordering::Acquire) {
-                            if let Ok(mut pending) = out_gate.buffered_output.lock()
-                                && pending.len() < 1_048_576
-                            {
-                                pending.extend_from_slice(&buf[..n]);
-                            }
-                        } else {
-                            let mut stdout = io::stdout();
-                            if stdout.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                            let _ = stdout.flush();
+                    } else {
+                        let mut stdout = io::stdout();
+                        if stdout.write_all(&buf[..n]).is_err() {
+                            break;
                         }
+                        let _ = stdout.flush();
                     }
                 }
                 Err(_) => break,
@@ -323,8 +320,14 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 
     // Thread 2: stdin -> PTY master (pauses cleanly while overlay owns stdin).
     let in_gate = Arc::clone(&gate);
+    let (dashboard_tx, mut dashboard_rx) = tokio::sync::mpsc::channel(1);
+    let dashboard_key = config.dashboard.is_some();
     let in_thread = std::thread::spawn(move || {
-        forward_stdin_loop(&in_gate, &mut pty_writer);
+        forward_stdin_loop(
+            &in_gate,
+            &mut pty_writer,
+            dashboard_key.then_some(dashboard_tx),
+        );
     });
 
     // Task 3: forward SIGWINCH to PTY master on Unix.
@@ -341,19 +344,24 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         let _ = child_exit_tx.send(code);
     });
 
-    // Main async loop: listen for child exit OR frozen escalations.
-    let mut events_rx = config.coordinator.subscribe();
+    // Main async loop: listen for child exit, operator shortcuts, and frozen escalations.
     let raw_code = loop {
         tokio::select! {
             res = &mut child_exit_rx => {
                 break res.ok().flatten();
             }
+            Some(()) = dashboard_rx.recv() => {
+                if let Some(daemon) = config.dashboard {
+                    daemon.open_dashboard();
+                }
+            }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(WsServerEvent::EscalationCreated { escalation }) => {
+                        let overlay_rx = config.shared.coordinator.subscribe();
                         if let Some(cap_path) = escalation.capability_path.as_deref()
                             && let Some(token) = extract_token_from_capability_path(cap_path)
-                            && let Ok(detail) = config.coordinator.get_detail(
+                            && let Ok(detail) = config.shared.coordinator.get_detail(
                                 &escalation.id,
                                 &token,
                                 term::now_ms(),
@@ -363,14 +371,23 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
                             gate.pause();
                             let _ = disable_raw_mode();
 
-                            let overlay_rx = config.coordinator.subscribe();
-                            let _ = run_prompt_in_process(
-                                detail,
-                                Arc::clone(&config.coordinator),
+                            let outcome = run_prompt_in_process(
+                                &detail,
+                                Arc::clone(config.shared),
                                 token,
                                 overlay_rx,
+                                config.dashboard,
                             )
                             .await;
+                            let receipt = format_receipt(
+                                &detail,
+                                outcome.ok(),
+                                term::now_ms(),
+                                usize::from(current_pty_size().cols),
+                            );
+                            // The prompt guard cleared the drawer. Commit a single
+                            // normal output line before allowing buffered child output through.
+                            anstream::eprintln!("\r{receipt}");
 
                             let _ = enable_raw_mode();
                             gate.resume();
@@ -420,7 +437,11 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 }
 
 #[cfg(unix)]
-fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+fn forward_stdin_loop(
+    gate: &OverlayGate,
+    pty_writer: &mut Box<dyn Write + Send>,
+    dashboard_tx: Option<tokio::sync::mpsc::Sender<()>>,
+) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let stdin = io::stdin();
@@ -456,13 +477,12 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
                 if gate.paused.load(Ordering::Acquire) || gate.stopped.load(Ordering::Acquire) {
                     continue;
                 }
-                match stdin.lock().read(&mut buf) {
+                match rustix::io::read(&stdin, &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if pty_writer.write_all(&buf[..n]).is_err() {
+                        if forward_input(pty_writer, &buf[..n], dashboard_tx.as_ref()).is_err() {
                             break;
                         }
-                        let _ = pty_writer.flush();
                     }
                     Err(_) => break,
                 }
@@ -475,7 +495,13 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
 }
 
 #[cfg(not(unix))]
-fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>) {
+fn forward_stdin_loop(
+    gate: &OverlayGate,
+    pty_writer: &mut Box<dyn Write + Send>,
+    dashboard_tx: Option<tokio::sync::mpsc::Sender<()>>,
+) {
+    use std::io::Read;
+
     let stdin = io::stdin();
     let mut buf = [0u8; 1024];
     while !gate.stopped.load(Ordering::Acquire) {
@@ -489,14 +515,29 @@ fn forward_stdin_loop(gate: &OverlayGate, pty_writer: &mut Box<dyn Write + Send>
         match stdin.lock().read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if pty_writer.write_all(&buf[..n]).is_err() {
+                if forward_input(pty_writer, &buf[..n], dashboard_tx.as_ref()).is_err() {
                     break;
                 }
-                let _ = pty_writer.flush();
             }
             Err(_) => break,
         }
     }
+}
+
+fn forward_input(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    dashboard_tx: Option<&tokio::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    // Intercept a standalone Ctrl+]. Leave escape sequences and pastes intact.
+    if bytes == b"\x1d"
+        && let Some(tx) = dashboard_tx
+    {
+        let _ = tx.try_send(());
+        return Ok(());
+    }
+    writer.write_all(bytes)?;
+    writer.flush()
 }
 
 #[cfg(unix)]

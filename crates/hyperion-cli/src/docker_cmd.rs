@@ -1,4 +1,4 @@
-//! `hyperion docker run`: one-command zero-secret container wrapper over Hyperion's
+//! `hyp docker run`: one-command zero-secret container wrapper over Hyperion's
 //! split-plane egress gateway.
 //!
 //! Spins up an ephemeral lease-authenticated gateway on `--listen` (default `0.0.0.0:0`) with
@@ -16,7 +16,7 @@
 //! behind a host firewall or a Docker `--internal` network.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -202,15 +202,19 @@ const DOCKER_CLI_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on the cleanup `docker stop --time 5`: its own grace period plus the SIGKILL.
 const DOCKER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Dispatches `hyperion docker <subcommand>`.
-pub async fn cmd_docker(data_dir: &Path, args: DockerArgs) -> Result<ExitCode> {
+/// Dispatches `hyp docker <subcommand>`.
+pub async fn cmd_docker(data_dir: &Path, args: DockerArgs, verbose: bool) -> Result<ExitCode> {
     match args.command {
-        DockerCommand::Run(run_args) => cmd_docker_run(data_dir, run_args).await,
+        DockerCommand::Run(run_args) => cmd_docker_run(data_dir, run_args, verbose).await,
     }
 }
 
 /// Runs a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
-pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<ExitCode> {
+pub async fn cmd_docker_run(
+    data_dir: &Path,
+    args: DockerRunArgs,
+    verbose: bool,
+) -> Result<ExitCode> {
     // Enforce all fail-closed security invariants before touching disk, SQLite, or sockets.
     if !args.control_addr.ip().is_loopback() {
         return Err(Hint::new(
@@ -226,7 +230,7 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     if args.listen.ip().to_canonical().is_loopback() {
         return Err(Hint::new(
             format!(
-                "refusing loopback-only --listen {} for `hyperion docker run`",
+                "refusing loopback-only --listen {} for `hyp docker run`",
                 args.listen
             ),
             "bridged containers reach host.docker.internal on a non-loopback interface; use --listen 0.0.0.0:0 or a Docker bridge IP like 172.17.0.1:0",
@@ -236,8 +240,8 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
 
     if args.lease_scopes.is_empty() {
         return Err(Hint::new(
-            "at least one --lease-scope is required for `hyperion docker run`",
-            "example: hyperion docker run --lease-scope github:read -- --rm alpine curl ...",
+            "at least one --lease-scope is required for `hyp docker run`",
+            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -287,7 +291,7 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
         vault.get(&placeholder).map_err(|err| {
             anyhow::Error::new(err).context(Hint::new(
                 format!("secret {name} is not in the vault (needed by --secret {spec})"),
-                format!("store it first: hyperion secret set {name}"),
+                format!("store it first: hyp secret set {name}"),
             ))
         })?;
         // An explicit --secret wins over a plaintext config value for the same variable.
@@ -379,53 +383,54 @@ pub async fn cmd_docker_run(data_dir: &Path, args: DockerRunArgs) -> Result<Exit
     };
     drop(lease_token);
 
-    let data_plane = format!(
-        "http://{} {}",
-        daemon.proxy_addr,
-        paint(DIM, "· lease-authenticated proxy only")
-    );
-    let control = format!(
-        "{} {}",
-        paint(
-            LINK,
-            daemon.dashboard_url_for_stderr(io::stderr().is_terminal())
-        ),
-        paint(DIM, "· host loopback only")
-    );
-    let ca_mount = format!(
-        "{} {}",
-        term::tilde(&daemon.ca_cert_path),
-        paint(DIM, format!("→ {CONTAINER_CA_PATH}:ro"))
-    );
-    daemon.print_banner_with(
-        &paint(OK, "docker gateway ready"),
-        &[
-            ("data plane", data_plane),
-            ("control", control),
-            ("ca mount", ca_mount),
-        ],
-        &secret_env_bindings,
-        &config_env,
-        auto_env_loaded,
-        Some(&session_lease),
-    );
-    if let Some(public_url) = &args.public_url {
-        anstream::eprintln!(
-            "{}",
-            term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+    if verbose {
+        let data_plane = format!(
+            "http://{} {}",
+            daemon.proxy_addr,
+            paint(DIM, "· lease-authenticated proxy only")
         );
-    }
+        let control = format!(
+            "{} {}",
+            paint(LINK, daemon.dashboard_url()),
+            paint(DIM, "· host loopback only")
+        );
+        let ca_mount = format!(
+            "{} {}",
+            term::tilde(&daemon.ca_cert_path),
+            paint(DIM, format!("→ {CONTAINER_CA_PATH}:ro"))
+        );
+        daemon.print_banner_with(
+            &paint(OK, "docker gateway ready"),
+            &[
+                ("data plane", data_plane),
+                ("control", control),
+                ("ca mount", ca_mount),
+            ],
+            &secret_env_bindings,
+            &config_env,
+            auto_env_loaded,
+            Some(&session_lease),
+        );
+        if let Some(public_url) = &args.public_url {
+            anstream::eprintln!(
+                "{}",
+                term::kv("public", paint(LINK, public_url.trim_end_matches('/')))
+            );
+        }
 
-    let mut preview_cmd = Vec::with_capacity(args.docker_args.len() + 2);
-    preview_cmd.push(args.docker_bin.clone());
-    preview_cmd.push("run".to_owned());
-    preview_cmd.extend(args.docker_args.iter().cloned());
-    anstream::eprintln!(
-        "  {} {}",
-        paint(ACCENT, "▸"),
-        paint(BOLD, display_command(&preview_cmd, false))
-    );
-    anstream::eprintln!("{}", term::rule());
+        let mut preview_cmd = Vec::with_capacity(args.docker_args.len() + 2);
+        preview_cmd.push(args.docker_bin.clone());
+        preview_cmd.push("run".to_owned());
+        preview_cmd.extend(args.docker_args.iter().cloned());
+        anstream::eprintln!(
+            "  {} {}",
+            paint(ACCENT, "▸"),
+            paint(BOLD, display_command(&preview_cmd, false))
+        );
+        anstream::eprintln!("{}", term::rule());
+    } else {
+        daemon.print_compact_banner(&secret_env_bindings, Some("docker gateway ready"), None);
+    }
 
     let mut command = TokioCommand::new(&args.docker_bin);
     if let Some(pin) = daemon_pin {
@@ -973,7 +978,7 @@ fn revoke_session_lease<T>(session_lease: SessionLease, primary: Result<T>) -> R
     match primary {
         Ok(_) => Err(revoke_err.context(Hint::new(
             format!("lease revoke failed for {lease_id}"),
-            "it still expires on its TTL; run `hyperion lease revoke` to retry",
+            "it still expires on its TTL; run `hyp lease revoke` to retry",
         ))),
         Err(err) => Err(err.context(format!(
             "lease revoke failed for {lease_id} ({revoke_err:#}) after the error below"
@@ -1038,8 +1043,8 @@ struct ShutdownSignal;
 impl ShutdownSignal {
     fn arm() -> Result<Self> {
         Err(Hint::new(
-            "`hyperion docker run` requires Unix signal handling for pre-mint SIGINT/SIGTERM cleanup",
-            "run on Linux or macOS, or use `hyperion gateway` + `hyperion lease mint`",
+            "`hyp docker run` requires Unix signal handling for pre-mint SIGINT/SIGTERM cleanup",
+            "run on Linux or macOS, or use `hyp gateway` + `hyp lease mint`",
         )
         .into())
     }
@@ -1075,7 +1080,7 @@ fn validate_docker_args_with_daemon(
     if docker_args.is_empty() {
         return Err(Hint::new(
             "no docker run arguments provided",
-            "example: hyperion docker run --lease-scope github:read -- --rm alpine curl ...",
+            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -1122,14 +1127,14 @@ fn validate_docker_args_with_daemon(
                 "env-file" => {
                     return Err(Hint::new(
                         "refusing Docker `--env-file`: it could shadow Hyperion's proxy and CA variables",
-                        "pass your .env file to Hyperion instead: `hyperion docker run --env-file .env --lease-scope ... -- <image>`",
+                        "pass your .env file to Hyperion instead: `hyp docker run --env-file .env --lease-scope ... -- <image>`",
                     )
                     .into());
                 }
                 "detach" => {
                     return Err(Hint::new(
                         "refusing `--detach`: ephemeral leases are tied to the foreground container lifetime",
-                        "omit -d/--detach, or use `hyperion gateway` + `hyperion lease mint` for long-lived detached containers",
+                        "omit -d/--detach, or use `hyp gateway` + `hyp lease mint` for long-lived detached containers",
                     )
                     .into());
                 }
@@ -1230,7 +1235,7 @@ fn validate_docker_args_with_daemon(
                 other => {
                     return Err(Hint::new(
                         format!("unsupported docker run flag `--{other}`"),
-                        "hyperion docker run only forwards allowlisted non-privileged flags (e.g. --rm, -it, -w, -u, -v, -e, -p, --name)",
+                        "hyp docker run only forwards allowlisted non-privileged flags (e.g. --rm, -it, -w, -u, -v, -e, -p, --name)",
                     )
                     .into());
                 }
@@ -1248,7 +1253,7 @@ fn validate_docker_args_with_daemon(
                 'd' => {
                     return Err(Hint::new(
                         "refusing `-d` / `--detach`: ephemeral leases are tied to the foreground container lifetime",
-                        "omit -d/--detach, or use `hyperion gateway` + `hyperion lease mint` for detached containers",
+                        "omit -d/--detach, or use `hyp gateway` + `hyp lease mint` for detached containers",
                     )
                     .into());
                 }
@@ -1313,7 +1318,7 @@ fn validate_docker_args_with_daemon(
                 other => {
                     return Err(Hint::new(
                         format!("unsupported docker run short flag `-{other}`"),
-                        "hyperion docker run only forwards allowlisted non-privileged flags (e.g. -i, -t, -w, -u, -v, -e, -p, -l, -m, -h)",
+                        "hyp docker run only forwards allowlisted non-privileged flags (e.g. -i, -t, -w, -u, -v, -e, -p, -l, -m, -h)",
                     )
                     .into());
                 }
@@ -1325,7 +1330,7 @@ fn validate_docker_args_with_daemon(
     if !found_image {
         return Err(Hint::new(
             "missing container image in docker run arguments",
-            "example: hyperion docker run --lease-scope github:read -- --rm alpine curl ...",
+            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -2459,7 +2464,7 @@ mod tests {
         let Command::Docker(docker) = cli.command else {
             panic!("expected Docker command");
         };
-        let err = cmd_docker(dir.path(), docker)
+        let err = cmd_docker(dir.path(), docker, false)
             .await
             .expect_err("IPv4-mapped loopback --listen must be refused");
         let msg = format!("{err:#}");
@@ -2485,7 +2490,7 @@ mod tests {
         let Command::Docker(docker) = cli.command else {
             panic!("expected Docker command");
         };
-        let err = cmd_docker(dir.path(), docker)
+        let err = cmd_docker(dir.path(), docker, false)
             .await
             .expect_err("non-loopback control_addr must be refused");
         let msg = format!("{err:#}");

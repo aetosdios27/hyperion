@@ -31,6 +31,7 @@ import {
   type EscalationDetail,
   type EscalationSummary,
 } from "./types.ts";
+import { decisionShortcut, editDecisionPayload, editedBodyChange } from "./decisions.ts";
 import { CommandStreamView } from "./views/CommandStreamView.ts";
 import { EscalationDetailView } from "./views/EscalationDetailView.ts";
 
@@ -99,7 +100,7 @@ const AppMessage = UiSchema.TaggedEnum({
   ToggledRawBody: {},
   ToggledDetails: {},
   ClickedCloseWindow: {},
-  PressedShortcut: { key: Schema.Literals(["a", "s", "d", "e", "escape"]) },
+  PressedShortcut: { key: Schema.Literals(["a", "A", "s", "d", "e", "escape"]) },
   ClickedApprove: {},
   ClickedApproveSession: {},
   ClickedDeny: {},
@@ -110,6 +111,7 @@ const AppMessage = UiSchema.TaggedEnum({
     decidedAtMs: Schema.Number,
   },
   FailedDecide: { error: ApiErrorSchema },
+  CancelledDecide: {},
 });
 
 const LoadHealth = Command.make(
@@ -170,38 +172,37 @@ const SubmitDecision = Command.make(
       editedHeaders: Schema.NullOr(HeadersRecordSchema),
       editedBody: Schema.NullOr(Schema.String),
       rememberSession: Schema.Boolean,
+      confirmDestructive: Schema.optional(Schema.Boolean),
     },
   },
-  ({ id, token, mock, action, reason, editedHeaders, editedBody, rememberSession }) =>
-    Effect.promise(() =>
-      decideEscalation(
+  ({ id, token, mock, action, reason, editedHeaders, editedBody, rememberSession, confirmDestructive }) =>
+    Effect.promise(async () => {
+      if (confirmDestructive && !window.confirm("Approve this destructive request?")) {
+        return null;
+      }
+      return decideEscalation(
         id,
         token,
         action === "edit"
-          ? {
-              action,
-              edited_headers: editedHeaders,
-              edited_body: editedBody,
-              reason,
-              ...(rememberSession ? { remember_session: true } : {}),
-            }
+          ? editDecisionPayload(editedHeaders, editedBody, reason)
           : {
               action,
               reason,
               ...(rememberSession ? { remember_session: true } : {}),
             },
         mock
-      )
-    ).pipe(
-      Effect.map((res) =>
-        res.ok
+      );
+    }).pipe(
+      Effect.map((res) => {
+        if (res === null) return AppMessage.CancelledDecide();
+        return res.ok
           ? AppMessage.SucceededDecide({
               id: res.data.id,
               status: res.data.status,
               decidedAtMs: res.data.decided_at_ms,
             })
-          : AppMessage.FailedDecide({ error: res.error })
-      )
+          : AppMessage.FailedDecide({ error: res.error });
+      })
     )
 );
 
@@ -238,7 +239,8 @@ function keydownStream(): Stream.Stream<typeof AppMessage.Type, never, never> {
         if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
         const lower = event.key.toLowerCase();
         if (lower === "a" || lower === "s" || lower === "d" || lower === "e" || lower === "escape") {
-          Effect.runSync(Queue.offer(queue, AppMessage.PressedShortcut({ key: lower })));
+          const key = event.shiftKey && event.key === "A" ? "A" : lower;
+          Effect.runSync(Queue.offer(queue, AppMessage.PressedShortcut({ key })));
         }
       };
       window.addEventListener("keydown", handler);
@@ -572,23 +574,22 @@ export const App = Html.component({
           return $.evolve({ editMode: (v) => !v, submitError: null });
         }
 
-        // No capability token means the operator arrived from the dashboard; the HttpOnly
-        // session cookie authorizes the decision instead.
+        // No capability token means the operator arrived from the dashboard; the in-memory
+        // operator credential authorizes the decision.
         const token = $.model.route.token;
 
         const trimmedReason = $.model.reason.trim();
-        const action = message.key === "a" || message.key === "s" ? "approve" : "deny";
-        const rememberSession = message.key === "s";
+        const decision = decisionShortcut(message.key, detail.destructive === true);
+        if (!decision) return $.model;
         return $.evolve({ submitting: true, submitError: null }).run(
           SubmitDecision.make({
             id: $.model.route.id,
             token,
             mock: $.model.route.mock,
-            action,
+            ...decision,
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: null,
             editedBody: null,
-            rememberSession,
           })
         );
       }
@@ -608,12 +609,13 @@ export const App = Html.component({
             editedHeaders: null,
             editedBody: null,
             rememberSession: false,
+            confirmDestructive: $.model.detail?.destructive === true,
           })
         );
       }
 
       case "ClickedApproveSession": {
-        if ($.model.route._tag !== "Escalate" || $.model.submitting) {
+        if ($.model.route._tag !== "Escalate" || $.model.submitting || $.model.detail?.destructive) {
           return $.model;
         }
         const trimmedReason = $.model.reason.trim();
@@ -673,8 +675,9 @@ export const App = Html.component({
             action: "edit",
             reason: trimmedReason.length > 0 ? trimmedReason : null,
             editedHeaders: parsedHeaders.headers,
-            editedBody: $.model.editedBodyText,
+            editedBody: editedBodyChange($.model.detail?.body_preview ?? null, $.model.editedBodyText),
             rememberSession: false,
+            confirmDestructive: $.model.detail?.destructive === true,
           })
         );
       }
@@ -696,6 +699,9 @@ export const App = Html.component({
           detail: nextDetail,
         });
       }
+
+      case "CancelledDecide":
+        return $.evolve({ submitting: false });
 
       case "FailedDecide":
         return $.evolve({

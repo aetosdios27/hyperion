@@ -26,15 +26,14 @@ async fn spawn_test_control_plane() -> (TempDir, Arc<EscalationCoordinator>, Str
     let ledger = Arc::new(AuditLedger::open(dir.path().join("audit.db")).expect("ledger"));
     let tokens = Arc::new(CapabilityTokenService::new([0x42u8; 32]));
     let coordinator = Arc::new(EscalationCoordinator::new(ledger, tokens));
-    // Mirror `hyp up`: the operator token lives in `<data_dir>/control.token`, where the MCP
-    // server (spawned by the harness, not by Hyperion) reads it.
-    let operator_token = generate_operator_token();
+    // Mirror `hyp up`: the harness reads the audit-only credential from disk.
+    let audit_token = generate_operator_token();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
-    write_control_token(dir.path(), addr.port(), operator_token.as_str())
+    write_control_token(dir.path(), addr.port(), audit_token.as_str())
         .expect("write control token");
     let app = local_router(
-        ControlState::new(Arc::clone(&coordinator)).with_operator_token(operator_token),
+        ControlState::new(Arc::clone(&coordinator)).with_audit_token(&audit_token),
         None,
     );
     tokio::spawn(async move {
@@ -46,6 +45,7 @@ async fn spawn_test_control_plane() -> (TempDir, Arc<EscalationCoordinator>, Str
 
 fn sample_freeze_request() -> FreezeRequest {
     FreezeRequest {
+        approval: Default::default(),
         method: "POST".to_owned(),
         host: "api.stripe.com".to_owned(),
         path: "/v1/transfers".to_owned(),
@@ -287,6 +287,7 @@ async fn mcp_is_notify_only_even_for_auto_accepting_elicitation_clients() {
             )
             .expect("ms"),
         )
+        .await
         .expect("operator decide");
     let outcome = freeze_task.await.expect("join freeze").expect("freeze ok");
     assert!(matches!(outcome.resolution, FreezeResolution::Deny { .. }));
@@ -424,6 +425,7 @@ async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
             )
             .expect("ms"),
         )
+        .await
         .expect("operator decide");
 
     let outcome = freeze_task.await.expect("join freeze").expect("freeze ok");

@@ -14,20 +14,17 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hudsucker::rustls::crypto::aws_lc_rs;
-use hudsucker::tokio_tungstenite::{
-    Connector,
-    tungstenite::{Message, protocol::frame::coding::CloseCode},
-};
+use hudsucker::tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use hudsucker::{
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler,
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::{
-    AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
-    NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault, SniDecision,
-    StreamScrubber, default_allowed_hosts_for_placeholder, host_matches_pattern,
-    is_hop_by_hop_header, is_llm_api_host, is_unscoped_custom_placeholder, normalize_host,
-    validate_response_encoding,
+    ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
+    MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta,
+    SecretVault, SniDecision, StreamScrubber, default_allowed_hosts_for_placeholder,
+    host_matches_pattern, is_destructive_rule, is_hop_by_hop_header, is_llm_api_host,
+    is_unscoped_custom_placeholder, normalize_host, validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -56,6 +53,8 @@ pub const TOFU_SECRET_HOST_PIN_RULE_ID: &str = "tofu-secret-host-pin";
 
 const MAX_SESSION_ALLOWS: usize = 256;
 const MAX_TOFU_PINS: usize = 256;
+const MAX_CONCURRENT_APPROVAL_SCRUBBERS: usize = 4;
+const REDACTED: &str = "[REDACTED]";
 
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
 pub struct ProxyShared {
@@ -69,6 +68,7 @@ pub struct ProxyShared {
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
     aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
+    scrubber_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyShared {
@@ -91,6 +91,9 @@ impl ProxyShared {
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
             aws_broker: None,
+            scrubber_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_APPROVAL_SCRUBBERS,
+            )),
         }
     }
 
@@ -136,6 +139,26 @@ impl ProxyShared {
     /// The Capability Lease gate every request passes through.
     pub fn lease_gate(&self) -> &LeaseGate {
         &self.lease_gate
+    }
+
+    async fn load_approval_scrubber(&self) -> Option<StreamScrubber> {
+        let vault = Arc::clone(&self.vault);
+        // Keep the slot in the blocking task: cancellation of the caller must not
+        // release the slot while the vault read is still running.
+        let permit = Arc::clone(&self.scrubber_slots).try_acquire_owned().ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            approval_scrubber(vault.as_ref())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Scrubs a replacement payload before the local approval drawer displays it.
+    pub async fn scrub_edited_body(&self, body: &str) -> String {
+        let scrubber = self.load_approval_scrubber().await;
+        scrub_preview_text(scrubber.as_ref(), body)
     }
 
     pub fn is_session_allowed(&self, method: &str, host: &str, path: &str) -> bool {
@@ -250,7 +273,7 @@ pub struct HyperionProxyHandler {
     /// Gateway mode: the lease that authenticated the `CONNECT` this handler's tunnel was
     /// opened with. Every inner request is authorized live against it.
     tunnel_lease_id: Option<Arc<str>>,
-    /// Normalized host extracted from the `CONNECT` request authority so `should_intercept_tls`
+    /// Host extracted from the `CONNECT` request authority so `should_intercept_tls`
     /// can verify that the TLS ClientHello SNI agrees with the CONNECT target before splicing.
     connect_authority_host: Option<String>,
 }
@@ -370,7 +393,7 @@ impl HyperionProxyHandler {
 
     /// Gateway `CONNECT`: authenticate, then bind the lease to this handler, which hudsucker
     /// clones into every request decrypted from the tunnel.
-    fn open_gateway_tunnel(
+    async fn open_gateway_tunnel(
         &mut self,
         req: Request<Body>,
         credentials: ProxyCredentials,
@@ -378,8 +401,10 @@ impl HyperionProxyHandler {
         let host = extract_request_host(req.uri(), req.headers());
         match self.admit_gateway_request(req.uri().authority().is_some(), &host, credentials) {
             Ok(lease_id) => {
+                let scrubber = self.shared.load_approval_scrubber().await;
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    scrubber.as_ref(),
                     PolicyAction::Allow,
                     None,
                     None,
@@ -389,7 +414,7 @@ impl HyperionProxyHandler {
                 req.into()
             }
             Err(denial) => {
-                let row = connect_audit_event(&req, PolicyAction::Deny, None, None, None);
+                let row = connect_audit_event(&req, None, PolicyAction::Deny, None, None, None);
                 self.deny_at_ingress(denial, row).into()
             }
         }
@@ -415,7 +440,7 @@ impl HyperionProxyHandler {
         self.connect_authority_host = req
             .uri()
             .authority()
-            .map(|a| normalize_host(a.host()))
+            .map(|a| a.host().to_owned())
             .filter(|host| !host.is_empty());
     }
 
@@ -455,13 +480,14 @@ impl HyperionProxyHandler {
         let Some(authority_host) = self
             .connect_authority_host
             .as_deref()
+            .map(normalize_host)
             .filter(|host| !host.is_empty())
         else {
             return SniDecision::Reject;
         };
         let normalized_sni = sni.map(normalize_host).unwrap_or_default();
         if normalized_sni.is_empty() {
-            if self.host_is_policy_bound(authority_host) {
+            if self.host_is_policy_bound(&authority_host) {
                 return SniDecision::Reject;
             }
             return SniDecision::Mitm;
@@ -528,6 +554,14 @@ impl HttpHandler for HyperionProxyHandler {
         self.process_response(res).await
     }
 
+    async fn handle_websocket_rejection(
+        &mut self,
+        _ctx: &HttpContext,
+        response: Response<Body>,
+    ) -> Response<Body> {
+        self.process_response_inner(response, true).await
+    }
+
     async fn handle_websocket_status(&mut self, _ctx: &HttpContext, status: StatusCode) {
         if let Some(in_flight) = self.take_in_flight() {
             let error = (status != StatusCode::SWITCHING_PROTOCOLS)
@@ -552,17 +586,22 @@ impl HttpHandler for HyperionProxyHandler {
         if self.decide_tls_sni(sni, self.has_active_lease()) != SniDecision::Reject {
             return false;
         }
-        let authority = self.connect_authority_host.clone().unwrap_or_default();
+        let scrubber = self.shared.load_approval_scrubber().await;
+        let authority = scrub_audit_host(
+            scrubber.as_ref(),
+            self.connect_authority_host.as_deref().unwrap_or_default(),
+        );
+        let sni = sni.map(|host| scrub_audit_host(scrubber.as_ref(), host));
         let msg = format!(
             "TLS SNI {} does not match CONNECT host; closed",
-            sanitize_host_for_audit(sni.unwrap_or("<none>"))
+            sni.as_deref().unwrap_or("<none>")
         );
-        warn!(host = %sanitize_host_for_audit(&authority), "{msg}");
+        warn!(host = %authority, "{msg}");
         self.record_and_publish(AuditEvent {
             id: generate_id("req"),
             ts_ms: current_time_ms(),
             method: http::Method::CONNECT.as_str().to_owned(),
-            host: sanitize_host_for_audit(&authority),
+            host: authority,
             path: String::new(),
             action: PolicyAction::Deny,
             rule_id: Some(SNI_MISMATCH_RULE_ID.to_owned()),
@@ -585,7 +624,6 @@ impl HttpHandler for HyperionProxyHandler {
         let sni = client_hello.server_name();
         let decision = self.decide_tls_sni(sni, self.has_active_lease());
         tracing::debug!(
-            sni = sni.unwrap_or("<none>"),
             decision = ?decision,
             "SNI-selective TLS routing"
         );
@@ -602,15 +640,17 @@ impl HttpHandler for HyperionProxyHandler {
         _prefix: &[u8],
     ) -> bool {
         let msg = "CONNECT tunnel payload is neither TLS nor HTTP/1; closed";
-        let sanitized = sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers()));
-        warn!(host = %sanitized, "{msg}");
-        self.record_and_publish(connect_audit_event(
+        let scrubber = self.shared.load_approval_scrubber().await;
+        let row = connect_audit_event(
             req,
+            scrubber.as_ref(),
             PolicyAction::Deny,
             None,
             Some(msg.to_owned()),
             self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
-        ));
+        );
+        warn!(host = %row.host, "{msg}");
+        self.record_and_publish(row);
         false
     }
 
@@ -710,6 +750,7 @@ impl HyperionProxyHandler {
                 let msg = "nested CONNECT is not permitted inside an active gateway tunnel";
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    None,
                     PolicyAction::Deny,
                     None,
                     Some(msg.to_owned()),
@@ -725,6 +766,7 @@ impl HyperionProxyHandler {
                 let msg = "protocol upgrades (such as WebSocket) are not permitted under capability leases";
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    None,
                     PolicyAction::Deny,
                     None,
                     Some(msg.to_owned()),
@@ -733,10 +775,12 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, msg).into();
             }
             if self.shared.is_gateway() {
-                return self.open_gateway_tunnel(req, credentials);
+                return self.open_gateway_tunnel(req, credentials).await;
             }
+            let scrubber = self.shared.load_approval_scrubber().await;
             self.record_and_publish(connect_audit_event(
                 &req,
+                scrubber.as_ref(),
                 PolicyAction::Allow,
                 None,
                 None,
@@ -753,6 +797,7 @@ impl HyperionProxyHandler {
         // CRITICAL: strip `X-Hyperion-Lease` before anything reads the headers, so the raw
         // lease token can never reach upstream, a persisted escalation, or an audit row.
         let presented_lease = PresentedLease::take_from(&mut parts.headers);
+        parts.headers.remove(crate::control::OPERATOR_TOKEN_HEADER);
         let lease_gate = self.shared.lease_gate();
 
         let method = parts.method.as_str().to_owned();
@@ -788,13 +833,13 @@ impl HyperionProxyHandler {
             match admitted {
                 Ok(lease_id) => Some(lease_id),
                 Err(denial) => {
-                    let sanitized_host = sanitize_host_for_audit(&host);
+                    // Unadmitted requests must never trigger a vault lookup for audit fields.
                     let row = AuditEvent {
                         id: request_id,
                         ts_ms,
                         method,
-                        host: sanitized_host,
-                        path,
+                        host: REDACTED.to_owned(),
+                        path: REDACTED.to_owned(),
                         action: PolicyAction::Deny,
                         rule_id: None,
                         ghost_placeholders: Vec::new(),
@@ -812,6 +857,13 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
+        let (audit_path, audit_host) = {
+            let scrubber = self.shared.load_approval_scrubber().await;
+            (
+                scrub_preview_text(scrubber.as_ref(), &path),
+                scrub_audit_host(scrubber.as_ref(), &host),
+            )
+        };
         let ingress_lease_id = bound_lease_id
             .clone()
             .or_else(|| self.shared.session_lease_id().map(ToOwned::to_owned));
@@ -827,8 +879,8 @@ impl HyperionProxyHandler {
                 id: request_id,
                 ts_ms,
                 method,
-                host,
-                path,
+                host: audit_host,
+                path: audit_path,
                 action: PolicyAction::Deny,
                 rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                 ghost_placeholders: Vec::new(),
@@ -851,8 +903,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: None,
                     ghost_placeholders: Vec::new(),
@@ -871,8 +923,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: None,
                     ghost_placeholders: Vec::new(),
@@ -926,8 +978,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                         ghost_placeholders: placeholders,
@@ -947,6 +999,12 @@ impl HyperionProxyHandler {
         let mut effective_action = policy_match.action;
         let mut effective_rule_id = policy_match.rule_id;
         let mut effective_rule_description = policy_match.rule_description;
+        let mut rule_label = policy_match.rule_label;
+        let mut destructive = method.eq_ignore_ascii_case("DELETE")
+            || policy_match.destructive
+            || effective_rule_id
+                .as_deref()
+                .is_some_and(is_destructive_rule);
 
         // v0.4 AWS credential broker: verify ghost SigV4, apply `[aws]` policy. Runs BEFORE the
         // session-allow check, which never applies to brokered AWS requests.
@@ -967,8 +1025,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(rule_id),
                         ghost_placeholders: vec![broker.placeholder().to_owned()],
@@ -982,6 +1040,13 @@ impl HyperionProxyHandler {
                     return plain_error_response(StatusCode::FORBIDDEN, &message).into();
                 }
                 AwsInspection::Brokered(brokered) => {
+                    destructive |= [
+                        Some(brokered.operation.service.as_str()),
+                        brokered.operation.host_service.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|service| matches!(service, "iam" | "sts" | "organizations"));
                     if let hyperion_core::AwsVerdict::Freeze {
                         rule_id,
                         description,
@@ -991,6 +1056,7 @@ impl HyperionProxyHandler {
                         effective_action = PolicyAction::Freeze;
                         effective_rule_id = Some(rule_id.clone());
                         effective_rule_description = Some(description.clone());
+                        rule_label = None;
                     }
                     aws_brokered = Some(brokered);
                 }
@@ -999,6 +1065,7 @@ impl HyperionProxyHandler {
 
         if effective_action == PolicyAction::Freeze
             && aws_brokered.is_none()
+            && !destructive
             && self.shared.is_session_allowed(&method, &host, &path)
         {
             effective_action = PolicyAction::Allow;
@@ -1016,18 +1083,18 @@ impl HyperionProxyHandler {
                     && !self.shared.is_tofu_pinned(ph, &host)
             });
             if has_unpinned_custom {
-                let normalized_host = normalize_host(&host);
                 effective_action = PolicyAction::Freeze;
                 effective_rule_id = Some(TOFU_SECRET_HOST_PIN_RULE_ID.to_owned());
+                rule_label = Some("First use of unscoped credential".to_owned());
                 effective_rule_description = Some(format!(
-                    "First time sending unscoped secret to {normalized_host}"
+                    "First time sending unscoped secret to {audit_host}"
                 ));
             }
         }
 
-        // v0.4 force-push guard: runs after session-allow, so a remembered approval for the
-        // endpoint never waives review of a destructive push to a protected ref.
-        if effective_action == PolicyAction::Allow
+        // A remembered approval never waives review of a force-push. If another
+        // rule already held the request, keep its identity and require deliberate approval.
+        if effective_action != PolicyAction::Deny
             && let Some(hit) = crate::git_guard::assess_push(
                 self.shared.policy.git_guard(),
                 &method,
@@ -1037,9 +1104,13 @@ impl HyperionProxyHandler {
             )
             .await
         {
-            effective_action = PolicyAction::Freeze;
-            effective_rule_id = Some(hit.rule_id);
-            effective_rule_description = Some(hit.description);
+            if effective_action == PolicyAction::Allow {
+                effective_action = PolicyAction::Freeze;
+                effective_rule_id = Some(hit.rule_id);
+                effective_rule_description = Some(hit.description);
+                rule_label = Some("Git force-push".to_owned());
+            }
+            destructive = true;
         }
 
         let mut escalation_id: Option<String> = None;
@@ -1054,8 +1125,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1069,15 +1140,25 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
+                let preview = {
+                    let scrubber = self.shared.load_approval_scrubber().await;
+                    ApprovalPreview::new(scrubber.as_ref(), &headers_vec, &body_bytes)
+                };
                 let mut freeze_req = FreezeRequest {
+                    approval: ApprovalMetadata {
+                        scheme: meta.scheme.clone(),
+                        rule_label,
+                        destructive,
+                        body_redacted: preview.body != body_bytes,
+                    },
                     method: method.clone(),
-                    host: host.clone(),
-                    path: path.clone(),
+                    host: audit_host.clone(),
+                    path: audit_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
-                    headers: header_map,
-                    body: body_bytes.clone(),
+                    headers: preview.headers.clone(),
+                    body: preview.body,
                     timeout_secs: policy_match.timeout_secs,
                 };
                 if aws_brokered.is_some() {
@@ -1096,8 +1177,8 @@ impl HyperionProxyHandler {
                     id: request_id.clone(),
                     ts_ms,
                     method: method.clone(),
-                    host: host.clone(),
-                    path: path.clone(),
+                    host: audit_host.clone(),
+                    path: audit_path.clone(),
                     action: PolicyAction::Freeze,
                     rule_id: effective_rule_id.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1133,8 +1214,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1164,8 +1245,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Deny,
                             rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                             ghost_placeholders: placeholders,
@@ -1183,7 +1264,8 @@ impl HyperionProxyHandler {
                         body: edited_body,
                     } => {
                         if let Some(new_headers) = edited_headers {
-                            headers_vec = merge_edited_headers(&headers_vec, &new_headers);
+                            headers_vec =
+                                merge_edited_headers(&headers_vec, &preview.headers, &new_headers);
                             headers_vec.retain(|(name, _)| {
                                 !websocket_hop_headers
                                     .iter()
@@ -1205,8 +1287,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1227,8 +1309,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1260,8 +1342,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                     ghost_placeholders: placeholders,
@@ -1280,8 +1362,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                     ghost_placeholders: placeholders,
@@ -1326,8 +1408,8 @@ impl HyperionProxyHandler {
                 id: request_id,
                 ts_ms,
                 method,
-                host,
-                path,
+                host: audit_host,
+                path: audit_path,
                 action: PolicyAction::Deny,
                 rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                 ghost_placeholders: placeholders,
@@ -1356,8 +1438,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: effective_action,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1385,8 +1467,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: effective_action,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1438,8 +1520,8 @@ impl HyperionProxyHandler {
                                 id: request_id,
                                 ts_ms,
                                 method,
-                                host,
-                                path,
+                                host: audit_host,
+                                path: audit_path,
                                 action: effective_action,
                                 rule_id: effective_rule_id,
                                 ghost_placeholders: placeholders,
@@ -1464,8 +1546,8 @@ impl HyperionProxyHandler {
                                 id: request_id,
                                 ts_ms,
                                 method,
-                                host,
-                                path,
+                                host: audit_host,
+                                path: audit_path,
                                 action: effective_action,
                                 rule_id: effective_rule_id,
                                 ghost_placeholders: placeholders,
@@ -1494,8 +1576,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: effective_action,
                         rule_id: effective_rule_id,
                         ghost_placeholders: placeholders,
@@ -1558,8 +1640,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                         ghost_placeholders: placeholders,
@@ -1592,8 +1674,8 @@ impl HyperionProxyHandler {
             started_at,
             ts_ms,
             method,
-            host,
-            path,
+            host: audit_host,
+            path: audit_path,
             action: effective_action,
             rule_id: effective_rule_id,
             ghost_placeholders: injected_placeholders,
@@ -1612,6 +1694,14 @@ impl HyperionProxyHandler {
     /// Processes an inbound HTTP response (compression guard, header scrubbing,
     /// streaming or fixed-length secret redaction, and audit logging).
     pub async fn process_response(&mut self, res: Response<Body>) -> Response<Body> {
+        self.process_response_inner(res, false).await
+    }
+
+    async fn process_response_inner(
+        &mut self,
+        res: Response<Body>,
+        websocket_rejection: bool,
+    ) -> Response<Body> {
         let Some(in_flight) = self.take_in_flight() else {
             return res;
         };
@@ -1634,7 +1724,7 @@ impl HyperionProxyHandler {
             return res;
         }
 
-        let is_streaming = is_streaming_response(res.headers());
+        let is_streaming = !websocket_rejection && is_streaming_response(res.headers());
         let (mut parts, body) = res.into_parts();
         let resp_headers_vec = headers_to_vec(&parts.headers);
 
@@ -1706,11 +1796,16 @@ impl HyperionProxyHandler {
                     })
                     .cloned()
                     .collect();
+                let decoded_limit = if websocket_rejection {
+                    max_compressed
+                } else {
+                    MAX_FALLBACK_DECOMPRESSED_BYTES
+                };
                 let redacted = match self.shared.ghost.redact_response(
                     &decoded_headers,
                     &decompressed,
                     &in_flight.injected,
-                    MAX_FALLBACK_DECOMPRESSED_BYTES,
+                    decoded_limit,
                 ) {
                     Ok(redacted) => redacted,
                     Err(red_err) => {
@@ -2103,72 +2198,47 @@ pub async fn start_proxy_with_tls_config<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    if let Some(tls_config) = upstream_tls_config {
-        if handler.shared.is_gateway() {
-            let mut http_connector =
-                hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
-                    crate::gateway::GatewayDnsResolver::new(),
-                );
-            http_connector.enforce_http(false);
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls_config).clone())
-                .https_or_http()
-                .enable_http1()
-                .enable_http2()
-                .wrap_connector(http_connector);
-            start_proxy_with_connectors(
-                listener,
-                ca,
-                cache_size,
-                handler,
-                connector,
-                Some(tls_config),
-                shutdown,
-            )
-            .await
-        } else {
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls_config).clone())
-                .https_or_http()
-                .enable_http1()
-                .enable_http2()
-                .build();
-            start_proxy_with_connectors(
-                listener,
-                ca,
-                cache_size,
-                handler,
-                connector,
-                Some(tls_config),
-                shutdown,
-            )
-            .await
-        }
-    } else if handler.shared.is_gateway() {
-        // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
-        // host-local addresses (loopback, unspecified, link-local) fails closed.
+    use hyper_rustls::ConfigBuilderExt;
+    let tls_config = match upstream_tls_config {
+        Some(config) => (*config).clone(),
+        None => hudsucker::rustls::ClientConfig::builder_with_provider(
+            aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+        .with_webpki_roots()
+        .with_no_client_auth(),
+    };
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config.clone())
+        .https_or_http()
+        .enable_http1();
+
+    if handler.shared.is_gateway() {
+        // Leased sessions disallow protocol upgrades. Keep using the hardened resolver.
         let mut http_connector =
             hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
                 crate::gateway::GatewayDnsResolver::new(),
             );
         http_connector.enforce_http(false);
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http_connector);
+        let connector = connector.enable_http2().wrap_connector(http_connector);
         start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
     } else {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
-            .map_err(|err| ProxyError::ProxyServer(err.to_string()))?
+        let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
             .https_or_http()
             .enable_http1()
-            .enable_http2()
             .build();
-        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+        start_proxy_with_connectors(
+            listener,
+            ca,
+            cache_size,
+            handler,
+            connector.enable_http2().build(),
+            Some(websocket_connector),
+            shutdown,
+        )
+        .await
     }
 }
 
@@ -2195,7 +2265,7 @@ async fn start_proxy_with_connectors<C, F>(
     cache_size: u64,
     handler: HyperionProxyHandler,
     connector: C,
-    websocket_tls: Option<Arc<hudsucker::rustls::ClientConfig>>,
+    websocket_connector: Option<C>,
     shutdown: F,
 ) -> Result<(), ProxyError>
 where
@@ -2214,8 +2284,8 @@ where
         .with_http_connector(connector)
         .with_http_handler(handler)
         .with_websocket_handler(websocket_handler);
-    let builder = match websocket_tls {
-        Some(tls_config) => builder.with_websocket_connector(Connector::Rustls(tls_config)),
+    let builder = match websocket_connector {
+        Some(connector) => builder.with_websocket_connector(connector),
         None => builder,
     };
     let proxy = builder
@@ -2484,6 +2554,7 @@ pub const SNI_MISMATCH_RULE_ID: &str = "tls-sni-mismatch";
 
 fn connect_audit_event(
     req: &Request<Body>,
+    scrubber: Option<&StreamScrubber>,
     action: PolicyAction,
     status_code: Option<u16>,
     error: Option<String>,
@@ -2493,7 +2564,7 @@ fn connect_audit_event(
         id: generate_id("req"),
         ts_ms: current_time_ms(),
         method: http::Method::CONNECT.as_str().to_owned(),
-        host: sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers())),
+        host: scrub_audit_host(scrubber, &extract_request_host(req.uri(), req.headers())),
         path: String::new(),
         action,
         rule_id: None,
@@ -2586,6 +2657,98 @@ fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Produces a display-only snapshot. The original request is kept intact while held.
+struct ApprovalPreview {
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl ApprovalPreview {
+    fn new(scrubber: Option<&StreamScrubber>, headers: &[(String, String)], body: &[u8]) -> Self {
+        let mut preview_headers = BTreeMap::new();
+        for (name, value) in headers {
+            if is_hop_by_hop_header(name)
+                || name == crate::control::OPERATOR_TOKEN_HEADER
+                || name == crate::escalate::PROTOCOL_HEADER
+            {
+                continue;
+            }
+            let ghosts = GhostEngine::find_header_placeholders(name, value);
+            let value = if !ghosts.is_empty() {
+                // Keep only the scheme and placeholder names, never neighboring credentials.
+                let scheme = if name == "authorization" {
+                    value.split_whitespace().next().and_then(|word| {
+                        ["Bearer", "Basic", "token"]
+                            .into_iter()
+                            .find(|known| word.eq_ignore_ascii_case(known))
+                    })
+                } else {
+                    None
+                };
+                match scheme {
+                    Some(scheme) => format!("{scheme} {}", ghosts.join(" ")),
+                    None => ghosts.join(" "),
+                }
+            } else if matches!(name.as_str(), "authorization" | "cookie")
+                || ["key", "token", "secret", "password"]
+                    .iter()
+                    .any(|part| name.contains(part))
+            {
+                "[REDACTED]".to_owned()
+            } else {
+                scrub_preview_text(scrubber, value)
+            };
+            preview_headers
+                .entry(name.clone())
+                .and_modify(|existing: &mut String| {
+                    existing.push(' ');
+                    existing.push_str(&value);
+                })
+                .or_insert(value);
+        }
+        let body = scrubber
+            .and_then(|scrubber| scrubber.scrub_message(body, MAX_REQUEST_BODY_BYTES))
+            .unwrap_or_default();
+        Self {
+            headers: preview_headers,
+            body,
+        }
+    }
+}
+
+fn approval_scrubber(vault: &dyn SecretVault) -> Option<StreamScrubber> {
+    const MAX_PREVIEW_SECRETS: usize = 256;
+    const MAX_SECRET_BYTES: usize = 8192;
+
+    let names = vault.list().ok()?;
+    if names.len() > MAX_PREVIEW_SECRETS {
+        return None;
+    }
+    let mut secrets = Vec::with_capacity(names.len());
+    for placeholder in names {
+        let secret = vault.get(&placeholder).ok()?;
+        if secret.expose().len() > MAX_SECRET_BYTES {
+            return None;
+        }
+        secrets.push(InjectedSecret {
+            placeholder,
+            secret,
+        });
+    }
+    Some(StreamScrubber::new(&secrets))
+}
+
+fn scrub_audit_host(scrubber: Option<&StreamScrubber>, host: &str) -> String {
+    scrub_preview_text(scrubber, &sanitize_host_for_audit(host))
+}
+
+fn scrub_preview_text(scrubber: Option<&StreamScrubber>, input: &str) -> String {
+    scrubber
+        .and_then(|scrubber| scrubber.scrub_message(input.as_bytes(), MAX_REQUEST_BODY_BYTES))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| REDACTED.to_owned())
+}
+
 fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (name, value) in headers {
@@ -2596,6 +2759,7 @@ fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String>
 
 fn merge_edited_headers(
     original: &[(String, String)],
+    preview: &BTreeMap<String, String>,
     edited: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(original.len() + edited.len());
@@ -2605,7 +2769,21 @@ fn merge_edited_headers(
         }
     }
     for (name, value) in edited {
-        if !is_hop_by_hop_header(name) {
+        if is_hop_by_hop_header(name)
+            || name.eq_ignore_ascii_case(crate::control::OPERATOR_TOKEN_HEADER)
+        {
+            continue;
+        }
+        if preview.get(&name.to_ascii_lowercase()) == Some(value) {
+            // A body-only dashboard edit can send the preview headers back verbatim.
+            // Resolve unchanged display values to the original headers, including duplicates.
+            out.extend(
+                original
+                    .iter()
+                    .filter(|(original_name, _)| original_name.eq_ignore_ascii_case(name))
+                    .cloned(),
+            );
+        } else {
             out.push((name.clone(), value.clone()));
         }
     }
@@ -2897,6 +3075,86 @@ mod tests {
     use std::io::Write as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_ingress_skips_vault_io_until_admitted_and_loads_off_worker() {
+        use base64::Engine as _;
+        use hyperion_core::{
+            CapabilityScope, CapabilityTokenService, SecretValue, VaultError, mint_lease,
+        };
+
+        #[derive(Default)]
+        struct ObservedVault(Mutex<Vec<std::thread::ThreadId>>);
+
+        impl SecretVault for ObservedVault {
+            fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+                Err(VaultError::NotFound(placeholder.to_owned()))
+            }
+
+            fn set(&self, _: &str, _: SecretValue) -> Result<(), VaultError> {
+                unreachable!("read-only test vault")
+            }
+
+            fn remove(&self, _: &str) -> Result<bool, VaultError> {
+                unreachable!("read-only test vault")
+            }
+
+            fn list(&self) -> Result<Vec<String>, VaultError> {
+                self.0
+                    .lock()
+                    .expect("vault reads")
+                    .push(std::thread::current().id());
+                Ok(Vec::new())
+            }
+        }
+
+        let vault = Arc::new(ObservedVault::default());
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+        let coordinator = Arc::new(EscalationCoordinator::new(
+            Arc::clone(&ledger),
+            Arc::new(CapabilityTokenService::generate()),
+        ));
+        let shared = Arc::new(
+            ProxyShared::new(
+                Arc::new(PolicyEngine::from_toml("version = 1").expect("policy")),
+                vault.clone(),
+                coordinator,
+                Arc::clone(&ledger),
+            )
+            .with_gateway_mode(),
+        );
+        let mut handler = HyperionProxyHandler::new(shared);
+        let uri = "https://api.github.com/repos/example/test";
+        let request = Request::get(uri).body(Body::empty()).expect("request");
+        assert!(matches!(
+            handler.process_request(request).await,
+            RequestOrResponse::Response(response)
+                if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        ));
+        assert!(vault.0.lock().expect("vault reads").is_empty());
+
+        let lease = mint_lease(
+            "test",
+            vec![CapabilityScope::GithubRead],
+            60_000,
+            current_time_ms(),
+        )
+        .expect("lease");
+        ledger.insert_lease(&lease.lease).expect("save lease");
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!("lease:{}", lease.token.expose()));
+        let request = Request::get(uri)
+            .header(header::PROXY_AUTHORIZATION, format!("Basic {credentials}"))
+            .body(Body::empty())
+            .expect("request");
+        assert!(matches!(
+            handler.process_request(request).await,
+            RequestOrResponse::Request(_)
+        ));
+        let reads = vault.0.lock().expect("vault reads");
+        assert_eq!(reads.len(), 1);
+        assert_ne!(reads[0], std::thread::current().id());
+    }
 
     fn enc_headers(value: &str) -> Vec<(String, String)> {
         vec![
@@ -3208,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn record_connect_authority_normalizes_host() {
+    fn connect_authority_preserves_wire_host_for_audit_and_normalizes_for_sni() {
         let vault = Arc::new(hyperion_core::InMemoryVault::new());
         let mut handler = make_sni_test_handler(
             r#"
@@ -3227,7 +3485,11 @@ mod tests {
         handler.record_connect_authority(&req);
         assert_eq!(
             handler.connect_authority_host.as_deref(),
-            Some("api.example.com")
+            Some("API.Example.COM.")
+        );
+        assert_eq!(
+            handler.decide_tls_sni(Some("api.example.com"), false),
+            SniDecision::Splice
         );
     }
 }

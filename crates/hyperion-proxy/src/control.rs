@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -41,6 +42,7 @@ const WS_TICKET_PROTOCOL_PREFIX: &str = "hyperion.ticket.";
 
 /// Upper bound on outstanding (unconsumed, unexpired) WebSocket tickets.
 const MAX_OUTSTANDING_WS_TICKETS: usize = 64;
+const DASHBOARD_CODE_TTL: Duration = Duration::from_secs(30);
 
 /// Header name for explicit local operator authentication alongside a per-escalation capability token.
 pub const OPERATOR_TOKEN_HEADER: &str = "x-hyperion-operator-token";
@@ -52,13 +54,23 @@ fn ticket_digest(ticket: &str) -> [u8; 32] {
 
 /// Generates a cryptographically random 32-byte (64 lowercase hex chars) operator token.
 pub fn generate_operator_token() -> Zeroizing<String> {
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
+    try_generate_token().unwrap_or_else(|| panic!("OS randomness is unavailable"))
+}
+
+fn try_generate_token() -> Option<Zeroizing<String>> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.try_fill_bytes(&mut *raw).ok()?;
     let mut hex = Zeroizing::new(String::with_capacity(64));
-    for byte in raw {
+    for byte in raw.iter() {
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    hex
+    Some(hex)
+}
+
+struct DashboardCode {
+    digest: [u8; 32],
+    expires: Instant,
+    handoff: Option<tempfile::NamedTempFile>,
 }
 
 /// Shared state for both the local control plane and the public relay router.
@@ -67,7 +79,9 @@ pub struct ControlState {
     pub coordinator: Arc<EscalationCoordinator>,
     pub version: String,
     operator_token: Arc<Zeroizing<String>>,
+    audit_token: Option<[u8; 32]>,
     allowed_port: Option<u16>,
+    dashboard_code: Arc<Mutex<Option<DashboardCode>>>,
     /// Single-use WebSocket tickets, keyed by SHA-256 of the ticket (never the raw value) ->
     /// expiry ms. Never logged.
     ws_tickets: Arc<Mutex<HashMap<[u8; 32], u64>>>,
@@ -79,7 +93,9 @@ impl ControlState {
             coordinator,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             operator_token: Arc::new(generate_operator_token()),
+            audit_token: None,
             allowed_port: None,
+            dashboard_code: Arc::new(Mutex::new(None)),
             ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -92,6 +108,80 @@ impl ControlState {
     pub fn with_allowed_port(mut self, port: u16) -> Self {
         self.allowed_port = Some(port);
         self
+    }
+
+    /// Adds a read-only bearer credential for agents that poll the audit feed.
+    pub fn with_audit_token(mut self, token: &str) -> Self {
+        self.audit_token = Some(ticket_digest(token));
+        self
+    }
+
+    /// Mints a browser sign-in code. Only the foreground CLI calls this method.
+    pub fn mint_dashboard_code(&self) -> Option<Zeroizing<String>> {
+        let mut pending = self.dashboard_code.lock().ok()?;
+        if pending
+            .as_ref()
+            .is_some_and(|code| code.expires > Instant::now())
+        {
+            return None;
+        }
+        let code = try_generate_token()?;
+        *pending = Some(DashboardCode {
+            digest: ticket_digest(&code),
+            expires: Instant::now() + DASHBOARD_CODE_TTL,
+            handoff: None,
+        });
+        Some(code)
+    }
+
+    /// Keeps the private launch file alive until redemption, expiry, or daemon shutdown.
+    pub fn register_dashboard_handoff(
+        &self,
+        candidate: &str,
+        file: tempfile::NamedTempFile,
+    ) -> bool {
+        let Ok(mut pending) = self.dashboard_code.lock() else {
+            return false;
+        };
+        let Some(code) = pending.as_mut().filter(|code| {
+            code.expires > Instant::now()
+                && code.handoff.is_none()
+                && bool::from(code.digest.ct_eq(&ticket_digest(candidate)))
+        }) else {
+            return false;
+        };
+        code.handoff = Some(file);
+
+        let expires = code.expires;
+        let pending = Arc::downgrade(&self.dashboard_code);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if let Some(state) = pending.upgrade()
+                && let Ok(mut pending) = state.lock()
+                && pending
+                    .as_ref()
+                    .is_some_and(|code| code.expires <= Instant::now())
+            {
+                pending.take();
+            }
+        });
+        true
+    }
+
+    /// Removes a matching code atomically. A wrong code leaves the live code available.
+    pub fn consume_dashboard_code(&self, candidate: &str) -> bool {
+        let Ok(mut pending) = self.dashboard_code.lock() else {
+            return false;
+        };
+        let Some(code) = pending.as_ref() else {
+            return false;
+        };
+        let matches = bool::from(code.digest.ct_eq(&ticket_digest(candidate)));
+        let valid = code.expires > Instant::now();
+        if matches || !valid {
+            pending.take();
+        }
+        matches && valid
     }
 
     /// Returns the active local operator token (never log or pass to agent child env).
@@ -123,7 +213,7 @@ impl ControlState {
         if tickets.len() >= MAX_OUTSTANDING_WS_TICKETS {
             return None;
         }
-        let ticket = generate_operator_token();
+        let ticket = try_generate_token()?;
         tickets.insert(
             ticket_digest(&ticket),
             now_ms.saturating_add(WS_TICKET_TTL_MS),
@@ -157,6 +247,16 @@ struct TokenQuery {
 struct WsTicketResponse {
     ticket: String,
     expires_in_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct DashboardCodeRequest {
+    code: String,
+}
+
+#[derive(Serialize)]
+struct DashboardSession<'a> {
+    token: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,6 +323,10 @@ pub fn local_router(state: ControlState, static_fallback: Option<Router>) -> Rou
     let guard_state = state.clone();
     let router = Router::new()
         .route("/api/health", get(get_health))
+        .route(
+            "/api/dashboard-session",
+            post(post_dashboard_session).layer(DefaultBodyLimit::max(128)),
+        )
         .route("/api/ws-ticket", post(post_ws_ticket))
         .route("/api/audit", get(get_audit))
         .route("/api/events", get(ws_events))
@@ -406,12 +510,47 @@ async fn post_ws_ticket(State(state): State<ControlState>, headers: HeaderMap) -
     resp
 }
 
+async fn post_dashboard_session(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Json(DashboardCodeRequest { code }): Json<DashboardCodeRequest>,
+) -> Response {
+    let code = Zeroizing::new(code);
+    // This exchange is for the dashboard page itself. Require the exact browser origin,
+    // including the port, in addition to the general control-plane Host/Origin guard.
+    let host = headers.get(HOST).and_then(|value| value.to_str().ok());
+    let origin = headers.get(ORIGIN).and_then(|value| value.to_str().ok());
+    let same_origin =
+        host.is_some() && origin.and_then(|value| value.strip_prefix("http://")) == host;
+    if !same_origin || code.len() != 64 || !state.consume_dashboard_code(&code) {
+        return ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired dashboard code",
+        )
+        .into_response();
+    }
+
+    let mut response = Json(DashboardSession {
+        token: state.operator_token(),
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn get_audit(
     State(state): State<ControlState>,
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditFeedResponse>, ApiError> {
-    if !state.is_authorized_operator(&headers) {
+    let audit_authorized = state.audit_token.is_some_and(|expected| {
+        extract_bearer_token(&headers).is_some_and(|candidate| {
+            bool::from(expected.ct_eq(&ticket_digest(&Zeroizing::new(candidate))))
+        })
+    });
+    if !audit_authorized && !state.is_authorized_operator(&headers) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "operator authentication required",
@@ -474,11 +613,13 @@ async fn post_decide_local(
     let response = if state.is_authorized_operator(&headers) {
         state
             .coordinator
-            .decide_as_operator(&id, body, current_time_ms())?
+            .decide_as_operator(&id, body, current_time_ms())
+            .await?
     } else if let Some(cap_token) = extract_token_header_first(&headers, &query) {
         state
             .coordinator
-            .decide(&id, &cap_token, body, current_time_ms())?
+            .decide(&id, &cap_token, body, current_time_ms())
+            .await?
     } else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -515,7 +656,8 @@ async fn post_decide_relay(
 
     let response = state
         .coordinator
-        .decide(&id, &token, body, current_time_ms())?;
+        .decide(&id, &token, body, current_time_ms())
+        .await?;
     Ok(Json(response))
 }
 
@@ -701,6 +843,175 @@ mod tests {
         let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
         let tokens = Arc::new(CapabilityTokenService::generate());
         ControlState::new(Arc::new(EscalationCoordinator::new(ledger, tokens)))
+    }
+
+    #[tokio::test]
+    async fn dashboard_code_redeems_once_with_no_store_and_rejects_reuse() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let state = state().with_allowed_port(8788);
+        let code = state.mint_dashboard_code().expect("dashboard code");
+        let file = tempfile::NamedTempFile::new().expect("handoff file");
+        let path = file.path().to_owned();
+        assert!(state.register_dashboard_handoff(&code, file));
+        assert!(
+            state.mint_dashboard_code().is_none(),
+            "only one outstanding code"
+        );
+        let app = super::local_router(state.clone(), None);
+        let request = |code: &str, origin: &str| {
+            Request::post("/api/dashboard-session")
+                .header("Host", "127.0.0.1:8788")
+                .header("Origin", origin)
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::json!({ "code": code }).to_string()))
+                .expect("request")
+        };
+
+        let blocked = app
+            .clone()
+            .oneshot(request(&code, "http://localhost:8788"))
+            .await
+            .expect("response");
+        assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+        let rejected = app
+            .clone()
+            .oneshot(request(&"a".repeat(256), "http://127.0.0.1:8788"))
+            .await
+            .expect("response");
+        assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let success = app
+            .clone()
+            .oneshot(request(&code, "http://127.0.0.1:8788"))
+            .await
+            .expect("response");
+        assert_eq!(success.status(), StatusCode::OK);
+        assert!(!path.exists(), "redemption removes the launch file");
+        assert_eq!(success.headers()["cache-control"], "no-store");
+        assert!(!success.headers().contains_key("set-cookie"));
+        let body = to_bytes(success.into_body(), 128)
+            .await
+            .expect("read response");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert!(state.verify_operator_token(json["token"].as_str().expect("operator token")));
+
+        let replay = app
+            .oneshot(request(&code, "http://127.0.0.1:8788"))
+            .await
+            .expect("response");
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(replay.into_body(), 128)
+            .await
+            .expect("read response");
+        assert!(!String::from_utf8_lossy(&body).contains(state.operator_token()));
+
+        let relay = super::relay_router(state, None);
+        let response = relay
+            .oneshot(request(&code, "http://127.0.0.1:8788"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unused_dashboard_handoff_is_removed_at_expiry() {
+        let state = state();
+        let code = state.mint_dashboard_code().expect("dashboard code");
+        let file = tempfile::NamedTempFile::new().expect("handoff file");
+        let path = file.path().to_owned();
+        let expires = super::Instant::now() + super::Duration::from_millis(100);
+        state
+            .dashboard_code
+            .lock()
+            .expect("code lock")
+            .as_mut()
+            .expect("pending code")
+            .expires = expires;
+        assert!(state.register_dashboard_handoff(&code, file));
+        assert!(path.exists());
+        tokio::time::timeout(super::Duration::from_secs(2), async {
+            while path.exists() {
+                tokio::time::sleep(super::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expiry removes the launch file without a request");
+        assert!(!state.consume_dashboard_code(&code));
+    }
+
+    #[test]
+    fn dashboard_code_rejects_expiry_and_wrong_codes() {
+        let state = state();
+        let code = state.mint_dashboard_code().expect("dashboard code");
+        let mut wrong = code.to_string();
+        let substitute = if wrong.starts_with('a') { "b" } else { "a" };
+        wrong.replace_range(..1, substitute);
+        assert!(
+            !state.consume_dashboard_code(&wrong),
+            "same-length wrong code"
+        );
+        assert!(
+            state.consume_dashboard_code(&code),
+            "wrong code must not consume the correct one"
+        );
+        let expired = state.mint_dashboard_code().expect("dashboard code");
+        {
+            let mut pending = state.dashboard_code.lock().expect("code lock");
+            pending.as_mut().expect("pending code").expires = std::time::Instant::now();
+        }
+        assert!(!state.consume_dashboard_code(&expired));
+        assert!(state.dashboard_code.lock().expect("code lock").is_none());
+    }
+
+    #[test]
+    fn dashboard_code_fails_closed_when_storage_is_unavailable() {
+        let state = state();
+        let code = state.mint_dashboard_code().expect("dashboard code");
+        let pending = Arc::clone(&state.dashboard_code);
+        std::thread::spawn(move || {
+            let _guard = pending.lock().expect("lock");
+            panic!("poison code storage for this test");
+        })
+        .join()
+        .expect_err("thread must panic");
+        assert!(!state.consume_dashboard_code(&code));
+        assert!(state.mint_dashboard_code().is_none());
+    }
+
+    #[tokio::test]
+    async fn persisted_audit_token_cannot_decide_or_mint_dashboard_tickets() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let app = super::local_router(state().with_audit_token("audit-only"), None);
+        for (method, route, status) in [
+            ("GET", "/api/audit", StatusCode::OK),
+            ("POST", "/api/ws-ticket", StatusCode::UNAUTHORIZED),
+            (
+                "POST",
+                "/api/escalations/esc_1/decide",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(route)
+                        .header("Authorization", "Bearer audit-only")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(r#"{"action":"approve"}"#))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), status);
+        }
     }
 
     #[test]

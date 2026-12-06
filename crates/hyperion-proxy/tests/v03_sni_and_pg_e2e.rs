@@ -1056,6 +1056,7 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
                             },
                             now_ms,
                         )
+                        .await
                         .expect("submit Deny decision");
                     break;
                 }
@@ -1141,6 +1142,7 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
                             },
                             now_ms,
                         )
+                        .await
                         .expect("submit Approve decision");
                     break;
                 }
