@@ -968,12 +968,18 @@ fn visit_entry<R: Resolver>(
 }
 
 /// Kernel support for the strict sandbox, as probed on the running system.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrictSupport {
     /// Highest Landlock ABI this build can use on this kernel (>= 4 when supported).
     pub abi: u8,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrictSupport;
+
+#[cfg(not(target_os = "macos"))]
 impl StrictSupport {
     /// v6+: signals to and abstract UNIX sockets outside the sandbox are blocked.
     pub fn scopes(&self) -> bool {
@@ -1057,9 +1063,19 @@ pub fn probe_support() -> Result<StrictSupport> {
     if std::env::var(SIMULATE_UNSUPPORTED_ENV)
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
     {
+        #[cfg(target_os = "linux")]
         bail!("Landlock support disabled by {SIMULATE_UNSUPPORTED_ENV}");
+        #[cfg(not(target_os = "linux"))]
+        bail!("strict sandbox support disabled by {SIMULATE_UNSUPPORTED_ENV}");
     }
-    imp::probe_support()
+    #[cfg(target_os = "macos")]
+    {
+        crate::sandbox_macos::probe_support().map(|()| StrictSupport)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        imp::probe_support()
+    }
 }
 
 /// Dispatches the hidden sandbox subcommands; `None` when `sub` is not one of them.
@@ -2297,14 +2313,21 @@ mod imp {
     use super::{StrictPlan, StrictSupport};
 
     pub(super) fn probe_support() -> Result<StrictSupport> {
-        bail!("--strict is unsupported on this platform (Linux with Landlock ABI 4+ only)")
+        #[cfg(target_os = "macos")]
+        bail!("Linux sandbox helper subcommands are unavailable on macOS");
+        #[cfg(windows)]
+        bail!(
+            "--strict is unsupported on Windows; run Hyperion in WSL 2 with a Linux 6.7+ kernel and Landlock enabled"
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
+        bail!("--strict requires Linux with Landlock ABI 4+ or macOS with Seatbelt");
     }
 
     pub(super) fn apply(
         _plan: &StrictPlan,
         _xdg_config_home: Option<&std::path::Path>,
     ) -> Result<()> {
-        super::probe_support().map(|_| ())
+        probe_support().map(|_| ())
     }
 
     pub(super) fn exec(_cmd: &[OsString], _env: &[(OsString, OsString)]) -> std::io::Error {
@@ -2312,15 +2335,15 @@ mod imp {
     }
 
     pub(super) fn check_inside_sandbox_namespaces(_supervisor: Option<u32>) -> Result<()> {
-        super::probe_support().map(|_| ())
+        probe_support().map(|_| ())
     }
 
     pub(super) fn run_forwarder(_fwd: &super::ForwardArgs) -> Result<()> {
-        super::probe_support().map(|_| ())
+        probe_support().map(|_| ())
     }
 
     pub(super) fn private_runtime_dir() -> Result<tempfile::TempDir> {
-        super::probe_support()?;
+        probe_support()?;
         bail!("--strict is unsupported on this platform")
     }
 
@@ -2328,7 +2351,7 @@ mod imp {
         _plan: &StrictPlan,
         _cmd: &[OsString],
     ) -> Result<std::process::ExitCode> {
-        super::probe_support()?;
+        probe_support()?;
         bail!("--strict is unsupported on this platform")
     }
 }
@@ -3216,6 +3239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn support_reports_gaps_honestly() {
         let v4 = StrictSupport { abi: 4 };
         assert_eq!(v4.limitations().len(), 1);

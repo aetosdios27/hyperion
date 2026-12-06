@@ -63,6 +63,10 @@ nix = { version = "0.25", default-features = false, features = ["fs", "sched", "
 seccompiler = "0.5.0"
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.25", default-features = false, features = ["fs"] }
+rustix = { workspace = true, features = ["pty"] }
+
 [dev-dependencies]
 http-body-util.workspace = true
 proptest = "1"

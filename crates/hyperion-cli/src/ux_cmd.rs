@@ -1319,6 +1319,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     }
 
     // 12. v0.4: kernel support for `hyperion run --strict` (optional, opt-in)
+    #[cfg(not(target_os = "macos"))]
     checks.push(match crate::sandbox::probe_support() {
         Ok(support) => match crate::sandbox_net::probe_network_isolation() {
             Ok(()) => DoctorCheck {
@@ -1344,6 +1345,21 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                 ),
                 remediation: None,
             },
+        },
+        Err(err) => DoctorCheck {
+            id: "strict".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!("--strict unavailable (optional; it refuses to start): {err:#}"),
+            remediation: None,
+        },
+    });
+    #[cfg(target_os = "macos")]
+    checks.push(match crate::sandbox::probe_support() {
+        Ok(_) => DoctorCheck {
+            id: "strict".to_owned(),
+            status: CheckStatus::Ok,
+            message: "strict sandbox supported (macOS Seatbelt)".to_owned(),
+            remediation: None,
         },
         Err(err) => DoctorCheck {
             id: "strict".to_owned(),

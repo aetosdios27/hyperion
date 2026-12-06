@@ -244,10 +244,37 @@ jobs:
       - name: Check workspace compiles on Windows
         run: cargo check --workspace --all-targets
 
+      - name: Test Seatbelt profile generation on Windows
+        run: cargo test -p hyperion-cli --lib sandbox_macos::tests
+
+  macos-seatbelt:
+    name: macOS Seatbelt
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: macos-seatbelt
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check workspace compiles on macOS
+        run: cargo check --workspace --all-targets
+
+      - name: Test Seatbelt profile generation and enforcement
+        run: cargo test -p hyperion-cli --lib sandbox_macos::tests
+
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [changes, hygiene, rust, cargo-deny, ui, formal-verification, windows-check]
+    needs: [changes, hygiene, rust, cargo-deny, ui, formal-verification, windows-check, macos-seatbelt]
     if: always()
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
@@ -260,13 +287,14 @@ jobs:
       UI_RESULT: ${{ needs.ui.result }}
       KANI_RESULT: ${{ needs.formal-verification.result }}
       WINDOWS_RESULT: ${{ needs.windows-check.result }}
+      MACOS_RESULT: ${{ needs.macos-seatbelt.result }}
     steps:
       - name: Verify all required checks passed
         shell: bash
         run: |
           set -euo pipefail
           echo "changes=$CHANGES_RESULT (rust=$RUST_CHANGED core=$CORE_CHANGED ui=$UI_CHANGED)"
-          echo "hygiene=$HYGIENE_RESULT rust=$RUST_RESULT cargo-deny=$DENY_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT windows-check=$WINDOWS_RESULT"
+          echo "hygiene=$HYGIENE_RESULT rust=$RUST_RESULT cargo-deny=$DENY_RESULT ui=$UI_RESULT formal-verification=$KANI_RESULT windows-check=$WINDOWS_RESULT macos-seatbelt=$MACOS_RESULT"
 
           failed=0
           require_success() {
@@ -294,6 +322,7 @@ jobs:
           require_gated rust "$RUST_RESULT" "$RUST_CHANGED"
           require_gated cargo-deny "$DENY_RESULT" "$RUST_CHANGED"
           require_gated windows-check "$WINDOWS_RESULT" "$RUST_CHANGED"
+          require_gated macos-seatbelt "$MACOS_RESULT" "$RUST_CHANGED"
           require_gated formal-verification "$KANI_RESULT" "$CORE_CHANGED"
           require_gated ui "$UI_RESULT" "$UI_CHANGED"
 
