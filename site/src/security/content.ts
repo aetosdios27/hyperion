@@ -34,7 +34,7 @@ export const TIERS = [
   {
     cmd: "--strict on Windows",
     where: "fails closed",
-    body: "Exits 125 instead of running unconfined. Use WSL 2 with a Linux 6.7+ kernel and Landlock, or a Linux VM behind hyp gateway. hyp docker run keeps keys out of the container, but blocks direct egress only on an --internal network.",
+    body: "Exits 125 instead of running unconfined. Use WSL 2 with a Linux 6.7+ kernel and Landlock, or a Linux VM behind hyp gateway.",
   },
 ] as const;
 
@@ -101,7 +101,7 @@ export const GROUPS: readonly { title: string; items: readonly Feature[] }[] = [
     items: [
       { name: "http · https · h2", body: "Placeholders in headers and the URI are swapped in memory, pinned to the key's hosts. Body swap is off unless a secret opts in." },
       { name: "curl -u", body: "HTTP Basic auth is decoded, swapped, re-encoded, and gets the same host pinning and first-use freeze." },
-      { name: "ws:// · wss://", body: "The upgrade goes through policy and gets the swap. Every server-to-client message is scrubbed." },
+      { name: "ws:// · wss://", body: "The upgrade goes through policy and gets the swap. When a key was swapped into the upgrade, server-to-client messages are scrubbed." },
       { name: "ghost postgres · redis", body: "Per-run loopback listeners with random passwords. DROP, FLUSHALL, EVAL and friends freeze mid-statement." },
       { name: "--aws", body: "SigV4 broker: verifies the ghost signature, re-signs with the real key. iam, sts and organizations freeze." },
       { name: "sni", body: "The ClientHello must match the CONNECT host. Opt-in splicing for certificate-pinned hosts nothing touches." },
@@ -113,7 +113,7 @@ export const GROUPS: readonly { title: string; items: readonly Feature[] }[] = [
     items: [
       { name: "--strict · linux", body: "Private namespaces with only lo, Landlock over ~/.hyperion and credential paths, seccomp. Kernel 6.7+." },
       { name: "--strict · macos", body: "Deny-by-default Seatbelt, live-tested on macOS runners in CI. .git hooks and config are read-only." },
-      { name: "--strict · windows", body: "Fails closed (exit 125). Use WSL 2 or a Linux VM behind hyp gateway; hyp docker run needs an --internal network to block direct egress." },
+      { name: "--strict · windows", body: "Fails closed (exit 125). Use WSL 2 or a Linux VM behind hyp gateway." },
       { name: "--ssh-agent", body: "A private per-run socket. Signatures auto-approve only for verified, allowlisted hosts; the rest freeze." },
       { name: "hyp policy trust", body: "A repo-local hyperion.toml is pinned by SHA-256. Change it and Hyperion fails closed until you re-trust." },
       { name: "hyp mcp", body: "Notify-only. It lists what's frozen and has no decide path, so the agent can't approve itself." },
@@ -137,7 +137,7 @@ export const NOT_COVERED = [
   "Custom request-signing schemes other than AWS SigV4. Swapping the key would break the client's signature.",
   "Raw TCP and UDP other than Postgres, Redis and ssh-agent. Unknown CONNECT tunnels are closed, not forwarded.",
   "Clients with hard-coded certificate pins. Splice those hosts instead.",
-  "Binaries that ignore HTTP_PROXY, in default mode. Use --strict, or hyp docker run on an --internal Docker network.",
+  "Binaries that ignore HTTP_PROXY, in default mode and under hyp docker run. Use --strict, or a host firewall that only allows Hyperion out.",
   "Linux --strict leaves the workspace .git writable. macOS makes hooks and config read-only.",
 ] as const;
 

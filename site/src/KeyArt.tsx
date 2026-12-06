@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
 
 // The hero object: a key, raymarched as a signed-distance field and printed through the
 // house square-cell grid with a 4x4 Bayer dither. The bow and shaft are the real key, solid,
@@ -83,7 +83,7 @@ const LIGHT: V3 = (() => {
 export function KeyArt({ compact = false }: { compact?: boolean }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const reduce = useReducedMotion() ?? false;
+  const reduce = usePrefersReducedMotion();
 
   useEffect(() => {
     const box = boxRef.current;

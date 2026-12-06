@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
 import { DOCS_URL, RED_TEAM_PR, RELEASE_URL, REPO_URL, SECURITY_PAGE, SECURITY_URL, VERSION } from "./links";
 import { Mark } from "./Mark";
 
@@ -134,7 +134,7 @@ type Cell = { cx: number; cy: number; gx: number; gy: number; v: number; violet:
 function Wordmark() {
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const reduce = useReducedMotion() ?? false;
+  const reduce = usePrefersReducedMotion();
 
   useEffect(() => {
     const box = boxRef.current;

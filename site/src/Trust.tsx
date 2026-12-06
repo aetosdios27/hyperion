@@ -29,7 +29,7 @@ const NOT_COVERED = [
   "Request signing other than AWS SigV4",
   "Raw TCP and UDP other than Postgres, Redis and ssh-agent",
   "Clients with hard-coded certificate pins (splice them instead)",
-  "--strict on Windows: it fails closed. Use WSL 2, hyp docker run or a Linux VM",
+  "--strict on Windows: it fails closed. Use WSL 2 or a Linux VM",
 ];
 
 function VerdictCell({ verdict }: { verdict: Verdict }) {

@@ -326,7 +326,7 @@ function Session({
 
   const frozenStill = reduce && auto;
   const live = inView && !focused;
-  const paused = autoplaying && !live;
+  const paused = autoplaying && !inView;
   useEffect(() => {
     if (paused) return;
     const step = nextStep(scenario, state, stagger, frozenStill);
@@ -595,7 +595,7 @@ function Session({
                                 Edit <Keycap>E</Keycap>
                               </button>
                             ) : (
-                              <span className="inline-flex h-9 items-center px-1 text-muted">sql: approve or deny</span>
+                              scenario.kind === "sql" && <span className="inline-flex h-9 items-center px-1 text-muted">sql: approve or deny</span>
                             )}
                           </div>
                         </>
