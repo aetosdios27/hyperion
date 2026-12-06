@@ -80,7 +80,7 @@ function CommandBar({ command }: { command: string }) {
         className="min-w-0 flex-1 [scrollbar-width:none] overflow-x-auto py-5 pr-3 pl-2.5 font-mono sm:pr-4 sm:pl-3 text-[14px] leading-none whitespace-pre [&::-webkit-scrollbar]:hidden"
       >
         <code ref={ref} className="text-fg">
-          {command}
+          <Scritto value={command} respectMotionPreference />
         </code>
       </div>
       <button
