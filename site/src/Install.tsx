@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import Scritto from "@scritto/react";
 import { useCopy } from "./InstallCommand";
 import { RELEASE_URL, REPO_URL, SECURITY_PAGE, VERSION } from "./links";
 
@@ -88,13 +89,7 @@ function CommandBar({ command }: { command: string }) {
         aria-label={copied ? "Copied" : `Copy ${command}`}
         className="hud inline-flex h-10 w-[84px] shrink-0 cursor-pointer items-center justify-center gap-2 bg-violet/14 font-mono text-[13px] font-medium text-fg hover:bg-violet/24 sm:w-[104px]"
       >
-        {copied ? (
-          <>
-            Copied <span className="text-violet-hi">✓</span>
-          </>
-        ) : (
-          "Copy"
-        )}
+        <Scritto value={copied ? "Copied ✓" : "Copy"} respectMotionPreference />
       </button>
       <span className="sr-only" aria-live="polite">
         {copied ? "Copied" : ""}
@@ -146,7 +141,7 @@ export function Install() {
             <div className="mb-3 flex items-end justify-between gap-4">
               <p className="hidden truncate pb-2 font-mono text-[12px] text-muted sm:block" aria-live="polite">
                 <span className="text-faint"># </span>
-                {active.note}
+                <Scritto value={active.note} respectMotionPreference />
               </p>
               <div
                 role="tablist"

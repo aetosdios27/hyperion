@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useReducer, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import NumberFlow from "@number-flow/react";
+import Scritto from "@scritto/react";
 import { Mark } from "./Mark";
 
 // A line is a list of segments; a tone picks the segment's colour class.
@@ -508,7 +509,9 @@ function Session({
                 <Mark size={13} />
                 <span className="font-pixel text-[16px]">hyperion</span>
               </span>
-              <span className={awaiting ? "text-violet-hi" : "text-muted"}>{status}</span>
+              <span className={awaiting ? "text-violet-hi" : "text-muted"}>
+                <Scritto value={status} respectMotionPreference />
+              </span>
             </div>
 
             <div className="px-4 pt-4 pb-5 sm:px-5">
@@ -545,7 +548,9 @@ function Session({
                       <div className="flex items-center justify-between gap-3">
                         <span className="flex items-center gap-2">
                           <span className="pause-glyph" aria-hidden="true" />
-                          <span className="font-medium tracking-[0.08em] text-violet-hi">{editing ? "EDITING" : "FROZEN"}</span>
+                          <span className="font-medium tracking-[0.08em] text-violet-hi">
+                            <Scritto value={editing ? "EDITING" : "FROZEN"} respectMotionPreference />
+                          </span>
                         </span>
                         <NumberFlow
                           value={state.phase === "awaiting" ? state.remaining : 0}
