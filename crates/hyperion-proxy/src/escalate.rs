@@ -4,10 +4,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{HeaderName, HeaderValue};
 use hyperion_core::{
-    AuditEvent, AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest,
-    DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail, EscalationStatus,
-    EscalationSummary, LedgerError, MAX_BODY_PREVIEW_BYTES, MAX_PENDING_ESCALATIONS,
-    MAX_REQUEST_BODY_BYTES, WsServerEvent, is_hop_by_hop_header,
+    ApprovalMetadata, AuditEvent, AuditLedger, CapabilityTokenService, DecisionAction,
+    DecisionRequest, DecisionResponse, EVENT_BROADCAST_CAPACITY, EscalationDetail,
+    EscalationStatus, EscalationSummary, LedgerError, MAX_BODY_PREVIEW_BYTES,
+    MAX_PENDING_ESCALATIONS, MAX_REQUEST_BODY_BYTES, WsServerEvent, is_hop_by_hop_header,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -24,6 +24,7 @@ const MAX_DECISION_REASON_BYTES: usize = 2_048;
 /// Must contain only pre-substitution headers and body (placeholder names, never real secrets).
 #[derive(Debug, Clone)]
 pub struct FreezeRequest {
+    pub approval: ApprovalMetadata,
     pub method: String,
     pub host: String,
     pub path: String,
@@ -95,6 +96,7 @@ struct PendingEntry {
     /// Only HTTP escalations can be edited. Non-HTTP protocols (SQL) cannot forward an edited
     /// payload, so an Edit decision is rejected before it consumes a token or touches the ledger.
     editable: bool,
+    destructive: bool,
 }
 
 /// Header marking a non-HTTP escalation (e.g. `postgres`); such escalations are not editable.
@@ -197,8 +199,10 @@ impl EscalationCoordinator {
         let capability_path = format!("/escalate/{id}?token={token}");
 
         let (body_preview, body_truncated) = build_body_preview(&req.body);
+        let body_truncated = body_truncated || req.approval.body_redacted;
 
         let detail = EscalationDetail {
+            approval: req.approval,
             id: id.clone(),
             created_at_ms,
             expires_at_ms,
@@ -239,7 +243,14 @@ impl EscalationCoordinator {
                     max: self.max_pending,
                 });
             }
-            guard.insert(id.clone(), PendingEntry { tx, editable });
+            guard.insert(
+                id.clone(),
+                PendingEntry {
+                    tx,
+                    editable,
+                    destructive: detail.is_destructive(),
+                },
+            );
         }
 
         if let Err(err) = self
@@ -400,11 +411,20 @@ impl EscalationCoordinator {
         validate_decision_request(&req, self.max_edit_body_bytes)?;
         self.reject_unsupported_edit(id, &req)?;
 
+        // All decision surfaces share this restriction. An approval can resume this
+        // request once, but cannot grant a destructive session bypass.
+        let remember = req.remember_session
+            && self
+                .pending
+                .lock()
+                .map_err(|_| ProxyError::LockPoisoned)?
+                .get(id)
+                .is_some_and(|entry| !entry.destructive);
         let (new_status, decision, remember_session) = match req.action {
             DecisionAction::Approve => (
                 EscalationStatus::Approved,
                 FreezeDecision::Approve,
-                req.remember_session,
+                remember,
             ),
             DecisionAction::Deny => (
                 EscalationStatus::Denied,
@@ -419,7 +439,7 @@ impl EscalationCoordinator {
                     headers: req.edited_headers,
                     body: req.edited_body,
                 },
-                req.remember_session,
+                remember,
             ),
         };
 
@@ -697,6 +717,7 @@ mod tests {
         let now = current_time_ms();
         let exp = now + 60_000;
         let detail = EscalationDetail {
+            approval: Default::default(),
             id: id.to_owned(),
             created_at_ms: now,
             expires_at_ms: exp,
@@ -768,6 +789,7 @@ mod tests {
         ledger
             .upsert_escalation(
                 &EscalationDetail {
+                    approval: Default::default(),
                     id: id.to_owned(),
                     created_at_ms: now,
                     expires_at_ms: exp,

@@ -221,6 +221,33 @@ pub struct EscalationSummary {
     pub capability_path: Option<String>,
 }
 
+/// Presentation and approval constraints recorded when a request is held.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destructive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_redacted: bool,
+}
+
+/// Built-in guards with destructive effects, including rows from before approval metadata.
+pub fn is_destructive_rule(rule_id: &str) -> bool {
+    (rule_id.starts_with("preset-") && rule_id.ends_with("-deletes"))
+        || rule_id.starts_with("pg-destructive-")
+        || rule_id == crate::GIT_FORCE_PUSH_RULE_ID
+        || rule_id == "redis-destructive-flush"
+        || matches!(
+            rule_id
+                .strip_prefix("aws:")
+                .and_then(|rule| rule.split(':').next()),
+            Some("iam" | "sts" | "organizations")
+        )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationDetail {
     pub id: String,
@@ -232,12 +259,20 @@ pub struct EscalationDetail {
     pub path: String,
     pub rule_id: Option<String>,
     pub rule_description: Option<String>,
+    #[serde(flatten)]
+    pub approval: ApprovalMetadata,
     pub ghost_placeholders: Vec<String>,
     pub headers: BTreeMap<String, String>,
     pub body_preview: Option<String>,
     pub body_truncated: bool,
     pub decided_at_ms: Option<u64>,
     pub decision_reason: Option<String>,
+}
+
+impl EscalationDetail {
+    pub fn is_destructive(&self) -> bool {
+        self.approval.destructive || self.rule_id.as_deref().is_some_and(is_destructive_rule)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +324,24 @@ pub enum WsServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destructive_builtin_rules_cover_all_guards() {
+        for rule in [
+            "preset-github-deletes",
+            "pg-destructive-truncate",
+            crate::GIT_FORCE_PUSH_RULE_ID,
+            "redis-destructive-flush",
+            "aws:iam:DeleteUser",
+            "aws:sts:AssumeRole",
+            "aws:organizations:<unknown>",
+        ] {
+            assert!(is_destructive_rule(rule), "{rule}");
+        }
+        for rule in ["preset-github-mutations", "aws:s3:ListBuckets"] {
+            assert!(!is_destructive_rule(rule), "{rule}");
+        }
+    }
 
     #[test]
     fn escalation_status_wire_serialization() {

@@ -1,7 +1,7 @@
 //! Universal AI harness auto-detection and MCP / hook adapter config generator (`hyperion adapter`).
 //!
 //! Supports Claude Code, Codex CLI, OpenCode, Cursor, VS Code, and T3 Code so any AI harness or
-//! ADE can connect to `hyperion mcp` and render approvals using its own native UI.
+//! ADE can connect to `hyp mcp` and render approvals using its own native UI.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -328,7 +328,7 @@ pub fn render_adapter_config(
                     "~/.claude/settings.json (PermissionRequest hook)".to_owned(),
                     pretty_json(&hooks_json),
                 )),
-                notes: "Claude Code connects to `hyperion mcp` over stdio. Add the optional hooks block to ~/.claude/settings.json to integrate with PermissionRequest events. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
+                notes: "Claude Code connects to `hyp mcp` over stdio. Add the optional hooks block to ~/.claude/settings.json to integrate with PermissionRequest events. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::Codex => {
@@ -380,7 +380,7 @@ pub fn render_adapter_config(
                 config_path: "opencode.json (or ~/.config/opencode/opencode.json)".to_owned(),
                 snippet: pretty_json(&opencode_json),
                 extra_config: None,
-                notes: "OpenCode spawns `hyperion mcp` as a local stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
+                notes: "OpenCode spawns `hyp mcp` as a local stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
         HarnessKind::Cursor => {
@@ -444,7 +444,7 @@ pub fn render_adapter_config(
                 config_path: "~/.t3/mcp.json".to_owned(),
                 snippet: pretty_json(&t3_json),
                 extra_config: None,
-                notes: "T3 Code registers `hyperion mcp` as a stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
+                notes: "T3 Code registers `hyp mcp` as a stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
     }

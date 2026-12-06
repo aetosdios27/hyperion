@@ -11,6 +11,17 @@ use crate::protocol::{
     AuditEvent, EscalationDetail, EscalationStatus, EscalationSummary, PolicyAction,
 };
 
+/// Audit history with timing derived from the matching escalation, when one exists.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AuditEntry {
+    #[serde(flatten)]
+    pub event: AuditEvent,
+    pub held_ms: Option<u64>,
+    /// Request latency minus the hold, including proxy overhead. Absent if the
+    /// request was rejected locally or its timing was not recorded.
+    pub upstream_latency_ms: Option<u64>,
+}
+
 const MAX_LIST_LIMIT: usize = 10_000;
 const MAX_LEDGER_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per file cap
 
@@ -332,7 +343,8 @@ impl AuditLedger {
                 body_truncated INTEGER NOT NULL,
                 decided_at_ms INTEGER,
                 decision_reason TEXT,
-                capability_path TEXT
+                capability_path TEXT,
+                approval_json TEXT NOT NULL DEFAULT '{}'
             );
 
             CREATE INDEX IF NOT EXISTS idx_escalations_status_created
@@ -353,12 +365,17 @@ impl AuditLedger {
             ",
         )?;
 
-        // Serialize the additive `lease_id` migration inside a write transaction so concurrent
+        // Serialize additive migrations inside a write transaction so concurrent
         // first-opens on an older database cannot race and fail with a duplicate-column error.
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let migration_result = (|| -> Result<(), LedgerError> {
             if !table_has_column(&conn, "audit_events", "lease_id")? {
                 conn.execute_batch("ALTER TABLE audit_events ADD COLUMN lease_id TEXT;")?;
+            }
+            if !table_has_column(&conn, "escalations", "approval_json")? {
+                conn.execute_batch(
+                    "ALTER TABLE escalations ADD COLUMN approval_json TEXT NOT NULL DEFAULT '{}';",
+                )?;
             }
             Ok(())
         })();
@@ -413,6 +430,18 @@ impl AuditLedger {
     }
 
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>, LedgerError> {
+        Ok(self
+            .list_audit_entries(limit, true)?
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    pub fn list_audit_entries(
+        &self,
+        limit: usize,
+        include_tunnels: bool,
+    ) -> Result<Vec<AuditEntry>, LedgerError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -421,16 +450,19 @@ impl AuditLedger {
         let mut stmt = conn.prepare(
             "
             SELECT
-                id, ts_ms, method, host, path, action, rule_id,
-                ghost_placeholders_json, status_code, escalation_id,
-                escalation_status, latency_ms, error, lease_id
-            FROM audit_events
-            ORDER BY ts_ms DESC, seq DESC
+                a.id, a.ts_ms, a.method, a.host, a.path, a.action, a.rule_id,
+                a.ghost_placeholders_json, a.status_code, a.escalation_id,
+                a.escalation_status, a.latency_ms, a.error, a.lease_id,
+                e.created_at_ms, e.decided_at_ms
+            FROM audit_events AS a
+            LEFT JOIN escalations AS e ON a.escalation_id = e.id
+            WHERE ?2 OR a.method != 'CONNECT'
+            ORDER BY a.ts_ms DESC, a.seq DESC
             LIMIT ?1
             ",
         )?;
 
-        let rows = stmt.query_map(params![capped], |row| {
+        let rows = stmt.query_map(params![capped, include_tunnels], |row| {
             let id: String = row.get(0)?;
             let ts_ms: i64 = row.get(1)?;
             let method: String = row.get(2)?;
@@ -461,6 +493,8 @@ impl AuditLedger {
                 latency_ms,
                 error,
                 lease_id,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<i64>>(15)?,
             ))
         })?;
 
@@ -481,6 +515,8 @@ impl AuditLedger {
                 latency_ms,
                 error,
                 lease_id,
+                created_at_ms,
+                decided_at_ms,
             ) = row_res?;
 
             let action = PolicyAction::from_str(&action_str).map_err(LedgerError::CorruptedData)?;
@@ -499,7 +535,33 @@ impl AuditLedger {
                 .map(|v| from_sqlite_i64(v, "latency_ms"))
                 .transpose()?;
 
-            events.push(AuditEvent {
+            let held_ms = created_at_ms
+                .zip(decided_at_ms)
+                .map(|(created, decided)| {
+                    let created = from_sqlite_i64(created, "created_at_ms")?;
+                    let decided = from_sqlite_i64(decided, "decided_at_ms")?;
+                    Ok::<_, LedgerError>(decided.saturating_sub(created))
+                })
+                .transpose()?;
+            let upstream_latency_ms = if method != "CONNECT"
+                && action != PolicyAction::Deny
+                && (action == PolicyAction::Allow
+                    || matches!(
+                        escalation_status,
+                        Some(EscalationStatus::Approved | EscalationStatus::EditedAndApproved)
+                    ))
+                && status_code.is_some()
+                && error.is_none()
+            {
+                match (latency_ms, held_ms, escalation_id.is_some()) {
+                    (Some(total), Some(hold), _) => Some(total.saturating_sub(hold)),
+                    (total, None, false) => total,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let event = AuditEvent {
                 id,
                 ts_ms: from_sqlite_i64(ts_ms, "ts_ms")?,
                 method,
@@ -514,6 +576,11 @@ impl AuditLedger {
                 latency_ms,
                 error,
                 lease_id,
+            };
+            events.push(AuditEntry {
+                event,
+                held_ms,
+                upstream_latency_ms,
             });
         }
 
@@ -534,6 +601,7 @@ impl AuditLedger {
             .transpose()?;
         let placeholders_json = serde_json::to_string(&detail.ghost_placeholders)?;
         let headers_json = serde_json::to_string(&detail.headers)?;
+        let approval_json = serde_json::to_string(&detail.approval)?;
         let body_truncated = i64::from(detail.body_truncated);
 
         conn.execute(
@@ -541,11 +609,12 @@ impl AuditLedger {
             INSERT INTO escalations (
                 id, created_at_ms, expires_at_ms, status, method, host, path,
                 rule_id, rule_description, ghost_placeholders_json, headers_json,
-                body_preview, body_truncated, decided_at_ms, decision_reason, capability_path
+                body_preview, body_truncated, decided_at_ms, decision_reason, capability_path,
+                approval_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16
+                ?12, ?13, ?14, ?15, ?16, ?17
             )
             ON CONFLICT(id) DO UPDATE SET
                 created_at_ms = excluded.created_at_ms,
@@ -562,7 +631,8 @@ impl AuditLedger {
                 body_truncated = excluded.body_truncated,
                 decided_at_ms = excluded.decided_at_ms,
                 decision_reason = excluded.decision_reason,
-                capability_path = excluded.capability_path
+                capability_path = excluded.capability_path,
+                approval_json = excluded.approval_json
             ",
             params![
                 detail.id,
@@ -581,6 +651,7 @@ impl AuditLedger {
                 decided_at_ms,
                 detail.decision_reason,
                 capability_path,
+                approval_json,
             ],
         )?;
         Ok(())
@@ -715,7 +786,7 @@ impl AuditLedger {
                 SELECT
                     id, created_at_ms, expires_at_ms, status, method, host, path,
                     rule_id, rule_description, ghost_placeholders_json, headers_json,
-                    body_preview, body_truncated, decided_at_ms, decision_reason
+                    body_preview, body_truncated, decided_at_ms, decision_reason, approval_json
                 FROM escalations
                 WHERE id = ?1
                 ",
@@ -737,6 +808,7 @@ impl AuditLedger {
                         row.get::<_, i64>(12)?,
                         row.get::<_, Option<i64>>(13)?,
                         row.get::<_, Option<String>>(14)?,
+                        row.get::<_, String>(15)?,
                     ))
                 },
             )
@@ -758,6 +830,7 @@ impl AuditLedger {
             body_truncated,
             decided_at_ms,
             decision_reason,
+            approval_json,
         )) = row
         else {
             return Ok(None);
@@ -780,6 +853,7 @@ impl AuditLedger {
             path,
             rule_id,
             rule_description,
+            approval: serde_json::from_str(&approval_json)?,
             ghost_placeholders,
             headers,
             body_preview,
@@ -1040,6 +1114,7 @@ mod tests {
             "Bearer HYP_GHOST_STRIPE".to_owned(),
         );
         EscalationDetail {
+            approval: Default::default(),
             id: id.to_owned(),
             created_at_ms: 1_700_000_000_000,
             expires_at_ms: 1_700_000_300_000,
@@ -1056,6 +1131,54 @@ mod tests {
             decided_at_ms: None,
             decision_reason: None,
         }
+    }
+
+    #[test]
+    fn audit_timing_separates_hold_and_keeps_legacy_json_fields() {
+        let ledger = AuditLedger::open_in_memory().expect("open");
+        let mut held = sample_escalation("esc_timing");
+        held.approval.rule_label = Some("Stripe writes".to_owned());
+        held.approval.destructive = true;
+        ledger.upsert_escalation(&held, None).expect("insert hold");
+        assert_eq!(
+            ledger.get_escalation(&held.id).expect("read hold"),
+            Some(held.clone())
+        );
+        ledger
+            .update_escalation_status(
+                &held.id,
+                EscalationStatus::Approved,
+                held.created_at_ms + 2_600,
+                None,
+            )
+            .expect("approve");
+
+        let mut event = sample_event("evt_held", 1_000);
+        event.action = PolicyAction::Freeze;
+        event.escalation_status = Some(EscalationStatus::Approved);
+        event.escalation_id = Some(held.id);
+        event.latency_ms = Some(2_800);
+        ledger
+            .record_audit_event(&event)
+            .expect("insert held audit");
+        let mut tunnel = sample_event("evt_tunnel", 2_000);
+        tunnel.method = "CONNECT".to_owned();
+        ledger.record_audit_event(&tunnel).expect("insert tunnel");
+
+        let entries = ledger
+            .list_audit_entries(1, false)
+            .expect("list without tunnels");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event, event);
+        let json = serde_json::to_value(&entries[0]).expect("serialize");
+        assert_eq!(json["method"], "POST");
+        assert_eq!(json["latency_ms"], 2_800);
+        assert_eq!(json["held_ms"], 2_600);
+        assert_eq!(json["upstream_latency_ms"], 200);
+        assert_eq!(
+            ledger.list_audit_entries(1, true).expect("show tunnels")[0].event,
+            tunnel
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use hyperion_core::ledger::AuditEntry;
 use hyperion_core::{
     AuditEvent, AuditLedger, CapabilityTokenService, EscalationStatus, GHOST_PLACEHOLDER_PREFIX,
     NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault, VaultError,
@@ -36,7 +37,7 @@ use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
 use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
-use crate::prompt::{PromptOutcome, run_prompt_standalone};
+use crate::prompt::run_prompt_standalone;
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
@@ -252,15 +253,8 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
 }
 
 async fn cmd_prompt(args: PromptArgs) -> Result<ExitCode> {
-    let outcome =
-        run_prompt_standalone(&args.escalation_id, &args.url, args.token_file.as_deref()).await?;
-
-    match outcome {
-        PromptOutcome::Decided(_)
-        | PromptOutcome::ResolvedExternally(_)
-        | PromptOutcome::Dismissed
-        | PromptOutcome::Expired => Ok(ExitCode::SUCCESS),
-    }
+    run_prompt_standalone(&args.escalation_id, &args.url, args.token_file.as_deref()).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) struct InitOutcome {
@@ -348,16 +342,13 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
     anstream::println!(
         "    {}  {}  {}",
         paint(ACCENT, "1"),
-        paint(BOLD, "hyperion secret set OPENAI_API_KEY"),
+        paint(BOLD, "hyp secret set OPENAI_API_KEY"),
         paint(DIM, "store a real key; agents only ever see a ghost")
     );
     anstream::println!(
         "    {}  {}  {}",
         paint(ACCENT, "2"),
-        paint(
-            BOLD,
-            "hyperion run -s OPENAI_API_KEY=OPENAI_API_KEY -- <agent>"
-        ),
+        paint(BOLD, "hyp run -s OPENAI_API_KEY=OPENAI_API_KEY -- <agent>"),
         paint(DIM, "run an agent behind Hyperion")
     );
     anstream::println!(
@@ -404,7 +395,7 @@ fn cmd_secret_set(data_dir: &Path, args: SecretSetArgs) -> Result<()> {
     anstream::println!(
         "    {}  {}",
         paint(DIM, "use it"),
-        paint(DIM, format!("hyperion run -s {name}={name} -- <agent>"))
+        paint(DIM, format!("hyp run -s {name}={name} -- <agent>"))
     );
     Ok(())
 }
@@ -458,7 +449,7 @@ fn cmd_secret_list(data_dir: &Path) -> Result<()> {
         anstream::println!(
             "  {}  {}",
             paint(DIM, "no secrets stored yet"),
-            paint(DIM, "→ hyperion secret set <NAME>")
+            paint(DIM, "→ hyp secret set <NAME>")
         );
         return Ok(());
     }
@@ -505,7 +496,7 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
     } else {
         Err(Hint::new(
             format!("no secret named {name}"),
-            "see what is stored with: hyperion secret list",
+            "see what is stored with: hyp secret list",
         )
         .into())
     }
@@ -701,7 +692,7 @@ impl RunningDaemon {
         proxy_result.and(server_result).map(|()| stats)
     }
 
-    /// Builds a crisp 1-line summary title for `hyperion run` (active preset + ghost count).
+    /// Builds a crisp 1-line summary title for `hyp run` (active preset + ghost count).
     fn run_summary_title(&self, ghosts: &[(String, String)], auto_env_loaded: bool) -> String {
         let mut parts: Vec<String> = vec!["session".to_owned()];
         if self.policy.default_preset_auto_applied {
@@ -857,10 +848,10 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) tunnel: bool,
     pub(crate) surface: ResolvedSurface,
     pub(crate) vault: Arc<dyn SecretVault>,
-    /// Capability Lease every proxied request must satisfy (`hyperion run --lease-scope`).
+    /// Capability Lease every proxied request must satisfy (`hyp run --lease-scope`).
     pub(crate) session_lease_id: Option<&'a str>,
-    /// Run the proxy as a lease-authenticated gateway data plane (`hyperion gateway`,
-    /// `hyperion docker run`). The control plane must then be on loopback.
+    /// Run the proxy as a lease-authenticated gateway data plane (`hyp gateway`,
+    /// `hyp docker run`). The control plane must then be on loopback.
     pub(crate) gateway: bool,
     /// Ghost Postgres placeholders this run's child was granted (env bindings that resolve to a
     /// Postgres DSN). Non-empty starts a per-run loopback listener scoped to exactly these.
@@ -1211,7 +1202,7 @@ pub(crate) async fn start_daemon_with_options(
                 .map_err(anyhow::Error::new)
                 .context(Hint::new(
                     "the AWS credential broker could not start",
-                    "store the real credentials: hyperion secret set AWS (value AKID:SECRET[:TOKEN])",
+                    "store the real credentials: hyp secret set AWS (value AKID:SECRET[:TOKEN])",
                 ))?;
             Some(Arc::new(broker))
         }
@@ -1572,7 +1563,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
     })
     .await?;
 
-    // `hyperion up` has no child process, so non-secret config has nowhere to go.
+    // `hyp up` has no child process, so non-secret config has nowhere to go.
     daemon.print_banner(
         &paint(OK, "ready"),
         &loaded_env.bindings,
@@ -1648,8 +1639,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
 
     if args.cmd.is_empty() {
         return Err(Hint::new(
-            "no command given to `hyperion run`",
-            "hyperion run -s ENV_VAR=SECRET_NAME -- <agent command>",
+            "no command given to `hyp run`",
+            "hyp run -s ENV_VAR=SECRET_NAME -- <agent command>",
         )
         .into());
     }
@@ -1710,7 +1701,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         vault.get(&placeholder).map_err(|err| {
             anyhow::Error::new(err).context(Hint::new(
                 format!("secret {name} is not in the vault (needed by --secret {spec})"),
-                format!("store it first: hyperion secret set {name}"),
+                format!("store it first: hyp secret set {name}"),
             ))
         })?;
         // An explicit --secret wins over a plaintext config value for the same variable.
@@ -2126,7 +2117,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
                 ),
                 paint(
                     DIM,
-                    "· it still expires on its TTL; run `hyperion lease revoke` to retry"
+                    "· it still expires on its TTL; run `hyp lease revoke` to retry"
                 )
             );
         }
@@ -2340,7 +2331,7 @@ fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
     let ledger = AuditLedger::open(&db_path)
         .with_context(|| format!("failed to open audit ledger at {}", db_path.display()))?;
     let events = ledger
-        .list_audit_events(args.limit)
+        .list_audit_entries(args.limit, args.all || args.json)
         .context("failed to query audit events")?;
 
     if args.json {
@@ -2354,7 +2345,7 @@ fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
         anstream::println!(
             "  {}  {}",
             paint(DIM, "no audit events yet"),
-            paint(DIM, "→ hyperion run -- <agent>")
+            paint(DIM, "→ hyp run -- <agent>")
         );
         return Ok(());
     }
@@ -2363,34 +2354,42 @@ fn cmd_audit(data_dir: &Path, args: AuditArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_audit_table(events: &[AuditEvent]) {
+fn print_audit_table(events: &[AuditEntry]) {
     let now = term::now_ms();
     anstream::println!(
         "  {}",
         paint(
             DIM,
             format!(
-                "{:<15}  {:<22}  {:<7}  {:<40}  {:>6}  {:>8}  {}",
-                "TIME", "RESULT", "METHOD", "TARGET", "STATUS", "LATENCY", "GHOSTS"
+                "{:<15}  {:<22}  {:<7}  {:<40}  {:>6}  {:>12}  {}",
+                "TIME", "RESULT", "METHOD", "TARGET", "STATUS", "TIMING", "GHOSTS"
             )
         )
     );
-    for ev in events {
+    for entry in events {
+        let ev = &entry.event;
         let (result_text, style) = audit_result(ev);
         let status = ev
             .status_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "—".to_owned());
-        let latency = ev
-            .latency_ms
-            .map(term::duration_ms)
-            .unwrap_or_else(|| "—".to_owned());
+        let timing = if let Some(ms) = entry.held_ms {
+            format!("held {}", term::duration_ms(ms))
+        } else if ev.escalation_id.is_some() || ev.escalation_status.is_some() {
+            "held —".to_owned()
+        } else {
+            ev.latency_ms
+                .map_or_else(|| "—".to_owned(), term::duration_ms)
+        };
         let host = ev
             .host
             .strip_suffix(":443")
             .or_else(|| ev.host.strip_suffix(":80"))
             .unwrap_or(&ev.host);
-        let target = truncate_cell(&format!("{host}{}", ev.path), 40);
+        let target = hyperion_core::sanitize_untrusted_line(&format!("{host}{}", ev.path), 2048);
+        let target = term::middle_truncate(&target, 40);
+        let padding =
+            40usize.saturating_sub(unicode_width::UnicodeWidthStr::width(target.as_str()));
         let ghosts = ev
             .ghost_placeholders
             .iter()
@@ -2403,9 +2402,9 @@ fn print_audit_table(events: &[AuditEvent]) {
             paint(DIM, format!("{:<15}", term::audit_time(ev.ts_ms, now))),
             paint(style, format!("{result_text:<22}")),
             paint(row_style, format!("{:<7}", ev.method)),
-            format!("{target:<40}"),
+            format!("{target}{}", " ".repeat(padding)),
             paint(DIM, format!("{status:>6}")),
-            paint(DIM, format!("{latency:>8}")),
+            paint(DIM, format!("{timing:>12}")),
             paint(GHOST, ghosts)
         );
     }
@@ -2577,7 +2576,7 @@ fn cmd_adapter_detect() {
         paint(DIM, "next:"),
         paint(
             BOLD,
-            "hyperion adapter show <claude|codex|opencode|cursor|vscode|t3>"
+            "hyp adapter show <claude|codex|opencode|cursor|vscode|t3>"
         )
     );
     anstream::println!();
@@ -2661,7 +2660,7 @@ fn cmd_adapter_install(args: AdapterInstallArgs) -> Result<()> {
             paint(DIM, "apply:"),
             paint(
                 BOLD,
-                format!("hyperion adapter install {} --apply", outcome.kind.as_str())
+                format!("hyp adapter install {} --apply", outcome.kind.as_str())
             )
         );
     }

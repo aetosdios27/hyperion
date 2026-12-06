@@ -2090,7 +2090,7 @@ fn e2e_lease_mint_list_revoke_lifecycle() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no matching lease found"), "{err}");
     assert!(!err.contains("lease_doesnotexist"), "{err}");
-    assert!(err.contains("hyperion lease list --all"), "{err}");
+    assert!(err.contains("hyp lease list --all"), "{err}");
 
     // Default list hides the revoked lease; --all shows it as revoked.
     let active = lease_list_json(home, false);

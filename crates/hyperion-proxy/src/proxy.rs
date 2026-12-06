@@ -23,11 +23,11 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::{
-    AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
-    NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault, SniDecision,
-    StreamScrubber, default_allowed_hosts_for_placeholder, host_matches_pattern,
-    is_hop_by_hop_header, is_llm_api_host, is_unscoped_custom_placeholder, normalize_host,
-    validate_response_encoding,
+    ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
+    MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta,
+    SecretVault, SniDecision, StreamScrubber, default_allowed_hosts_for_placeholder,
+    host_matches_pattern, is_destructive_rule, is_hop_by_hop_header, is_llm_api_host,
+    is_unscoped_custom_placeholder, normalize_host, validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -753,6 +753,7 @@ impl HyperionProxyHandler {
         // CRITICAL: strip `X-Hyperion-Lease` before anything reads the headers, so the raw
         // lease token can never reach upstream, a persisted escalation, or an audit row.
         let presented_lease = PresentedLease::take_from(&mut parts.headers);
+        parts.headers.remove(crate::control::OPERATOR_TOKEN_HEADER);
         let lease_gate = self.shared.lease_gate();
 
         let method = parts.method.as_str().to_owned();
@@ -947,6 +948,11 @@ impl HyperionProxyHandler {
         let mut effective_action = policy_match.action;
         let mut effective_rule_id = policy_match.rule_id;
         let mut effective_rule_description = policy_match.rule_description;
+        let mut rule_label = policy_match.rule_label;
+        let mut destructive = policy_match.destructive
+            || effective_rule_id
+                .as_deref()
+                .is_some_and(is_destructive_rule);
 
         // v0.4 AWS credential broker: verify ghost SigV4, apply `[aws]` policy. Runs BEFORE the
         // session-allow check, which never applies to brokered AWS requests.
@@ -982,6 +988,13 @@ impl HyperionProxyHandler {
                     return plain_error_response(StatusCode::FORBIDDEN, &message).into();
                 }
                 AwsInspection::Brokered(brokered) => {
+                    destructive |= [
+                        Some(brokered.operation.service.as_str()),
+                        brokered.operation.host_service.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|service| matches!(service, "iam" | "sts" | "organizations"));
                     if let hyperion_core::AwsVerdict::Freeze {
                         rule_id,
                         description,
@@ -991,6 +1004,7 @@ impl HyperionProxyHandler {
                         effective_action = PolicyAction::Freeze;
                         effective_rule_id = Some(rule_id.clone());
                         effective_rule_description = Some(description.clone());
+                        rule_label = None;
                     }
                     aws_brokered = Some(brokered);
                 }
@@ -999,6 +1013,7 @@ impl HyperionProxyHandler {
 
         if effective_action == PolicyAction::Freeze
             && aws_brokered.is_none()
+            && !destructive
             && self.shared.is_session_allowed(&method, &host, &path)
         {
             effective_action = PolicyAction::Allow;
@@ -1019,15 +1034,16 @@ impl HyperionProxyHandler {
                 let normalized_host = normalize_host(&host);
                 effective_action = PolicyAction::Freeze;
                 effective_rule_id = Some(TOFU_SECRET_HOST_PIN_RULE_ID.to_owned());
+                rule_label = Some("First use of unscoped credential".to_owned());
                 effective_rule_description = Some(format!(
                     "First time sending unscoped secret to {normalized_host}"
                 ));
             }
         }
 
-        // v0.4 force-push guard: runs after session-allow, so a remembered approval for the
-        // endpoint never waives review of a destructive push to a protected ref.
-        if effective_action == PolicyAction::Allow
+        // A remembered approval never waives review of a force-push. If another
+        // rule already held the request, keep its identity and require deliberate approval.
+        if effective_action != PolicyAction::Deny
             && let Some(hit) = crate::git_guard::assess_push(
                 self.shared.policy.git_guard(),
                 &method,
@@ -1037,9 +1053,13 @@ impl HyperionProxyHandler {
             )
             .await
         {
-            effective_action = PolicyAction::Freeze;
-            effective_rule_id = Some(hit.rule_id);
-            effective_rule_description = Some(hit.description);
+            if effective_action == PolicyAction::Allow {
+                effective_action = PolicyAction::Freeze;
+                effective_rule_id = Some(hit.rule_id);
+                effective_rule_description = Some(hit.description);
+                rule_label = Some("Git force-push".to_owned());
+            }
+            destructive = true;
         }
 
         let mut escalation_id: Option<String> = None;
@@ -1069,17 +1089,27 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
+                let preview =
+                    ApprovalPreview::new(self.shared.vault.as_ref(), &headers_vec, &body_bytes);
                 let mut freeze_req = FreezeRequest {
+                    approval: ApprovalMetadata {
+                        scheme: meta.scheme.clone(),
+                        rule_label,
+                        destructive,
+                        body_redacted: preview.body != body_bytes,
+                    },
                     method: method.clone(),
-                    host: host.clone(),
-                    path: path.clone(),
+                    host: preview.target_text(&sanitize_host_for_audit(&host)),
+                    path: preview.target_text(&path),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
-                    headers: header_map,
-                    body: body_bytes.clone(),
+                    headers: preview.headers.clone(),
+                    body: preview.body,
                     timeout_secs: policy_match.timeout_secs,
                 };
+                // The parked request only needs the scrubbed preview, not the vault values.
+                drop(preview.scrubber);
                 if aws_brokered.is_some() {
                     // A verified, classified AWS request must be forwarded exactly as
                     // inspected: Edit is refused like other non-HTTP-editable escalations.
@@ -1183,7 +1213,8 @@ impl HyperionProxyHandler {
                         body: edited_body,
                     } => {
                         if let Some(new_headers) = edited_headers {
-                            headers_vec = merge_edited_headers(&headers_vec, &new_headers);
+                            headers_vec =
+                                merge_edited_headers(&headers_vec, &preview.headers, &new_headers);
                             headers_vec.retain(|(name, _)| {
                                 !websocket_hop_headers
                                     .iter()
@@ -2586,6 +2617,101 @@ fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Produces a display-only snapshot. The original request is kept intact while held.
+struct ApprovalPreview {
+    scrubber: Option<StreamScrubber>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl ApprovalPreview {
+    fn new(vault: &dyn SecretVault, headers: &[(String, String)], body: &[u8]) -> Self {
+        const MAX_PREVIEW_SECRETS: usize = 256;
+        const MAX_SECRET_BYTES: usize = 8192;
+
+        let scrubber = (|| {
+            let names = vault.list().ok()?;
+            if names.len() > MAX_PREVIEW_SECRETS {
+                return None;
+            }
+            let mut secrets = Vec::with_capacity(names.len());
+            for placeholder in names {
+                let secret = vault.get(&placeholder).ok()?;
+                if secret.expose().len() > MAX_SECRET_BYTES {
+                    return None;
+                }
+                secrets.push(InjectedSecret {
+                    placeholder,
+                    secret,
+                });
+            }
+            Some(StreamScrubber::new(&secrets))
+        })();
+
+        let mut preview_headers = BTreeMap::new();
+        for (name, value) in headers {
+            if is_hop_by_hop_header(name)
+                || name == crate::control::OPERATOR_TOKEN_HEADER
+                || name == crate::escalate::PROTOCOL_HEADER
+            {
+                continue;
+            }
+            let ghosts = GhostEngine::find_header_placeholders(name, value);
+            let value = if !ghosts.is_empty() {
+                // Keep only the scheme and placeholder names, never neighboring credentials.
+                let scheme = if name == "authorization" {
+                    value.split_whitespace().next().and_then(|word| {
+                        ["Bearer", "Basic", "token"]
+                            .into_iter()
+                            .find(|known| word.eq_ignore_ascii_case(known))
+                    })
+                } else {
+                    None
+                };
+                match scheme {
+                    Some(scheme) => format!("{scheme} {}", ghosts.join(" ")),
+                    None => ghosts.join(" "),
+                }
+            } else if matches!(name.as_str(), "authorization" | "cookie")
+                || ["key", "token", "secret", "password"]
+                    .iter()
+                    .any(|part| name.contains(part))
+            {
+                "[REDACTED]".to_owned()
+            } else {
+                scrub_preview_text(scrubber.as_ref(), value)
+            };
+            preview_headers
+                .entry(name.clone())
+                .and_modify(|existing: &mut String| {
+                    existing.push(' ');
+                    existing.push_str(&value);
+                })
+                .or_insert(value);
+        }
+        let body = scrubber
+            .as_ref()
+            .and_then(|scrubber| scrubber.scrub_message(body, MAX_REQUEST_BODY_BYTES))
+            .unwrap_or_default();
+        Self {
+            scrubber,
+            headers: preview_headers,
+            body,
+        }
+    }
+
+    fn target_text(&self, value: &str) -> String {
+        scrub_preview_text(self.scrubber.as_ref(), value)
+    }
+}
+
+fn scrub_preview_text(scrubber: Option<&StreamScrubber>, input: &str) -> String {
+    scrubber
+        .and_then(|scrubber| scrubber.scrub_message(input.as_bytes(), MAX_REQUEST_BODY_BYTES))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| "[REDACTED]".to_owned())
+}
+
 fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (name, value) in headers {
@@ -2596,6 +2722,7 @@ fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String>
 
 fn merge_edited_headers(
     original: &[(String, String)],
+    preview: &BTreeMap<String, String>,
     edited: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(original.len() + edited.len());
@@ -2605,7 +2732,21 @@ fn merge_edited_headers(
         }
     }
     for (name, value) in edited {
-        if !is_hop_by_hop_header(name) {
+        if is_hop_by_hop_header(name)
+            || name.eq_ignore_ascii_case(crate::control::OPERATOR_TOKEN_HEADER)
+        {
+            continue;
+        }
+        if preview.get(&name.to_ascii_lowercase()) == Some(value) {
+            // A body-only dashboard edit can send the preview headers back verbatim.
+            // Resolve unchanged display values to the original headers, including duplicates.
+            out.extend(
+                original
+                    .iter()
+                    .filter(|(original_name, _)| original_name.eq_ignore_ascii_case(name))
+                    .cloned(),
+            );
+        } else {
             out.push((name.clone(), value.clone()));
         }
     }
