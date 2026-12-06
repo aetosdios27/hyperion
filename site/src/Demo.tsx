@@ -107,11 +107,11 @@ const SCENARIOS: readonly Scenario[] = [
         [{ text: "  The statement ran upstream, because you said so." }],
       ],
       denied: [
-        [{ text: "  ✗ ", tone: "dim" }, { text: "ERROR:  42501", tone: "strong" }],
+        [{ text: "  ✗ ", tone: "dim" }, { text: "ERROR:  Hyperion policy blocked this SQL", tone: "strong" }],
         [{ text: "  psql got a permission error. approval_probe still exists." }],
       ],
       timedOut: [
-        [{ text: "  ✗ ", tone: "dim" }, { text: "ERROR:  42501", tone: "strong" }, { text: "  (timed out)", tone: "dim" }],
+        [{ text: "  ✗ ", tone: "dim" }, { text: "ERROR:  Hyperion policy blocked this SQL", tone: "strong" }, { text: "  (timed out)", tone: "dim" }],
         [{ text: "  No one answered, so Hyperion denied it. The table still exists." }],
       ],
     },

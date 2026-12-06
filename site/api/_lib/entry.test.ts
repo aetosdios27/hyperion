@@ -22,9 +22,9 @@ test("Vercel entrypoint exports a fetch handler that fails closed without env", 
   const spy = spyOn(console, "error").mockImplementation(() => {});
   try {
     const response = await handler.fetch(
-      new Request("https://usehyperion.dev/api/waitlist", {
+      new Request("https://runhyperion.dev/api/waitlist", {
         method: "POST",
-        headers: { "content-type": "application/json", origin: "https://usehyperion.dev" },
+        headers: { "content-type": "application/json", origin: "https://runhyperion.dev" },
         body: JSON.stringify({ email: "a@example.com", team_size: "1", agents: "", website: "" }),
       }),
     );

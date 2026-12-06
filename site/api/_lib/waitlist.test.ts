@@ -72,7 +72,7 @@ function post(
     method,
     headers: {
       "content-type": "application/json",
-      origin: "https://usehyperion.dev",
+      origin: "https://runhyperion.dev",
       "x-forwarded-for": `${IP}, 10.0.0.1`,
       ...headers,
     },
@@ -80,7 +80,7 @@ function post(
   if (method !== "GET" && method !== "HEAD") {
     init.body = typeof body === "string" ? body : JSON.stringify(body);
   }
-  return new Request("https://usehyperion.dev/api/waitlist", init);
+  return new Request("https://runhyperion.dev/api/waitlist", init);
 }
 
 const logs: LogEntry[] = [];
@@ -137,8 +137,14 @@ describe("success", () => {
     expect(status).toBe(200);
   });
 
+  test("rejects someone else's vercel.app deployment", async () => {
+    for (const origin of ["https://hyperion-git-x-team.vercel.app", "https://site-x-other-team.vercel.app", "https://evil-site-two-weld-91.vercel.app"]) {
+      expect((await call(post(validBody(), { origin }))).status).toBe(403);
+    }
+  });
+
   test("accepts a vercel.app preview origin and no origin at all", async () => {
-    expect((await call(post(validBody(), { origin: "https://hyperion-git-x-team.vercel.app" }))).status).toBe(200);
+    expect((await call(post(validBody(), { origin: "https://site-git-feat-x-aetos-projects-270d64d3.vercel.app" }))).status).toBe(200);
     const noOrigin = post(validBody());
     noOrigin.headers.delete("origin");
     expect((await call(noOrigin)).status).toBe(200);
@@ -281,7 +287,7 @@ describe("validation", () => {
   }
 
   test("rejects invalid UTF-8", async () => {
-    const request = new Request("https://usehyperion.dev/api/waitlist", {
+    const request = new Request("https://runhyperion.dev/api/waitlist", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]),
@@ -341,7 +347,7 @@ describe("transport", () => {
         controller.close();
       },
     });
-    const request = new Request("https://usehyperion.dev/api/waitlist", {
+    const request = new Request("https://runhyperion.dev/api/waitlist", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: stream,
@@ -361,10 +367,10 @@ describe("transport", () => {
   test("403 for foreign origins", async () => {
     for (const origin of [
       "https://evil.example",
-      "http://usehyperion.dev",
-      "https://usehyperion.dev.evil.example",
-      "https://evil.usehyperion.dev",
-      "https://usehyperion.dev:8443",
+      "http://runhyperion.dev",
+      "https://runhyperion.dev.evil.example",
+      "https://evil.runhyperion.dev",
+      "https://runhyperion.dev:8443",
       "http://preview.vercel.app",
       "https://a.b.vercel.app",
       "https://vercel.app",

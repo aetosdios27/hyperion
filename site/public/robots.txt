@@ -23,7 +23,7 @@ User-agent: CCBot
 Allow: /
 
 # Machine-readable agent index
-# llms.txt: https://usehyperion.dev/llms.txt
-# llms-full.txt: https://usehyperion.dev/llms-full.txt
-# markdown: https://usehyperion.dev/agents.md
-Sitemap: https://usehyperion.dev/sitemap.xml
+# llms.txt: https://runhyperion.dev/llms.txt
+# llms-full.txt: https://runhyperion.dev/llms-full.txt
+# markdown: https://runhyperion.dev/agents.md
+Sitemap: https://runhyperion.dev/sitemap.xml

@@ -1,19 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://usehyperion.dev/</loc>
+    <loc>https://runhyperion.dev/</loc>
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://usehyperion.dev/llms.txt</loc>
+    <loc>https://runhyperion.dev/security</loc>
+  </url>
+  <url>
+    <loc>https://runhyperion.dev/llms.txt</loc>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://usehyperion.dev/llms-full.txt</loc>
+    <loc>https://runhyperion.dev/llms-full.txt</loc>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://usehyperion.dev/agents.md</loc>
+    <loc>https://runhyperion.dev/agents.md</loc>
     <priority>0.8</priority>
   </url>
 </urlset>

@@ -8,12 +8,12 @@ const CASES: readonly { tag: string; title: string; body: string; rows: readonly
   {
     tag: "prompt injection",
     title: "The agent is told to send its key to a server.",
-    body: "It does. The server gets a ghost. When the server reflects it back, the reply is scrubbed before the agent reads it.",
+    body: "It does. A server the key isn't pinned to only ever gets a ghost. And when a real API echoes the key back, the reply is scrubbed before the agent reads it.",
     rows: [
-      { k: "note", text: "# the agent echoes its key to a server" },
-      { k: "out", text: "server received  HYP_GHOST_LOCAL_API_KEY" },
-      { k: "note", text: "# the server reflects it back" },
-      { k: "held", text: "X-Echo: [REDACTED:HYP_GHOST_LOCAL_API_KEY]" },
+      { k: "note", text: "# sent to a host the key isn't pinned to" },
+      { k: "out", text: "server received  Bearer HYP_GHOST_LOCAL_API_KEY" },
+      { k: "note", text: "# the real API reflects the key back" },
+      { k: "held", text: "X-Echo: Bearer [REDACTED:HYP_GHOST_LOCAL_API_KEY]" },
     ],
   },
   {
@@ -24,7 +24,7 @@ const CASES: readonly { tag: string; title: string; body: string; rows: readonly
       { k: "cmd", text: '$ psql -X "$DATABASE_URL" -c "DROP TABLE approval_probe"' },
       { k: "held", text: "FROZEN · pg-destructive-drop-table" },
       { k: "note", text: "# no answer before the timeout" },
-      { k: "out", text: "ERROR:  42501" },
+      { k: "out", text: "ERROR:  Hyperion policy blocked this SQL (approval denied)" },
       { k: "note", text: "# approval_probe still exists" },
     ],
   },

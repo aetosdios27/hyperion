@@ -47,8 +47,9 @@ export interface WaitlistDeps {
   readonly log?: (entry: LogEntry) => void;
 }
 
-const ALLOWED_ORIGIN = "https://usehyperion.dev";
-const VERCEL_PREVIEW_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app$/;
+const ALLOWED_ORIGIN = "https://runhyperion.dev";
+// Only this Vercel project\'s own deployments (production alias + per-commit and per-branch previews).
+const VERCEL_PREVIEW_HOST = /^(?:site-two-weld-91|site-[a-z0-9-]{1,60}-aetos-projects-270d64d3)\.vercel\.app$/;
 
 const BASE_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
