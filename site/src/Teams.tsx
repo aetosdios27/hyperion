@@ -56,11 +56,11 @@ async function submit(body: { email: string; team_size: TeamSize; agents: string
 }
 
 const FIELD =
-  "mt-2 block h-11 w-full rounded-md border border-border-strong bg-bg px-3.5 font-mono text-[14px] text-fg placeholder:text-muted transition-colors focus:border-violet-hi focus:outline-none";
+  "mt-2 block h-11 w-full border border-border-strong bg-bg px-3.5 font-mono text-[14px] text-fg placeholder:text-muted transition-colors focus:border-violet-hi focus:outline-none";
 
 export function Teams() {
   const [email, setEmail] = useState("");
-  const [teamSize, setTeamSize] = useState<TeamSize | "">("");
+  const [teamSize, setTeamSize] = useState<TeamSize>("2-10");
   const [agents, setAgents] = useState("");
   const [website, setWebsite] = useState("");
   const [status, setStatus] = useState<Status>({ kind: "idle" });
@@ -68,7 +68,7 @@ export function Teams() {
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (submitting || teamSize === "") return;
+    if (submitting) return;
     setStatus({ kind: "submitting" });
     setStatus(await submit({ email: email.trim(), team_size: teamSize, agents: agents.trim(), website }));
   }
@@ -104,7 +104,7 @@ export function Teams() {
           </div>
 
           <div className="lg:col-span-6">
-            <div className="rounded-xl border border-border-strong bg-surface p-5 sm:p-7">
+            <div className="border border-border-strong bg-surface p-5 sm:p-7">
               {status.kind === "done" ? (
                 <div role="status" className="py-6">
                   <p className="text-[22px] font-semibold tracking-[-0.02em]">You&apos;re on the list.</p>
@@ -133,31 +133,34 @@ export function Teams() {
                     />
                   </label>
 
-                  <label className="mt-4 block">
-                    <span className="font-mono text-[13px] text-soft">team size</span>
-                    <select
-                      name="team_size"
-                      required
-                      value={teamSize}
-                      onChange={(e) => setTeamSize(e.target.value as TeamSize | "")}
-                      className={`${FIELD} cursor-pointer appearance-none bg-[length:12px] bg-[right_14px_center] bg-no-repeat ${
-                        teamSize === "" ? "text-muted" : ""
-                      }`}
-                      style={{
-                        backgroundImage:
-                          "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%2385858f' stroke-width='1.5'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E\")",
-                      }}
+                  <fieldset className="mt-4 block border-0 p-0">
+                    <legend className="font-mono text-[13px] text-soft">team size</legend>
+                    <div
+                      role="radiogroup"
+                      aria-label="team size"
+                      className="mt-2 grid grid-cols-2 gap-px border border-border-strong bg-border-strong sm:grid-cols-4"
                     >
-                      <option value="" disabled>
-                        choose one
-                      </option>
-                      {TEAM_SIZES.map((s) => (
-                        <option key={s} value={s}>
-                          {s === "1" ? "1 (just me)" : s}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      {TEAM_SIZES.map((s) => {
+                        const active = teamSize === s;
+                        return (
+                          <button
+                            key={s}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => setTeamSize(s)}
+                            className={`h-11 cursor-pointer font-mono text-[13px] transition-colors focus-visible:z-10 ${
+                              active
+                                ? "bg-violet/18 font-medium text-fg shadow-[inset_0_-2px_0_var(--violet-hi)]"
+                                : "bg-bg text-muted hover:bg-raised hover:text-soft"
+                            }`}
+                          >
+                            {s === "1" ? "solo" : s}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
 
                   <label className="mt-4 block">
                     <span className="flex justify-between font-mono text-[13px] text-soft">
