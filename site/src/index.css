@@ -33,10 +33,17 @@
   --bg: #09090b;
   --surface: #111114;
   --raised: #16161a;
+  /* A stepped-up section ground between --bg and --surface. */
+  --elevated: #0f0f13;
+  /* Four text tiers. Each step down is a step back in the story.
+     T1 headlines, strong phrases, active commands. */
   --fg: #fafafa;
-  --soft: #b4b4bd;
-  /* Lowest-contrast text colour: 5.3:1 on --bg, 5:1 on --surface (WCAG AA). */
-  --muted: #85858f;
+  /* T2 section ledes. */
+  --soft: #b4b4bc;
+  /* T3 card prose, table cells, footnotes. 5.1:1 on --bg, 4.8:1 on --surface (WCAG AA). */
+  --muted: #80808a;
+  /* T4 section indices and metadata that repeat what the layout already says. Not for sentences. */
+  --quiet: #52525b;
   /* Decorative only (rules, separators, empty ticks): never for text. */
   --faint: #3f3f46;
   /* The brand mark's two off-dots. */
@@ -73,6 +80,8 @@
   --color-fg: var(--fg);
   --color-soft: var(--soft);
   --color-muted: var(--muted);
+  --color-quiet: var(--quiet);
+  --color-elevated: var(--elevated);
   --color-faint: var(--faint);
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
@@ -100,6 +109,17 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
+  }
+  /* Film grain over the whole page, so no surface reads as flat plastic. */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: 0.045;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.4 -0.2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-size: 180px 180px;
   }
   ::selection {
     background: var(--violet);
@@ -149,7 +169,24 @@
   line-height: 1.5;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--soft);
+  color: var(--muted);
+}
+
+/* A 24px dot grid behind a section's content, fading out toward its edges. */
+@utility dot-grid {
+  position: relative;
+  isolation: isolate;
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background-image: radial-gradient(rgb(255 255 255 / 0.07) 1px, transparent 1px);
+    background-size: 24px 24px;
+    background-position: center top;
+    mask-image: radial-gradient(ellipse 75% 80% at 50% 45%, #000 25%, transparent 100%);
+  }
 }
 
 /* The violet Geist Pixel accent. Used twice on the page: the hero's "run." and the teams headline. */
@@ -367,6 +404,42 @@
   .marquee-mask {
     mask-image: none;
   }
+}
+
+/* The violet chapter break: luminous electric violet with crisp obsidian (#09090b) ink and black monochrome logos. */
+.band {
+  --band-top: #9b7eff;
+  --band-bottom: #8665ff;
+  position: relative;
+  isolation: isolate;
+  background: linear-gradient(180deg, var(--band-top) 0%, var(--band-bottom) 100%);
+  color: #09090b;
+}
+.band::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(rgb(9 9 11 / 0.14) 1px, transparent 1px),
+    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.18), transparent 60%),
+    radial-gradient(ellipse 70% 80% at 100% 100%, rgb(9 9 11 / 0.08), transparent 70%);
+  background-size: 24px 24px, 100% 100%, 100% 100%;
+}
+.band ::selection {
+  background: #09090b;
+  color: #fafafa;
+}
+.band :focus-visible {
+  outline-color: #09090b;
+}
+.band .logo {
+  filter: brightness(0);
+  opacity: 0.85;
+}
+.band .logo:hover {
+  opacity: 1;
 }
 
 /* Wordmarks render as one flat ink so the rail reads as a set, not a sticker sheet. */

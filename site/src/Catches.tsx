@@ -53,6 +53,7 @@ export function Catches() {
       id="catches"
       n="03"
       label="on the wire"
+      tone="raised"
       layout="stack"
       title="What it catches."
       lede={<p>Three real failure modes and what came back on the wire. Verified terminal output, not mockups.</p>}
@@ -62,11 +63,11 @@ export function Catches() {
           <li key={c.tag} className="grid min-w-0 grid-rows-[auto_1fr] bg-surface lg:row-span-2 lg:grid-rows-subgrid">
             <div className="px-6 pt-6 pb-7">
               <p className="eyebrow">
-                <span className="text-muted">{String.fromCharCode(97 + i)}</span>
+                <span className="text-quiet">{String.fromCharCode(97 + i)}</span>
                 <span className="pl-3">{c.tag}</span>
               </p>
               <h3 className="mt-3 text-[21px] leading-[1.2] font-semibold tracking-[-0.02em]">{c.title}</h3>
-              <p className="mt-2.5 text-[15px] leading-[1.6] text-soft">{c.body}</p>
+              <p className="mt-2.5 text-[15px] leading-[1.6] text-muted">{c.body}</p>
             </div>
             <pre className="overflow-x-auto border-t border-border bg-bg px-6 py-5 font-mono text-[12px] leading-[1.85]">
               {c.rows.map((r, j) => (

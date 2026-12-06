@@ -14,7 +14,7 @@ export function Hero() {
     <section id="top" className="relative -mt-16 overflow-hidden">
       <div className="wrap relative z-10 grid lg:min-h-[820px] lg:grid-cols-2">
         <div className="flex min-w-0 flex-col pt-[104px] lg:pt-[176px] lg:pb-14">
-          <p className="eyebrow">
+          <p className="eyebrow text-soft">
             <span className="whitespace-nowrap">Works with Claude Code,</span>{" "}
             <span className="whitespace-nowrap">gh, curl and psql.</span>{" "}
             <span className="whitespace-nowrap text-violet-hi">Unmodified.</span>

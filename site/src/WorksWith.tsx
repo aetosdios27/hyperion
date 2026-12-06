@@ -42,29 +42,29 @@ function Strip({ dupe }: { dupe: boolean }) {
   );
 }
 
-/** One clean, unified infinite logo marquee — pauses on hover, respects reduced motion. */
+/** The violet chapter break: one unified infinite logo marquee in obsidian black ink. Pauses on hover, respects reduced motion. */
 export function WorksWith() {
   return (
-    <section id="works-with" aria-labelledby="works-with-title" className="border-t border-border bg-surface">
+    <section id="works-with" aria-labelledby="works-with-title" className="band">
       <div className="wrap pt-20 sm:pt-24">
         <div className="grid gap-4 lg:grid-cols-12 lg:items-end lg:gap-16">
           <div className="lg:col-span-6">
-            <p className="eyebrow">
-              <span className="text-muted">04</span>
+            <p className="eyebrow !text-[#09090b]/80">
+              <span className="text-[#09090b]/55">04</span>
               <span className="pl-3">works with</span>
             </p>
-            <h2 id="works-with-title" className="mt-5">
+            <h2 id="works-with-title" className="mt-5 text-[#09090b]">
               Works with what you run.
             </h2>
           </div>
-          <p className="max-w-[520px] text-[17px] leading-[1.6] text-soft lg:col-span-6 lg:pb-1.5 sm:text-[18px]">
+          <p className="max-w-[520px] text-[17px] leading-[1.6] text-[#09090b]/80 lg:col-span-6 lg:pb-1.5 sm:text-[18px]">
             Stock binaries and your own scripts, unmodified. HTTP goes through the proxy. Postgres and Redis get per-run
             ghost listeners, ssh-agent a private per-run socket, AWS a SigV4 re-signer.
           </p>
         </div>
       </div>
 
-      <div className="marquee mt-14 border-y border-border py-9 sm:py-11">
+      <div className="marquee mt-14 border-y border-[#09090b]/18 py-9 sm:py-11">
         <div className="marquee-mask overflow-hidden">
           <div className="marquee-track flex w-max">
             <Strip dupe={false} />
@@ -73,9 +73,10 @@ export function WorksWith() {
         </div>
       </div>
 
-      <p className="wrap py-4 font-mono text-[11px] text-faint">
-        Also built in: Fly.io, SendGrid. Any other API: a [secrets.NAME] scope in hyperion.toml, or it freezes on first
-        contact. Logos are trademarks of their owners.
+      <p className="wrap py-5 font-mono text-[12px] leading-[1.6] text-[#09090b]/75">
+        Also built in: Fly.io, SendGrid. Any other API: a <span className="font-medium text-[#09090b]">[secrets.NAME]</span>{" "}
+        scope in <span className="font-medium text-[#09090b]">hyperion.toml</span>, or it freezes on first contact.{" "}
+        <span className="text-[#09090b]/60">Logos are trademarks of their owners.</span>
       </p>
     </section>
   );

@@ -40,7 +40,7 @@ const ROWS: readonly {
 
 function Status({ cell, highlight }: { cell: Cell; highlight?: boolean | undefined }) {
   return (
-    <span className={`inline-flex items-center gap-2.5 font-mono text-[13px] ${highlight ? "text-fg" : "text-soft"}`}>
+    <span className={`inline-flex items-center gap-2.5 font-mono text-[13px] ${highlight ? "text-fg" : "text-muted"}`}>
       <span
         className={`tick ${cell.ok ? "bg-violet-hi" : "bg-faint"}`}
         aria-hidden="true"
@@ -56,6 +56,7 @@ export function Solved() {
       id="solved"
       n="05"
       label="the obvious question"
+      rule={false}
       layout="stack"
       title={
         <>
