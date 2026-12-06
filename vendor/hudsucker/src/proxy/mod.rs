@@ -17,6 +17,7 @@ use hyper_util::{
     server::conn::auto::Builder as ServerBuilder,
 };
 use internal::InternalProxy;
+pub use internal::websocket_hop_headers;
 use std::{error::Error as StdError, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_graceful::Shutdown;

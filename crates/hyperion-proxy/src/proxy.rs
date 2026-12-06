@@ -14,7 +14,14 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hudsucker::rustls::crypto::aws_lc_rs;
-use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
+use hudsucker::tokio_tungstenite::{
+    Connector,
+    tungstenite::{Message, protocol::frame::coding::CloseCode},
+};
+use hudsucker::{
+    Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler,
+    is_websocket_upgrade_request, websocket_hop_headers,
+};
 use hyperion_core::{
     AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
     NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta, SecretVault, SniDecision,
@@ -206,6 +213,27 @@ struct InFlightRequest {
     injected: Vec<InjectedSecret>,
     /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
     aws_brokered: bool,
+}
+
+impl InFlightRequest {
+    fn into_audit(self, status: StatusCode, error: Option<String>) -> AuditEvent {
+        AuditEvent {
+            id: self.request_id,
+            ts_ms: self.ts_ms,
+            method: self.method,
+            host: self.host,
+            path: self.path,
+            action: self.action,
+            rule_id: self.rule_id,
+            ghost_placeholders: self.ghost_placeholders,
+            status_code: Some(status.as_u16()),
+            escalation_id: self.escalation_id,
+            escalation_status: self.escalation_status,
+            latency_ms: Some(elapsed_ms(self.started_at)),
+            error,
+            lease_id: self.lease_id,
+        }
+    }
 }
 
 /// Hudsucker MITM HTTP handler implementing policy evaluation, Freeze-and-Escalate,
@@ -500,6 +528,14 @@ impl HttpHandler for HyperionProxyHandler {
         self.process_response(res).await
     }
 
+    async fn handle_websocket_status(&mut self, _ctx: &HttpContext, status: StatusCode) {
+        if let Some(in_flight) = self.take_in_flight() {
+            let error = (status != StatusCode::SWITCHING_PROTOCOLS)
+                .then(|| "WebSocket handshake failed".to_owned());
+            self.record_and_publish(in_flight.into_audit(status, error));
+        }
+    }
+
     async fn should_intercept_connect(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
         self.record_connect_authority(req);
         true
@@ -587,25 +623,70 @@ impl HttpHandler for HyperionProxyHandler {
         error!(error = %err, "failed to forward upstream request");
 
         if let Some(in_flight) = self.take_in_flight() {
-            self.record_and_publish(AuditEvent {
-                id: in_flight.request_id,
-                ts_ms: in_flight.ts_ms,
-                method: in_flight.method,
-                host: in_flight.host,
-                path: in_flight.path,
-                action: in_flight.action,
-                rule_id: in_flight.rule_id,
-                ghost_placeholders: in_flight.ghost_placeholders,
-                status_code: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                escalation_id: in_flight.escalation_id,
-                escalation_status: in_flight.escalation_status,
-                latency_ms: Some(elapsed_ms(in_flight.started_at)),
-                error: Some(msg.clone()),
-                lease_id: in_flight.lease_id,
-            });
+            self.record_and_publish(
+                in_flight.into_audit(StatusCode::BAD_GATEWAY, Some(msg.clone())),
+            );
         }
 
         plain_error_response(StatusCode::BAD_GATEWAY, &msg)
+    }
+}
+
+#[derive(Clone)]
+struct GhostWebSocketHandler {
+    scrubber: Option<Arc<StreamScrubber>>,
+    max_request_body_bytes: usize,
+    max_response_body_bytes: usize,
+}
+
+impl WebSocketHandler for GhostWebSocketHandler {
+    fn with_upgrade_extensions(mut self, extensions: &http::Extensions) -> Self {
+        self.scrubber = extensions.get::<Arc<StreamScrubber>>().cloned();
+        self
+    }
+
+    fn max_websocket_message_size(&self, ctx: &WebSocketContext) -> Option<usize> {
+        Some(match ctx {
+            WebSocketContext::ClientToServer { .. } => self.max_request_body_bytes,
+            WebSocketContext::ServerToClient { .. } => self.max_response_body_bytes,
+        })
+    }
+
+    async fn handle_message(
+        &mut self,
+        ctx: &WebSocketContext,
+        message: Message,
+    ) -> Result<Option<Message>, CloseCode> {
+        let Some(scrubber) = self.scrubber.as_ref() else {
+            return Ok(Some(message));
+        };
+        if !matches!(ctx, WebSocketContext::ServerToClient { .. }) {
+            return Ok(Some(message));
+        }
+
+        // Tungstenite reassembles continuation frames before the handler sees a message.
+        const MAX_CONTROL_BYTES: usize = 125;
+        let max_bytes = self.max_response_body_bytes;
+        let max_control_bytes = max_bytes.min(MAX_CONTROL_BYTES);
+        let scrub = |bytes, max| scrubber.scrub_message(bytes, max).ok_or(CloseCode::Size);
+        Ok(Some(match message {
+            Message::Text(text) => Message::Text(
+                scrub(text.as_bytes(), max_bytes)?
+                    .try_into()
+                    .map_err(|_| CloseCode::Invalid)?,
+            ),
+            Message::Binary(data) => Message::Binary(scrub(&data, max_bytes)?.into()),
+            Message::Ping(data) => Message::Ping(scrub(&data, max_control_bytes)?.into()),
+            Message::Pong(data) => Message::Pong(scrub(&data, max_control_bytes)?.into()),
+            Message::Close(Some(mut frame)) => {
+                frame.reason = scrub(frame.reason.as_bytes(), max_control_bytes.saturating_sub(2))?
+                    .try_into()
+                    .map_err(|_| CloseCode::Invalid)?;
+                Message::Close(Some(frame))
+            }
+            Message::Close(None) => Message::Close(None),
+            Message::Frame(_) => return Ok(None),
+        }))
     }
 }
 
@@ -614,6 +695,7 @@ impl HyperionProxyHandler {
     /// freeze/escalate, Ghost substitution, `Accept-Encoding: identity` enforcement,
     /// and `Content-Length` recomputation).
     pub async fn process_request(&mut self, mut req: Request<Body>) -> RequestOrResponse {
+        let is_websocket = is_websocket_upgrade_request(&req);
         // CRITICAL: proxy credentials are for this hop only. Strip them before anything else
         // reads the request, in every mode, so a lease token in `Proxy-Authorization` can
         // never reach upstream, a persisted escalation, or an audit row.
@@ -805,6 +887,14 @@ impl HyperionProxyHandler {
             }
         };
 
+        let websocket_hop_headers: Vec<_> = if is_websocket {
+            websocket_hop_headers(&parts.headers).collect()
+        } else {
+            Vec::new()
+        };
+        for name in &websocket_hop_headers {
+            parts.headers.remove(name);
+        }
         let mut headers_vec = headers_to_vec(&parts.headers);
         let header_map = headers_to_btreemap(&headers_vec);
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
@@ -1094,6 +1184,11 @@ impl HyperionProxyHandler {
                     } => {
                         if let Some(new_headers) = edited_headers {
                             headers_vec = merge_edited_headers(&headers_vec, &new_headers);
+                            headers_vec.retain(|(name, _)| {
+                                !websocket_hop_headers
+                                    .iter()
+                                    .any(|hop| hop.as_str().eq_ignore_ascii_case(name))
+                            });
                         }
                         if let Some(new_body) = edited_body {
                             body_bytes = new_body.into_bytes();
@@ -1486,6 +1581,12 @@ impl HyperionProxyHandler {
         injected_placeholders.dedup();
         let aws_was_brokered = aws_brokered.is_some();
 
+        if is_websocket && !all_injected.is_empty() {
+            parts
+                .extensions
+                .insert(Arc::new(StreamScrubber::new(&all_injected)));
+        }
+
         self.set_in_flight(InFlightRequest {
             request_id,
             started_at,
@@ -1529,22 +1630,7 @@ impl HyperionProxyHandler {
         let status_code = res.status().as_u16();
 
         if in_flight.injected.is_empty() {
-            self.record_and_publish(AuditEvent {
-                id: in_flight.request_id,
-                ts_ms: in_flight.ts_ms,
-                method: in_flight.method,
-                host: in_flight.host,
-                path: in_flight.path,
-                action: in_flight.action,
-                rule_id: in_flight.rule_id,
-                ghost_placeholders: in_flight.ghost_placeholders,
-                status_code: Some(status_code),
-                escalation_id: in_flight.escalation_id,
-                escalation_status: in_flight.escalation_status,
-                latency_ms: Some(elapsed_ms(in_flight.started_at)),
-                error: None,
-                lease_id: in_flight.lease_id,
-            });
+            self.record_and_publish(in_flight.into_audit(res.status(), None));
             return res;
         }
 
@@ -2030,7 +2116,16 @@ where
                 .enable_http1()
                 .enable_http2()
                 .wrap_connector(http_connector);
-            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+            start_proxy_with_connectors(
+                listener,
+                ca,
+                cache_size,
+                handler,
+                connector,
+                Some(tls_config),
+                shutdown,
+            )
+            .await
         } else {
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config((*tls_config).clone())
@@ -2038,7 +2133,16 @@ where
                 .enable_http1()
                 .enable_http2()
                 .build();
-            start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
+            start_proxy_with_connectors(
+                listener,
+                ca,
+                cache_size,
+                handler,
+                connector,
+                Some(tls_config),
+                shutdown,
+            )
+            .await
         }
     } else if handler.shared.is_gateway() {
         // In gateway mode, wrap the upstream DNS resolver so dial-time DNS rebinding to
@@ -2082,12 +2186,39 @@ where
     C: hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    start_proxy_with_connectors(listener, ca, cache_size, handler, connector, None, shutdown).await
+}
+
+async fn start_proxy_with_connectors<C, F>(
+    listener: TcpListener,
+    ca: &LocalCa,
+    cache_size: u64,
+    handler: HyperionProxyHandler,
+    connector: C,
+    websocket_tls: Option<Arc<hudsucker::rustls::ClientConfig>>,
+    shutdown: F,
+) -> Result<(), ProxyError>
+where
+    C: hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
     let authority = ca.build_authority(cache_size)?;
-    let proxy = Proxy::builder()
+    let websocket_handler = GhostWebSocketHandler {
+        scrubber: None,
+        max_request_body_bytes: handler.shared.policy.defaults().max_request_body_bytes,
+        max_response_body_bytes: handler.shared.policy.defaults().max_response_body_bytes,
+    };
+    let builder = Proxy::builder()
         .with_listener(listener)
         .with_ca(authority)
         .with_http_connector(connector)
         .with_http_handler(handler)
+        .with_websocket_handler(websocket_handler);
+    let builder = match websocket_tls {
+        Some(tls_config) => builder.with_websocket_connector(Connector::Rustls(tls_config)),
+        None => builder,
+    };
+    let proxy = builder
         .with_graceful_shutdown(shutdown)
         .build()
         .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;

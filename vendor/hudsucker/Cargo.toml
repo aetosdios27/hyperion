@@ -98,6 +98,9 @@ features = [
 ]
 optional = true
 
+[dependencies.base64]
+version = "0.22"
+
 [dependencies.bstr]
 version = "1.0.0"
 

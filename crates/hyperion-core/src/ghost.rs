@@ -315,10 +315,11 @@ pub fn is_valid_placeholder(name: &str) -> bool {
 
 /// Returns true for hop-by-hop / framing headers excluded from ghost substitution.
 pub fn is_hop_by_hop_header(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "host" | "content-length" | "transfer-encoding" | "connection"
-    )
+        name.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade"
+    ) || name.starts_with("sec-websocket-")
 }
 
 /// Validates that an upstream response is not compressed when secrets were injected.
@@ -397,6 +398,38 @@ impl StreamScrubber {
         self.redacted_count
     }
 
+    /// Scrubs a complete WebSocket message without carrying bytes across message boundaries.
+    /// Returns `None` if the input or redacted output would exceed `max_bytes`.
+    pub fn scrub_message(&self, message: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+        if message.len() > max_bytes {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(message.len());
+        let mut remaining = message;
+        while let Some(&byte) = remaining.first() {
+            let (consumed, replacement) = match self.match_at_start(remaining) {
+                Some((needle, replacement)) => (needle.len(), replacement.as_slice()),
+                None => (1, std::slice::from_ref(&byte)),
+            };
+            if replacement.len() > max_bytes - out.len() {
+                return None;
+            }
+            out.extend_from_slice(replacement);
+            remaining = &remaining[consumed..];
+        }
+        Some(out)
+    }
+
+    fn match_at_start(&self, bytes: &[u8]) -> Option<&(Zeroizing<Vec<u8>>, Vec<u8>)> {
+        if !self.first_bytes[*bytes.first()? as usize] {
+            return None;
+        }
+        self.rules
+            .iter()
+            .find(|(needle, _)| bytes.starts_with(needle))
+    }
+
     /// Appends `chunk`, scrubs all complete matches, and flushes everything except
     /// the trailing `holdback` bytes immediately.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
@@ -417,19 +450,13 @@ impl StreamScrubber {
         let mut pos = 0usize;
 
         while pos < safe_end {
-            let byte = self.buf[pos];
-            if self.first_bytes[byte as usize]
-                && let Some((needle, replacement)) = self
-                    .rules
-                    .iter()
-                    .find(|(needle, _)| self.buf[pos..].starts_with(needle.as_slice()))
-            {
+            if let Some((needle, replacement)) = self.match_at_start(&self.buf[pos..]) {
                 out.extend_from_slice(replacement);
                 pos += needle.len();
                 self.redacted_count += 1;
                 continue;
             }
-            out.push(byte);
+            out.push(self.buf[pos]);
             pos += 1;
         }
 
@@ -469,19 +496,13 @@ impl StreamScrubber {
         let mut pos = 0usize;
 
         while pos < self.buf.len() {
-            let byte = self.buf[pos];
-            if self.first_bytes[byte as usize]
-                && let Some((needle, replacement)) = self
-                    .rules
-                    .iter()
-                    .find(|(needle, _)| self.buf[pos..].starts_with(needle.as_slice()))
-            {
+            if let Some((needle, replacement)) = self.match_at_start(&self.buf[pos..]) {
                 out.extend_from_slice(replacement);
                 pos += needle.len();
                 self.redacted_count += 1;
                 continue;
             }
-            out.push(byte);
+            out.push(self.buf[pos]);
             pos += 1;
         }
 
