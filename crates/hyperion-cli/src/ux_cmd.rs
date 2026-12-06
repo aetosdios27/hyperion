@@ -180,6 +180,10 @@ pub fn print_root_help(argv0: Option<&str>) {
                 "update",
                 "Check for and install the latest verified release",
             ),
+            (
+                "uninstall",
+                "Remove local CA, data, shell hooks, and binaries",
+            ),
             ("completion", "Generate shell tab-completion scripts"),
         ],
     );

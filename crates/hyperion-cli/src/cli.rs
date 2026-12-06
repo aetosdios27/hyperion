@@ -75,6 +75,9 @@ pub enum Command {
     /// Check for and (on Linux/macOS) install the latest verified Hyperion release.
     Update(UpdateArgs),
 
+    /// Remove Hyperion's local CA, data, shell hooks, and binaries.
+    Uninstall(UninstallArgs),
+
     /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish).
     Completion(CompletionArgs),
 
@@ -94,6 +97,25 @@ pub struct InitArgs {
     /// Overwrite an existing starter hyperion.toml if present.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// List what would be removed without changing any files.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip confirmation (required when stdin is not a terminal).
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// Preserve the vault, OS keyring entries, and secret scope configuration.
+    #[arg(long)]
+    pub keep_vault: bool,
+
+    /// Keep the installed hyp and hyperion binaries.
+    #[arg(long)]
+    pub keep_binary: bool,
 }
 
 #[derive(Debug, Args)]
