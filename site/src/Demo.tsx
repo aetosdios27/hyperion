@@ -326,7 +326,8 @@ function Session({
 
   const frozenStill = reduce && auto;
   const live = inView && !focused;
-  const paused = autoplaying && !inView;
+  // Focus lets the intro reach the frozen request, then holds the countdown so the controls stay put.
+  const paused = autoplaying && (!inView || (focused && state.phase === "awaiting"));
   useEffect(() => {
     if (paused) return;
     const step = nextStep(scenario, state, stagger, frozenStill);
