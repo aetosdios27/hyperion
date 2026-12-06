@@ -39,7 +39,7 @@ const external = (href: string) => href.startsWith("http");
 export function Footer() {
   return (
     <footer className="border-t border-border bg-bg">
-      <div className="wrap py-16 sm:py-20">
+      <div className="wrap pt-16 pb-8 sm:pt-20 sm:pb-10">
         <div className="grid gap-12 lg:grid-cols-12 lg:gap-10">
           <div className="lg:col-span-5">
             <a href="/" className="inline-flex items-center gap-2.5" aria-label="Hyperion home">
@@ -95,11 +95,8 @@ export function Footer() {
         </div>
       </div>
 
-      <div
-        aria-hidden="true"
-        className="pointer-events-none overflow-hidden select-none pt-2"
-      >
-        <p className="wrap translate-y-[18%] bg-gradient-to-b from-white/[0.08] via-white/[0.04] to-transparent bg-clip-text text-center text-[clamp(72px,17.5vw,252px)] leading-[0.8] font-bold tracking-[-0.06em] text-transparent">
+      <div aria-hidden="true" className="pointer-events-none overflow-hidden select-none">
+        <p className="wrap font-pixel translate-y-[16%] bg-gradient-to-b from-white/[0.09] via-white/[0.04] to-transparent bg-clip-text text-center text-[clamp(64px,16.5vw,236px)] leading-[0.82] font-normal tracking-[-0.02em] text-transparent">
           hyperion
         </p>
       </div>
