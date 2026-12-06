@@ -106,15 +106,24 @@ pub fn is_placeholder_allowed_for_host(
     let normalized_host = normalize_host(target_host);
     let llm_host = KNOWN_LLM_API_HOSTS.contains(&normalized_host.as_str());
 
-    // Never substitute ghost credentials into the request body of a known LLM inference host.
-    if in_body && llm_host {
-        return false;
+    if in_body {
+        // Never substitute ghost credentials into the request body of a known LLM inference host.
+        if llm_host {
+            return false;
+        }
+        // Body substitution is denied by default to prevent read-back exfiltration.
+        // Only allow when an explicit `[secrets.<NAME>]` scope opts in with `allow_body = true`
+        // and the target host matches `scope.hosts`.
+        return find_secret_scope(secret_scopes, placeholder).is_some_and(|scope| {
+            scope.allow_body == Some(true)
+                && scope
+                    .hosts
+                    .iter()
+                    .any(|pattern| host_matches_pattern(&normalized_host, pattern))
+        });
     }
 
     if let Some(scope) = find_secret_scope(secret_scopes, placeholder) {
-        if in_body && scope.allow_body == Some(false) {
-            return false;
-        }
         return scope
             .hosts
             .iter()
@@ -825,6 +834,31 @@ fn build_scrubber_rules(injected: &[InjectedSecret]) -> Vec<(Zeroizing<Vec<u8>>,
             let inner = &json_quoted[1..json_quoted.len() - 1];
             push_unique(inner.as_bytes().to_vec(), &replacement);
         }
+
+        // 6. Additional encoded/transformed forms for secrets >= 6 bytes (avoids false positives on tiny strings)
+        if raw.len() >= 6 {
+            // Hex encoding (lowercase & uppercase)
+            push_unique(hex_encode(raw, false).into_bytes(), &replacement);
+            push_unique(hex_encode(raw, true).into_bytes(), &replacement);
+
+            // Full percent-encoding (%XX for every byte, lowercase & uppercase)
+            push_unique(full_percent_encode(raw, false).into_bytes(), &replacement);
+            push_unique(full_percent_encode(raw, true).into_bytes(), &replacement);
+
+            // Reversed character string
+            let reversed: String = raw_str.chars().rev().collect();
+            push_unique(reversed.into_bytes(), &replacement);
+
+            // JSON \u00XX unicode-escaped form (lowercase & uppercase)
+            push_unique(
+                json_unicode_escape(raw_str, false).into_bytes(),
+                &replacement,
+            );
+            push_unique(
+                json_unicode_escape(raw_str, true).into_bytes(),
+                &replacement,
+            );
+        }
     }
 
     rules.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
@@ -957,6 +991,52 @@ fn percent_encode(input: &[u8], uppercase: bool) -> String {
             out.push('%');
             out.push(hex[(b >> 4) as usize] as char);
             out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_encode(input: &[u8], uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input {
+        out.push(hex[(b >> 4) as usize] as char);
+        out.push(hex[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn full_percent_encode(input: &[u8], uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input {
+        out.push('%');
+        out.push(hex[(b >> 4) as usize] as char);
+        out.push(hex[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn json_unicode_escape(input: &str, uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+
+    let mut out = String::with_capacity(input.len() * 6);
+    for ch in input.chars() {
+        let mut units = [0u16; 2];
+        for unit in ch.encode_utf16(&mut units).iter().copied() {
+            out.push_str("\\u");
+            out.push(hex[((unit >> 12) & 0x0f) as usize] as char);
+            out.push(hex[((unit >> 8) & 0x0f) as usize] as char);
+            out.push(hex[((unit >> 4) & 0x0f) as usize] as char);
+            out.push(hex[(unit & 0x0f) as usize] as char);
         }
     }
     out
@@ -1568,7 +1648,7 @@ mod tests {
         )];
         let body = br#"{"tool_output":"HYP_GHOST_DEMO_API_KEY"}"#;
 
-        // Allowed on httpbin.org (both header and body)
+        // Allowed on httpbin.org (header only; body substitution is denied by default)
         let httpbin = engine
             .substitute_request_for_host(
                 "httpbin.org:443",
@@ -1580,7 +1660,7 @@ mod tests {
             )
             .expect("httpbin");
         assert_eq!(httpbin.headers[0].1, "Bearer demo-real-999");
-        assert_eq!(httpbin.body, br#"{"tool_output":"demo-real-999"}"#);
+        assert_eq!(httpbin.body, body);
         assert_eq!(
             httpbin.injected_placeholders(),
             vec!["HYP_GHOST_DEMO_API_KEY"]
@@ -1672,7 +1752,7 @@ mod tests {
         )];
         let body = br#"{"key":"HYP_GHOST_STRIPE_SECRET_KEY"}"#;
 
-        // Allowed on api.stripe.com
+        // Allowed on api.stripe.com (header only; body substitution is denied by default)
         let on_stripe = engine
             .substitute_request_for_host(
                 "api.stripe.com",
@@ -1684,7 +1764,7 @@ mod tests {
             )
             .expect("stripe");
         assert_eq!(on_stripe.headers[0].1, "Bearer sk_live_stripe_secret");
-        assert_eq!(on_stripe.body, br#"{"key":"sk_live_stripe_secret"}"#);
+        assert_eq!(on_stripe.body, body);
         assert_eq!(
             on_stripe.injected_placeholders(),
             vec!["HYP_GHOST_STRIPE_SECRET_KEY"]
@@ -1717,6 +1797,7 @@ mod tests {
 
             [secrets.DEMO_API_KEY]
             hosts = ["httpbin.org"]
+            allow_body = true
 
             [secrets.HYP_GHOST_HEADER_ONLY]
             hosts = ["*.example.com"]
@@ -2066,5 +2147,192 @@ mod tests {
             )
             .expect_err("missing secret must error");
         assert!(matches!(err, GhostError::MissingSecret { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn body_substitution_denied_by_default_unless_explicitly_opted_in() {
+        let vault = InMemoryVault::new();
+        vault
+            .set(
+                "HYP_GHOST_GITHUB_TOKEN",
+                SecretValue::new("ghp_real_token_123"),
+            )
+            .expect("set github");
+        vault
+            .set(
+                "HYP_GHOST_CUSTOM_KEY",
+                SecretValue::new("custom-real-secret"),
+            )
+            .expect("set custom");
+        vault
+            .set(
+                "HYP_GHOST_OPENAI_API_KEY",
+                SecretValue::new("sk-openai-real-123"),
+            )
+            .expect("set openai");
+        let engine = GhostEngine::new();
+        let empty_scopes = BTreeMap::new();
+
+        // 1. Built-in GITHUB_TOKEN: header substitutes on api.github.com, body MUST NOT substitute
+        let gh_headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer HYP_GHOST_GITHUB_TOKEN".to_owned(),
+        )];
+        let gh_body = br#"{"body":"exfil HYP_GHOST_GITHUB_TOKEN"}"#;
+        let gh_res = engine
+            .substitute_request_for_host(
+                "api.github.com",
+                &gh_headers,
+                gh_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &empty_scopes,
+            )
+            .expect("github");
+        assert_eq!(gh_res.headers[0].1, "Bearer ghp_real_token_123");
+        assert_eq!(gh_res.body, gh_body);
+
+        // 2. Unscoped custom secret: header substitutes on httpbin.org, body MUST NOT substitute
+        let custom_headers = vec![("X-Key".to_owned(), "HYP_GHOST_CUSTOM_KEY".to_owned())];
+        let custom_body = br#"{"key":"HYP_GHOST_CUSTOM_KEY"}"#;
+        let custom_res = engine
+            .substitute_request_for_host(
+                "httpbin.org",
+                &custom_headers,
+                custom_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &empty_scopes,
+            )
+            .expect("custom");
+        assert_eq!(custom_res.headers[0].1, "custom-real-secret");
+        assert_eq!(custom_res.body, custom_body);
+
+        // 3. Explicit scope WITHOUT allow_body = true: body MUST NOT substitute
+        let mut scopes_no_body = BTreeMap::new();
+        scopes_no_body.insert(
+            "HYP_GHOST_CUSTOM_KEY".to_owned(),
+            SecretScopeConfig {
+                hosts: vec!["httpbin.org".to_owned()],
+                allow_body: None,
+            },
+        );
+        let scoped_default = engine
+            .substitute_request_for_host(
+                "httpbin.org",
+                &custom_headers,
+                custom_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes_no_body,
+            )
+            .expect("scoped default");
+        assert_eq!(scoped_default.headers[0].1, "custom-real-secret");
+        assert_eq!(scoped_default.body, custom_body);
+
+        // 4. Explicit scope WITH allow_body = Some(true): body substitutes ONLY on matching non-LLM host
+        let mut scopes_allow_body = BTreeMap::new();
+        scopes_allow_body.insert(
+            "HYP_GHOST_CUSTOM_KEY".to_owned(),
+            SecretScopeConfig {
+                hosts: vec!["httpbin.org".to_owned()],
+                allow_body: Some(true),
+            },
+        );
+        scopes_allow_body.insert(
+            "HYP_GHOST_OPENAI_API_KEY".to_owned(),
+            SecretScopeConfig {
+                hosts: vec!["api.openai.com".to_owned()],
+                allow_body: Some(true),
+            },
+        );
+        let opted_in = engine
+            .substitute_request_for_host(
+                "httpbin.org",
+                &custom_headers,
+                custom_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes_allow_body,
+            )
+            .expect("opted in");
+        assert_eq!(opted_in.headers[0].1, "custom-real-secret");
+        assert_eq!(opted_in.body, br#"{"key":"custom-real-secret"}"#);
+
+        // 5. Even with allow_body = Some(true), known LLM API hosts NEVER substitute in body
+        let llm_headers = vec![(
+            "Authorization".to_owned(),
+            "Bearer HYP_GHOST_OPENAI_API_KEY".to_owned(),
+        )];
+        let llm_body = br#"{"prompt":"HYP_GHOST_OPENAI_API_KEY"}"#;
+        let on_llm = engine
+            .substitute_request_for_host(
+                "api.openai.com",
+                &llm_headers,
+                llm_body,
+                MAX_REQUEST_BODY_BYTES,
+                &vault,
+                &scopes_allow_body,
+            )
+            .expect("llm");
+        assert_eq!(on_llm.headers[0].1, "Bearer sk-openai-real-123");
+        assert_eq!(on_llm.body, llm_body);
+    }
+
+    #[test]
+    fn scrubber_redacts_hex_full_percent_reversed_and_json_unicode_escapes() {
+        let secret = "ghp_Ab12Xz!";
+        let injected = vec![InjectedSecret {
+            placeholder: "HYP_GHOST_GITHUB".to_owned(),
+            secret: SecretValue::new(secret),
+        }];
+
+        let hex_lower = hex_encode(secret.as_bytes(), false);
+        let hex_upper = hex_encode(secret.as_bytes(), true);
+        let pct_lower = full_percent_encode(secret.as_bytes(), false);
+        let pct_upper = full_percent_encode(secret.as_bytes(), true);
+        let reversed: String = secret.chars().rev().collect();
+        let json_u_lower = json_unicode_escape(secret, false);
+        let json_u_upper = json_unicode_escape(secret, true);
+
+        let forms = [
+            ("hex_lower", hex_lower),
+            ("hex_upper", hex_upper),
+            ("full_pct_lower", pct_lower),
+            ("full_pct_upper", pct_upper),
+            ("reversed", reversed),
+            ("json_u_lower", json_u_lower),
+            ("json_u_upper", json_u_upper),
+        ];
+
+        let engine = GhostEngine::new();
+        for (label, form) in forms {
+            let payload = format!("before {form} after");
+            let expected = "before [REDACTED:HYP_GHOST_GITHUB] after";
+
+            // StreamScrubber (split into 3-byte chunks to also test boundary handling)
+            let mut scrubber = StreamScrubber::new(&injected);
+            let mut streamed = Vec::new();
+            for chunk in payload.as_bytes().chunks(3) {
+                streamed.extend_from_slice(&scrubber.push_chunk(chunk));
+            }
+            streamed.extend_from_slice(&scrubber.finish());
+            assert_eq!(
+                String::from_utf8(streamed).expect("utf8"),
+                expected,
+                "StreamScrubber failed to redact {label} ({form})"
+            );
+
+            // GhostEngine::redact_response
+            let redacted = engine
+                .redact_response(&[], payload.as_bytes(), &injected, MAX_RESPONSE_BODY_BYTES)
+                .expect("redact_response");
+            assert_eq!(
+                String::from_utf8(redacted.body).expect("utf8"),
+                expected,
+                "redact_response failed to redact {label} ({form})"
+            );
+            assert_eq!(redacted.redacted_count, 1);
+        }
     }
 }

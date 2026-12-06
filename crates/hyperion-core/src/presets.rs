@@ -120,7 +120,7 @@ fn github_rules() -> Vec<PolicyRule> {
         PolicyRule {
             id: "preset-github-mutations".to_owned(),
             description: Some(
-                "Require human approval for GitHub releases, PR merges, and git ref mutations"
+                "Require human approval for GitHub releases, PR merges, git ref mutations, branch protection changes, repo transfers, hooks, deploy keys, and collaborators"
                     .to_owned(),
             ),
             action: PolicyAction::Freeze,
@@ -134,9 +134,41 @@ fn github_rules() -> Vec<PolicyRule> {
                 "/repos/*/*/releases*".to_owned(),
                 "/repos/*/*/pulls/*/merge*".to_owned(),
                 "/repos/*/*/git/refs*".to_owned(),
+                "/repos/*/branches/*/protection*".to_owned(),
+                "/repos/*/transfer*".to_owned(),
+                "/repos/*/hooks*".to_owned(),
+                "/repos/*/keys*".to_owned(),
+                "/repos/*/collaborators*".to_owned(),
             ]),
             header_present: None,
             body_contains: None,
+            timeout_secs: None,
+        },
+        PolicyRule {
+            id: "preset-github-repo-settings".to_owned(),
+            description: Some(
+                "Require human approval for GitHub repository visibility and settings changes"
+                    .to_owned(),
+            ),
+            action: PolicyAction::Freeze,
+            hosts: vec!["api.github.com".to_owned()],
+            methods: Some(vec!["PATCH".to_owned()]),
+            paths: Some(vec!["/repos/*".to_owned()]),
+            header_present: None,
+            body_contains: None,
+            timeout_secs: None,
+        },
+        PolicyRule {
+            id: "preset-github-graphql-mutations".to_owned(),
+            description: Some(
+                "Require human approval for GitHub GraphQL mutations".to_owned(),
+            ),
+            action: PolicyAction::Freeze,
+            hosts: vec!["api.github.com".to_owned()],
+            methods: Some(vec!["POST".to_owned()]),
+            paths: Some(vec!["/graphql*".to_owned()]),
+            header_present: None,
+            body_contains: Some(vec!["mutation".to_owned()]),
             timeout_secs: None,
         },
     ]
@@ -430,5 +462,58 @@ mod tests {
         let post = engine2.evaluate(&req("POST", "httpbin.org", "/post"));
         assert_eq!(post.action, PolicyAction::Deny);
         assert_eq!(post.rule_id.as_deref(), Some("preset-demo-httpbin"));
+    }
+
+    #[test]
+    fn github_and_default_presets_freeze_dangerous_non_delete_routes_and_allow_graphql_queries() {
+        for preset in [PolicyPreset::GitHub, PolicyPreset::Default] {
+            let engine = PolicyEngine::from_presets(&[preset]).expect("preset compiles");
+
+            let frozen_cases = [
+                ("PATCH", "/repos/org/repo"),
+                ("POST", "/repos/org/repo/transfer"),
+                ("POST", "/repos/org/repo/hooks"),
+                ("POST", "/repos/org/repo/keys"),
+                ("PUT", "/repos/org/repo/collaborators/attacker"),
+                ("PUT", "/repos/o/r/branches/main/protection"),
+                ("DELETE", "/repos/o/r/branches/main/protection"),
+            ];
+            for (method, path) in frozen_cases {
+                let m = engine.evaluate(&req(method, "api.github.com", path));
+                assert_eq!(
+                    m.action,
+                    PolicyAction::Freeze,
+                    "{preset}: {method} {path} must freeze"
+                );
+            }
+
+            // GraphQL mutation (including JSON unicode-escaped) freezes
+            for body in [
+                r#"{"query":"mutation { mergePullRequest(input: {pullRequestId: \"1\"}) { clientMutationId } }"}"#,
+                r#"{"query":"\u006dutation { updateRef(input: {}) { clientMutationId } }"}"#,
+            ] {
+                let mut gql_mutation = req("POST", "api.github.com", "/graphql");
+                gql_mutation.body_text = Some(body.to_owned());
+                let m = engine.evaluate(&gql_mutation);
+                assert_eq!(
+                    m.action,
+                    PolicyAction::Freeze,
+                    "{preset}: GraphQL mutation must freeze: {body}"
+                );
+            }
+
+            // Read-only GraphQL query (e.g. `gh pr list`) still allows
+            let mut gql_query = req("POST", "api.github.com", "/graphql");
+            gql_query.body_text = Some(
+                r#"{"query":"query { repository { pullRequests { nodes { title } } } }"}"#
+                    .to_owned(),
+            );
+            let q = engine.evaluate(&gql_query);
+            assert_eq!(
+                q.action,
+                PolicyAction::Allow,
+                "{preset}: read-only GraphQL query must allow"
+            );
+        }
     }
 }

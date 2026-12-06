@@ -173,7 +173,17 @@ fn latest_event(ledger: &AuditLedger) -> AuditEvent {
 async fn header_lease_allows_in_scope_request_strips_header_and_substitutes_ghosts() {
     let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
     let (lease_id, token) = mint_into(&ledger, vec![CapabilityScope::GithubRead], 60_000, now_ms());
-    let h = harness("version = 1", None, ledger);
+    let h = harness(
+        r#"
+        version = 1
+
+        [secrets.HYP_GHOST_GITHUB]
+        hosts = ["api.github.com"]
+        allow_body = true
+        "#,
+        None,
+        ledger,
+    );
     let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
 
     let out = forwarded(

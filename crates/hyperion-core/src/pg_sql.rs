@@ -1222,72 +1222,131 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
     Ok(out)
 }
 
-/// Leading keywords of statements Hyperion knows how to reason about. Anything else is
-/// indeterminate and needs approval.
-const KNOWN_STATEMENTS: &[&str] = &[
-    "SELECT",
-    "WITH",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "VALUES",
-    "TABLE",
-    "SHOW",
-    "EXPLAIN",
+/// Transaction and session-cleanup control statements that are read-only / non-mutating.
+const SAFE_TX_CONTROL_STATEMENTS: &[&str] = &[
     "BEGIN",
-    "START",
     "COMMIT",
     "END",
     "ROLLBACK",
     "ABORT",
     "SAVEPOINT",
     "RELEASE",
-    "SET",
-    "RESET",
     "DEALLOCATE",
-    "DECLARE",
-    "FETCH",
-    "MOVE",
     "CLOSE",
-    "LISTEN",
-    "NOTIFY",
-    "UNLISTEN",
+    "RESET",
+];
+
+/// Session parameters allowed in `SET <param> = ...` / `SET <param> TO ...`.
+/// Role/authorization/local/unknown `SET` statements escalate.
+const SAFE_SET_PARAMS: &[&str] = &[
+    "SEARCH_PATH",
+    "TIMEZONE",
+    "CLIENT_ENCODING",
+    "STATEMENT_TIMEOUT",
+    "APPLICATION_NAME",
+    "EXTRA_FLOAT_DIGITS",
+    "STANDARD_CONFORMING_STRINGS",
+    "DATESTYLE",
+    "CLIENT_MIN_MESSAGES",
+    "INTERVALSTYLE",
+    "LOCK_TIMEOUT",
+    "IDLE_IN_TRANSACTION_SESSION_TIMEOUT",
+    "BYTEA_OUTPUT",
+    "DEFAULT_TRANSACTION_READ_ONLY",
+];
+
+/// Keywords forbidden anywhere inside a read-only `SELECT` / `WITH` / `VALUES` statement
+/// (blocks data-modifying CTEs, `SELECT ... INTO`, embedded DDL/DML, and dynamic execution).
+const FORBIDDEN_IN_READ_QUERY: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
     "CREATE",
     "ALTER",
     "DROP",
     "TRUNCATE",
-    "COMMENT",
     "GRANT",
     "REVOKE",
-    "ANALYZE",
-    "VACUUM",
-    "LOCK",
     "COPY",
-    "MERGE",
+    "DO",
+    "CALL",
+    "EXECUTE",
+    "PREPARE",
+    "LOCK",
+    "VACUUM",
+    "ANALYZE",
+    "ANALYSE",
+    "INTO",
+    "CLUSTER",
+    "REINDEX",
+    "REFRESH",
+    "SECURITY",
+    "COMMENT",
+    "IMPORT",
+    "NOTIFY",
+    "LISTEN",
+    "UNLISTEN",
+    "DISCARD",
+    "LOAD",
+    "CHECKPOINT",
 ];
 
 /// Leading keywords that run SQL Hyperion cannot see.
 const DYNAMIC_STATEMENTS: &[&str] = &["EXECUTE", "DO", "PREPARE", "CALL"];
 
-/// Server primitives that reach the filesystem, external programs, or other servers, matched
-/// anywhere (including quoted or schema-qualified function names).
+/// Server primitives and admin/side-effect functions that reach the filesystem, external
+/// programs, other servers, backend processes, or server configuration, matched anywhere
+/// (including quoted or schema-qualified function names).
 const SERVER_PRIMITIVES: &[&str] = &[
     "PROGRAM",
     "LO_IMPORT",
     "LO_EXPORT",
+    "LO_UNLINK",
     "LO_FROM_BYTEA",
     "LO_PUT",
+    "LO_CREATE",
+    "LO_CREAT",
+    "LO_OPEN",
+    "LO_WRITE",
+    "LO_TRUNCATE",
     "PG_READ_FILE",
     "PG_READ_BINARY_FILE",
     "PG_LS_DIR",
     "PG_STAT_FILE",
     "PG_FILE_WRITE",
+    "PG_FILE_RENAME",
+    "PG_FILE_UNLINK",
+    "PG_FILE_SYNC",
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_ROTATE_LOGFILE",
+    "SET_CONFIG",
     "DBLINK",
     "DBLINK_EXEC",
     "DBLINK_CONNECT",
+    "DBLINK_CONNECT_U",
     "DBLINK_OPEN",
     "DBLINK_SEND_QUERY",
+    "DBLINK_GET_RESULT",
     "PG_EXECUTE_SERVER_PROGRAM",
+    "PG_SLEEP",
+    "PG_SLEEP_FOR",
+    "PG_SLEEP_UNTIL",
+    "PG_ADVISORY_LOCK",
+    "PG_ADVISORY_UNLOCK",
+    "PG_TRY_ADVISORY_LOCK",
+    "PG_ADVISORY_XACT_LOCK",
+    "PG_CREATE_RESTORE_POINT",
+    "PG_SWITCH_WAL",
+    "PG_START_BACKUP",
+    "PG_STOP_BACKUP",
+    "PG_BACKUP_START",
+    "PG_BACKUP_STOP",
+    "PG_STAT_RESET",
+    "PG_STAT_RESET_SHARED",
+    "PG_STAT_RESET_SINGLE_TABLE_COUNTERS",
 ];
 
 fn word_key(lexeme: &Lexeme) -> Option<String> {
@@ -1302,37 +1361,291 @@ fn word_key(lexeme: &Lexeme) -> Option<String> {
     }
 }
 
-/// True only when the first top-level `FROM`/`TO` of a `COPY` statement is `STDIN`/`STDOUT`
-/// (client-side transfer). Anything else, or a target that cannot be established, is false.
-fn copy_targets_client(statement: &[Lexeme]) -> bool {
-    let mut depth: usize = 0;
-    let mut iter = statement.iter().skip(1);
-    while let Some(lexeme) = iter.next() {
+/// Curated allowlist of pure read-only SQL built-in functions permitted inside
+/// `SELECT` / `WITH` / `VALUES` / `EXPLAIN` queries without escalation.
+/// Any other function call (including `nextval`, `setval`, `currval`, `lastval`,
+/// and user-defined functions) escalates for human approval.
+const SAFE_READ_FUNCTIONS: &[&str] = &[
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "COALESCE",
+    "NULLIF",
+    "LOWER",
+    "UPPER",
+    "TRIM",
+    "BTRIM",
+    "LTRIM",
+    "RTRIM",
+    "LENGTH",
+    "CHAR_LENGTH",
+    "OCTET_LENGTH",
+    "SUBSTRING",
+    "SUBSTR",
+    "LEFT",
+    "RIGHT",
+    "CONCAT",
+    "CONCAT_WS",
+    "REPLACE",
+    "SPLIT_PART",
+    "STRPOS",
+    "POSITION",
+    "NOW",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CLOCK_TIMESTAMP",
+    "STATEMENT_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
+    "DATE_TRUNC",
+    "DATE_PART",
+    "EXTRACT",
+    "AGE",
+    "TO_CHAR",
+    "TO_DATE",
+    "TO_TIMESTAMP",
+    "TO_NUMBER",
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "FLOOR",
+    "ROUND",
+    "TRUNC",
+    "MOD",
+    "POWER",
+    "SQRT",
+    "GREATEST",
+    "LEAST",
+    "JSON_BUILD_OBJECT",
+    "JSONB_BUILD_OBJECT",
+    "JSON_AGG",
+    "JSONB_AGG",
+    "ARRAY_AGG",
+    "STRING_AGG",
+    "ROW_NUMBER",
+    "RANK",
+    "DENSE_RANK",
+    "LEAD",
+    "LAG",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "VERSION",
+    "CURRENT_DATABASE",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "INET_CLIENT_ADDR",
+    "PG_TYPEOF",
+    "CAST",
+    "EXISTS",
+    "ANY",
+    "ALL",
+    "SOME",
+    "UNNEST",
+    "GENERATE_SERIES",
+    "BOOL_AND",
+    "BOOL_OR",
+    "EVERY",
+    "JSON_EXTRACT_PATH_TEXT",
+    "JSONB_EXTRACT_PATH_TEXT",
+];
+
+/// SQL syntax keywords and built-in type names that may legitimately precede `(`
+/// in a read-only query without being a function invocation.
+const SQL_SYNTAX_BEFORE_LPAREN: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "ON",
+    "AS",
+    "HAVING",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CASE",
+    "JOIN",
+    "USING",
+    "OVER",
+    "FILTER",
+    "WITHIN",
+    "BY",
+    "GROUP",
+    "ORDER",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "DISTINCT",
+    "VALUES",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "SIMILAR",
+    "TO",
+    "IS",
+    "LIMIT",
+    "OFFSET",
+    "LATERAL",
+    "ARRAY",
+    "ROW",
+    "PARTITION",
+    "VARCHAR",
+    "CHAR",
+    "CHARACTER",
+    "BPCHAR",
+    "NUMERIC",
+    "DECIMAL",
+    "DEC",
+    "BIT",
+    "VARBIT",
+    "FLOAT",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "TIME",
+    "TIMETZ",
+    "INTERVAL",
+];
+
+/// Returns `true` only when a `SELECT` / `WITH` / `VALUES` statement contains no mutating
+/// keywords (including data-modifying CTEs or `SELECT ... INTO`), no row-locking clauses
+/// (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`), and no function calls
+/// outside [`SAFE_READ_FUNCTIONS`].
+fn is_pure_read_query(statement: &[Lexeme]) -> bool {
+    for (idx, lexeme) in statement.iter().enumerate() {
+        let is_func_call = matches!(statement.get(idx + 1), Some(Lexeme::LParen));
         match lexeme {
-            Lexeme::LParen => depth = depth.saturating_add(1),
-            Lexeme::RParen => depth = depth.saturating_sub(1),
-            Lexeme::Word(_) if depth == 0 => {
-                let key = word_key(lexeme).unwrap_or_default();
-                if key == "FROM" || key == "TO" {
-                    // Only an unquoted STDIN/STDOUT keyword is the client stream.
-                    return matches!(
-                        iter.next(),
-                        Some(Lexeme::Word(w))
-                            if w.eq_ignore_ascii_case("STDIN") || w.eq_ignore_ascii_case("STDOUT")
-                    );
+            Lexeme::Word(w) => {
+                let upper = w.to_ascii_uppercase();
+                if FORBIDDEN_IN_READ_QUERY.contains(&upper.as_str()) {
+                    return false;
+                }
+                if upper == "FOR"
+                    && let Some(Lexeme::Word(next)) = statement.get(idx + 1)
+                    && matches!(
+                        next.to_ascii_uppercase().as_str(),
+                        "UPDATE" | "NO" | "SHARE" | "KEY"
+                    )
+                {
+                    return false;
+                }
+                if is_func_call && !SQL_SYNTAX_BEFORE_LPAREN.contains(&upper.as_str()) {
+                    if !SAFE_READ_FUNCTIONS.contains(&upper.as_str()) {
+                        return false;
+                    }
+                    // Reject schema-qualified calls unless explicitly `pg_catalog.<safe_fn>`.
+                    if idx >= 1 && matches!(statement.get(idx - 1), Some(Lexeme::Punct('.'))) {
+                        let schema_ok = idx >= 2
+                            && statement.get(idx - 2).and_then(word_key).as_deref()
+                                == Some("PG_CATALOG");
+                        if !schema_ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Lexeme::QuotedIdent(_) if is_func_call => {
+                let Some(upper) = word_key(lexeme) else {
+                    return false;
+                };
+                if !SAFE_READ_FUNCTIONS.contains(&upper.as_str()) {
+                    return false;
+                }
+                if idx >= 1 && matches!(statement.get(idx - 1), Some(Lexeme::Punct('.'))) {
+                    let schema_ok = idx >= 2
+                        && statement.get(idx - 2).and_then(word_key).as_deref()
+                            == Some("PG_CATALOG");
+                    if !schema_ok {
+                        return false;
+                    }
                 }
             }
             _ => {}
         }
     }
-    false
+    true
+}
+
+/// Returns `true` only when `SET` targets an explicitly allowlisted session parameter
+/// (never `SET ROLE`, `SET SESSION ...`, `SET LOCAL ...`, or unknown parameters).
+fn is_safe_set(statement: &[Lexeme]) -> bool {
+    let Some(second) = statement.get(1) else {
+        return false;
+    };
+    let Some(param) = word_key(second) else {
+        return false;
+    };
+    if param == "TIME"
+        && let Some(Lexeme::Word(z)) = statement.get(2)
+        && z.eq_ignore_ascii_case("ZONE")
+    {
+        return statement.len() >= 4;
+    }
+    if !SAFE_SET_PARAMS.contains(&param.as_str()) {
+        return false;
+    }
+    let has_assign = match statement.get(2) {
+        Some(Lexeme::Punct('=')) => true,
+        Some(Lexeme::Word(w)) => w.eq_ignore_ascii_case("TO"),
+        _ => false,
+    };
+    has_assign && statement.len() >= 4
+}
+
+/// Returns `true` only when `EXPLAIN` does NOT execute the query (`ANALYZE`/`ANALYSE`) and
+/// wraps a pure read-only `SELECT` / `WITH` / `VALUES` statement.
+fn is_safe_explain(statement: &[Lexeme]) -> bool {
+    let mut idx = 1usize;
+    // Parenthesized option list: EXPLAIN (FORMAT JSON, COSTS false) SELECT ...
+    if matches!(statement.get(idx), Some(Lexeme::LParen)) {
+        idx += 1;
+        let mut depth = 1usize;
+        while idx < statement.len() && depth > 0 {
+            match &statement[idx] {
+                Lexeme::LParen => depth = depth.saturating_add(1),
+                Lexeme::RParen => depth -= 1,
+                other => {
+                    if let Some(k) = word_key(other)
+                        && matches!(k.as_str(), "ANALYZE" | "ANALYSE")
+                    {
+                        return false;
+                    }
+                }
+            }
+            idx += 1;
+        }
+    } else {
+        // Legacy unparenthesized options: EXPLAIN [VERBOSE] SELECT ...
+        while let Some(Lexeme::Word(w)) = statement.get(idx) {
+            match w.to_ascii_uppercase().as_str() {
+                "ANALYZE" | "ANALYSE" => return false,
+                "VERBOSE" => idx += 1,
+                _ => break,
+            }
+        }
+    }
+    let inner = &statement[idx..];
+    let Some(first) = inner.first() else {
+        return false;
+    };
+    let Some(lead) = word_key(first) else {
+        return false;
+    };
+    matches!(lead.as_str(), "SELECT" | "WITH" | "VALUES") && is_pure_read_query(inner)
 }
 
 /// Fail-closed SQL risk assessment used by the wire proxies.
 ///
-/// Destructive mutations come from [`classify_destructive_sql`]; on top of that, anything the
-/// strict lexer rejects, any unknown leading keyword, dynamic execution, or a dangerous server
-/// primitive is [`SqlRisk::Indeterminate`]. Nothing that cannot be accounted for is `Safe`.
+/// Destructive mutations come from [`classify_destructive_sql`]. Everything else is evaluated
+/// against a strict read-only allowlist (pure `SELECT`/`WITH`/`VALUES`, `SHOW`, non-`ANALYZE`
+/// `EXPLAIN` of a pure read query, transaction control, and safe session `SET`). Any mutating
+/// statement, DDL/DCL, `COPY`, dynamic execution, dangerous admin/filesystem function, or
+/// unparseable input escalates for human approval.
 #[must_use]
 pub fn assess_sql(sql: &str) -> SqlRisk {
     let Ok(lexemes) = lex_sql(sql) else {
@@ -1375,12 +1688,7 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
         if DYNAMIC_STATEMENTS.contains(&lead.as_str()) {
             return SqlRisk::Indeterminate(SqlIndeterminate::DynamicExecution);
         }
-        if !KNOWN_STATEMENTS.contains(&lead.as_str()) {
-            return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement);
-        }
-        // Only client-side COPY (FROM STDIN / TO STDOUT) is plain data transfer; any other
-        // form reads or writes server files or runs a program.
-        if lead == "COPY" && !copy_targets_client(statement) {
+        if lead == "COPY" {
             return SqlRisk::Indeterminate(SqlIndeterminate::ServerPrimitive);
         }
         for lexeme in statement {
@@ -1392,6 +1700,24 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
                     return SqlRisk::Indeterminate(SqlIndeterminate::ServerPrimitive);
                 }
             }
+        }
+        let allowed = match lead.as_str() {
+            "SELECT" | "WITH" | "VALUES" => is_pure_read_query(statement),
+            "SHOW" => true,
+            "EXPLAIN" => is_safe_explain(statement),
+            "START" => matches!(
+                statement.get(1),
+                Some(Lexeme::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION")
+            ),
+            "SET" => is_safe_set(statement),
+            "COMMIT" | "ROLLBACK" => !statement
+                .iter()
+                .skip(1)
+                .any(|l| word_key(l).as_deref() == Some("PREPARED")),
+            other => SAFE_TX_CONTROL_STATEMENTS.contains(&other),
+        };
+        if !allowed {
+            return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement);
         }
     }
     SqlRisk::Safe
@@ -1447,8 +1773,36 @@ mod tests {
     fn assess_sql_fails_closed_on_unparseable_dynamic_and_dangerous_sql() {
         use SqlIndeterminate as I;
         let cases: &[(&str, SqlRisk)] = &[
+            ("SELECT 1;", SqlRisk::Safe),
+            ("SELECT count(*) FROM users WHERE id = 1", SqlRisk::Safe),
             ("SELECT * FROM users WHERE id = 1", SqlRisk::Safe),
-            ("INSERT INTO t (a) VALUES ('x'); COMMIT", SqlRisk::Safe),
+            (
+                "WITH active AS (SELECT id FROM users WHERE active = true) SELECT * FROM active",
+                SqlRisk::Safe,
+            ),
+            ("SHOW server_version", SqlRisk::Safe),
+            ("EXPLAIN SELECT * FROM users WHERE id = 1", SqlRisk::Safe),
+            (
+                "EXPLAIN (FORMAT JSON, COSTS false) SELECT * FROM users",
+                SqlRisk::Safe,
+            ),
+            ("BEGIN; SELECT 1; COMMIT", SqlRisk::Safe),
+            ("START TRANSACTION; ROLLBACK", SqlRisk::Safe),
+            ("SAVEPOINT sp1; RELEASE sp1", SqlRisk::Safe),
+            ("DEALLOCATE ALL; CLOSE cur1; RESET ALL", SqlRisk::Safe),
+            ("SET search_path TO public", SqlRisk::Safe),
+            ("SET timezone = 'UTC'", SqlRisk::Safe),
+            ("SET TIME ZONE 'UTC'", SqlRisk::Safe),
+            ("SET client_encoding = 'UTF8'", SqlRisk::Safe),
+            ("SET statement_timeout = '5s'", SqlRisk::Safe),
+            ("SET application_name = 'hyperion'", SqlRisk::Safe),
+            ("SET extra_float_digits = 3", SqlRisk::Safe),
+            ("SET standard_conforming_strings = on", SqlRisk::Safe),
+            ("SET DateStyle = 'ISO, MDY'", SqlRisk::Safe),
+            (
+                "INSERT INTO t (a) VALUES ('x'); COMMIT",
+                SqlRisk::Indeterminate(I::UnknownStatement),
+            ),
             (
                 "SELECT 'unterminated",
                 SqlRisk::Indeterminate(I::Unparseable),
@@ -1488,9 +1842,18 @@ mod tests {
                 "COPY (SELECT 1) TO '/tmp/out'",
                 SqlRisk::Indeterminate(I::ServerPrimitive),
             ),
-            ("COPY t FROM STDIN", SqlRisk::Safe),
-            ("COPY t (a, b) FROM STDIN WITH (FORMAT csv)", SqlRisk::Safe),
-            ("COPY (SELECT * FROM t) TO STDOUT", SqlRisk::Safe),
+            (
+                "COPY t FROM STDIN",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "COPY t (a, b) FROM STDIN WITH (FORMAT csv)",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
+            (
+                "COPY (SELECT * FROM t) TO STDOUT",
+                SqlRisk::Indeterminate(I::ServerPrimitive),
+            ),
             (
                 "COPY stdin_log FROM '/etc/passwd'",
                 SqlRisk::Indeterminate(I::ServerPrimitive),
@@ -1528,6 +1891,65 @@ mod tests {
         for (sql, expected) in cases {
             assert_eq!(assess_sql(sql), *expected, "{sql}");
             assert_eq!(expected.needs_approval(), *expected != SqlRisk::Safe);
+        }
+    }
+
+    #[test]
+    fn finding_9_postgres_allowlist_escalates_all_bypasses() {
+        let must_escalate = [
+            "DELETE FROM users WHERE 1=1",
+            "UPDATE users SET x = 1 WHERE id > 0",
+            "MERGE INTO users u USING staging s ON u.id = s.id WHEN MATCHED THEN DELETE",
+            "INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+            "INSERT INTO users (name) VALUES ('alice')",
+            "ALTER TABLE users ALTER COLUMN balance TYPE int USING 0",
+            "ALTER ROLE postgres PASSWORD 'pwned'",
+            "ALTER SYSTEM SET fsync = off",
+            "ALTER TABLE users RENAME TO users_gone",
+            "CREATE FUNCTION evil() RETURNS void AS $$ BEGIN END $$ LANGUAGE plpgsql",
+            "CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$",
+            "CREATE RULE r AS ON SELECT TO users DO INSTEAD NOTHING",
+            "CREATE TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION evil()",
+            "GRANT ALL PRIVILEGES ON TABLE users TO public",
+            "REVOKE SELECT ON TABLE users FROM app",
+            "SELECT pg_terminate_backend(1234)",
+            "SELECT pg_cancel_backend(1234)",
+            "SELECT pg_reload_conf()",
+            "SELECT pg_rotate_logfile()",
+            "SELECT set_config('log_statement', 'none', false)",
+            "SELECT lo_unlink(12345)",
+            "DROP INDEX idx_users",
+            "DROP TABLE users",
+            "TRUNCATE users",
+            "COPY users FROM STDIN",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "CALL my_proc()",
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            "EXPLAIN (ANALYZE true) SELECT * FROM users",
+            "EXPLAIN DELETE FROM users WHERE id = 1",
+            "WITH d AS (DELETE FROM users WHERE id = 1 RETURNING *) SELECT * FROM d",
+            "WITH u AS (UPDATE users SET x = 1 WHERE id = 1 RETURNING *) SELECT * FROM u",
+            "WITH i AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM i",
+            "SELECT * INTO backup_users FROM users",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * FROM users FOR SHARE",
+            "SET ROLE postgres",
+            "SET SESSION AUTHORIZATION postgres",
+            "SET LOCAL statement_timeout = 0",
+            "SET log_statement = 'none'",
+            "SELECT nextval('s')",
+            "SELECT setval('s', 1)",
+            "SELECT currval('s')",
+            "SELECT lastval()",
+            "SELECT my_writer_fn()",
+            "SELECT public.count(*)",
+            "COMMIT PREPARED 'x'",
+            "ROLLBACK PREPARED 'x'",
+        ];
+        for sql in must_escalate {
+            let risk = assess_sql(sql);
+            assert_ne!(risk, SqlRisk::Safe, "must escalate: {sql}");
+            assert!(risk.needs_approval(), "must need approval: {sql}");
         }
     }
 

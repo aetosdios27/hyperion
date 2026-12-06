@@ -517,7 +517,8 @@ impl PolicyEngine {
                         if trimmed.is_empty() {
                             return Err(PolicyError::EmptyPathGlob { id });
                         }
-                        let glob = GlobBuilder::new(trimmed)
+                        let normalized_glob = trimmed.to_ascii_lowercase();
+                        let glob = GlobBuilder::new(&normalized_glob)
                             .literal_separator(false)
                             .build()
                             .map_err(|source| PolicyError::InvalidPathGlob {
@@ -709,12 +710,27 @@ impl PolicyEngine {
             };
         }
 
-        let path = strip_query_and_fragment(&req.path);
+        let normalized_path = match normalize_policy_path(&req.path) {
+            Ok(p) => p,
+            Err(reason) => {
+                let action = match self.defaults.unmatched_action {
+                    PolicyAction::Deny => PolicyAction::Deny,
+                    PolicyAction::Allow | PolicyAction::Freeze => PolicyAction::Freeze,
+                };
+                return PolicyMatch {
+                    action,
+                    rule_id: Some("path-normalization-ambiguous".to_owned()),
+                    rule_description: Some(reason.to_owned()),
+                    timeout_secs: self.defaults.escalation_timeout_secs,
+                };
+            }
+        };
         let lower_headers: HashSet<String> = req
             .headers
             .keys()
             .map(|k| k.trim().to_ascii_lowercase())
             .collect();
+        let mut parsed_json: Option<Option<serde_json::Value>> = None;
 
         for rule in &self.rules {
             if !rule.host_matcher.is_match(&host) {
@@ -728,8 +744,7 @@ impl PolicyEngine {
             }
 
             if let Some(path_matcher) = &rule.path_matcher
-                && !path_matcher.is_match(path)
-                && !path_matcher.is_match(&req.path)
+                && !path_matcher.is_match(&normalized_path)
             {
                 continue;
             }
@@ -744,7 +759,15 @@ impl PolicyEngine {
                 let Some(body) = req.body_text.as_deref() else {
                     continue;
                 };
-                if !needles.iter().all(|needle| body.contains(needle.as_str())) {
+                let json_val = parsed_json
+                    .get_or_insert_with(|| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .as_ref();
+                if !needles.iter().all(|needle| {
+                    body.contains(needle.as_str())
+                        || json_val.is_some_and(|v| {
+                            json_contains_case_insensitive(v, &needle.to_lowercase())
+                        })
+                }) {
                     continue;
                 }
             }
@@ -794,6 +817,102 @@ pub fn normalize_host(raw: &str) -> String {
         _ => trimmed.as_str(),
     };
     without_port.trim_end_matches('.').to_owned()
+}
+
+/// Normalizes a request URL path for deterministic, bypass-resistant policy matching.
+///
+/// Performs:
+/// 1. Strips query string (`?...`) and fragment (`#...`).
+/// 2. Percent-decodes `%XX` sequences; fails closed (`Err("ambiguous path encoding")`) on
+///    `%00` (NUL), `%2f`/`%2F` (encoded slash), `%5c`/`%5C` (encoded backslash), literal
+///    NUL/backslash, invalid/truncated `%` escapes, or invalid UTF-8.
+/// 3. Strips matrix/path-segment parameters (`;...`) inside each `/`-separated segment.
+/// 4. Collapses consecutive slashes (`//` -> `/`).
+/// 5. Resolves `.` and `..` dot-segments (RFC 3986).
+/// 6. Lowercases ASCII characters for case-insensitive matching against lowercased rule globs.
+pub fn normalize_policy_path(raw: &str) -> Result<String, &'static str> {
+    let path = strip_query_and_fragment(raw);
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\\' {
+            return Err("ambiguous path encoding");
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("ambiguous path encoding");
+            }
+            let hi = decode_hex_nibble(bytes[i + 1]).ok_or("ambiguous path encoding")?;
+            let lo = decode_hex_nibble(bytes[i + 2]).ok_or("ambiguous path encoding")?;
+            let val = (hi << 4) | lo;
+            if val == b'%' {
+                return Err("ambiguous nested percent encoding");
+            }
+            if val == 0 || val == b'/' || val == b'\\' {
+                return Err("ambiguous path encoding");
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(b);
+            i += 1;
+        }
+    }
+
+    let decoded_str = String::from_utf8(decoded).map_err(|_| "ambiguous path encoding")?;
+
+    let mut segments: Vec<&str> = Vec::new();
+    for raw_seg in decoded_str.split('/') {
+        let seg = raw_seg.split(';').next().unwrap_or(raw_seg);
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+        } else {
+            segments.push(seg);
+        }
+    }
+
+    let mut out = String::with_capacity(decoded_str.len().max(1));
+    if segments.is_empty() {
+        out.push('/');
+    } else {
+        for seg in &segments {
+            out.push('/');
+            out.push_str(seg);
+        }
+        if decoded_str.ends_with('/') {
+            out.push('/');
+        }
+    }
+    out.make_ascii_lowercase();
+    Ok(out)
+}
+
+fn json_contains_case_insensitive(value: &serde_json::Value, needle_lower: &str) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.to_lowercase().contains(needle_lower),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_contains_case_insensitive(v, needle_lower)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .any(|v| json_contains_case_insensitive(v, needle_lower)),
+        _ => false,
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn strip_query_and_fragment(path: &str) -> &str {
@@ -1492,5 +1611,155 @@ mod tests {
         assert!(!dbg.contains("TOP_SECRET_PATH"));
         assert!(!dbg.contains("SLACK_SECRET_TOKEN"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn path_normalization_blocks_url_reshaping_bypasses() {
+        let toml = r#"
+            version = 1
+
+            [[rules]]
+            id = "freeze-stripe-charges"
+            action = "freeze"
+            hosts = ["api.stripe.com"]
+            methods = ["POST"]
+            paths = ["/v1/charges*"]
+        "#;
+        let engine = PolicyEngine::from_toml(toml).expect("valid policy");
+
+        let bypass_paths = [
+            "//v1/charges",
+            "/V1/charges",
+            "/v1/%63harges",
+            "/./v1/charges",
+            "/x/../v1/charges",
+            "/v1;x/charges",
+        ];
+
+        for path in bypass_paths {
+            assert_eq!(
+                normalize_policy_path(path).expect("normalizes cleanly"),
+                "/v1/charges",
+                "unexpected normalization for {path}"
+            );
+            let matched = engine.evaluate(&req("POST", "api.stripe.com", path));
+            assert_eq!(
+                matched.action,
+                PolicyAction::Freeze,
+                "bypass path {path} must freeze"
+            );
+            assert_eq!(matched.rule_id.as_deref(), Some("freeze-stripe-charges"));
+        }
+
+        // Ambiguous encodings fail closed (Freeze when unmatched_action = allow, Deny when deny)
+        let ambiguous_paths = [
+            "/v1%2fcharges",
+            "/v1%2Fcharges",
+            "/v1%5ccharges",
+            "/v1%5Ccharges",
+            "/v1%00charges",
+            "/v1/%ZZharges",
+            "/v1/%6",
+            "/v1/%ff",
+        ];
+        for path in ambiguous_paths {
+            assert!(
+                normalize_policy_path(path).is_err(),
+                "ambiguous path {path} must return Err"
+            );
+            let res = engine.evaluate(&req("POST", "api.stripe.com", path));
+            assert_eq!(
+                res.action,
+                PolicyAction::Freeze,
+                "must fail closed on {path}"
+            );
+            assert_eq!(res.rule_id.as_deref(), Some("path-normalization-ambiguous"));
+        }
+
+        let deny_engine = PolicyEngine::from_toml(
+            r#"
+                version = 1
+                [defaults]
+                unmatched_action = "deny"
+            "#,
+        )
+        .expect("deny policy");
+        let denied = deny_engine.evaluate(&req("GET", "example.com", "/v1%2fcharges"));
+        assert_eq!(denied.action, PolicyAction::Deny);
+        assert_eq!(
+            denied.rule_id.as_deref(),
+            Some("path-normalization-ambiguous")
+        );
+    }
+
+    #[test]
+    fn early_allow_rule_cannot_be_abused_via_raw_dotdot_traversal() {
+        let toml = r#"
+            version = 1
+
+            [[rules]]
+            id = "allow-public"
+            action = "allow"
+            hosts = ["api.stripe.com"]
+            paths = ["/public/*"]
+
+            [[rules]]
+            id = "freeze-stripe-charges"
+            action = "freeze"
+            hosts = ["api.stripe.com"]
+            methods = ["POST"]
+            paths = ["/v1/charges*"]
+        "#;
+        let engine = PolicyEngine::from_toml(toml).expect("valid policy");
+
+        let traversal = engine.evaluate(&req("POST", "api.stripe.com", "/public/../v1/charges"));
+        assert_eq!(traversal.action, PolicyAction::Freeze);
+        assert_eq!(traversal.rule_id.as_deref(), Some("freeze-stripe-charges"));
+
+        // Legitimate /public/* request still allows.
+        let legit = engine.evaluate(&req("GET", "api.stripe.com", "/public/status"));
+        assert_eq!(legit.action, PolicyAction::Allow);
+        assert_eq!(legit.rule_id.as_deref(), Some("allow-public"));
+    }
+
+    #[test]
+    fn nested_percent_encoding_fails_closed() {
+        assert_eq!(
+            normalize_policy_path("/v1/%2563harges"),
+            Err("ambiguous nested percent encoding")
+        );
+        let engine = PolicyEngine::from_toml("version = 1").expect("valid policy");
+        let res = engine.evaluate(&req("POST", "api.stripe.com", "/v1/%2563harges"));
+        assert_eq!(res.action, PolicyAction::Freeze);
+        assert_eq!(res.rule_id.as_deref(), Some("path-normalization-ambiguous"));
+    }
+
+    #[test]
+    fn body_contains_matches_json_unicode_escaped_strings() {
+        let toml = r#"
+            version = 1
+
+            [[rules]]
+            id = "freeze-graphql-mutations"
+            action = "freeze"
+            hosts = ["api.github.com"]
+            methods = ["POST"]
+            paths = ["/graphql*"]
+            body_contains = ["mutation"]
+        "#;
+        let engine = PolicyEngine::from_toml(toml).expect("valid policy");
+
+        let mut escaped = req("POST", "api.github.com", "/graphql");
+        escaped.body_text = Some(
+            r#"{"query":"\u006dutation { updateRef(input: {}) { clientMutationId } }"}"#.to_owned(),
+        );
+        let m = engine.evaluate(&escaped);
+        assert_eq!(m.action, PolicyAction::Freeze);
+        assert_eq!(m.rule_id.as_deref(), Some("freeze-graphql-mutations"));
+
+        let mut read_query = req("POST", "api.github.com", "/graphql");
+        read_query.body_text = Some(r#"{"query":"query { viewer { login } }"}"#.to_owned());
+        let q = engine.evaluate(&read_query);
+        assert_eq!(q.action, PolicyAction::Allow);
     }
 }

@@ -86,7 +86,7 @@ fn run_with_ssh_agent_hands_the_child_a_private_socket() {
 }
 
 #[test]
-fn run_without_flag_or_config_leaves_ssh_auth_sock_untouched() {
+fn run_without_flag_or_config_strips_ssh_auth_sock_by_default() {
     let temp = tempdir().expect("tempdir");
     let home = temp.path().join("home");
     let out = cli_cmd(&home)
@@ -97,12 +97,16 @@ fn run_without_flag_or_config_leaves_ssh_auth_sock_untouched() {
             "--",
             "sh",
             "-c",
-            "echo SOCK=$SSH_AUTH_SOCK",
+            "echo SOCK=${SSH_AUTH_SOCK:-UNSET}",
         ])
         .output()
         .expect("run");
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("SOCK=/nonexistent/agent.sock"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("SOCK=UNSET") && !stdout.contains("/nonexistent/agent.sock"),
+        "expected SSH_AUTH_SOCK to be stripped by default, got: {stdout}"
+    );
 }
 
 #[test]
@@ -131,7 +135,8 @@ fn ssh_agent_without_a_real_agent_fails_closed_before_spawning() {
 fn ssh_agent_enabled_from_policy_file() {
     let temp = tempdir().expect("tempdir");
     let home = temp.path().join("home");
-    let cfg = temp.path().join("policy.toml");
+    std::fs::create_dir_all(&home).expect("create home");
+    let cfg = home.join("policy.toml");
     std::fs::write(&cfg, "version = 1\n[ssh_agent]\nenabled = true\n").expect("write policy");
     let out = cli_cmd(&home)
         .env_remove("SSH_AUTH_SOCK")

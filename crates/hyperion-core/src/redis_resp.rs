@@ -891,28 +891,6 @@ const READ_ALL: &[&str] = &[
     "MGET", "EXISTS", "TOUCH", "SINTER", "SUNION", "SDIFF", "PFCOUNT",
 ];
 
-const READ_NONE: &[&str] = &[
-    "PING",
-    "ECHO",
-    "TIME",
-    "DBSIZE",
-    "RANDOMKEY",
-    "SCAN",
-    "INFO",
-    "COMMAND",
-    "LASTSAVE",
-    "ROLE",
-    "READONLY",
-    "READWRITE",
-    "WAIT",
-    "WAITAOF",
-    "UNWATCH",
-    "PUBLISH",
-    "SPUBLISH",
-    "PUBSUB",
-    "XREAD",
-];
-
 const WRITE_ONE: &[&str] = &[
     "SET",
     "SETNX",
@@ -1089,7 +1067,85 @@ fn key_spec_for(name: &str) -> KeySpec {
     }
 }
 
-/// Classifies one command. Unknown commands escalate; nothing is allowed by default.
+/// Explicit strict read-only allowlist for [`classify_redis_command`].
+/// Everything outside this list, `RedisControl`, and safe `CLIENT`/`OBJECT`/`MEMORY`
+/// subcommands escalates for human approval.
+const SAFE_READ_ONLY_COMMANDS: &[&str] = &[
+    // Strings / bitmaps
+    "GET",
+    "MGET",
+    "STRLEN",
+    "GETRANGE",
+    "SUBSTR",
+    "BITCOUNT",
+    "BITPOS",
+    "GETBIT",
+    // Hashes
+    "HGET",
+    "HMGET",
+    "HGETALL",
+    "HEXISTS",
+    "HLEN",
+    "HKEYS",
+    "HVALS",
+    "HSTRLEN",
+    // Lists
+    "LRANGE",
+    "LLEN",
+    "LINDEX",
+    "LPOS",
+    // Sets
+    "SMEMBERS",
+    "SISMEMBER",
+    "SMISMEMBER",
+    "SCARD",
+    "SINTER",
+    "SUNION",
+    "SDIFF",
+    // Sorted sets
+    "ZRANGE",
+    "ZREVRANGE",
+    "ZRANGEBYSCORE",
+    "ZREVRANGEBYSCORE",
+    "ZRANGEBYLEX",
+    "ZSCORE",
+    "ZMSCORE",
+    "ZRANK",
+    "ZREVRANK",
+    "ZCARD",
+    "ZCOUNT",
+    "ZLEXCOUNT",
+    // Key inspection & cursor scans
+    "EXISTS",
+    "TTL",
+    "PTTL",
+    "EXPIRETIME",
+    "PEXPIRETIME",
+    "TYPE",
+    "SCAN",
+    "HSCAN",
+    "SSCAN",
+    "ZSCAN",
+    "RANDOMKEY",
+    "DBSIZE",
+    // Streams (read-only)
+    "XLEN",
+    "XRANGE",
+    "XREVRANGE",
+    "XREAD",
+    "XINFO",
+    // Connection / optimistic-lock lifecycle
+    "PING",
+    "ECHO",
+    "INFO",
+    "TIME",
+    "WATCH",
+    "UNWATCH",
+];
+
+/// Classifies one command against a strict read-only allowlist.
+/// Every mutating, administrative, scripting, or unknown command escalates; nothing is allowed
+/// by default.
 #[must_use]
 pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
     let Some(raw_name) = args.first() else {
@@ -1153,23 +1209,17 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
         };
     }
 
-    if matches!(name.as_str(), "CLIENT" | "OBJECT" | "MEMORY" | "XGROUP") && nul_in(1) {
+    if matches!(name.as_str(), "CLIENT" | "OBJECT" | "MEMORY") && nul_in(1) {
         return RedisVerdict::Escalate(RedisRiskKind::Unknown);
     }
 
     match name.as_str() {
-        "DEL" | "UNLINK" => {
-            let keys = args.len().saturating_sub(1);
-            return if keys == 0 || keys > REDIS_BULK_DELETE_THRESHOLD {
-                RedisVerdict::Escalate(RedisRiskKind::BulkDelete)
-            } else {
-                RedisVerdict::Allow
-            };
-        }
+        "DEL" | "UNLINK" => return RedisVerdict::Escalate(RedisRiskKind::BulkDelete),
         "CLIENT" => {
             return match sub(1).as_str() {
-                "SETNAME" | "GETNAME" | "ID" | "SETINFO" | "NO-EVICT" | "NO-TOUCH" | "GETREDIR"
-                | "TRACKINGINFO" => RedisVerdict::Allow,
+                "SETNAME" | "GETNAME" | "ID" | "SETINFO" | "GETREDIR" | "TRACKINGINFO" => {
+                    RedisVerdict::Allow
+                }
                 "REPLY" => RedisVerdict::Escalate(RedisRiskKind::ReplyMode),
                 _ => RedisVerdict::Escalate(RedisRiskKind::Admin),
             };
@@ -1186,18 +1236,9 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
                 _ => RedisVerdict::Escalate(RedisRiskKind::Admin),
             };
         }
-        "XINFO" => return RedisVerdict::Allow,
-        "XGROUP" => {
-            return match sub(1).as_str() {
-                "CREATE" | "CREATECONSUMER" | "SETID" | "DELCONSUMER" | "HELP" => {
-                    RedisVerdict::Allow
-                }
-                _ => RedisVerdict::Escalate(RedisRiskKind::Unknown),
-            };
-        }
-        "XREADGROUP" => return RedisVerdict::Allow,
         "SORT" | "SORT_RO" => {
-            // BY / GET dereference arbitrary other keys by pattern.
+            // BY / GET dereference arbitrary other keys by pattern; SORT can also STORE.
+            // Both variants escalate under the strict read-only allowlist.
             let reads_patterns = nul_in(2)
                 || args
                     .iter()
@@ -1206,7 +1247,7 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
             return if reads_patterns {
                 RedisVerdict::Escalate(RedisRiskKind::KeyspaceScan)
             } else {
-                RedisVerdict::Allow
+                RedisVerdict::Escalate(RedisRiskKind::Unknown)
             };
         }
         "COPY" => {
@@ -1214,24 +1255,13 @@ pub fn classify_redis_command(args: &[Vec<u8>]) -> RedisVerdict {
             return if other_db {
                 RedisVerdict::Escalate(RedisRiskKind::CrossDb)
             } else {
-                RedisVerdict::Allow
+                RedisVerdict::Escalate(RedisRiskKind::Unknown)
             };
         }
-        "GEORADIUS" | "GEORADIUSBYMEMBER" => return RedisVerdict::Allow,
         _ => {}
     }
 
-    let known = READ_ONE.contains(&name.as_str())
-        || READ_ALL.contains(&name.as_str())
-        || READ_NONE.contains(&name.as_str())
-        || WRITE_ONE.contains(&name.as_str())
-        || WRITE_TWO.contains(&name.as_str())
-        || BLOCKING_POPS.contains(&name.as_str())
-        || NUMKEYS_AT_1.contains(&name.as_str())
-        || NUMKEYS_AT_2.contains(&name.as_str())
-        || DEST_NUMKEYS.contains(&name.as_str())
-        || matches!(name.as_str(), "MSET" | "MSETNX" | "BLMOVE" | "BRPOPLPUSH");
-    if known {
+    if SAFE_READ_ONLY_COMMANDS.contains(&name.as_str()) {
         RedisVerdict::Allow
     } else {
         RedisVerdict::Escalate(RedisRiskKind::Unknown)
@@ -2009,13 +2039,27 @@ mod tests {
     fn classification_fails_closed() {
         let allow = [
             vec!["GET", "k"],
-            vec!["set", "k", "v"],
             vec!["MGET", "a", "b"],
-            vec!["DEL", "a", "b"],
+            vec!["HGETALL", "h"],
+            vec!["LRANGE", "l", "0", "-1"],
+            vec!["SMEMBERS", "s"],
+            vec!["ZRANGE", "z", "0", "-1"],
+            vec!["EXISTS", "k"],
+            vec!["TTL", "k"],
+            vec!["OBJECT", "ENCODING", "k"],
+            vec!["MEMORY", "USAGE", "k"],
             vec!["CLIENT", "SETNAME", "x"],
-            vec!["COPY", "a", "b", "REPLACE"],
+            vec!["CLIENT", "GETNAME"],
+            vec!["CLIENT", "ID"],
             vec!["SCAN", "0"],
-            vec!["SORT", "list", "LIMIT", "0", "10"],
+            vec!["PING"],
+            vec!["ECHO", "hi"],
+            vec!["INFO"],
+            vec!["TIME"],
+            vec!["WATCH", "k"],
+            vec!["UNWATCH"],
+            vec!["XINFO", "STREAM", "s"],
+            vec!["XREAD", "STREAMS", "s", "0"],
         ];
         for a in allow {
             assert_eq!(
@@ -2031,6 +2075,7 @@ mod tests {
             (vec!["EVAL", "return 1", "0"], RedisRiskKind::Scripting),
             (vec!["KEYS", "*"], RedisRiskKind::KeyspaceScan),
             (vec!["CLIENT", "KILL", "ID", "1"], RedisRiskKind::Admin),
+            (vec!["CLIENT", "PAUSE", "1000"], RedisRiskKind::Admin),
             (vec!["CLIENT", "REPLY", "OFF"], RedisRiskKind::ReplyMode),
             (vec!["MONITOR"], RedisRiskKind::Monitor),
             (vec!["SUBSCRIBE", "ch"], RedisRiskKind::PubSub),
@@ -2038,8 +2083,15 @@ mod tests {
             (vec!["JSON.GET", "k"], RedisRiskKind::Unknown),
             (vec!["MOVE", "k", "1"], RedisRiskKind::CrossDb),
             (vec!["COPY", "a", "b", "DB", "3"], RedisRiskKind::CrossDb),
+            (vec!["COPY", "a", "b", "REPLACE"], RedisRiskKind::Unknown),
             (vec!["SORT", "l", "BY", "w_*"], RedisRiskKind::KeyspaceScan),
+            (
+                vec!["SORT", "list", "LIMIT", "0", "10"],
+                RedisRiskKind::Unknown,
+            ),
             (vec!["DEL"], RedisRiskKind::BulkDelete),
+            (vec!["DEL", "a", "b"], RedisRiskKind::BulkDelete),
+            (vec!["set", "k", "v"], RedisRiskKind::Unknown),
         ];
         for (a, kind) in esc {
             assert_eq!(
@@ -2083,6 +2135,52 @@ mod tests {
             classify_redis_command(&args(&["CONFIG", "SET", "x", "y"])),
             RedisVerdict::Escalate(RedisRiskKind::Admin)
         );
+    }
+
+    #[test]
+    fn finding_12_redis_allowlist_escalates_all_mutating_and_admin_commands() {
+        let must_not_allow: &[&[&str]] = &[
+            &["DEL", "k1"],
+            &["UNLINK", "k1"],
+            &["EXPIRE", "k1", "1"],
+            &["PEXPIRE", "k1", "100"],
+            &["SET", "k1", "v1"],
+            &["MSET", "k1", "v1", "k2", "v2"],
+            &["RENAME", "k1", "k2"],
+            &["RENAMENX", "k1", "k2"],
+            &["COPY", "k1", "k2"],
+            &["SORT", "list", "STORE", "dest"],
+            &["XTRIM", "stream", "MAXLEN", "0"],
+            &["LTRIM", "list", "1", "0"],
+            &["ZREMRANGEBYSCORE", "zset", "-inf", "+inf"],
+            &["SPOP", "myset"],
+            &["FLUSHALL"],
+            &["FLUSHDB"],
+            &["CONFIG", "SET", "save", ""],
+            &["EVAL", "return redis.call('FLUSHALL')", "0"],
+            &["EVALSHA", "deadbeef", "0"],
+            &["ACL", "SETUSER", "evil", "on", "+@all"],
+            &["MODULE", "LOAD", "/tmp/evil.so"],
+            &["REPLICAOF", "attacker", "6379"],
+            &["SLAVEOF", "attacker", "6379"],
+            &["SHUTDOWN"],
+            &["SAVE"],
+            &["BGSAVE"],
+            &["DEBUG", "SEGFAULT"],
+            &["MIGRATE", "attacker", "6379", "k", "0", "1000"],
+            &["RESTORE", "k", "0", "payload"],
+            &["SWAPDB", "0", "1"],
+            &["SCRIPT", "FLUSH"],
+            &["CLIENT", "KILL", "ID", "1"],
+            &["CLIENT", "PAUSE", "5000"],
+        ];
+        for cmd_parts in must_not_allow {
+            let verdict = classify_redis_command(&args(cmd_parts));
+            assert!(
+                matches!(verdict, RedisVerdict::Escalate(_) | RedisVerdict::Deny),
+                "{cmd_parts:?} must escalate or deny, got {verdict:?}"
+            );
+        }
     }
 
     #[test]

@@ -195,6 +195,8 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     }
     if let Some(sock) = config.ssh_auth_sock {
         cmd.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+    } else {
+        cmd.env_remove(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV);
     }
 
     if let Some(env_file) = config.strict_env_file {

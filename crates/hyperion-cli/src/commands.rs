@@ -41,8 +41,7 @@ use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
     acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
-    load_policy_engine_with_options, normalize_secret_name, open_vault, parse_secret_binding,
-    resolve_data_dir, write_control_token,
+    normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir, write_control_token,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -604,7 +603,8 @@ pub(crate) struct RunningDaemon {
     surface: ResolvedSurface,
     operator_token: Zeroizing<String>,
     /// Removed on shutdown so stale credentials do not accumulate.
-    control_token_path: PathBuf,
+    /// `None` for ephemeral `hyp run` / `hyp docker run` sessions so children cannot read it.
+    control_token_path: Option<PathBuf>,
     /// Exclusive liveness lock (`control-<port>.lock`), held for the daemon's lifetime.
     daemon_lock: std::fs::File,
     /// Shared data-dir liveness lock (`daemon.lock`), held from before CA load until exit.
@@ -645,16 +645,27 @@ impl RunningDaemon {
     /// Stops the daemon and returns the session stats once the feed has drained.
     /// Dashboard link carrying the operator token in the URL fragment (never sent to the
     /// server; the UI exchanges it for a session cookie and strips it from history).
+    ///
+    /// For wrapped sessions (`write_control_token == false`, i.e. `hyp run` and
+    /// `hyp docker run`), the `#token=...` fragment is omitted whenever stderr is not a TTY
+    /// so captured harness/workspace logs never leak the operator token to the agent.
     pub(crate) fn dashboard_url(&self) -> String {
-        format!(
-            "http://{}/#token={}",
+        self.dashboard_url_for_stderr(io::stderr().is_terminal())
+    }
+
+    pub(crate) fn dashboard_url_for_stderr(&self, stderr_is_tty: bool) -> String {
+        format_dashboard_url(
             self.control_addr,
-            self.operator_token.as_str()
+            self.operator_token.as_str(),
+            self.control_token_path.is_some(),
+            stderr_is_tty,
         )
     }
 
     pub(crate) async fn shutdown(self) -> Result<SessionStats> {
-        let _ = std::fs::remove_file(&self.control_token_path);
+        if let Some(ref token_path) = self.control_token_path {
+            let _ = std::fs::remove_file(token_path);
+        }
         let _ = std::fs::remove_file(&self.daemon_lock_path);
         drop(self.daemon_lock);
         // Held until the proxy and server tasks have stopped: while any of them can still
@@ -858,7 +869,256 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) aws: Option<bool>,
 }
 
+pub(crate) struct DaemonStartOptions {
+    /// Persist `control-<port>.token` to `data_dir` for out-of-process CLI/MCP clients.
+    /// `true` for long-lived daemons (`hyp up`, `hyp gateway`); `false` for wrapped sessions
+    /// (`hyp run`, `hyp docker run`) so the child cannot read it and self-approve escalations.
+    pub(crate) write_control_token: bool,
+    /// When `true` (`hyp run --strict`), tighten `defaults.unmatched_action` from `Allow` to
+    /// `Freeze` so unmatched hosts cannot silently exfiltrate data.
+    pub(crate) strict_unmatched_freeze: bool,
+}
+
+fn format_dashboard_url(
+    control_addr: SocketAddr,
+    operator_token: &str,
+    write_control_token: bool,
+    stderr_is_tty: bool,
+) -> String {
+    if write_control_token || stderr_is_tty {
+        format!("http://{control_addr}/#token={operator_token}")
+    } else {
+        format!("http://{control_addr}")
+    }
+}
+
+/// Returns `true` when an inherited shell environment variable name looks like an ambient
+/// credential/secret that must be stripped in `--strict` mode unless explicitly bound by Hyperion.
+pub(crate) fn is_ambient_secret_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if crate::storage::is_hyperion_managed_env_var(&upper) || upper.starts_with("HYP_PROBE_") {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "STRIPE_API_KEY"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "NPM_TOKEN"
+            | "PYPI_TOKEN"
+    ) {
+        return true;
+    }
+    ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+fn default_hyperion_config() -> hyperion_core::HyperionConfig {
+    hyperion_core::HyperionConfig {
+        version: 1,
+        defaults: hyperion_core::DefaultsConfig::default(),
+        rules: Vec::new(),
+        secrets: std::collections::BTreeMap::new(),
+        leases: hyperion_core::LeasesConfig::default(),
+        notifications: None,
+        ssh_agent: hyperion_core::SshAgentConfig::default(),
+        git_guard: hyperion_core::GitGuardConfig::default(),
+        aws: Default::default(),
+    }
+}
+
+fn host_pattern_subset(inner: &str, outer: &str) -> bool {
+    let norm = |p: &str| p.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (inner, outer) = (norm(inner), norm(outer));
+    match (inner.strip_prefix("*."), outer.strip_prefix("*.")) {
+        (None, _) => hyperion_core::host_matches_pattern(&inner, &outer),
+        (Some(a), Some(b)) => !b.is_empty() && (a == b || a.ends_with(&format!(".{b}"))),
+        (Some(_), None) => false,
+    }
+}
+
+fn intersect_host_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            let keep = if host_pattern_subset(x, y) {
+                Some(x)
+            } else if host_pattern_subset(y, x) {
+                Some(y)
+            } else {
+                None
+            };
+            if let Some(pattern) = keep
+                && !out.contains(pattern)
+            {
+                out.push(pattern.clone());
+            }
+        }
+    }
+    out
+}
+
+fn merge_lease_host_scopes(
+    config: &mut hyperion_core::HyperionConfig,
+    data_dir: &Path,
+) -> Result<()> {
+    let scopes =
+        hyperion_core::LeaseScopeStore::new(data_dir.join(hyperion_core::LEASE_SCOPES_FILENAME))
+            .load()
+            .context("failed to read leased secret host scopes")?;
+    for (placeholder, hosts) in scopes {
+        if hosts.is_empty() {
+            continue;
+        }
+        let explicit = config
+            .secrets
+            .iter_mut()
+            .find(|(name, _)| hyperion_core::normalize_secret_scope_key(name) == placeholder);
+        match explicit {
+            Some((_, scope)) => scope.hosts = intersect_host_patterns(&hosts, &scope.hosts),
+            None => {
+                config.secrets.insert(
+                    placeholder,
+                    hyperion_core::SecretScopeConfig {
+                        hosts,
+                        allow_body: None,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads and verifies an explicit `--config <path>` ONCE into an in-memory TOML snapshot.
+/// Files outside `data_dir` (`~/.hyperion`) must be pinned in the policy trust store.
+fn read_verified_explicit_config(config_path: &Path, data_dir: &Path) -> Result<String> {
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if let Ok(canon_cfg) = std::fs::canonicalize(config_path)
+        && canon_cfg.starts_with(&canon_data)
+    {
+        return fs::read_to_string(&canon_cfg)
+            .with_context(|| format!("failed to read policy config {}", config_path.display()));
+    }
+    crate::policy_cmd::read_trusted_repo_policy(config_path, data_dir)
+}
+
+/// Compiles a `LoadedPolicy` strictly from an in-memory TOML snapshot without touching disk for
+/// the policy file again, applying lease host scopes, default presets, and `--strict` tightening.
+fn compile_policy_from_snapshot(
+    raw_toml: Option<&str>,
+    loaded_path: Option<PathBuf>,
+    explicit_config: bool,
+    data_dir: &Path,
+    preset_names: &[String],
+    no_default_preset: bool,
+    strict_unmatched_freeze: bool,
+) -> Result<crate::storage::LoadedPolicy> {
+    let mut presets = Vec::with_capacity(preset_names.len());
+    for name in preset_names {
+        let preset = hyperion_core::PolicyPreset::parse(name).with_context(|| {
+            format!(
+                "unknown --preset '{name}' (valid presets: default, stripe, github, cloud, messaging, demo)"
+            )
+        })?;
+        presets.push(preset);
+    }
+
+    let mut base_config = match raw_toml {
+        Some(raw) => hyperion_core::parse_config_toml(raw).with_context(|| {
+            format!(
+                "failed to parse policy config {}",
+                loaded_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<snapshot>".to_owned())
+            )
+        })?,
+        None => default_hyperion_config(),
+    };
+
+    merge_lease_host_scopes(&mut base_config, data_dir)?;
+
+    if strict_unmatched_freeze && base_config.defaults.unmatched_action == PolicyAction::Allow {
+        base_config.defaults.unmatched_action = PolicyAction::Freeze;
+    }
+
+    let default_preset_auto_applied = !explicit_config
+        && presets.is_empty()
+        && !no_default_preset
+        && base_config.rules.is_empty();
+    if default_preset_auto_applied {
+        presets.push(hyperion_core::PolicyPreset::Default);
+    }
+
+    let engine = hyperion_core::PolicyEngine::from_config_with_presets(base_config, &presets)
+        .context("failed to build policy engine")?;
+    Ok(crate::storage::LoadedPolicy {
+        engine,
+        config_path: loaded_path,
+        presets,
+        default_preset_auto_applied,
+    })
+}
+
+/// Loads, verifies, and compiles the daemon policy from a single in-memory snapshot so the
+/// policy file is never reopened between trust verification, parsing, and `--strict` tightening.
+fn load_policy_for_daemon(
+    explicit_config: Option<&Path>,
+    data_dir: &Path,
+    preset_names: &[String],
+    no_default_preset: bool,
+    strict_unmatched_freeze: bool,
+) -> Result<crate::storage::LoadedPolicy> {
+    let (raw_toml, loaded_path) = if let Some(path) = explicit_config {
+        let raw = read_verified_explicit_config(path, data_dir)?;
+        (Some(raw), Some(path.to_path_buf()))
+    } else if PathBuf::from(CONFIG_FILENAME).is_file() {
+        let cwd_config = PathBuf::from(CONFIG_FILENAME);
+        let raw = crate::policy_cmd::read_trusted_repo_policy(&cwd_config, data_dir)?;
+        (Some(raw), Some(cwd_config))
+    } else if data_dir.join(CONFIG_FILENAME).is_file() {
+        let dir_config = data_dir.join(CONFIG_FILENAME);
+        let raw = fs::read_to_string(&dir_config)
+            .with_context(|| format!("failed to read policy config {}", dir_config.display()))?;
+        (Some(raw), Some(dir_config))
+    } else {
+        (None, None)
+    };
+
+    compile_policy_from_snapshot(
+        raw_toml.as_deref(),
+        loaded_path,
+        explicit_config.is_some(),
+        data_dir,
+        preset_names,
+        no_default_preset,
+        strict_unmatched_freeze,
+    )
+}
+
 pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<RunningDaemon> {
+    start_daemon_with_options(
+        params,
+        DaemonStartOptions {
+            write_control_token: true,
+            strict_unmatched_freeze: false,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn start_daemon_with_options(
+    params: DaemonStartParams<'_>,
+    options: DaemonStartOptions,
+) -> Result<RunningDaemon> {
     if params.tunnel && params.public_url.is_some() {
         bail!("--tunnel cannot be combined with --public-url");
     }
@@ -878,11 +1138,12 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // secret whose host scope our policy snapshot would miss.
     let daemon_ca_lock = acquire_daemon_liveness_lock(params.data_dir, Duration::from_secs(10))?;
 
-    let loaded_policy = load_policy_engine_with_options(
+    let loaded_policy = load_policy_for_daemon(
         params.config_path,
         params.data_dir,
         params.presets,
         params.no_default_preset,
+        options.strict_unmatched_freeze,
     )?;
     let policy_info = PolicyInfo {
         path: loaded_policy.config_path,
@@ -1017,11 +1278,15 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
     // that its daemon is running.
     let daemon_lock = acquire_daemon_lock(params.data_dir, bound_control_addr.port())?;
     let daemon_lock_path = control_lock_path(params.data_dir, bound_control_addr.port());
-    let control_token_path = write_control_token(
-        params.data_dir,
-        bound_control_addr.port(),
-        operator_token.as_str(),
-    )?;
+    let control_token_path = if options.write_control_token {
+        Some(write_control_token(
+            params.data_dir,
+            bound_control_addr.port(),
+            operator_token.as_str(),
+        )?)
+    } else {
+        None
+    };
     let control_state = ControlState::new(Arc::clone(&coordinator))
         .with_operator_token(operator_token.clone())
         .with_allowed_port(bound_control_addr.port());
@@ -1079,7 +1344,9 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
             Err(err) => {
                 // Unlink while our listener still owns the port, so a replacement daemon that
                 // binds it after shutdown can never have its fresh token removed by us.
-                let _ = std::fs::remove_file(&control_token_path);
+                if let Some(ref token_path) = control_token_path {
+                    let _ = std::fs::remove_file(token_path);
+                }
                 let _ = std::fs::remove_file(&daemon_lock_path);
                 drop(proxy_listener);
                 let _ = shutdown_watch_tx.send(true);
@@ -1367,6 +1634,14 @@ async fn cmd_up(data_dir: &Path, args: UpArgs) -> Result<()> {
 }
 
 async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
+    if std::env::var_os("HYPERION_ACTIVE").is_some_and(|v| v == "1") {
+        return Err(Hint::new(
+            "refusing nested `hyp run` inside an active Hyperion session",
+            "exit the current Hyperion session before starting another `hyp run`",
+        )
+        .into());
+    }
+
     if args.cmd.is_empty() {
         return Err(Hint::new(
             "no command given to `hyperion run`",
@@ -1476,25 +1751,31 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
     let redis_grants: BTreeSet<String> =
         redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
 
-    let daemon = start_daemon(DaemonStartParams {
-        data_dir,
-        config_path: args.config.as_deref(),
-        presets: &args.presets,
-        no_default_preset: args.no_default_preset,
-        proxy_addr: args.proxy_addr,
-        proxy_listener: None,
-        control_addr: args.control_addr,
-        relay_addr: args.relay_addr,
-        public_url: args.public_url.as_deref(),
-        tunnel: args.tunnel,
-        surface,
-        vault,
-        session_lease_id: session_lease.as_ref().map(SessionLease::id),
-        gateway: false,
-        pg_grants,
-        redis_grants,
-        aws: Some(args.aws),
-    })
+    let daemon = start_daemon_with_options(
+        DaemonStartParams {
+            data_dir,
+            config_path: args.config.as_deref(),
+            presets: &args.presets,
+            no_default_preset: args.no_default_preset,
+            proxy_addr: args.proxy_addr,
+            proxy_listener: None,
+            control_addr: args.control_addr,
+            relay_addr: args.relay_addr,
+            public_url: args.public_url.as_deref(),
+            tunnel: args.tunnel,
+            surface,
+            vault,
+            session_lease_id: session_lease.as_ref().map(SessionLease::id),
+            gateway: false,
+            pg_grants,
+            redis_grants,
+            aws: Some(args.aws),
+        },
+        DaemonStartOptions {
+            write_control_token: false,
+            strict_unmatched_freeze: args.strict,
+        },
+    )
     .await?;
 
     let title = daemon.run_summary_title(&secret_env_bindings, auto_env_loaded);
@@ -1606,6 +1887,28 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
     };
 
+    let ambient_secret_env_remove: Vec<String> = if args.strict {
+        let managed_keys: HashSet<&str> = secret_env_bindings
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .chain(config_env.iter().map(|(k, _)| k.as_str()))
+            .collect();
+        std::env::vars_os()
+            .filter_map(|(k, _)| {
+                let key = k.into_string().ok()?;
+                if is_ambient_secret_env_var(&key) && !managed_keys.contains(key.as_str()) {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut child_env_remove: Vec<&str> = aws_env_remove.to_vec();
+    child_env_remove.extend(ambient_secret_env_remove.iter().map(String::as_str));
+
     let (exit_code, raw_code) = if surface == ResolvedSurface::Terminal {
         let (program, child_args): (&str, &[String]) = if let Some(run) = &strict_run {
             (run.program.as_str(), run.args.as_slice())
@@ -1623,7 +1926,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
             ca_bundle_path: &daemon.ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
-            env_remove: aws_env_remove,
+            env_remove: &child_env_remove,
             coordinator: Arc::clone(&daemon.coordinator),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
             strict_env_file: strict_run.as_ref().map(|run| run.env_file.as_path()),
@@ -1676,7 +1979,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         for var in STRIPPED_CHILD_ENV_VARS {
             command.env_remove(var);
         }
-        for var in aws_env_remove {
+        for var in &child_env_remove {
             command.env_remove(var);
         }
         for var in PROXY_ENV_VARS {
@@ -1695,6 +1998,8 @@ async fn cmd_run(data_dir: &Path, args: RunArgs) -> Result<ExitCode> {
         }
         if let Some(sock) = &ssh_auth_sock {
             command.env(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV, sock);
+        } else {
+            command.env_remove(crate::ssh_agent_cmd::SSH_AUTH_SOCK_ENV);
         }
 
         // --strict: the agent environment travels in a private file and is applied only at
@@ -1856,6 +2161,8 @@ fn strict_command(
         forward_dir: Some(&forward_dir),
         env_files,
         agent_env: Some(&env_file),
+        cwd: None,
+        home_dir: None,
     })?;
     let (program, child_args): (&str, &[String]) = if args.sandbox_agent {
         ("sandbox-agent", &args.cmd)
@@ -2265,6 +2572,160 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[test]
+    fn strict_tightens_unmatched_allow_to_freeze_and_preserves_deny_from_single_snapshot() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Pass a nonexistent path to prove compile_policy_from_snapshot compiles strictly from
+        // the in-memory verified TOML snapshot and never reopens the file on disk.
+        let ghost_path = dir.path().join("never-reopened.toml");
+
+        let allow_raw = "version = 1\n[defaults]\nunmatched_action = \"allow\"\n";
+        let normal = super::compile_policy_from_snapshot(
+            Some(allow_raw),
+            Some(ghost_path.clone()),
+            true,
+            dir.path(),
+            &[],
+            false,
+            false,
+        )
+        .expect("compile normal");
+        assert_eq!(
+            normal.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Allow
+        );
+
+        let tightened = super::compile_policy_from_snapshot(
+            Some(allow_raw),
+            Some(ghost_path.clone()),
+            true,
+            dir.path(),
+            &[],
+            false,
+            true,
+        )
+        .expect("compile strict");
+        assert_eq!(
+            tightened.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Freeze
+        );
+
+        let deny_raw = "version = 1\n[defaults]\nunmatched_action = \"deny\"\n";
+        let kept = super::compile_policy_from_snapshot(
+            Some(deny_raw),
+            Some(ghost_path),
+            true,
+            dir.path(),
+            &[],
+            false,
+            true,
+        )
+        .expect("keep deny");
+        assert_eq!(
+            kept.engine.defaults().unmatched_action,
+            hyperion_core::PolicyAction::Deny
+        );
+    }
+
+    #[test]
+    fn explicit_config_trust_allows_data_dir_and_rejects_untrusted_external() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data_dir = dir.path().join("home");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let internal = data_dir.join("hyperion.toml");
+        std::fs::write(&internal, "version = 1\n").expect("write");
+        let raw_internal = super::read_verified_explicit_config(&internal, &data_dir)
+            .expect("config inside data_dir is trusted");
+        assert_eq!(raw_internal, "version = 1\n");
+
+        let external = dir.path().join("evil.toml");
+        std::fs::write(&external, "version = 1\n").expect("write");
+        let err = super::read_verified_explicit_config(&external, &data_dir)
+            .expect_err("untrusted config outside data_dir must fail closed");
+        assert!(format!("{err:#}").contains("untrusted"), "{err:#}");
+
+        // Pinning the external config allows it and returns its verified snapshot.
+        let mut store = hyperion_core::TrustedPolicies::default();
+        let key = std::fs::canonicalize(&external).expect("canon");
+        store.pin(
+            &key.to_string_lossy(),
+            &hyperion_core::policy_digest(b"version = 1\n"),
+        );
+        std::fs::write(
+            data_dir.join(hyperion_core::TRUSTED_POLICIES_FILENAME),
+            serde_json::to_vec(&store).expect("json"),
+        )
+        .expect("write store");
+        let raw_external = super::read_verified_explicit_config(&external, &data_dir)
+            .expect("pinned external config is trusted");
+        assert_eq!(raw_external, "version = 1\n");
+    }
+
+    #[test]
+    fn dashboard_url_hides_token_on_non_tty_wrapped_sessions() {
+        let addr: std::net::SocketAddr = "127.0.0.1:43123".parse().expect("addr");
+        assert_eq!(
+            super::format_dashboard_url(addr, "op-secret", false, false),
+            "http://127.0.0.1:43123"
+        );
+        assert_eq!(
+            super::format_dashboard_url(addr, "op-secret", false, true),
+            "http://127.0.0.1:43123/#token=op-secret"
+        );
+        assert_eq!(
+            super::format_dashboard_url(addr, "op-secret", true, false),
+            "http://127.0.0.1:43123/#token=op-secret"
+        );
+    }
+
+    #[test]
+    fn is_ambient_secret_env_var_matches_secrets_and_skips_hyperion_managed() {
+        for secret in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "STRIPE_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "NPM_TOKEN",
+            "PYPI_TOKEN",
+            "CUSTOM_API_KEY",
+            "MY_APP_SECRET",
+            "SERVICE_TOKEN",
+            "DB_PASSWORD",
+            "GOOGLE_CREDENTIAL_FILE",
+            "github_token",
+            "my_service_secret",
+        ] {
+            assert!(
+                super::is_ambient_secret_env_var(secret),
+                "expected {secret} to be treated as an ambient secret env var"
+            );
+        }
+
+        for safe in [
+            "PATH",
+            "HOME",
+            "TERM",
+            "EDITOR",
+            "RUST_LOG",
+            "NODE_ENV",
+            "HYPERION_ACTIVE",
+            "HYPERION_CONTROL_TOKEN",
+            "HYPERION_HOME",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                !super::is_ambient_secret_env_var(safe),
+                "expected {safe} NOT to be flagged as an ambient secret env var"
+            );
+        }
+    }
 
     #[test]
     fn strict_spawn_failures_map_to_setup_error_only_in_strict_mode() {

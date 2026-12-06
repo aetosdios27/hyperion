@@ -827,7 +827,7 @@ fn e2e_notify_signing_secret_vault_lifecycle_and_fail_closed() {
             .status
             .success()
     );
-    let config = temp.path().join("notify.toml");
+    let config = home.join("notify.toml");
     write_notifying_deny_config(&config);
 
     // 1. Fail closed when webhook_url is configured without a signing secret in the vault.
@@ -965,7 +965,7 @@ fn e2e_run_tunnel_serves_proxy_only_after_tunnel_url_and_notifier() {
             .status
             .success()
     );
-    let config = temp.path().join("notify.toml");
+    let config = home.join("notify.toml");
     write_notifying_deny_config(&config);
     store_notify_secret(&home, "whsec-test");
 
@@ -1300,7 +1300,7 @@ fn e2e_run_injects_merged_no_proxy_deno_cert_and_bypasses_loopback() {
 
     // 2. Verify a direct HTTP request from the child to a local 127.0.0.1 listener bypasses
     //    the proxy cleanly even under a strict default-deny policy.
-    let deny_config = temp.path().join("deny-all.toml");
+    let deny_config = home.join("deny-all.toml");
     fs::write(
         &deny_config,
         "version = 1\n\n[defaults]\nunmatched_action = \"deny\"\n",
@@ -1358,13 +1358,12 @@ fn e2e_run_injects_merged_no_proxy_deno_cert_and_bypasses_loopback() {
     }
 
     let loopback_out = loopback_cmd.output().expect("run loopback bypass request");
-    server_handle.join().expect("loopback server thread");
-
     assert!(
         loopback_out.status.success(),
         "loopback request should bypass default-deny proxy: stderr={}",
         String::from_utf8_lossy(&loopback_out.stderr)
     );
+    server_handle.join().expect("loopback server thread");
     assert!(
         String::from_utf8_lossy(&loopback_out.stdout).contains("loopback-alive"),
         "unexpected loopback response stdout: {}",
@@ -1691,7 +1690,8 @@ fn e2e_run_auto_detects_cwd_dotenv_and_respects_no_env_file() {
 fn e2e_run_explicit_config_skips_auto_default_preset() {
     let temp = tempdir().expect("tempdir");
     let home = temp.path().join("home");
-    let custom_cfg = temp.path().join("custom.toml");
+    fs::create_dir_all(&home).expect("create home");
+    let custom_cfg = home.join("custom.toml");
     fs::write(
         &custom_cfg,
         "version = 1\n\n[defaults]\nunmatched_action = \"deny\"\n",

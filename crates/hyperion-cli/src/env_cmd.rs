@@ -923,7 +923,26 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     Ok(())
 }
 
+fn check_unghost_allow_secret_allowed(
+    allow_secret: bool,
+    hyperion_active: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    if allow_secret && hyperion_active.is_some_and(|v| v == "1") {
+        return Err(Hint::new(
+            "refusing `hyp env unghost --allow-secret` inside an active Hyperion session",
+            "exit the Hyperion session and run `hyp env unghost --allow-secret` in your own shell",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
+    check_unghost_allow_secret_allowed(
+        args.allow_secret,
+        std::env::var_os("HYPERION_ACTIVE").as_deref(),
+    )?;
+
     reject_symlink(
         &args.path,
         "unghost",
@@ -3279,5 +3298,22 @@ LANG=sk-SK
             ]
         );
         assert_eq!(SecretSignal::HighEntropy.label(), "random-looking value");
+    }
+
+    #[test]
+    fn unghost_allow_secret_refused_inside_active_session() {
+        use std::ffi::OsStr;
+        let err = check_unghost_allow_secret_allowed(true, Some(OsStr::new("1")))
+            .expect_err("must refuse --allow-secret inside HYPERION_ACTIVE=1");
+        assert!(
+            format!("{err:#}").contains(
+                "refusing `hyp env unghost --allow-secret` inside an active Hyperion session"
+            ),
+            "{err:#}"
+        );
+        // Non-secret unghost or outside active session remain allowed.
+        check_unghost_allow_secret_allowed(false, Some(OsStr::new("1"))).expect("non-secret ok");
+        check_unghost_allow_secret_allowed(true, None).expect("outside session ok");
+        check_unghost_allow_secret_allowed(true, Some(OsStr::new("0"))).expect("inactive ok");
     }
 }

@@ -35,10 +35,11 @@ pub const CREDENTIAL_RETURNING_ACTIONS: &[&str] = &[
     "sts:GetFederationToken",
     "sts:AssumeRoot",
     "iam:CreateAccessKey",
+    "iam:CreateLoginProfile",
     "iam:CreateServiceSpecificCredential",
     "iam:ResetServiceSpecificCredential",
     "sts:GetWebIdentityToken",
-    "sso:GetRoleCredentials",
+    "sso:*",
     "awsssoportal:GetRoleCredentials",
     "sso-oidc:CreateToken*",
     "cognito-identity:GetCredentialsForIdentity",
@@ -53,9 +54,57 @@ pub const CREDENTIAL_RETURNING_ACTIONS: &[&str] = &[
     "rds-db:connect",
 ];
 
-/// Default `allow` patterns: read-only identity calls that return no credentials.
+/// Default `allow` patterns: strict allowlist of non-secret read-only operations.
+/// Every action not matched here freezes by default (`unmatched_action = "freeze"`).
 pub fn default_aws_allow() -> Vec<String> {
-    vec!["sts:GetCallerIdentity".to_owned()]
+    [
+        "sts:GetCallerIdentity",
+        "s3:GetObject",
+        "s3:HeadObject",
+        "s3:ListBucket",
+        "s3:ListAllMyBuckets",
+        "s3:GetBucketLocation",
+        "s3:HeadBucket",
+        "ec2:Describe*",
+        "rds:Describe*",
+        "ecs:Describe*",
+        "ecs:List*",
+        "eks:Describe*",
+        "eks:List*",
+        "iam:List*",
+        "iam:Get*",
+        "logs:Describe*",
+        "logs:GetLogEvents",
+        "logs:FilterLogEvents",
+        "lambda:List*",
+        "lambda:GetFunctionConfiguration",
+        "dynamodb:GetItem",
+        "dynamodb:BatchGetItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTables",
+        "cloudformation:ListStacks",
+        "cloudformation:ListStackResources",
+        "cloudformation:DescribeStackEvents",
+        "cloudwatch:GetMetric*",
+        "cloudwatch:ListMetrics",
+        "cloudwatch:DescribeAlarms",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+/// Default action for AWS operations that match neither `deny`, `allow`, nor `escalate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwsUnmatchedAction {
+    /// Freeze-and-Escalate any operation not explicitly allowlisted (default, fail-closed).
+    #[default]
+    Freeze,
+    /// Defer to the regular HTTP policy engine.
+    Allow,
 }
 
 fn default_placeholder() -> String {
@@ -120,6 +169,10 @@ pub struct AwsConfig {
     /// Off by default: a foreign key in the child means it found real credentials.
     #[serde(default)]
     pub allow_foreign_credentials: bool,
+    /// Action when an operation matches neither `deny`, `allow`, nor `escalate`.
+    /// Defaults to `freeze` (strict read-only allowlist).
+    #[serde(default)]
+    pub unmatched_action: AwsUnmatchedAction,
 }
 
 impl Default for AwsConfig {
@@ -133,6 +186,7 @@ impl Default for AwsConfig {
             deny: Vec::new(),
             extra_hosts: Vec::new(),
             allow_foreign_credentials: false,
+            unmatched_action: AwsUnmatchedAction::Freeze,
         }
     }
 }
@@ -431,6 +485,16 @@ const QUERY_PROTOCOL_SERVICES: &[&str] = &[
 /// Services whose credential-issuing operations are REST paths.
 const REST_CREDENTIAL_SERVICES: &[&str] = &["sso-oidc", "awsssoportal", "codeartifact"];
 
+/// REST-protocol services where `X-Amz-Target` is NEVER an operation selector.
+const REST_PROTOCOL_SERVICES: &[&str] = &[
+    "lambda",
+    "eks",
+    "apigateway",
+    "execute-api",
+    "route53",
+    "cloudfront",
+];
+
 /// Credential-issuing services: an operation that cannot be classified there is denied.
 pub const CREDENTIAL_ISSUING_SERVICES: &[&str] = &[
     "sts",
@@ -446,6 +510,7 @@ enum Protocol {
     S3,
     Query,
     RestCredential,
+    Rest,
     Json,
 }
 
@@ -456,6 +521,8 @@ fn protocol_of(service: &str) -> Protocol {
         Protocol::Query
     } else if REST_CREDENTIAL_SERVICES.contains(&service) {
         Protocol::RestCredential
+    } else if REST_PROTOCOL_SERVICES.contains(&service) {
+        Protocol::Rest
     } else {
         Protocol::Json
     }
@@ -704,6 +771,28 @@ fn rest_credential_action(service: &str, path: &str) -> Option<String> {
     Some(action.to_owned())
 }
 
+fn rest_service_action(service: &str, method: &str, path: &str) -> Option<String> {
+    if service != "lambda" || !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/2015-03-31/functions" {
+        return Some("ListFunctions".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("/2015-03-31/functions/")
+        && let Some(name) = rest.strip_suffix("/configuration")
+        && !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.to_ascii_lowercase().contains("%2f")
+        && name != "."
+        && name != ".."
+    {
+        return Some("GetFunctionConfiguration".to_owned());
+    }
+    None
+}
+
 /// Derives service and action using ONLY the operation selector of the service's protocol:
 /// S3 REST rules for S3, `Action` for query services, `X-Amz-Target` (or the RPCv2 path) for
 /// JSON services. Ambiguous or conflicting selectors are an error (the broker denies).
@@ -749,6 +838,7 @@ pub fn classify_aws_request(
             action
         }
         Protocol::RestCredential => rest_credential_action(service, path),
+        Protocol::Rest => rest_service_action(service, method, path),
         Protocol::Query => {
             if !targets.is_empty() {
                 return Err("X-Amz-Target on a query-protocol service".to_owned());
@@ -878,14 +968,25 @@ impl AwsConfig {
                 ),
             };
         }
-        let allowed = any(self.allow.iter().map(String::as_str).collect()).is_some();
-        if !allowed && let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
+        let allowed = services
+            .iter()
+            .all(|s| self.allow.iter().any(|p| pattern_matches(p, s, action)));
+        if allowed {
+            return AwsVerdict::Defer;
+        }
+        if let Some(p) = any(self.escalate.iter().map(String::as_str).collect()) {
             return AwsVerdict::Freeze {
                 rule_id: format!("aws:{label}"),
                 description: format!("AWS {label} requires approval (matched {p})"),
             };
         }
-        AwsVerdict::Defer
+        match self.unmatched_action {
+            AwsUnmatchedAction::Freeze => AwsVerdict::Freeze {
+                rule_id: format!("aws:{label}"),
+                description: format!("AWS {label} is not in [aws] allow and requires approval"),
+            },
+            AwsUnmatchedAction::Allow => AwsVerdict::Defer,
+        }
     }
 }
 
@@ -1630,6 +1731,7 @@ mod tests {
     #[test]
     fn default_policy_verdicts() {
         let cfg = AwsConfig::default();
+        assert_eq!(cfg.unmatched_action, AwsUnmatchedAction::Freeze);
         assert!(matches!(
             cfg.evaluate(&op("sts", "sts.amazonaws.com", Some("AssumeRole"))),
             AwsVerdict::Deny { .. }
@@ -1659,7 +1761,25 @@ mod tests {
             AwsVerdict::Deny { .. }
         ));
         assert!(matches!(
+            cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("CreateLoginProfile"))),
+            AwsVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            cfg.evaluate(&op(
+                "sso",
+                "sso.us-east-1.amazonaws.com",
+                Some("ListAccounts")
+            )),
+            AwsVerdict::Deny { .. }
+        ));
+        // Read-only IAM queries are on the strict read-only allowlist.
+        assert_eq!(
             cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("ListUsers"))),
+            AwsVerdict::Defer
+        );
+        // Mutating IAM actions still freeze.
+        assert!(matches!(
+            cfg.evaluate(&op("iam", "iam.amazonaws.com", Some("CreateUser"))),
             AwsVerdict::Freeze { .. }
         ));
         assert!(matches!(
@@ -1691,6 +1811,170 @@ mod tests {
             cfg.evaluate(&op("s3", "iam.amazonaws.com", Some("ListUsers"))),
             AwsVerdict::Freeze { .. }
         ));
+    }
+
+    #[test]
+    fn finding_18_aws_allowlist_freezes_all_bypasses() {
+        let cfg = AwsConfig::default();
+
+        // Explicit read-only allowlisted actions defer cleanly.
+        for (svc, host, action) in [
+            ("sts", "sts.amazonaws.com", "GetCallerIdentity"),
+            ("s3", "b.s3.amazonaws.com", "GetObject"),
+            ("s3", "b.s3.amazonaws.com", "HeadObject"),
+            ("s3", "b.s3.amazonaws.com", "ListBucket"),
+            ("s3", "s3.amazonaws.com", "ListAllMyBuckets"),
+            ("s3", "b.s3.amazonaws.com", "GetBucketLocation"),
+            ("s3", "b.s3.amazonaws.com", "HeadBucket"),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "DescribeInstances"),
+            ("rds", "rds.us-east-1.amazonaws.com", "DescribeDBInstances"),
+            ("ecs", "ecs.us-east-1.amazonaws.com", "ListClusters"),
+            ("eks", "eks.us-east-1.amazonaws.com", "DescribeCluster"),
+            ("iam", "iam.amazonaws.com", "GetRole"),
+            ("logs", "logs.us-east-1.amazonaws.com", "FilterLogEvents"),
+            (
+                "lambda",
+                "lambda.us-east-1.amazonaws.com",
+                "GetFunctionConfiguration",
+            ),
+            ("dynamodb", "dynamodb.us-east-1.amazonaws.com", "GetItem"),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "ListStacks",
+            ),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "DescribeStackEvents",
+            ),
+            (
+                "cloudwatch",
+                "cloudwatch.us-east-1.amazonaws.com",
+                "DescribeAlarms",
+            ),
+        ] {
+            assert_eq!(
+                cfg.evaluate(&op(svc, host, Some(action))),
+                AwsVerdict::Defer,
+                "{svc}:{action} should be allowed"
+            );
+        }
+
+        // Every Finding 18 secret-reading, RCE/persistence, tamper, deletion, and compute
+        // mutation action MUST freeze (never defer).
+        for (svc, host, action) in [
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParameter"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParameters"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "GetParametersByPath"),
+            (
+                "secretsmanager",
+                "secretsmanager.us-east-1.amazonaws.com",
+                "BatchGetSecretValue",
+            ),
+            (
+                "secretsmanager",
+                "secretsmanager.us-east-1.amazonaws.com",
+                "GetSecretValue",
+            ),
+            ("kms", "kms.us-east-1.amazonaws.com", "Decrypt"),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "GetPasswordData"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "SendCommand"),
+            ("ssm", "ssm.us-east-1.amazonaws.com", "StartSession"),
+            (
+                "ec2-instance-connect",
+                "ec2-instance-connect.us-east-1.amazonaws.com",
+                "SendSSHPublicKey",
+            ),
+            (
+                "lambda",
+                "lambda.us-east-1.amazonaws.com",
+                "UpdateFunctionCode",
+            ),
+            ("eks", "eks.us-east-1.amazonaws.com", "CreateAccessEntry"),
+            ("rds", "rds.us-east-1.amazonaws.com", "ModifyDBInstance"),
+            (
+                "cloudtrail",
+                "cloudtrail.us-east-1.amazonaws.com",
+                "StopLogging",
+            ),
+            (
+                "cloudtrail",
+                "cloudtrail.us-east-1.amazonaws.com",
+                "DeleteTrail",
+            ),
+            (
+                "guardduty",
+                "guardduty.us-east-1.amazonaws.com",
+                "DeleteDetector",
+            ),
+            ("logs", "logs.us-east-1.amazonaws.com", "DeleteLogGroup"),
+            ("s3", "b.s3.amazonaws.com", "DeleteObject"),
+            ("s3", "b.s3.amazonaws.com", "PutLifecycleConfiguration"),
+            ("s3", "b.s3.amazonaws.com", "PutBucketVersioning"),
+            ("dynamodb", "dynamodb.us-east-1.amazonaws.com", "DeleteItem"),
+            (
+                "backup",
+                "backup.us-east-1.amazonaws.com",
+                "DeleteRecoveryPoint",
+            ),
+            ("ec2", "ec2.us-east-1.amazonaws.com", "RunInstances"),
+            (
+                "cloudformation",
+                "cloudformation.us-east-1.amazonaws.com",
+                "DescribeStacks",
+            ),
+        ] {
+            let verdict = cfg.evaluate(&op(svc, host, Some(action)));
+            assert!(
+                matches!(verdict, AwsVerdict::Freeze { .. }),
+                "{svc}:{action} must freeze, got {verdict:?}"
+            );
+        }
+
+        // REST-protocol services must never trust a spoofed X-Amz-Target header.
+        let spoofed_lambda = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "DELETE",
+            "/2015-03-31/functions/prod",
+            None,
+            &hv(&[("x-amz-target", "AWSLambda.ListFunctions")]),
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(spoofed_lambda.action, None);
+        assert!(matches!(
+            cfg.evaluate(&spoofed_lambda),
+            AwsVerdict::Freeze { .. }
+        ));
+
+        // Legitimate read-only Lambda REST paths still classify and defer.
+        let list_fns = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "GET",
+            "/2015-03-31/functions",
+            None,
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(list_fns.action.as_deref(), Some("ListFunctions"));
+        assert_eq!(cfg.evaluate(&list_fns), AwsVerdict::Defer);
+
+        let get_cfg = classify_aws_request(
+            "lambda",
+            "lambda.us-east-1.amazonaws.com",
+            "GET",
+            "/2015-03-31/functions/my-fn/configuration",
+            None,
+            &[],
+            b"",
+        )
+        .expect("classify");
+        assert_eq!(get_cfg.action.as_deref(), Some("GetFunctionConfiguration"));
+        assert_eq!(cfg.evaluate(&get_cfg), AwsVerdict::Defer);
     }
 
     #[test]
