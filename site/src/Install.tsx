@@ -7,14 +7,14 @@ const METHODS = [
   {
     id: "unix",
     label: "macOS / Linux",
-    command: "curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh",
+    command: "curl -fsSL https://runhyperion.dev/install.sh | sh",
     note: "verifies SHA-256 and SLSA provenance",
   },
   { id: "brew", label: "Homebrew", command: "brew install aetosdios27/tap/hyperion", note: "tap formula" },
   {
     id: "windows",
     label: "Windows",
-    command: "irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex",
+    command: "irm https://runhyperion.dev/install.ps1 | iex",
     note: "PowerShell",
   },
   {
@@ -79,8 +79,8 @@ function CommandBar({ command }: { command: string }) {
         style={fade.style}
         className="min-w-0 flex-1 [scrollbar-width:none] overflow-x-auto py-5 pr-3 pl-2.5 font-mono sm:pr-4 sm:pl-3 text-[14px] leading-none whitespace-pre [&::-webkit-scrollbar]:hidden"
       >
-        <code ref={ref} className="text-fg">
-          <Scritto value={command} respectMotionPreference />
+        <code ref={ref} className="whitespace-nowrap text-fg">
+          {command}
         </code>
       </div>
       <button
