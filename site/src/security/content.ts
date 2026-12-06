@@ -34,7 +34,7 @@ export const TIERS = [
   {
     cmd: "--strict on Windows",
     where: "fails closed",
-    body: "Exits 125 instead of running unconfined. Use WSL 2 with a Linux 6.7+ kernel and Landlock, hyp docker run, or a Linux VM behind hyp gateway.",
+    body: "Exits 125 instead of running unconfined. Use WSL 2 with a Linux 6.7+ kernel and Landlock, or a Linux VM behind hyp gateway. hyp docker run keeps keys out of the container, but blocks direct egress only on an --internal network.",
   },
 ] as const;
 
@@ -113,7 +113,7 @@ export const GROUPS: readonly { title: string; items: readonly Feature[] }[] = [
     items: [
       { name: "--strict · linux", body: "Private namespaces with only lo, Landlock over ~/.hyperion and credential paths, seccomp. Kernel 6.7+." },
       { name: "--strict · macos", body: "Deny-by-default Seatbelt, live-tested on macOS runners in CI. .git hooks and config are read-only." },
-      { name: "--strict · windows", body: "Fails closed (exit 125). Use WSL 2, hyp docker run, or a Linux VM behind hyp gateway." },
+      { name: "--strict · windows", body: "Fails closed (exit 125). Use WSL 2 or a Linux VM behind hyp gateway; hyp docker run needs an --internal network to block direct egress." },
       { name: "--ssh-agent", body: "A private per-run socket. Signatures auto-approve only for verified, allowlisted hosts; the rest freeze." },
       { name: "hyp policy trust", body: "A repo-local hyperion.toml is pinned by SHA-256. Change it and Hyperion fails closed until you re-trust." },
       { name: "hyp mcp", body: "Notify-only. It lists what's frozen and has no decide path, so the agent can't approve itself." },
@@ -137,7 +137,7 @@ export const NOT_COVERED = [
   "Custom request-signing schemes other than AWS SigV4. Swapping the key would break the client's signature.",
   "Raw TCP and UDP other than Postgres, Redis and ssh-agent. Unknown CONNECT tunnels are closed, not forwarded.",
   "Clients with hard-coded certificate pins. Splice those hosts instead.",
-  "Binaries that ignore HTTP_PROXY, in default mode. Use --strict, hyp docker run, or network isolation.",
+  "Binaries that ignore HTTP_PROXY, in default mode. Use --strict, or hyp docker run on an --internal Docker network.",
   "Linux --strict leaves the workspace .git writable. macOS makes hooks and config read-only.",
 ] as const;
 

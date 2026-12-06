@@ -60,7 +60,6 @@ const SCENARIOS: readonly Scenario[] = [
       { label: "replies", value: "echoes → [REDACTED:HYP_GHOST_GITHUB_TOKEN]", tone: "ghost" },
     ],
     held: { method: "DELETE", target: "api.github.com/repos/acme/prod", detail: "matched preset-github-deletes" },
-    edit: { method: "PATCH", target: "api.github.com/repos/acme/prod", body: '{"archived": true}' },
     outcomes: {
       approved: [
         [{ text: "  ✓ ", tone: "ok" }, { text: "DELETE api.github.com/repos/acme/prod  " }, { text: "approved", tone: "strong" }],
@@ -69,10 +68,6 @@ const SCENARIOS: readonly Scenario[] = [
       denied: [
         [{ text: "  ✗ ", tone: "dim" }, { text: "403 request denied by operator escalation", tone: "strong" }],
         [{ text: "  The agent got a 403 and stopped. Nothing reached GitHub." }],
-      ],
-      edited: [
-        [{ text: "  ✓ ", tone: "ok" }, { text: "PATCH  api.github.com/repos/acme/prod  " }, { text: "edited", tone: "strong" }],
-        [{ text: '  Your version went out instead: {"archived": true}. Archived, not gone.' }],
       ],
       timedOut: [
         [{ text: "  ✗ ", tone: "dim" }, { text: "DELETE api.github.com/repos/acme/prod  " }, { text: "timed out · denied", tone: "strong" }],
@@ -304,6 +299,8 @@ function Session({
         : { phase: "idle" },
   );
   const [inView, setInView] = useState(false);
+  // Keyboard users reaching the controls must not have them change underneath them.
+  const [focused, setFocused] = useState(false);
   const [pressed, setPressed] = useState<Key | null>(null);
   const [loop, setLoop] = useState(0);
   const windowRef = useRef<HTMLDivElement>(null);
@@ -328,7 +325,8 @@ function Session({
   }, []);
 
   const frozenStill = reduce && auto;
-  const paused = autoplaying && !inView;
+  const live = inView && !focused;
+  const paused = autoplaying && !live;
   useEffect(() => {
     if (paused) return;
     const step = nextStep(scenario, state, stagger, frozenStill);
@@ -345,7 +343,7 @@ function Session({
   const plan = AUTO_PLAN.filter((d) => d !== "edited" || scenario.edit);
   const planned = plan[loop % plan.length] ?? "denied";
   useEffect(() => {
-    if (!autoplaying || !inView) return;
+    if (!autoplaying || !live) return;
     const timers: ReturnType<typeof setTimeout>[] = [];
     const later = (ms: number, fn: () => void) => timers.push(setTimeout(fn, ms));
     if (awaiting) {
@@ -367,7 +365,7 @@ function Session({
       timers.forEach(clearTimeout);
       setPressed(null);
     };
-  }, [autoplaying, inView, awaiting, editing, outcomeDone, planned]);
+  }, [autoplaying, live, awaiting, editing, outcomeDone, planned]);
 
   // Keys act only while the demo is on screen, so A/D/E elsewhere on the page do nothing.
   useEffect(() => {
@@ -418,7 +416,12 @@ function Session({
   const btn = (key: Key, base: string) => `${BTN} ${pressed === key ? PRESSED : base}`;
 
   return (
-    <figure>
+    <figure
+      onFocus={() => setFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+      }}
+    >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
         {/* Scenario tabs. */}
         <div role="tablist" aria-label="Scenario" className="flex flex-wrap items-center gap-2 font-mono text-[13px]">
@@ -443,7 +446,7 @@ function Session({
         </div>
         {/* The key hint, always visible. Touch screens get a tap hint instead. */}
         <p className="font-mono text-[13px] text-muted sm:hidden">
-          {autoplaying ? "playing · tap a button to take over" : "your call: tap approve, deny or edit"}
+          {autoplaying ? "playing · tap a button to take over" : scenario.edit ? "your call: tap approve, deny or edit" : "your call: tap approve or deny"}
         </p>
         <p className="hidden flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[13px] text-soft sm:flex">
           <span className="text-muted">{autoplaying ? "playing · take over:" : "your call:"}</span>

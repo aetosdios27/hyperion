@@ -45,8 +45,8 @@ export function Solved() {
         <div className="grid gap-2 py-6 shadow-[inset_2px_0_0_var(--violet-hi)] sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] sm:gap-8">
           <dt className="pl-4 text-[19px] font-semibold tracking-[-0.015em] text-violet-hi">Hyperion</dt>
           <dd className="pl-4 text-[16px] leading-[1.6] text-fg sm:pl-0">
-            Holds the original request, matched by method and path, plus single Postgres statements. You approve, deny
-            or edit the request itself.
+            Holds the original request, matched by method and path, plus single Postgres statements. You approve or
+            deny the request itself, or edit an HTTP request's headers and body before it goes.
           </dd>
         </div>
       </dl>

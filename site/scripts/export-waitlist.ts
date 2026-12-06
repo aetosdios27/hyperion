@@ -12,7 +12,7 @@
 import { redisExec, resolveRedisConfig } from "../api/_lib/upstash.ts";
 import { INDEX_KEY } from "../api/_lib/waitlist.ts";
 
-const COLUMNS = ["email", "team_size", "agents", "created_at", "updated_at"] as const;
+const COLUMNS = ["email", "team_size", "agents", "created_at"] as const;
 const BATCH = 100;
 
 // Neutralize spreadsheet formula injection, then RFC 4180 quote.

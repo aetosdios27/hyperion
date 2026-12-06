@@ -14,7 +14,7 @@ import { C, Command, SectionHead, Verdict } from "./ui";
 
 const STRICT_HEAD = (
   <>
-    <code>hyp run --strict</code> / <code>hyp docker run</code>
+    <code>hyp run --strict</code>
   </>
 );
 
@@ -41,7 +41,7 @@ export function Threats() {
                 </dd>
               </div>
               <div className="border-t border-border pt-3.5">
-                <dt className="font-mono text-[13px] text-soft">hyp run --strict / hyp docker run</dt>
+                <dt className="font-mono text-[13px] text-soft">hyp run --strict</dt>
                 <dd className="mt-1">
                   <Verdict cell={row.strict} />
                 </dd>
@@ -218,7 +218,7 @@ export function Verify() {
             <span className="pr-3 font-mono text-[13px] text-violet-hi">1</span>Verify the archive's provenance
           </p>
           <div className="mt-3">
-            <Command cmd="gh attestation verify hyperion-v0.3.0-<target>.tar.gz --repo aetosdios27/hyperion" />
+            <Command cmd="gh attestation verify hyperion-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion" />
           </div>
           <p className="mt-3 text-[14px] leading-[1.6] text-soft">
             The Windows archive is a <C>.zip</C>. Targets:

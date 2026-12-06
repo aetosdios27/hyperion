@@ -48,8 +48,9 @@ export interface WaitlistDeps {
 }
 
 const ALLOWED_ORIGIN = "https://runhyperion.dev";
-// Only this Vercel project\'s own deployments (production alias + per-commit and per-branch previews).
-const VERCEL_PREVIEW_HOST = /^(?:site-two-weld-91|site-[a-z0-9-]{1,60}-aetos-projects-270d64d3)\.vercel\.app$/;
+// This deployment's own URLs, as Vercel reports them at runtime. Exact matches only:
+// a hostname pattern can't prove a vercel.app alias belongs to this project.
+const DEPLOYMENT_URL_VARS = ["VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"] as const;
 
 const BASE_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -77,20 +78,12 @@ export async function sha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function isAllowedOrigin(origin: string): boolean {
+export function isAllowedOrigin(origin: string, env: RedisEnv = {}): boolean {
   if (origin === ALLOWED_ORIGIN) return true;
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
-  }
-  return (
-    parsed.protocol === "https:" &&
-    parsed.port === "" &&
-    parsed.origin === origin &&
-    VERCEL_PREVIEW_HOST.test(parsed.hostname)
-  );
+  return DEPLOYMENT_URL_VARS.some((name) => {
+    const host = env[name];
+    return typeof host === "string" && host !== "" && origin === `https://${host}`;
+  });
 }
 
 export function isJsonContentType(header: string | null): boolean {
@@ -215,19 +208,11 @@ export function createUpstashStore(
         config,
         "multi-exec",
         [
+          // First signup wins: an unauthenticated resubmit can't rewrite someone's entry.
           ["HSETNX", key, "created_at", nowIso],
-          [
-            "HSET",
-            key,
-            "email",
-            record.email,
-            "team_size",
-            record.team_size,
-            "agents",
-            record.agents,
-            "updated_at",
-            nowIso,
-          ],
+          ["HSETNX", key, "email", record.email],
+          ["HSETNX", key, "team_size", record.team_size],
+          ["HSETNX", key, "agents", record.agents],
           ["SADD", INDEX_KEY, key],
         ],
         options,
@@ -267,7 +252,8 @@ export async function handleWaitlist(
     }
 
     const origin = request.headers.get("origin");
-    if (origin !== null && !isAllowedOrigin(origin)) {
+    // Browsers always send Origin on a POST; anything without one isn't our form.
+    if (origin === null || !isAllowedOrigin(origin, env)) {
       return respond(403, "origin", { error: "forbidden" });
     }
 

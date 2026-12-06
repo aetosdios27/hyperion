@@ -21,7 +21,7 @@ const METHODS = [
     label: "Cargo",
     commands: [
       { command: "git clone https://github.com/aetosdios27/hyperion && cd hyperion" },
-      { command: "cargo install --path crates/hyperion-cli", comment: "Rust 1.88+, installs hyperion and hyp" },
+      { command: "cargo install --path crates/hyperion-cli", comment: "Rust 1.89+, installs hyperion and hyp" },
     ],
   },
 ] as const;

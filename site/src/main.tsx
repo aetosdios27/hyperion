@@ -45,7 +45,7 @@ createRoot(root).render(
             <p>
               Run your agent through <code className="ic">hyp</code>. It sees <code className="ic">HYP_GHOST_*</code>{" "}
               placeholders; Hyperion swaps the real key in on the way out, pinned to the host it belongs to, and scrubs
-              it from every reply. Anything your policy names waits for you.
+              it from that request's reply. Anything your policy names waits for you.
             </p>
           }
         >

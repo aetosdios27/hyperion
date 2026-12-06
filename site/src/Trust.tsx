@@ -116,9 +116,9 @@ export function Trust() {
         </div>
 
         <div>
-          <h3 className="eyebrow">verify a release archive</h3>
+          <h3 className="eyebrow">verify a release archive · linux x86_64</h3>
           <div className="mt-3">
-            <InstallCommand command="gh attestation verify hyperion-v0.3.0-<target>.tar.gz --repo aetosdios27/hyperion" />
+            <InstallCommand command="gh attestation verify hyperion-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion" />
           </div>
         </div>
 

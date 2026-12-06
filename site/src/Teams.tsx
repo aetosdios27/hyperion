@@ -44,7 +44,14 @@ async function submit(body: { email: string; team_size: TeamSize; agents: string
         : "Check the form and try again.";
     return { kind: "error", message: error };
   }
-  if (res.status === 429) return { kind: "error", message: "Too many tries. Wait a minute, then try again." };
+  if (res.status === 429) {
+    const secs = Number(res.headers.get("retry-after"));
+    const mins = Number.isFinite(secs) && secs > 0 ? Math.ceil(secs / 60) : 10;
+    return {
+      kind: "error",
+      message: `Too many tries. Wait ${mins} minute${mins === 1 ? "" : "s"}; trying earlier restarts the wait.`,
+    };
+  }
   return { kind: "error", message: FALLBACK };
 }
 

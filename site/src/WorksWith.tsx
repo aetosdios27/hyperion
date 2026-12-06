@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 // Official wordmarks (svgl.app / Wikimedia Commons), shown monochrome. `h` is the optical height in px.
 type Logo = { file: string; name: string; h: number };
 
@@ -63,6 +65,7 @@ function Row({ label, logos, reverse }: { label: string; logos: readonly Logo[];
 
 /** The page's full-bleed band: two logo rails running in opposite directions. */
 export function WorksWith() {
+  const [paused, setPaused] = useState(false);
   return (
     <section id="works-with" aria-labelledby="works-with-title" className="border-t border-border bg-surface">
       <div className="wrap pt-20 sm:pt-24">
@@ -82,7 +85,17 @@ export function WorksWith() {
           </p>
         </div>
       </div>
-      <div className="mt-14">
+      <div className="mt-14" data-paused={paused ? "" : undefined}>
+        <div className="wrap -mb-px flex justify-end">
+          <button
+            type="button"
+            onClick={() => setPaused((p) => !p)}
+            aria-pressed={paused}
+            className="cursor-pointer pb-3 font-mono text-[11px] tracking-[0.08em] text-muted uppercase transition-colors hover:text-fg"
+          >
+            {paused ? "play logos" : "pause logos"}
+          </button>
+        </div>
         <Row label="runs unmodified" logos={TOOLS} />
         <Row label="keys pinned out of the box" logos={KEYS} reverse />
       </div>

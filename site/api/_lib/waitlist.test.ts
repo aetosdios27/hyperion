@@ -40,7 +40,9 @@ class MemoryStore implements WaitlistStore {
   async upsert(key: string, record: WaitlistRecord, nowIso: string): Promise<void> {
     const hash = this.hashes.get(key) ?? {};
     hash.created_at ??= nowIso;
-    Object.assign(hash, { ...record, updated_at: nowIso });
+    hash.email ??= record.email;
+    hash.team_size ??= record.team_size;
+    hash.agents ??= record.agents;
     this.hashes.set(key, hash);
     const index = this.sets.get(INDEX_KEY) ?? new Set<string>();
     index.add(key);
@@ -117,7 +119,6 @@ describe("success", () => {
       team_size: "2-10",
       agents: "Claude Code, Codex",
       created_at: NOW.toISOString(),
-      updated_at: NOW.toISOString(),
     });
     expect([...(store.sets.get(INDEX_KEY) ?? [])]).toEqual([key]);
 
@@ -143,11 +144,26 @@ describe("success", () => {
     }
   });
 
-  test("accepts a vercel.app preview origin and no origin at all", async () => {
-    expect((await call(post(validBody(), { origin: "https://site-git-feat-x-aetos-projects-270d64d3.vercel.app" }))).status).toBe(200);
+  test("accepts this deployment's own Vercel URLs, exactly", async () => {
+    const env = {
+      ...ENV,
+      VERCEL_URL: "site-abc123-aetos-projects-270d64d3.vercel.app",
+      VERCEL_BRANCH_URL: "site-git-feat-x-aetos-projects-270d64d3.vercel.app",
+      VERCEL_PROJECT_PRODUCTION_URL: "runhyperion.dev",
+    };
+    for (const host of [env.VERCEL_URL, env.VERCEL_BRANCH_URL]) {
+      expect((await call(post(validBody(), { origin: `https://${host}` }), new MemoryStore(), env)).status).toBe(200);
+    }
+    // A lookalike alias on the same team suffix is not this deployment.
+    const lookalike = "https://site-evil-aetos-projects-270d64d3.vercel.app";
+    expect((await call(post(validBody(), { origin: lookalike }), new MemoryStore(), env)).status).toBe(403);
+    expect((await call(post(validBody(), { origin: `http://${env.VERCEL_URL}` }), new MemoryStore(), env)).status).toBe(403);
+  });
+
+  test("403 when Origin is missing", async () => {
     const noOrigin = post(validBody());
     noOrigin.headers.delete("origin");
-    expect((await call(noOrigin)).status).toBe(200);
+    expect((await call(noOrigin)).status).toBe(403);
   });
 
   test("accepts content type with charset", async () => {
@@ -155,7 +171,7 @@ describe("success", () => {
     expect(status).toBe(200);
   });
 
-  test("resubmit updates fields but keeps the first created_at", async () => {
+  test("resubmit keeps the first entry untouched", async () => {
     const store = new MemoryStore();
     const later = new Date("2026-12-08T09:30:00.000Z");
     await handleWaitlist(post(validBody()), ENV, store, deps);
@@ -169,10 +185,9 @@ describe("success", () => {
     expect(store.hashes.size).toBe(1);
     const [record] = [...store.hashes.values()];
     expect(record).toMatchObject({
-      team_size: "51+",
-      agents: "Cursor",
+      team_size: "2-10",
+      agents: "Claude Code, Codex",
       created_at: NOW.toISOString(),
-      updated_at: later.toISOString(),
     });
     expect(store.sets.get(INDEX_KEY)?.size).toBe(1);
   });
@@ -289,7 +304,7 @@ describe("validation", () => {
   test("rejects invalid UTF-8", async () => {
     const request = new Request("https://runhyperion.dev/api/waitlist", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "https://runhyperion.dev" },
       body: new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]),
     });
     expect((await call(request)).status).toBe(400);
@@ -349,7 +364,7 @@ describe("transport", () => {
     });
     const request = new Request("https://runhyperion.dev/api/waitlist", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "https://runhyperion.dev" },
       body: stream,
       duplex: "half",
     } as RequestInit);
@@ -480,7 +495,7 @@ describe("storage failures fail closed", () => {
 // ------------------------------------------------------------ Upstash wire format
 
 describe("upstash store", () => {
-  test("sends atomic INCR+EXPIRE and HSETNX/HSET/SADD with bearer auth", async () => {
+  test("sends atomic INCR+EXPIRE and HSETNX/SADD with bearer auth", async () => {
     const calls: { url: string; init: RequestInit }[] = [];
     const fakeFetch: FetchLike = async (url, init) => {
       calls.push({ url, init });
@@ -509,18 +524,9 @@ describe("upstash store", () => {
     const key = `waitlist:${await sha256Hex(EMAIL.toLowerCase())}`;
     expect(JSON.parse(String(calls[1]?.init.body))).toEqual([
       ["HSETNX", key, "created_at", NOW.toISOString()],
-      [
-        "HSET",
-        key,
-        "email",
-        "Founder.Person@example.com",
-        "team_size",
-        "2-10",
-        "agents",
-        "Claude Code, Codex",
-        "updated_at",
-        NOW.toISOString(),
-      ],
+      ["HSETNX", key, "email", "Founder.Person@example.com"],
+      ["HSETNX", key, "team_size", "2-10"],
+      ["HSETNX", key, "agents", "Claude Code, Codex"],
       ["SADD", INDEX_KEY, key],
     ]);
   });

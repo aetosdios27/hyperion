@@ -56,7 +56,7 @@ function Intro() {
         <p>
           Hyperion is a local Rust proxy between an AI coding agent and the network. The agent only ever holds
           placeholder keys (<code className="ic">HYP_GHOST_*</code>). The real key is swapped onto the wire on the way
-          out, pinned to the host it belongs to, and scrubbed from every reply. Requests your policy names freeze until
+          out, pinned to the host it belongs to, and scrubbed from the reply to any request it was swapped into. Requests your policy names freeze until
           a human approves them.
         </p>
         <p>
