@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import Scritto from "@scritto/react";
 
 const PILLARS = [
   {
@@ -141,7 +142,7 @@ export function Teams() {
                     disabled={submitting}
                     className="hud inline-flex h-12 shrink-0 cursor-pointer items-center justify-center gap-2 bg-violet/16 px-5 font-mono text-[13px] font-medium tracking-[0.04em] text-fg transition-colors hover:bg-violet/26 disabled:cursor-wait disabled:opacity-60"
                   >
-                    {submitting ? "Sending…" : "Request access"}
+                    <Scritto value={submitting ? "Sending…" : "Request access"} respectMotionPreference />
                     {!submitting && <span aria-hidden="true">→</span>}
                   </button>
                 </div>
