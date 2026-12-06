@@ -1,43 +1,13 @@
+import { Header } from "../Header";
 import { Mark } from "../Mark";
 import { REPO_URL, SECURITY_MD_URL, TIERS, TOC, VERSION } from "./content";
 import { Limits, RedTeam, Report, Ships, Threats, Verify } from "./sections";
-import { useActiveSection, useScrolled } from "./ui";
+import { useActiveSection } from "./ui";
 
 const IDS = TOC.map(([id]) => id);
 
 function SiteHeader() {
-  const scrolled = useScrolled();
-  return (
-    <header
-      className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ease-out ${
-        scrolled ? "glass border-border" : "border-transparent"
-      }`}
-    >
-      <div className="wrap flex h-16 items-center justify-between gap-6">
-        <span className="flex items-center gap-3">
-          <a href="/" className="flex items-center gap-2.5" aria-label="Hyperion home">
-            <Mark size={18} />
-            <span className="font-pixel text-[21px] leading-none tracking-[-0.01em]">hyperion</span>
-          </a>
-          <span className="font-mono text-[13px] text-soft" aria-hidden="true">
-            /
-          </span>
-          <span className="font-mono text-[13px] text-fg">security</span>
-        </span>
-        <nav aria-label="Primary" className="flex items-center gap-6 font-mono text-[13px] text-soft sm:gap-8">
-          <a href="/" className="hidden transition-colors duration-150 hover:text-fg sm:inline">
-            home
-          </a>
-          <a href={SECURITY_MD_URL} className="hidden transition-colors duration-150 hover:text-fg sm:inline">
-            SECURITY.md
-          </a>
-          <a href={REPO_URL} className="transition-colors duration-150 hover:text-fg">
-            github
-          </a>
-        </nav>
-      </div>
-    </header>
-  );
+  return <Header page="security" />;
 }
 
 function Intro() {
