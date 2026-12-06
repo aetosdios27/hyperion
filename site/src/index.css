@@ -34,16 +34,19 @@
   --surface: #111114;
   --raised: #16161a;
   --fg: #fafafa;
-  --soft: #a1a1aa;
-  --muted: #71717a;
+  --soft: #b4b4bd;
+  /* Lowest-contrast text colour: 5.3:1 on --bg, 5:1 on --surface (WCAG AA). */
+  --muted: #85858f;
+  /* Decorative only (rules, separators, empty ticks): never for text. */
   --faint: #3f3f46;
   /* The brand mark's two off-dots. */
   --off: #4a4d55;
   --border: rgb(255 255 255 / 0.08);
   --border-strong: rgb(255 255 255 / 0.14);
-  --violet: #7c5cff;
-  --violet-hi: #8b6bff;
-  --violet-wash: rgb(124 92 255 / 0.08);
+  --violet: #6a3cff;
+  /* Violet text: 4.9:1 on --bg. */
+  --violet-hi: #8b66ff;
+  --violet-wash: rgb(106 60 255 / 0.08);
   color-scheme: dark;
 }
 
@@ -53,6 +56,14 @@
   --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --font-pixel: "Geist Pixel", "Geist Mono", ui-monospace, monospace;
+  /* House style (Scribe, Kiban): square, bordered boxes. Only true circles stay round. */
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-2xl: 0;
 }
 
 @theme inline {
@@ -105,9 +116,9 @@
     text-wrap: balance;
   }
   h2 {
-    font-size: clamp(38px, 5.6vw, 68px);
-    letter-spacing: -0.045em;
-    line-height: 1;
+    font-size: clamp(36px, 4.6vw, 60px);
+    letter-spacing: -0.04em;
+    line-height: 1.02;
   }
   p {
     text-wrap: pretty;
@@ -134,29 +145,29 @@
 /* Mono uppercase eyebrow. */
 @utility eyebrow {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.5;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--soft);
 }
 
-/* The violet Geist Pixel accent inside a Geist Bold headline. */
+/* The violet Geist Pixel accent. Used twice on the page: the hero's "run." and the teams headline. */
 @utility pix {
   font-family: var(--font-pixel);
   font-weight: 400;
   letter-spacing: -0.01em;
-  color: var(--violet);
+  color: var(--violet-hi);
 }
 
 /* Underlined inline link. */
 @utility link {
   text-decoration: underline;
-  text-decoration-color: var(--faint);
+  text-decoration-color: var(--muted);
   text-underline-offset: 3px;
   transition: text-decoration-color 160ms var(--ease-out), color 160ms var(--ease-out);
   &:hover {
-    text-decoration-color: var(--soft);
+    text-decoration-color: var(--fg);
     color: var(--fg);
   }
 }
@@ -188,9 +199,9 @@
 .focal-chip {
   border: 1px solid rgb(139 107 255 / 0.6);
   box-shadow:
-    0 0 0 1px rgb(124 92 255 / 0.1),
+    0 0 0 1px rgb(106 60 255 / 0.1),
     0 12px 40px rgb(0 0 0 / 0.55),
-    0 0 36px rgb(124 92 255 / 0.22);
+    0 0 36px rgb(106 60 255 / 0.22);
 }
 
 /* The violet pause glyph: a filled square with two dark bars. */
@@ -199,7 +210,7 @@
   place-items: center;
   width: 13px;
   height: 13px;
-  border-radius: 2px;
+  border-radius: 0;
   background: var(--violet);
   flex: none;
 }
@@ -211,24 +222,19 @@
   border-right: 1.5px solid #0d0b18;
 }
 
-/* HUD corner-bracket buttons (matching the hero's violet reticle). */
-.hud-brackets {
+/* HUD corner brackets, used on exactly two buttons: the hero copy CTA and the teams submit.
+   The class goes on the button itself, so the brackets sit on its border box corners. */
+.hud {
   --bracket-color: var(--violet-hi);
   --bracket-size: 8px;
   --bracket-weight: 1.5px;
-}
-.hud-brackets-muted {
-  --bracket-color: var(--muted);
-}
-.hud-brackets::before,
-.hud-brackets::after {
-  content: "";
-  pointer-events: none;
-  z-index: 1;
-  position: absolute;
-  inset: 0;
+  position: relative;
   background-repeat: no-repeat;
   background-image:
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
     linear-gradient(var(--bracket-color), var(--bracket-color)),
     linear-gradient(var(--bracket-color), var(--bracket-color)),
     linear-gradient(var(--bracket-color), var(--bracket-color)),
@@ -237,27 +243,56 @@
     var(--bracket-size) var(--bracket-weight),
     var(--bracket-weight) var(--bracket-size),
     var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
     var(--bracket-weight) var(--bracket-size);
-  transition: background-size 200ms var(--ease-out);
+  background-position:
+    0 0, 0 0,
+    100% 0, 100% 0,
+    0 100%, 0 100%,
+    100% 100%, 100% 100%;
+  background-origin: border-box;
+  background-clip: border-box;
+  transition:
+    background-size 200ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
 }
-.hud-brackets::before {
-  background-position: 0 0, 0 0, 100% 100%, 100% 100%;
-}
-.hud-brackets::after {
-  background-position: 100% 0, 100% 0, 0 100%, 0 100%;
-}
-@media (hover: hover) {
-  .hud-brackets:hover {
+@media (hover: hover) and (pointer: fine) {
+  .hud:hover {
     --bracket-size: 10px;
   }
-  .hud-brackets-muted:hover {
-    --bracket-color: var(--soft);
-  }
+}
+.hud:active {
+  transform: scale(0.97);
 }
 @media (prefers-reduced-motion: reduce) {
-  .hud-brackets::before,
-  .hud-brackets::after {
+  .hud {
     transition: none;
+  }
+}
+
+/* A quiet button: hairline border, no fill. Every button except the two HUD ones. */
+@utility btn-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--soft);
+  cursor: pointer;
+  transition:
+    color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    background-color 150ms var(--ease-out);
+  &:hover {
+    color: var(--fg);
+    border-color: rgb(255 255 255 / 0.28);
+    background-color: rgb(255 255 255 / 0.03);
   }
 }
 
@@ -292,4 +327,54 @@
       opacity: 0;
     }
   }
+}
+
+/* Logo rails: two copies of the list, slid by exactly one copy's width. */
+.marquee-mask {
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+.marquee-track {
+  animation: marquee 48s linear infinite;
+}
+.marquee[data-reverse] .marquee-track {
+  animation-direction: reverse;
+  animation-duration: 56s;
+}
+[data-paused] .marquee-track,
+.marquee:hover .marquee-track {
+  animation-play-state: paused;
+}
+@keyframes marquee {
+  to {
+    transform: translateX(-50%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .marquee-track {
+    animation: none;
+    width: auto;
+    justify-content: center;
+  }
+  .marquee-track > ul {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 20px;
+  }
+  .marquee-dupe {
+    display: none;
+  }
+  .marquee-mask {
+    mask-image: none;
+  }
+}
+
+/* Wordmarks render as one flat ink so the rail reads as a set, not a sticker sheet. */
+.logo {
+  filter: brightness(0) invert(1);
+  opacity: 0.55;
+  transition: opacity 300ms ease;
+}
+.logo:hover {
+  opacity: 1;
 }
