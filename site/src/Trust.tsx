@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+import Scritto from "@scritto/react";
 import { InstallCommand } from "./InstallCommand";
 import { RED_TEAM_PR, SECURITY_PAGE, SECURITY_URL } from "./links";
 import { Section } from "./Section";
@@ -45,6 +47,25 @@ function VerdictCell({ verdict }: { verdict: Verdict }) {
 }
 
 export function Trust() {
+  const [seen, setSeen] = useState(false);
+  const countRef = useRef<HTMLAnchorElement>(null);
+
+  useEffect(() => {
+    const el = countRef.current;
+    if (!el || seen) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setSeen(true);
+          io.disconnect();
+        }
+      },
+      { threshold: 0.4 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [seen]);
+
   return (
     <Section
       id="trust"
@@ -61,11 +82,14 @@ export function Trust() {
     >
       <div className="grid gap-10">
         <a
+          ref={countRef}
           href={RED_TEAM_PR}
           className="group flex items-end gap-5 border-b border-border pb-8 transition-colors"
           aria-label="21 red-team findings fixed: read the pull request"
         >
-          <span className="font-pixel text-[clamp(72px,8vw,104px)] leading-[0.8] text-fg">21</span>
+          <span className="font-pixel text-[clamp(72px,8vw,104px)] leading-[0.8] text-fg tabular-nums">
+            <Scritto value={seen ? "21" : "00"} trend={1} respectMotionPreference />
+          </span>
           <span className="pb-1">
             <span className="block text-[19px] font-semibold tracking-[-0.015em] underline decoration-muted underline-offset-4 group-hover:decoration-fg">
               red-team findings fixed

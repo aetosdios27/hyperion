@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
+import Scritto from "@scritto/react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -77,7 +78,9 @@ export function CopyPill({ command }: { command: string }) {
       <span className="text-violet-hi select-none" aria-hidden="true">
         $
       </span>
-      <code ref={ref}>{command}</code>
+      <code ref={ref}>
+        <Scritto value={copied ? "copied" : command} respectMotionPreference />
+      </code>
       <span className="text-violet-hi/80 transition-colors group-hover:text-violet-hi">
         <CopyGlyph copied={copied} />
       </span>
@@ -106,7 +109,7 @@ function breakAfterSlashes(text: string) {
 export function InstallCommand({ command, comment }: { command: string; comment?: string }) {
   const { copied, copy, ref } = useCopy(command);
   return (
-    <div className="flex items-start gap-3 rounded-lg border border-border bg-surface py-1.5 pr-1.5 pl-4 font-mono text-[13.5px] leading-[1.6]">
+    <div className="flex items-start gap-3 border border-border bg-surface py-1.5 pr-1.5 pl-4 font-mono text-[13.5px] leading-[1.6]">
       <span aria-hidden="true" className="pt-[7px] text-violet-hi select-none">
         $
       </span>

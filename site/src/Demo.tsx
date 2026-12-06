@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useReducer, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import NumberFlow from "@number-flow/react";
 import Scritto from "@scritto/react";
 import { Mark } from "./Mark";
 
@@ -552,14 +551,10 @@ function Session({
                             <Scritto value={editing ? "EDITING" : "FROZEN"} respectMotionPreference />
                           </span>
                         </span>
-                        <NumberFlow
-                          value={state.phase === "awaiting" ? state.remaining : 0}
-                          prefix="0:"
-                          format={{ minimumIntegerDigits: 2 }}
-                          digits={{ 1: { max: 5 } }}
+                        <Scritto
+                          value={`0:${String(state.phase === "awaiting" ? state.remaining : 0).padStart(2, "0")}`}
                           trend={-1}
-                          transformTiming={{ duration: 250, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }}
-                          opacityTiming={{ duration: 150, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }}
+                          respectMotionPreference
                           className="text-muted tabular-nums"
                         />
                       </div>
@@ -617,7 +612,9 @@ function Session({
                     >
                       <div className="flex items-center justify-between">
                         <span className="text-soft">decision</span>
-                        <span className="text-fg">{heldStatus.text}</span>
+                        <span className="text-fg">
+                          <Scritto value={heldStatus.text} respectMotionPreference />
+                        </span>
                       </div>
                       <div className="mt-1 text-muted">
                         {outcome.phase === "denied" || outcome.phase === "timedOut"
@@ -659,7 +656,9 @@ function Session({
                     >
                       <span className="w-[7ch] text-muted">{row.method}</span>
                       <span className="min-w-0 flex-1 truncate text-soft">{row.target}</span>
-                      <span className={heldStatus.tone ? TONE[heldStatus.tone] : ""}>{heldStatus.text}</span>
+                      <span className={heldStatus.tone ? TONE[heldStatus.tone] : ""}>
+                        <Scritto value={heldStatus.text} respectMotionPreference />
+                      </span>
                     </motion.li>
                   ))}
               </ol>
