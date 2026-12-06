@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="hyperion. Let it run. Your agent calls real APIs holding fake keys; anything your policy names freezes mid-flight until you approve it." src="assets/brand/png/readme-cover.png" width="100%">
+  <img alt="hyperion. Let it run. A request frozen mid-flight: DELETE api.github.com/repos/acme/prod, held until you approve or deny." src="assets/brand/png/readme-cover.png" width="100%">
 </p>
 
 # Hyperion

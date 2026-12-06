@@ -19,7 +19,7 @@ spell out `-light` / `-dark`.
 | Mark alone | `svg/mark.svg`, `svg/mark-dark.svg`; PNGs at 64 / 256 / 1024 |
 | App icon (tile) | `svg/app-icon.svg`, `svg/app-icon-dark.svg`; PNGs at 16–1024 |
 | Favicon | `favicon.ico` (16/32/48), `svg/favicon-adaptive.svg` (follows the browser theme) |
-| README cover | `png/readme-cover.png` (3200×1680, dark; source `src/readme-cover.html`) |
+| README banner | `png/readme-cover.png` (3200×880, dark, transparent rounded corners; source `src/readme-cover.html`) |
 | Compact header | `svg/banner-light.svg` + `svg/banner-dark.svg` in a `<picture>` |
 | Link previews (Open Graph) | `png/og-light.png`, `png/og-dark.png` (1200×630) |
 | GitHub social preview | `png/social-preview-dark.png` or `-light` (1280×640; upload in repo Settings) |
@@ -67,14 +67,17 @@ embedded web UI serves from `ui/public/`.
 
 ### README cover
 
-`png/readme-cover.png` is rendered from `src/readme-cover.html` with headless Chromium. It uses
-the site's Geist, Geist Mono and Geist Pixel fonts from `site/public/fonts/`, an obsidian ground
-(`#09090B`) and a single violet accent (`#7C5CFF`) for the paused request. The mosaic is seeded,
-so re-renders are identical:
+`png/readme-cover.png` is a 1600×440 banner rendered at 2x from `src/readme-cover.html` with
+headless Chromium. It uses the site's Geist, Geist Mono and Geist Pixel fonts from
+`site/public/fonts/`, an obsidian ground (`#09090B`) inside a 16px rounded frame with a hairline
+border, and a single violet accent (`#7C5CFF`) for the paused request. The corners are transparent
+so it sits cleanly in both GitHub themes. Keep it to the lockup, one mono line and one callout:
+the README body carries the explanation. The mosaic is seeded, so re-renders are identical:
 
 ```bash
 chromium --headless=new --hide-scrollbars --force-device-scale-factor=2 \
-  --window-size=1600,840 --virtual-time-budget=4000 \
+  --default-background-color=00000000 \
+  --window-size=1600,440 --virtual-time-budget=4000 \
   --screenshot=assets/brand/png/readme-cover.png \
   "file://$PWD/assets/brand/src/readme-cover.html"
 ```
