@@ -1,11 +1,5 @@
 import type { ReactNode } from "react";
 
-const TONES = {
-  base: "",
-  grid: "dot-grid",
-  raised: "bg-elevated shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]",
-} as const;
-
 /**
  * A numbered page section. `split` puts the heading in a left column and the content on the right;
  * `stack` puts a two-column heading (title left, lede right) above full-width content.
@@ -18,7 +12,6 @@ export function Section({
   lede,
   layout = "split",
   rule = true,
-  tone = "base",
   children,
 }: {
   id: string;
@@ -29,8 +22,6 @@ export function Section({
   layout?: "split" | "stack";
   /** A hairline above the section. Off for the first section, which follows the hero art. */
   rule?: boolean;
-  /** The section's ground. Alternating grounds pace the page: obsidian, dot grid, elevated. */
-  tone?: "base" | "grid" | "raised";
   children: ReactNode;
 }) {
   const eyebrow = (
@@ -50,7 +41,7 @@ export function Section({
     <section
       id={id}
       aria-labelledby={`${id}-title`}
-      className={`${rule ? "border-t border-border" : ""} ${TONES[tone]}`}
+      className={rule ? "border-t border-border" : undefined}
     >
       <div className="wrap py-20 sm:py-24">
         {layout === "split" ? (

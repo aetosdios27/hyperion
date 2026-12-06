@@ -122,7 +122,7 @@ export function Install() {
     <section id="install" aria-labelledby="install-title" className="border-t border-border">
       <div className="wrap">
         {/* Rails line up with the footer's hairline grid below. */}
-        <div className="dot-grid border-x border-border px-4 py-24 text-center sm:px-10 sm:py-32">
+        <div className="border-x border-border px-4 py-24 text-center sm:px-10 sm:py-32">
           <p className="eyebrow">
             <span className="text-quiet">08</span>
             <span className="px-2 text-faint">·</span>

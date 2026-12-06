@@ -71,7 +71,6 @@ export function Trust() {
       id="trust"
       n="06"
       label="trust"
-      tone="raised"
       title="What it stops, and what it doesn't."
       lede={
         <p>

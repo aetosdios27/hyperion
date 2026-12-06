@@ -28,13 +28,11 @@
   font-display: swap;
 }
 
-/* Obsidian + violet. One accent, everything else is ink on black. */
+/* AMOLED black + electric violet. One accent, everything else is ink on true black. */
 :root {
-  --bg: #09090b;
-  --surface: #111114;
-  --raised: #16161a;
-  /* A stepped-up section ground between --bg and --surface. */
-  --elevated: #0f0f13;
+  --bg: #000000;
+  --surface: #0a0a0c;
+  --raised: #111115;
   /* Four text tiers. Each step down is a step back in the story.
      T1 headlines, strong phrases, active commands. */
   --fg: #fafafa;
@@ -81,7 +79,6 @@
   --color-soft: var(--soft);
   --color-muted: var(--muted);
   --color-quiet: var(--quiet);
-  --color-elevated: var(--elevated);
   --color-faint: var(--faint);
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
@@ -170,23 +167,6 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
-}
-
-/* A 24px dot grid behind a section's content, fading out toward its edges. */
-@utility dot-grid {
-  position: relative;
-  isolation: isolate;
-  &::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image: radial-gradient(rgb(255 255 255 / 0.07) 1px, transparent 1px);
-    background-size: 24px 24px;
-    background-position: center top;
-    mask-image: radial-gradient(ellipse 75% 80% at 50% 45%, #000 25%, transparent 100%);
-  }
 }
 
 /* The violet Geist Pixel accent. Used twice on the page: the hero's "run." and the teams headline. */
@@ -422,10 +402,8 @@
   z-index: -1;
   pointer-events: none;
   background-image:
-    radial-gradient(rgb(9 9 11 / 0.14) 1px, transparent 1px),
-    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.18), transparent 60%),
+    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.2), transparent 60%),
     radial-gradient(ellipse 70% 80% at 100% 100%, rgb(9 9 11 / 0.08), transparent 70%);
-  background-size: 24px 24px, 100% 100%, 100% 100%;
 }
 .band ::selection {
   background: #09090b;

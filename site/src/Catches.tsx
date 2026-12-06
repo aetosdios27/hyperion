@@ -53,7 +53,6 @@ export function Catches() {
       id="catches"
       n="03"
       label="on the wire"
-      tone="raised"
       layout="stack"
       title="What it catches."
       lede={<p>Three real failure modes and what came back on the wire. Verified terminal output, not mockups.</p>}

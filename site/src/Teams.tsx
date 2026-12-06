@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import Scritto from "@scritto/react";
+import { SmoothInput } from "./SmoothInput";
 
 const PILLARS = [
   {
@@ -81,7 +82,7 @@ export function Teams() {
   }
 
   return (
-    <section id="teams" aria-labelledby="teams-title" className="dot-grid border-t border-border">
+    <section id="teams" aria-labelledby="teams-title" className="border-t border-border">
       <div className="wrap py-20 sm:py-24">
         <div className="grid gap-12 lg:grid-cols-12 lg:items-center lg:gap-16">
           <div className="lg:col-span-6">
@@ -110,15 +111,15 @@ export function Teams() {
                 <div className="flex flex-col gap-2 sm:flex-row sm:gap-0">
                   <label className="min-w-0 flex-1">
                     <span className="sr-only">Work email</span>
-                    <input
+                    <SmoothInput
                       type="email"
                       name="email"
                       required
                       autoComplete="email"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={setEmail}
                       placeholder="you@company.com"
-                      className="h-12 w-full border border-border-strong bg-surface px-4 font-mono text-[13.5px] text-fg placeholder:text-muted transition-colors focus:border-violet-hi focus:outline-none sm:border-r-0"
+                      className="h-12 w-full border border-border-strong bg-surface px-4 font-mono text-[13.5px] text-fg placeholder:text-muted transition-[border-color,box-shadow] duration-150 focus:border-violet-hi focus:shadow-[inset_0_0_0_1px_rgb(139_102_255/0.35)] focus:outline-none sm:border-r-0"
                     />
                   </label>
 
