@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
