@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -237,6 +237,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             let default_addr: SocketAddr = "127.0.0.1:0".parse()?;
             let args = RunArgs {
+                push: false,
                 config: None,
                 presets: Vec::new(),
                 no_default_preset: false,
@@ -403,6 +404,7 @@ fn cmd_secret(data_dir: &Path, args: SecretArgs) -> Result<()> {
         SecretCommand::List => cmd_secret_list(data_dir),
         SecretCommand::Rm(args) if args.webhook => cmd_notify_rm_secret(data_dir),
         SecretCommand::Rm(rm_args) => cmd_secret_rm(data_dir, rm_args),
+        SecretCommand::Export(args) => cmd_secret_export(data_dir, &args.name),
     }
 }
 
@@ -536,6 +538,85 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
         )
         .into())
     }
+}
+
+fn cmd_secret_export(data_dir: &Path, raw_name: &str) -> Result<()> {
+    if std::env::var_os("HYPERION_ACTIVE").is_some() {
+        bail!("secret export is disabled inside a Hyperion-managed session");
+    }
+
+    let (name, placeholder) = normalize_secret_name(raw_name)?;
+    let (tty_input, mut tty_output) = export_terminal()?;
+    write!(
+        tty_output,
+        "Export real value of {name} to stdout? Type 'yes' to confirm: "
+    )
+    .and_then(|()| tty_output.flush())
+    .context("could not prompt on the controlling terminal")?;
+
+    let mut answer = Vec::new();
+    io::BufReader::new(tty_input.take(5))
+        .read_until(b'\n', &mut answer)
+        .context("could not read confirmation from the controlling terminal")?;
+    if !matches!(answer.as_slice(), b"yes\n" | b"yes\r\n") {
+        bail!("secret export was not confirmed");
+    }
+
+    // Use an unbuffered handle so stdout's line buffer cannot retain a copy of the secret.
+    #[cfg(unix)]
+    let stdout = std::os::fd::AsFd::as_fd(&io::stdout())
+        .try_clone_to_owned()
+        .map(fs::File::from);
+    #[cfg(windows)]
+    let stdout = std::os::windows::io::AsHandle::as_handle(&io::stdout())
+        .try_clone_to_owned()
+        .map(fs::File::from);
+    #[cfg(not(any(unix, windows)))]
+    let stdout: io::Result<fs::File> = Err(io::ErrorKind::Unsupported.into());
+    let mut stdout = stdout.context("could not open an unbuffered handle to stdout")?;
+
+    let vault = crate::storage::open_vault_readonly(data_dir)?;
+    let secret = vault
+        .get(&placeholder)
+        .with_context(|| format!("failed to read secret {name}"))?;
+    let result = stdout.write_all(secret.expose().as_bytes());
+    drop(secret); // SecretValue zeroizes its buffer on drop, including on write failure.
+    result.context("could not write secret to stdout")
+}
+
+fn export_terminal() -> Result<(fs::File, fs::File)> {
+    const REQUIRED: &str = "secret export requires an interactive controlling terminal";
+    #[cfg(unix)]
+    {
+        use rustix::process::getpgrp;
+        use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
+
+        let tty = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .context(REQUIRED)?;
+        if tcgetpgrp(&tty).context(REQUIRED)? != getpgrp() {
+            bail!("{REQUIRED} in the foreground");
+        }
+        tcflush(&tty, QueueSelector::IFlush).context(REQUIRED)?;
+        let output = tty.try_clone().context(REQUIRED)?;
+        Ok((tty, output))
+    }
+    #[cfg(windows)]
+    {
+        let input = fs::File::open("CONIN$").context(REQUIRED)?;
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .open("CONOUT$")
+            .context(REQUIRED)?;
+        if !input.is_terminal() || !output.is_terminal() {
+            bail!("{REQUIRED}");
+        }
+        Ok((input, output))
+    }
+    #[cfg(not(any(unix, windows)))]
+    bail!("{REQUIRED}");
 }
 
 fn cmd_notify(data_dir: &Path, args: NotifyArgs) -> Result<()> {
@@ -1048,6 +1129,8 @@ pub(crate) struct DaemonStartOptions {
     /// When `true` (`hyp run --strict`), tighten `defaults.unmatched_action` from `Allow` to
     /// `Freeze` so unmatched hosts cannot silently exfiltrate data.
     pub(crate) strict_unmatched_freeze: bool,
+    /// Allow individual requests to escalate Ghost Credential use on unpinned hosts.
+    pub(crate) allow_push: bool,
 }
 
 pub(crate) fn has_operator_terminal() -> bool {
@@ -1277,6 +1360,7 @@ pub(crate) async fn start_daemon(params: DaemonStartParams<'_>) -> Result<Runnin
         DaemonStartOptions {
             write_control_token: true,
             strict_unmatched_freeze: false,
+            allow_push: false,
         },
     )
     .await
@@ -1387,7 +1471,8 @@ pub(crate) async fn start_daemon_with_options(
         params.vault,
         Arc::clone(&coordinator),
         ledger,
-    );
+    )
+    .with_allow_push(options.allow_push);
     if let Some(lease_id) = params.session_lease_id {
         shared = shared.with_session_lease(lease_id);
     }
@@ -1968,6 +2053,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
         DaemonStartOptions {
             write_control_token: false,
             strict_unmatched_freeze: args.strict,
+            allow_push: args.push,
         },
     )
     .await?;
@@ -2926,6 +3012,59 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{merge_no_proxy, with_shutdown_cancellation};
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_export_rejects_piped_confirmation_without_a_controlling_tty() {
+        use std::io::Write;
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        use hyperion_core::{EncryptedFileVault, SecretValue, SecretVault};
+
+        const CHILD_HOME: &str = "HYP_TEST_EXPORT_NO_TTY_HOME";
+        const SECRET: &str = "fake-export-fixture-321";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            rustix::process::setsid().expect("detach from controlling terminal");
+            let err = super::cmd_secret_export(Path::new(&home), "HYP_GHOST_STRIPE_KEY")
+                .expect_err("export must fail without a controlling terminal");
+            assert!(err.to_string().contains("interactive controlling terminal"));
+            return;
+        }
+
+        let home = tempfile::tempdir().expect("test home");
+        let key = [42u8; 32];
+        std::fs::write(home.path().join("vault.key"), key).expect("test vault key");
+        EncryptedFileVault::new(home.path().join("vault.enc"), key)
+            .set("HYP_GHOST_STRIPE_KEY", SecretValue::new(SECRET))
+            .expect("seed export fixture");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "commands::tests::secret_export_rejects_piped_confirmation_without_a_controlling_tty",
+                "--nocapture",
+            ])
+            .env(CHILD_HOME, home.path())
+            .env("HYPERION_NO_KEYRING", "1")
+            .env_remove("HYPERION_ACTIVE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn test without controlling terminal");
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(b"yes\n")
+            .expect("pipe confirmation");
+        let output = child.wait_with_output().expect("child result");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "test did not run: {stdout}");
+        assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET));
+    }
 
     #[test]
     fn strict_tightens_unmatched_allow_to_freeze_and_preserves_deny_from_single_snapshot() {

@@ -234,11 +234,15 @@ pub struct ApprovalMetadata {
     pub body_redacted: bool,
 }
 
+/// Approval rule for sending a Ghost Credential to an unpinned host in push mode.
+pub const PUSH_UNPINNED_SECRET_RULE_ID: &str = "push-unpinned-secret";
+
 /// Built-in guards with destructive effects, including rows from before approval metadata.
 pub fn is_destructive_rule(rule_id: &str) -> bool {
     (rule_id.starts_with("preset-") && rule_id.ends_with("-deletes"))
         || rule_id.starts_with("pg-destructive-")
         || rule_id == crate::GIT_FORCE_PUSH_RULE_ID
+        || rule_id == PUSH_UNPINNED_SECRET_RULE_ID
         || rule_id == "redis-destructive-flush"
         || matches!(
             rule_id

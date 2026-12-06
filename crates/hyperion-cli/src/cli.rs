@@ -241,6 +241,9 @@ pub enum SecretCommand {
 
     /// Remove a Ghost Credential or the webhook signing secret.
     Rm(SecretRmArgs),
+
+    /// Write a real Ghost Credential to stdout after confirmation on the controlling terminal.
+    Export(SecretExportArgs),
 }
 
 #[derive(Debug, Args)]
@@ -281,6 +284,12 @@ pub struct SecretRmArgs {
     /// Remove the HMAC secret that signs escalation webhooks.
     #[arg(long)]
     pub webhook: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecretExportArgs {
+    /// Secret name (e.g. STRIPE_API_KEY or HYP_GHOST_STRIPE_API_KEY).
+    pub name: String,
 }
 
 #[derive(Debug, Args)]
@@ -780,6 +789,10 @@ pub struct DockerRunArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    /// Require approval for each request that sends a Ghost Credential to an unpinned host.
+    #[arg(long)]
+    pub push: bool,
+
     /// Path to hyperion.toml policy configuration.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,

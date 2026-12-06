@@ -50,6 +50,49 @@ fn shorthand_accepts_run_flags_before_the_child() {
 }
 
 #[test]
+fn push_parses_in_shorthand_and_explicit_run() {
+    let args = run(&[
+        "--push",
+        "vercel",
+        "env",
+        "add",
+        "GEMINI_API_KEY",
+        "production",
+    ]);
+    assert!(args.push);
+    assert_eq!(
+        args.cmd,
+        ["vercel", "env", "add", "GEMINI_API_KEY", "production"]
+    );
+
+    let args = run(&[
+        "run",
+        "--push",
+        "--",
+        "fly",
+        "secrets",
+        "set",
+        "KEY=HYP_GHOST_KEY",
+    ]);
+    assert!(args.push);
+    assert_eq!(args.cmd, ["fly", "secrets", "set", "KEY=HYP_GHOST_KEY"]);
+
+    let args = run(&["run", "--", "fly", "--push"]);
+    assert!(!args.push);
+    assert_eq!(args.cmd, ["fly", "--push"]);
+}
+
+#[test]
+fn secret_export_parses_a_required_name() {
+    assert!(matches!(
+        parse(&["secret", "export", "HYP_GHOST_STRIPE_KEY"]).command,
+        Command::Secret(SecretArgs { command: SecretCommand::Export(args) })
+            if args.name == "HYP_GHOST_STRIPE_KEY"
+    ));
+    assert!(Cli::try_parse_from(["hyp", "secret", "export"]).is_err());
+}
+
+#[test]
 fn shorthand_preserves_globals_legacy_flags_and_child_passthrough() {
     for dir in [&["--dir", "/tmp/hyp"][..], &["--dir=/tmp/hyp"][..]] {
         let mut argv = dir.to_vec();
