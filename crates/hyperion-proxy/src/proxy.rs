@@ -769,6 +769,14 @@ impl HyperionProxyHandler {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
+        let (audit_path, audit_host) = {
+            let scrubber = approval_scrubber(self.shared.vault.as_ref());
+            (
+                scrub_preview_text(scrubber.as_ref(), &path),
+                scrub_preview_text(scrubber.as_ref(), &sanitize_host_for_audit(&host)),
+            )
+        };
+
         // Gateway ingress runs before the body is read, so an unauthenticated client cannot
         // make the gateway buffer anything. Inside a tunnel, the lease that authenticated the
         // CONNECT is bound to every request; any credentials sent inside are ignored.
@@ -794,13 +802,12 @@ impl HyperionProxyHandler {
             match admitted {
                 Ok(lease_id) => Some(lease_id),
                 Err(denial) => {
-                    let sanitized_host = sanitize_host_for_audit(&host);
                     let row = AuditEvent {
                         id: request_id,
                         ts_ms,
                         method,
-                        host: sanitized_host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: None,
                         ghost_placeholders: Vec::new(),
@@ -833,8 +840,8 @@ impl HyperionProxyHandler {
                 id: request_id,
                 ts_ms,
                 method,
-                host,
-                path,
+                host: audit_host,
+                path: audit_path,
                 action: PolicyAction::Deny,
                 rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                 ghost_placeholders: Vec::new(),
@@ -857,8 +864,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: None,
                     ghost_placeholders: Vec::new(),
@@ -877,8 +884,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: None,
                     ghost_placeholders: Vec::new(),
@@ -932,8 +939,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                         ghost_placeholders: placeholders,
@@ -954,7 +961,8 @@ impl HyperionProxyHandler {
         let mut effective_rule_id = policy_match.rule_id;
         let mut effective_rule_description = policy_match.rule_description;
         let mut rule_label = policy_match.rule_label;
-        let mut destructive = policy_match.destructive
+        let mut destructive = method.eq_ignore_ascii_case("DELETE")
+            || policy_match.destructive
             || effective_rule_id
                 .as_deref()
                 .is_some_and(is_destructive_rule);
@@ -978,8 +986,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(rule_id),
                         ghost_placeholders: vec![broker.placeholder().to_owned()],
@@ -1079,8 +1087,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1094,8 +1102,11 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
-                let preview =
-                    ApprovalPreview::new(self.shared.vault.as_ref(), &headers_vec, &body_bytes);
+                let preview = ApprovalPreview::new(
+                    approval_scrubber(self.shared.vault.as_ref()).as_ref(),
+                    &headers_vec,
+                    &body_bytes,
+                );
                 let mut freeze_req = FreezeRequest {
                     approval: ApprovalMetadata {
                         scheme: meta.scheme.clone(),
@@ -1104,8 +1115,8 @@ impl HyperionProxyHandler {
                         body_redacted: preview.body != body_bytes,
                     },
                     method: method.clone(),
-                    host: preview.target_text(&sanitize_host_for_audit(&host)),
-                    path: preview.target_text(&path),
+                    host: audit_host.clone(),
+                    path: audit_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1113,8 +1124,6 @@ impl HyperionProxyHandler {
                     body: preview.body,
                     timeout_secs: policy_match.timeout_secs,
                 };
-                // The parked request only needs the scrubbed preview, not the vault values.
-                drop(preview.scrubber);
                 if aws_brokered.is_some() {
                     // A verified, classified AWS request must be forwarded exactly as
                     // inspected: Edit is refused like other non-HTTP-editable escalations.
@@ -1131,8 +1140,8 @@ impl HyperionProxyHandler {
                     id: request_id.clone(),
                     ts_ms,
                     method: method.clone(),
-                    host: host.clone(),
-                    path: path.clone(),
+                    host: audit_host.clone(),
+                    path: audit_path.clone(),
                     action: PolicyAction::Freeze,
                     rule_id: effective_rule_id.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1168,8 +1177,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1199,8 +1208,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Deny,
                             rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                             ghost_placeholders: placeholders,
@@ -1241,8 +1250,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1263,8 +1272,8 @@ impl HyperionProxyHandler {
                             id: request_id,
                             ts_ms,
                             method,
-                            host,
-                            path,
+                            host: audit_host,
+                            path: audit_path,
                             action: PolicyAction::Freeze,
                             rule_id: effective_rule_id,
                             ghost_placeholders: placeholders,
@@ -1296,8 +1305,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                     ghost_placeholders: placeholders,
@@ -1316,8 +1325,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: PolicyAction::Deny,
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                     ghost_placeholders: placeholders,
@@ -1362,8 +1371,8 @@ impl HyperionProxyHandler {
                 id: request_id,
                 ts_ms,
                 method,
-                host,
-                path,
+                host: audit_host,
+                path: audit_path,
                 action: PolicyAction::Deny,
                 rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                 ghost_placeholders: placeholders,
@@ -1392,8 +1401,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: effective_action,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1421,8 +1430,8 @@ impl HyperionProxyHandler {
                     id: request_id,
                     ts_ms,
                     method,
-                    host,
-                    path,
+                    host: audit_host,
+                    path: audit_path,
                     action: effective_action,
                     rule_id: effective_rule_id,
                     ghost_placeholders: placeholders,
@@ -1474,8 +1483,8 @@ impl HyperionProxyHandler {
                                 id: request_id,
                                 ts_ms,
                                 method,
-                                host,
-                                path,
+                                host: audit_host,
+                                path: audit_path,
                                 action: effective_action,
                                 rule_id: effective_rule_id,
                                 ghost_placeholders: placeholders,
@@ -1500,8 +1509,8 @@ impl HyperionProxyHandler {
                                 id: request_id,
                                 ts_ms,
                                 method,
-                                host,
-                                path,
+                                host: audit_host,
+                                path: audit_path,
                                 action: effective_action,
                                 rule_id: effective_rule_id,
                                 ghost_placeholders: placeholders,
@@ -1530,8 +1539,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: effective_action,
                         rule_id: effective_rule_id,
                         ghost_placeholders: placeholders,
@@ -1594,8 +1603,8 @@ impl HyperionProxyHandler {
                         id: request_id,
                         ts_ms,
                         method,
-                        host,
-                        path,
+                        host: audit_host,
+                        path: audit_path,
                         action: PolicyAction::Deny,
                         rule_id: Some(crate::aws_broker::AWS_BROKER_RULE_ID.to_owned()),
                         ghost_placeholders: placeholders,
@@ -1628,8 +1637,8 @@ impl HyperionProxyHandler {
             started_at,
             ts_ms,
             method,
-            host,
-            path,
+            host: audit_host,
+            path: audit_path,
             action: effective_action,
             rule_id: effective_rule_id,
             ghost_placeholders: injected_placeholders,
@@ -2612,35 +2621,12 @@ fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
 
 /// Produces a display-only snapshot. The original request is kept intact while held.
 struct ApprovalPreview {
-    scrubber: Option<StreamScrubber>,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
 impl ApprovalPreview {
-    fn new(vault: &dyn SecretVault, headers: &[(String, String)], body: &[u8]) -> Self {
-        const MAX_PREVIEW_SECRETS: usize = 256;
-        const MAX_SECRET_BYTES: usize = 8192;
-
-        let scrubber = (|| {
-            let names = vault.list().ok()?;
-            if names.len() > MAX_PREVIEW_SECRETS {
-                return None;
-            }
-            let mut secrets = Vec::with_capacity(names.len());
-            for placeholder in names {
-                let secret = vault.get(&placeholder).ok()?;
-                if secret.expose().len() > MAX_SECRET_BYTES {
-                    return None;
-                }
-                secrets.push(InjectedSecret {
-                    placeholder,
-                    secret,
-                });
-            }
-            Some(StreamScrubber::new(&secrets))
-        })();
-
+    fn new(scrubber: Option<&StreamScrubber>, headers: &[(String, String)], body: &[u8]) -> Self {
         let mut preview_headers = BTreeMap::new();
         for (name, value) in headers {
             if is_hop_by_hop_header(name)
@@ -2672,7 +2658,7 @@ impl ApprovalPreview {
             {
                 "[REDACTED]".to_owned()
             } else {
-                scrub_preview_text(scrubber.as_ref(), value)
+                scrub_preview_text(scrubber, value)
             };
             preview_headers
                 .entry(name.clone())
@@ -2683,19 +2669,35 @@ impl ApprovalPreview {
                 .or_insert(value);
         }
         let body = scrubber
-            .as_ref()
             .and_then(|scrubber| scrubber.scrub_message(body, MAX_REQUEST_BODY_BYTES))
             .unwrap_or_default();
         Self {
-            scrubber,
             headers: preview_headers,
             body,
         }
     }
+}
 
-    fn target_text(&self, value: &str) -> String {
-        scrub_preview_text(self.scrubber.as_ref(), value)
+fn approval_scrubber(vault: &dyn SecretVault) -> Option<StreamScrubber> {
+    const MAX_PREVIEW_SECRETS: usize = 256;
+    const MAX_SECRET_BYTES: usize = 8192;
+
+    let names = vault.list().ok()?;
+    if names.len() > MAX_PREVIEW_SECRETS {
+        return None;
     }
+    let mut secrets = Vec::with_capacity(names.len());
+    for placeholder in names {
+        let secret = vault.get(&placeholder).ok()?;
+        if secret.expose().len() > MAX_SECRET_BYTES {
+            return None;
+        }
+        secrets.push(InjectedSecret {
+            placeholder,
+            secret,
+        });
+    }
+    Some(StreamScrubber::new(&secrets))
 }
 
 fn scrub_preview_text(scrubber: Option<&StreamScrubber>, input: &str) -> String {

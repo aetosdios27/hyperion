@@ -1027,6 +1027,7 @@ async fn uri_only_custom_placeholder_goes_through_tofu_first_use_approval() {
                 .expect("clock")
                 .as_millis() as u64,
         )
+        .await
         .expect("deny");
 
     match task.await.expect("join") {

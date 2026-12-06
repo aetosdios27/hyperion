@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use crossterm::cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -26,7 +29,8 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyperion_core::{
     DecisionAction, DecisionRequest, DecisionResponse, EscalationDetail, EscalationStatus,
-    GhostEngine, MAX_REQUEST_BODY_BYTES, WsServerEvent, is_valid_placeholder,
+    GhostEngine, MAX_BODY_PREVIEW_BYTES, MAX_REQUEST_BODY_BYTES, WsServerEvent,
+    is_valid_placeholder,
 };
 use hyperion_proxy::EscalationCoordinator;
 use hyperion_proxy::escalate::PROTOCOL_HEADER;
@@ -784,7 +788,18 @@ fn sanitize_headline(input: &str) -> String {
     hyperion_core::sanitize_untrusted_line(input, MAX_HEADLINE_CHARS)
 }
 
-fn intent_for_detail(detail: &EscalationDetail) -> RequestIntent {
+fn prompt_intent(detail: &EscalationDetail, state: &PromptViewState) -> RequestIntent {
+    if state.edited_body.is_some() || state.show_payload {
+        return RequestIntent {
+            headline: if state.edited_body.is_some() {
+                "Review edited request".to_owned()
+            } else {
+                "Review request details".to_owned()
+            },
+            detail_line: None,
+        };
+    }
+
     if detail.rule_id.as_deref() == Some("tofu-secret-host-pin")
         && !detail.ghost_placeholders.is_empty()
     {
@@ -981,6 +996,21 @@ fn clip_text(input: &str, cells: usize) -> String {
     }
 }
 
+fn prompt_body_preview<'a>(
+    detail: &'a EscalationDetail,
+    state: &'a PromptViewState,
+) -> (Option<&'a str>, bool) {
+    if let Some(edited) = state.edited_body.as_deref() {
+        let mut end = edited.len().min(MAX_BODY_PREVIEW_BYTES);
+        while !edited.is_char_boundary(end) {
+            end -= 1;
+        }
+        (Some(&edited[..end]), end < edited.len())
+    } else {
+        (detail.body_preview.as_deref(), detail.body_truncated)
+    }
+}
+
 /// Renders the native terminal permission card as a string with `\n` line separators.
 pub fn render_card(
     detail: &EscalationDetail,
@@ -1003,7 +1033,7 @@ pub fn render_card(
         paint(DIM, format!("{} left", term::duration_secs(remaining_secs)))
     };
 
-    let intent = intent_for_detail(detail);
+    let intent = prompt_intent(detail, state);
 
     let mut lines: Vec<String> = Vec::with_capacity(24);
     lines.push(String::new());
@@ -1075,19 +1105,17 @@ pub fn render_card(
         }
 
         lines.push(String::new());
-        let body_label = if state.edited_body.is_some() {
+        let (active_body, body_truncated) = prompt_body_preview(detail, state);
+        let body_label = if state.edited_body.is_some() && body_truncated {
+            "body (edited, truncated)"
+        } else if state.edited_body.is_some() {
             "body (edited)"
-        } else if detail.body_truncated {
+        } else if body_truncated {
             "body (truncated)"
         } else {
             "body"
         };
         lines.push(format!("  {}", paint(DIM, body_label)));
-        let active_body = if state.edited_body.is_some() {
-            Some("<edited body omitted from terminal preview>")
-        } else {
-            detail.body_preview.as_deref()
-        };
         // Raw payload view. Payload text is escaped (never stripped), and every indicator
         // lives in a gutter column outside the payload, so distinct wire bodies never render
         // identically: `│` = full line, `›` = line clipped to the card width, and annotation
@@ -1418,7 +1446,7 @@ impl TerminalPromptGuard {
                 PromptDisplayMode::InlineDrawer => {
                     let _ = clear_drawer(&mut out, self.drawn_rows);
                     self.drawn_rows = 0;
-                    let _ = execute!(out, Show);
+                    let _ = execute!(out, DisableBracketedPaste, Show);
                 }
             }
             let _ = disable_raw_mode();
@@ -1489,6 +1517,7 @@ impl DecisionBackend {
                 ..
             } => coordinator
                 .decide(id, token, req, term::now_ms())
+                .await
                 .map_err(|err| anyhow::anyhow!("{err}")),
         }
     }
@@ -1692,6 +1721,166 @@ fn read_prompt_event() -> io::Result<Option<Event>> {
     }
 }
 
+// A drawer accepts single keys and discards bracketed paste without ever buffering its text.
+#[cfg(unix)]
+#[derive(Default)]
+struct DrawerInput {
+    escape: [u8; 16],
+    escape_len: usize,
+    in_paste: bool,
+}
+
+#[cfg(unix)]
+impl DrawerInput {
+    fn read(&mut self) -> io::Result<Option<Event>> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let stdin = io::stdin();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 160_000_000,
+        };
+        if poll(&mut fds, Some(&timeout))? == 0 {
+            if self.escape_len == 1 && !self.in_paste {
+                self.escape_len = 0;
+                return Ok(Some(Event::Key(KeyCode::Esc.into())));
+            }
+            return Ok(None);
+        }
+        if fds[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut bytes = [0u8; 1024];
+        let len = rustix::io::read(&stdin, &mut bytes)?;
+        Ok(self.feed(&bytes[..len]).map(Event::Key))
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Option<KeyEvent> {
+        let mut key = None;
+        for &byte in bytes {
+            if let Some(next) = self.feed_byte(byte) {
+                key.get_or_insert(next);
+            }
+        }
+        key
+    }
+
+    fn feed_byte(&mut self, byte: u8) -> Option<KeyEvent> {
+        if byte == 0x1b {
+            self.escape[0] = byte;
+            self.escape_len = 1;
+            return None;
+        }
+        if self.escape_len == 0 {
+            return if self.in_paste {
+                None
+            } else {
+                drawer_key(byte)
+            };
+        }
+
+        if let Some(slot) = self.escape.get_mut(self.escape_len) {
+            *slot = byte;
+            self.escape_len += 1;
+        }
+        if self.escape_len == 2 && matches!(byte, b'[' | b'O') {
+            return None;
+        }
+        if self.escape_len > 2 && !(0x40..=0x7e).contains(&byte) {
+            return None;
+        }
+
+        let escape = &self.escape[..self.escape_len];
+        self.escape_len = 0;
+        match escape {
+            b"\x1b[200~" => self.in_paste = true,
+            b"\x1b[201~" => self.in_paste = false,
+            _ if !self.in_paste => return drawer_enhanced_key(escape),
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+fn drawer_key(byte: u8) -> Option<KeyEvent> {
+    let (code, modifiers) = match byte {
+        b'\r' | b'\n' => (KeyCode::Enter, KeyModifiers::NONE),
+        0x03 => (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        0x04 => (KeyCode::Char('d'), KeyModifiers::CONTROL),
+        0x1d => (KeyCode::Char(']'), KeyModifiers::CONTROL),
+        b'a'..=b'z' => (KeyCode::Char(char::from(byte)), KeyModifiers::NONE),
+        b'A'..=b'Z' => (KeyCode::Char(char::from(byte)), KeyModifiers::SHIFT),
+        _ => return None,
+    };
+    Some(KeyEvent::new(code, modifiers))
+}
+
+// A child TUI can leave the terminal in enhanced keyboard mode. Accept its CSI-u
+// press events and discard repeats, releases, and unknown sequences.
+#[cfg(unix)]
+fn drawer_enhanced_key(escape: &[u8]) -> Option<KeyEvent> {
+    let fields = std::str::from_utf8(escape.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?).ok()?;
+    let (code, modifiers) = fields.split_once(';').unwrap_or((fields, "1"));
+    let (modifier, kind) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
+    if kind != "1" {
+        return None;
+    }
+    let byte = code.split(':').next()?.parse::<u8>().ok()?;
+    let bits = modifier.parse::<u8>().ok()?.checked_sub(1)?;
+    let modifiers = KeyModifiers::from_bits(bits)?;
+    if byte == 27 && modifiers.is_empty() {
+        return Some(KeyEvent::new(KeyCode::Esc, modifiers));
+    }
+    let key = drawer_key(if modifiers == KeyModifiers::SHIFT {
+        byte.to_ascii_uppercase()
+    } else {
+        byte
+    })?;
+    Some(KeyEvent::new(key.code, modifiers | key.modifiers))
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+struct DrawerInput {}
+
+#[cfg(not(unix))]
+impl DrawerInput {
+    fn read(&mut self) -> io::Result<Option<Event>> {
+        read_prompt_event()
+    }
+}
+
+fn discard_drawer_input() -> Result<()> {
+    #[cfg(unix)]
+    rustix::termios::tcflush(io::stdin(), rustix::termios::QueueSelector::IFlush)
+        .context("failed to discard queued terminal input")?;
+
+    #[cfg(not(unix))]
+    {
+        for _ in 0..1_024 {
+            if !event::poll(Duration::ZERO)? {
+                return Ok(());
+            }
+            event::read()?;
+        }
+        bail!("could not drain queued terminal input");
+    }
+
+    #[cfg(unix)]
+    Ok(())
+}
+
+fn arm_drawer_input() -> Result<()> {
+    // Discard any input queued during the handoff or while the drawer was rendering.
+    discard_drawer_input()?;
+    execute!(io::stderr(), EnableBracketedPaste).context("failed to enable bracketed paste")
+}
+
 async fn run_interactive_loop(
     detail: &EscalationDetail,
     mut backend: DecisionBackend,
@@ -1701,8 +1890,16 @@ async fn run_interactive_loop(
     let mut guard = TerminalPromptGuard::enter(mode)?;
     let mut state = PromptViewState::default();
     let mut tick_count: u64 = 0;
+    let inline = mode == PromptDisplayMode::InlineDrawer;
+    let mut drawer_input = DrawerInput::default();
 
+    if inline {
+        discard_drawer_input()?;
+    }
     draw_prompt(detail, &state, &mut guard)?;
+    if inline {
+        arm_drawer_input()?;
+    }
 
     loop {
         let expired = term::now_ms() >= detail.expires_at_ms;
@@ -1716,12 +1913,21 @@ async fn run_interactive_loop(
             return Ok(PromptOutcome::Expired);
         }
 
-        let event = tokio::task::spawn_blocking(read_prompt_event)
-            .await
-            .unwrap_or_else(|_| Err(io::Error::other("terminal read task failed")));
+        let (input_reader, event) = tokio::task::spawn_blocking(move || {
+            let event = if inline {
+                drawer_input.read()
+            } else {
+                read_prompt_event()
+            };
+            (drawer_input, event)
+        })
+        .await
+        .context("terminal read task failed")?;
+        drawer_input = input_reader;
         tick_count = tick_count.saturating_add(1);
         let input = prompt_input(event, detail, dashboard.is_some());
         let redraw = input != PromptInput::Idle || tick_count.is_multiple_of(6);
+        let rearm_drawer = inline && input == PromptInput::Edit;
         match input {
             PromptInput::Dismiss => return Ok(PromptOutcome::Dismissed),
             PromptInput::OpenDashboard => {
@@ -1746,6 +1952,7 @@ async fn run_interactive_loop(
                 guard.resume()?;
                 if let Some(body) = edited? {
                     state.edited_body = Some(body);
+                    state.show_payload = true;
                     state.status_message = None;
                 } else {
                     state.status_message = Some("body unchanged".to_owned());
@@ -1799,6 +2006,10 @@ async fn run_interactive_loop(
         if redraw {
             draw_prompt(detail, &state, &mut guard)?;
         }
+        if rearm_drawer {
+            drawer_input = DrawerInput::default();
+            arm_drawer_input()?;
+        }
     }
 }
 
@@ -1817,7 +2028,7 @@ pub fn render_inline_drawer(
     let ttl = format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60);
     let ttl_style = if remaining_secs <= 30 { ERR_BOLD } else { WARN };
 
-    let intent = intent_for_detail(detail);
+    let intent = prompt_intent(detail, state);
     let target = format!(
         "{} {}",
         sanitize_terminal_line(&detail.method),
@@ -1869,17 +2080,18 @@ pub fn render_inline_drawer(
         ));
     }
 
-    let body_src = detail.body_preview.as_deref();
+    let (body_src, body_truncated) = prompt_body_preview(detail, state);
     if state.edited_body.is_some() {
         lines.push(format!(
             "  {}",
             paint(WARN, "Edited body ready for approval")
         ));
-    } else if state.show_payload || detail.body_truncated || body_src.is_some() {
+    }
+    if state.show_payload || body_truncated || body_src.is_some() {
         let short_body = body_src.is_some_and(|body| {
             body.len() <= 60
                 && !body.contains('\n')
-                && !detail.body_truncated
+                && !body_truncated
                 && !fit_display_cells(
                     &hyperion_core::escape_for_display(body, false),
                     width.saturating_sub(10),
@@ -1891,7 +2103,7 @@ pub fn render_inline_drawer(
         } else {
             // The proxy's preview may be incomplete (size cap or a non-UTF-8 placeholder); say so
             // outside the delimiters so a literal body can't impersonate that state.
-            let flag_incomplete = detail.body_truncated;
+            let flag_incomplete = body_truncated;
             // Budget the body row against the real terminal width (not the drawer's 48-col floor),
             // so neither note ever wraps onto a row the drawer redraws (S42).
             let row_width = width;
@@ -2126,6 +2338,60 @@ mod tests {
             decided_at_ms: None,
             decision_reason: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drawer_ignores_split_bracketed_paste_and_accepts_fresh_keys() {
+        let mut input = DrawerInput::default();
+        for bytes in [b"\x1b[2".as_slice(), b"00~", b"Aade", b"\x1b[", b"201~"] {
+            assert_eq!(input.feed(bytes), None);
+        }
+        assert_eq!(input.feed(b"\x1b[A"), None, "arrow sequence is not Shift+A");
+        assert_eq!(input.feed(b"\x1b[97;2:2u"), None, "repeat is not a press");
+        let fresh = input.feed(b"A").map(Event::Key);
+        assert_eq!(
+            prompt_input(Ok(fresh), &github_delete(), true),
+            PromptInput::Approve { session: false }
+        );
+    }
+
+    #[test]
+    fn edited_wire_views_show_bounded_replacement_without_original_inference() {
+        let mut detail = github_delete();
+        detail.method = "POST".to_owned();
+        detail.host = "api.stripe.com".to_owned();
+        detail.path = "/v1/charges".to_owned();
+        detail.body_preview = Some(r#"{"amount": 5000, "currency": "usd"}"#.to_owned());
+        let state = PromptViewState {
+            show_payload: true,
+            edited_body: Some(r#"{"amount": 1000, "currency": "usd"}"#.to_owned()),
+            ..Default::default()
+        };
+        for view in [
+            render_card(&detail, &state, 11_000, 88),
+            render_inline_drawer(&detail, &state, 11_000, 88).join("\n"),
+        ] {
+            assert!(view.contains(r#""amount": 1000"#));
+            assert!(!view.contains("5000"));
+            assert!(!view.contains("Charge $50.00 USD"));
+        }
+        let expanded = PromptViewState {
+            show_payload: true,
+            ..Default::default()
+        };
+        assert!(
+            !render_inline_drawer(&detail, &expanded, 11_000, 88)
+                .join("\n")
+                .contains("Charge $50.00 USD")
+        );
+        let long = PromptViewState {
+            edited_body: Some("界".repeat(MAX_BODY_PREVIEW_BYTES)),
+            ..state
+        };
+        let (preview, truncated) = prompt_body_preview(&detail, &long);
+        assert!(truncated);
+        assert!(preview.expect("preview").len() <= MAX_BODY_PREVIEW_BYTES);
     }
 
     #[test]

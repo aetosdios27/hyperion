@@ -64,50 +64,6 @@ async fn read_prefix<R: tokio::io::AsyncRead + Unpin>(
     Ok(filled)
 }
 
-/// Hyperion patch: whether a 4-byte tunnel prefix looks like the start of an HTTP/1
-/// request line (an uppercase method token, optionally followed by a space).
-fn redact_uri_userinfo(uri: &Uri) -> String {
-    let Some(authority) = uri.authority() else {
-        return uri.to_string();
-    };
-    let auth_str = authority.as_str();
-    let Some((_, host_part)) = auth_str.rsplit_once('@') else {
-        return uri.to_string();
-    };
-    let mut out = String::new();
-    if let Some(scheme) = uri.scheme_str() {
-        out.push_str(scheme);
-        out.push_str("://");
-    }
-    out.push_str("<redacted>@");
-    out.push_str(host_part);
-    if let Some(pq) = uri.path_and_query() {
-        out.push_str(pq.as_str());
-    }
-    out
-}
-
-fn websocket_log_uri(uri: &Uri) -> String {
-    let mut target = String::new();
-    if let Some(scheme) = uri.scheme_str() {
-        target.push_str(scheme);
-        target.push_str("://");
-    }
-    if let Some(authority) = uri.authority() {
-        target.push_str(authority.as_str().rsplit('@').next().unwrap_or_default());
-    }
-    target.push_str(uri.path());
-    target
-}
-
-fn request_log_uri<T>(req: &Request<T>) -> String {
-    if hyper_tungstenite::is_upgrade_request(req) {
-        websocket_log_uri(req.uri())
-    } else {
-        redact_uri_userinfo(req.uri())
-    }
-}
-
 /// Hyperion patch: identifies headers scoped to the inbound WebSocket handshake.
 /// The caller replaces `Connection` and `Upgrade` with the canonical upgrade headers.
 pub fn websocket_hop_headers(headers: &HeaderMap) -> impl Iterator<Item = HeaderName> + '_ {
@@ -305,7 +261,6 @@ where
         fields(
             version = ?req.version(),
             method = %req.method(),
-            uri = %request_log_uri(&req),
             client_addr = %self.client_addr,
         )
     )]
@@ -629,7 +584,7 @@ where
             .websocket_handler
             .clone()
             .with_upgrade_extensions(req.extensions());
-        let span = info_span!("websocket", uri = %websocket_log_uri(&original_uri));
+        let span = info_span!("websocket");
         let from_client = WebSocketContext::ClientToServer {
             src: self.client_addr,
             dst: original_uri.clone(),

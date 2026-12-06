@@ -70,6 +70,7 @@ class MockStore {
         expires_at_ms: now + 78_000,
         status: "pending",
         method: "DELETE",
+        destructive: true,
         host: "api.github.com",
         path: "/repos/acme-corp/prod-k8s-manifests/git/refs/heads/release-2026",
         rule_id: "freeze-github-destructive",
@@ -402,6 +403,17 @@ class MockStore {
           kind: "conflict",
           status: 409,
           message: `Escalation is already resolved (${rec.detail.status}).`,
+        },
+      };
+    }
+
+    if (rec.detail.destructive && req.remember_session) {
+      return {
+        ok: false,
+        error: {
+          kind: "bad_request",
+          status: 400,
+          message: "Session approval is disabled for destructive requests.",
         },
       };
     }

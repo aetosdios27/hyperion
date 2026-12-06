@@ -548,17 +548,19 @@ async fn non_userauth_sign_escalates_and_operator_approval_forwards() {
     tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
             if let WsServerEvent::EscalationCreated { escalation } = ev {
-                let _ = coordinator.decide_as_operator(
-                    &escalation.id,
-                    DecisionRequest {
-                        action: DecisionAction::Approve,
-                        edited_headers: None,
-                        edited_body: None,
-                        reason: None,
-                        remember_session: false,
-                    },
-                    0,
-                );
+                let _ = coordinator
+                    .decide_as_operator(
+                        &escalation.id,
+                        DecisionRequest {
+                            action: DecisionAction::Approve,
+                            edited_headers: None,
+                            edited_body: None,
+                            reason: None,
+                            remember_session: false,
+                        },
+                        0,
+                    )
+                    .await;
             }
         }
     });

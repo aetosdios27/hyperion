@@ -352,6 +352,17 @@ pub fn validate_response_encoding(
 // Bound the lookahead even if an upstream sends a stream of mask characters. This
 // accommodates provider fingerprints that use a fixed mask as well as per-character masks.
 const MAX_MASK_CHARS: usize = 256;
+const MAX_MASK_CHAR_BYTES: usize = 6; // A JSON Unicode escape.
+const ENCODED_MASKS: &[(&[u8], bool)] = &[
+    ("•".as_bytes(), false),
+    ("…".as_bytes(), true),
+    (br"\u002a", false),
+    (br"\u002e", false),
+    (br"\u0078", false),
+    (br"\u0058", false),
+    (br"\u2022", false),
+    (br"\u2026", true),
+];
 
 struct MaskedRule {
     secret: SecretValue,
@@ -393,14 +404,16 @@ impl MaskedRule {
             }
 
             let mut end = prefix;
+            let mut has_ellipsis = false;
             for count in 1..=MAX_MASK_CHARS {
-                let Some(size) = mask_char_len(&input[end..]) else {
+                let Some((size, ellipsis)) = mask_char(&input[end..]) else {
                     partial |= !at_eof && is_partial_mask(&input[end..]);
                     break;
                 };
                 end += size;
+                has_ellipsis |= ellipsis;
 
-                if count >= 3 {
+                if count >= 3 || has_ellipsis {
                     let max_suffix = secret.len() - prefix - 1;
                     let (suffix_len, suffix_partial) =
                         self.match_suffix(&input[end..], max_suffix, at_eof);
@@ -445,16 +458,23 @@ impl MaskedRule {
     }
 }
 
-fn mask_char_len(input: &[u8]) -> Option<usize> {
-    match input {
-        [b'*' | b'.' | b'x' | b'X', ..] => Some(1),
-        [0xe2, 0x80, 0xa2 | 0xa6, ..] => Some(3), // • or …
-        _ => None,
+fn mask_char(input: &[u8]) -> Option<(usize, bool)> {
+    if matches!(input, [b'*' | b'.' | b'x' | b'X', ..]) {
+        return Some((1, false));
     }
+    ENCODED_MASKS.iter().find_map(|(mask, ellipsis)| {
+        input
+            .get(..mask.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(mask))
+            .map(|_| (mask.len(), *ellipsis))
+    })
 }
 
 fn is_partial_mask(input: &[u8]) -> bool {
-    matches!(input, [] | [0xe2] | [0xe2, 0x80])
+    ENCODED_MASKS.iter().any(|(mask, _)| {
+        mask.get(..input.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(input))
+    })
 }
 
 fn fingerprint_word_byte(byte: u8) -> bool {
@@ -496,7 +516,7 @@ impl StreamScrubber {
         let holdback = masked_rules
             .iter()
             .fold(max_needle_len.saturating_sub(1), |max, rule| {
-                max.max(rule.secret.expose().len() + MAX_MASK_CHARS * 3)
+                max.max(rule.secret.expose().len() + MAX_MASK_CHARS * MAX_MASK_CHAR_BYTES)
             });
         Self {
             rules,
@@ -1843,6 +1863,22 @@ mod tests {
         }
         out.extend(scrubber.finish());
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn streaming_scrubber_redacts_single_ellipsis_and_json_escaped_masks() {
+        let expected = br#"{"key":"[REDACTED:HYP_GHOST_CODEX_API_KEY]"}"#;
+        for mask in ["…", r"\u2026", r"\u002a\u002A\u002a", r"*\u2022\u0058"] {
+            let input = format!(r#"{{"key":"sk-proj-{mask}0000"}}"#);
+            for boundary in 0..=input.len() {
+                let mut scrubber = StreamScrubber::new(&fingerprint_secrets());
+                let input = input.as_bytes();
+                let mut out = scrubber.push_chunk(&input[..boundary]);
+                out.extend(scrubber.push_chunk(&input[boundary..]));
+                out.extend(scrubber.finish());
+                assert_eq!(out, expected, "mask {mask} split after {boundary} bytes");
+            }
+        }
     }
 
     #[test]

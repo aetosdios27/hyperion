@@ -2139,19 +2139,20 @@ mod tests {
                                 req(DecisionAction::Edit),
                                 current_time_ms()
                             )
+                            .await
                             .is_err()
                     );
-                    let _ = coordinator.decide_as_operator(
-                        &escalation.id,
-                        req(DecisionAction::Deny),
-                        current_time_ms(),
-                    );
+                    let _ = coordinator
+                        .decide_as_operator(
+                            &escalation.id,
+                            req(DecisionAction::Deny),
+                            current_time_ms(),
+                        )
+                        .await;
                 } else {
-                    let _ = coordinator.decide_as_operator(
-                        &escalation.id,
-                        req(action),
-                        current_time_ms(),
-                    );
+                    let _ = coordinator
+                        .decide_as_operator(&escalation.id, req(action), current_time_ms())
+                        .await;
                 }
                 ids.push(escalation.id);
             }

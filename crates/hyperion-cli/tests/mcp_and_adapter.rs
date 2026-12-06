@@ -287,6 +287,7 @@ async fn mcp_is_notify_only_even_for_auto_accepting_elicitation_clients() {
             )
             .expect("ms"),
         )
+        .await
         .expect("operator decide");
     let outcome = freeze_task.await.expect("join freeze").expect("freeze ok");
     assert!(matches!(outcome.resolution, FreezeResolution::Deny { .. }));
@@ -424,6 +425,7 @@ async fn mcp_without_elicitation_returns_fallback_and_list_redacts_tokens() {
             )
             .expect("ms"),
         )
+        .await
         .expect("operator decide");
 
     let outcome = freeze_task.await.expect("join freeze").expect("freeze ok");

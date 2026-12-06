@@ -577,11 +577,13 @@ async fn post_decide_local(
     let response = if state.is_authorized_operator(&headers) {
         state
             .coordinator
-            .decide_as_operator(&id, body, current_time_ms())?
+            .decide_as_operator(&id, body, current_time_ms())
+            .await?
     } else if let Some(cap_token) = extract_token_header_first(&headers, &query) {
         state
             .coordinator
-            .decide(&id, &cap_token, body, current_time_ms())?
+            .decide(&id, &cap_token, body, current_time_ms())
+            .await?
     } else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -618,7 +620,8 @@ async fn post_decide_relay(
 
     let response = state
         .coordinator
-        .decide(&id, &token, body, current_time_ms())?;
+        .decide(&id, &token, body, current_time_ms())
+        .await?;
     Ok(Json(response))
 }
 

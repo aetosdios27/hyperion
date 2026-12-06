@@ -5,7 +5,7 @@
 //! Hyperion pauses child stdin/stdout forwarding while the approval drawer is open,
 //! prints the receipt, and resumes child I/O.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -477,7 +477,7 @@ fn forward_stdin_loop(
                 if gate.paused.load(Ordering::Acquire) || gate.stopped.load(Ordering::Acquire) {
                     continue;
                 }
-                match stdin.lock().read(&mut buf) {
+                match rustix::io::read(&stdin, &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         if forward_input(pty_writer, &buf[..n], dashboard_tx.as_ref()).is_err() {
@@ -500,6 +500,8 @@ fn forward_stdin_loop(
     pty_writer: &mut Box<dyn Write + Send>,
     dashboard_tx: Option<tokio::sync::mpsc::Sender<()>>,
 ) {
+    use std::io::Read;
+
     let stdin = io::stdin();
     let mut buf = [0u8; 1024];
     while !gate.stopped.load(Ordering::Acquire) {

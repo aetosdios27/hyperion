@@ -728,6 +728,7 @@ async fn policy_denies_or_freezes_wss_before_connecting_to_upstream() {
             },
             now.as_millis() as u64,
         )
+        .await
         .expect("deny escalation");
     assert_upgrade_error(
         pending.await.expect("frozen client task"),

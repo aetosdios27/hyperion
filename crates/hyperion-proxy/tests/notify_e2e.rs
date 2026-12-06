@@ -398,6 +398,7 @@ async fn escalation_notifier_delivers_signed_webhook_and_slack_block_kit() {
             },
             now_ms,
         )
+        .await
         .expect("decide escalation");
     assert_eq!(decision.status, EscalationStatus::Approved);
 
