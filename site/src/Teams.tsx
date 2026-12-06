@@ -85,8 +85,8 @@ export function Teams() {
             <h2 id="teams-title" className="mt-5">
               Hyperion for <span className="pix">teams.</span>
             </h2>
-            <p className="mt-6 inline-flex items-center gap-2 rounded-full border border-border-strong px-3 py-1 font-mono text-[13px] text-soft">
-              <span className="size-1.5 rounded-full bg-violet-hi" aria-hidden="true" />
+            <p className="mt-6 inline-flex items-center gap-2 border border-border-strong px-3 py-1 font-mono text-[13px] text-soft">
+              <span className="size-1.5 bg-violet-hi" aria-hidden="true" />
               in development · not available yet
             </p>
             <p className="mt-6 max-w-[520px] text-[17px] leading-[1.6] text-soft sm:text-[18px]">

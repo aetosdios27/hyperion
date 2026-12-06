@@ -56,6 +56,14 @@
   --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --font-pixel: "Geist Pixel", "Geist Mono", ui-monospace, monospace;
+  /* House style (Scribe, Kiban): square, bordered boxes. Only true circles stay round. */
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-2xl: 0;
 }
 
 @theme inline {
@@ -202,7 +210,7 @@
   place-items: center;
   width: 13px;
   height: 13px;
-  border-radius: 2px;
+  border-radius: 0;
   background: var(--violet);
   flex: none;
 }
@@ -272,7 +280,7 @@
   align-items: center;
   gap: 8px;
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: 0;
   font-family: var(--font-mono);
   font-size: 13px;
   color: var(--soft);

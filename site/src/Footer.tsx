@@ -53,7 +53,7 @@ export function Footer() {
               <br />
               <span className="font-pixel font-normal tracking-[-0.02em] text-violet-hi">Let it run.</span>
             </p>
-            <p className="mt-10 inline-flex items-center gap-2.5 rounded-full border border-border px-3.5 py-1.5 font-mono text-[12px] text-soft">
+            <p className="mt-10 inline-flex items-center gap-2.5 border border-border px-3.5 py-1.5 font-mono text-[12px] text-soft">
               <span className="relative flex size-2" aria-hidden="true">
                 <span className="absolute inset-0 animate-ping bg-violet-hi opacity-60 motion-reduce:hidden" />
                 <span className="relative size-2 bg-violet-hi" />
