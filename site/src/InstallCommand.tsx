@@ -1,21 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-const COMMAND = "curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh";
 const REVERT_MS = 1600;
 
-const ICON =
-  "col-start-1 row-start-1 transition-[opacity,scale,filter] duration-200 ease-out motion-reduce:scale-100 motion-reduce:blur-none";
-const SHOWN = "opacity-100 scale-100 blur-none";
-const HIDDEN = "opacity-0 scale-50 blur-[4px]";
-
-export function InstallCommand() {
-  // When the last copy happened; each copy restarts the revert timer.
+function useCopy(text: string) {
   const [copiedAt, setCopiedAt] = useState<number | null>(null);
-  const codeRef = useRef<HTMLElement>(null);
-  const copied = copiedAt !== null;
+  const ref = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (copiedAt === null) return;
@@ -25,60 +16,100 @@ export function InstallCommand() {
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(COMMAND);
+      await navigator.clipboard.writeText(text);
     } catch {
       // No clipboard access: select the command so it can be copied by hand.
-      if (codeRef.current) window.getSelection()?.selectAllChildren(codeRef.current);
+      if (ref.current) window.getSelection()?.selectAllChildren(ref.current);
       return;
     }
     setCopiedAt(Date.now());
     toast("Copied to clipboard");
   }
 
+  return { copied: copiedAt !== null, copy, ref };
+}
+
+const ICON = "col-start-1 row-start-1 transition-[opacity,scale,filter] duration-200 ease-out motion-reduce:transition-none";
+
+function CopyGlyph({ copied }: { copied: boolean }) {
   return (
-    <div className="bg-raised flex h-11 items-center gap-3 rounded-lg border border-border pr-1.5 pl-3.5 font-mono text-[13px]">
-      <span aria-hidden="true" className="text-muted select-none">
+    <span className="grid" aria-hidden="true">
+      <svg
+        viewBox="0 0 16 16"
+        width={15}
+        height={15}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.4}
+        strokeLinejoin="round"
+        className={`${ICON} ${copied ? "scale-50 opacity-0 blur-[3px]" : ""}`}
+      >
+        <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+        <path d="M10.5 3.5v-.25A.75.75 0 0 0 9.75 2.5h-6.5a.75.75 0 0 0-.75.75v6.5c0 .41.34.75.75.75h.25" />
+      </svg>
+      <svg
+        viewBox="0 0 16 16"
+        width={15}
+        height={15}
+        fill="none"
+        stroke="var(--violet-hi)"
+        strokeWidth={1.7}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className={`${ICON} ${copied ? "" : "scale-50 opacity-0 blur-[3px]"}`}
+      >
+        <path d="M3.5 8.5l3 3 6-7" />
+      </svg>
+    </span>
+  );
+}
+
+/** The hero's compact `$ hyp claude` pill: the whole pill is the copy button. */
+export function CopyPill({ command }: { command: string }) {
+  const { copied, copy, ref } = useCopy(command);
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      aria-label={`Copy ${command}`}
+      className="group inline-flex h-12 items-center gap-3 rounded-lg border border-border-strong bg-surface pr-3.5 pl-4 font-mono text-[14px] transition-[border-color,transform] duration-150 ease-out hover:border-violet/60 active:scale-[0.98]"
+    >
+      <span className="text-violet-hi select-none" aria-hidden="true">
         $
       </span>
-      {/* The command is wider than the column; the fade says it keeps going. */}
-      <code
-        ref={codeRef}
-        className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap [mask-image:linear-gradient(to_right,#000_calc(100%-40px),transparent)] [scrollbar-width:none]"
-      >
-        {COMMAND}
-      </code>
+      <code ref={ref}>{command}</code>
+      <span className="text-muted transition-colors group-hover:text-fg">
+        <CopyGlyph copied={copied} />
+      </span>
+      <span className="sr-only" aria-live="polite">
+        {copied ? "Copied" : ""}
+      </span>
+    </button>
+  );
+}
+
+/** A full-width command row with a copy button; long commands scroll and fade. */
+export function InstallCommand({ command, comment }: { command: string; comment?: string }) {
+  const { copied, copy, ref } = useCopy(command);
+  return (
+    <div className="flex min-h-12 items-center gap-3 rounded-lg border border-border bg-surface pr-1.5 pl-4 font-mono text-[13px]">
+      <span aria-hidden="true" className="text-violet-hi select-none">
+        $
+      </span>
+      <div className="min-w-0 flex-1 overflow-x-auto py-3 whitespace-nowrap [mask-image:linear-gradient(to_right,#000_calc(100%-32px),transparent)] [scrollbar-width:none]">
+        <code ref={ref}>{command}</code>
+        {comment && <span className="pr-8 pl-3 text-muted select-none"># {comment}</span>}
+      </div>
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button variant="ghost" size="icon" aria-label="Copy install command" onClick={copy}>
-            <span className="grid" aria-hidden="true">
-              <svg
-                viewBox="0 0 16 16"
-                width={16}
-                height={16}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={1.4}
-                strokeLinejoin="round"
-                className={`${ICON} ${copied ? HIDDEN : SHOWN}`}
-              >
-                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                <path d="M10.5 3.5v-.25A.75.75 0 0 0 9.75 2.5h-6.5a.75.75 0 0 0-.75.75v6.5c0 .41.34.75.75.75h.25" />
-              </svg>
-              <svg
-                viewBox="0 0 16 16"
-                width={16}
-                height={16}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={1.6}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className={`${ICON} ${copied ? SHOWN : HIDDEN}`}
-              >
-                <path d="M3.5 8.5l3 3 6-7" />
-              </svg>
-            </span>
-          </Button>
+          <button
+            type="button"
+            onClick={copy}
+            aria-label={`Copy ${command}`}
+            className="relative grid size-9 shrink-0 place-items-center rounded-md text-muted transition-colors duration-150 hover:bg-white/5 hover:text-fg"
+          >
+            <CopyGlyph copied={copied} />
+          </button>
         </TooltipTrigger>
         <TooltipContent>Copy</TooltipContent>
       </Tooltip>

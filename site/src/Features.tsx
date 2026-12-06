@@ -1,184 +1,113 @@
-import type { ReactNode } from "react";
-import { generate, parse } from "sugar-high/core";
-import * as toml from "sugar-high/lang/toml";
+import { InstallCommand } from "./InstallCommand";
+import { REPO_URL } from "./links";
+import { Section } from "./Section";
 
-const RULE = `[[rules]]
-id      = "freeze-stripe-writes"
-action  = "freeze"
-hosts   = ["api.stripe.com"]
-methods = ["POST", "DELETE"]
-paths   = ["/v1/refunds*"]`;
+const STATS = [
+  { n: "21", label: "red-team findings fixed", note: "sandbox, proxy, guards, installers", href: `${REPO_URL}/pull/64` },
+  { n: "12", label: "cargo-fuzz targets", note: "every parser an agent controls" },
+  { n: "6", label: "Kani proof harnesses", note: "a required CI gate" },
+  { n: "5", label: "release targets", note: "each with SLSA provenance" },
+] as const;
 
-const RULE_LINES = generate(parse(RULE, toml));
+type Item = { name: string; body: string };
 
-// A vignette is a cut-out of the product: it runs past the card's bottom edge, which crops it.
-const PANEL = "-mb-6 rounded-xl border border-border bg-bg px-4 pt-3.5 pb-10 font-mono text-[12px] leading-[1.7]";
-
-function Card({ title, body, wide, children }: { title: string; body: string; wide?: boolean; children: ReactNode }) {
-  return (
-    <article
-      className={`bg-card flex flex-col overflow-hidden rounded-[20px] border border-border px-7 pt-7 ${wide ? "lg:col-span-3" : "lg:col-span-2"}`}
-    >
-      <h3 className="text-[19px] leading-snug font-semibold tracking-[-0.01em]">{title}</h3>
-      <p className="mt-1.5 max-w-[440px] text-[15px] text-muted">{body}</p>
-      <div aria-hidden="true" className="mt-auto pt-8">
-        {children}
-      </div>
-    </article>
-  );
-}
-
-function Keycap({ children }: { children: string }) {
-  return (
-    <kbd className="inline-grid size-[18px] place-items-center rounded-[4px] border border-border font-sans text-[11px] leading-none text-muted">
-      {children}
-    </kbd>
-  );
-}
-
-function Placeholders() {
-  return (
-    <div className={PANEL}>
-      <div className="text-muted">agent sees</div>
-      <div className="text-ghost">
-        STRIPE_API_KEY=
-        <wbr />
-        HYP_GHOST_STRIPE_API_KEY
-      </div>
-      <div className="mt-2.5 border-t border-border pt-2.5 text-muted">api.stripe.com gets</div>
-      <div>Authorization: Bearer sk_live_••••••••4242</div>
-    </div>
-  );
-}
-
-function Approval() {
-  return (
-    <div className={PANEL}>
-      <div className="text-paused">Request paused</div>
-      <div className="truncate">POST api.stripe.com/v1/refunds</div>
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 font-sans text-[12px] text-muted">
-        {(
-          [
-            ["A", "approve"],
-            ["S", "session"],
-            ["D", "deny"],
-            ["E", "edit"],
-          ] as const
-        ).map(([key, label]) => (
-          <span key={key} className="flex items-center gap-1.5">
-            <Keycap>{key}</Keycap>
-            {label}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function TinyButtons({ stacked }: { stacked?: boolean }) {
-  return (
-    <span className={`mt-1.5 flex gap-1 font-sans text-[9px] leading-none ${stacked ? "flex-col text-center" : ""}`}>
-      <span className="rounded-[4px] bg-fg px-1.5 py-1 text-bg">Approve</span>
-      <span className="rounded-[4px] border border-border px-1.5 py-[3px] text-muted">Deny</span>
-    </span>
-  );
-}
-
-// A terminal drawer, a tmux popup and a phone, stacked back to front.
-function Surfaces() {
-  return (
-    <div className="relative -mb-6 h-[168px] font-mono text-[10px] leading-[1.5]">
-      <div className="absolute top-0 left-0 w-[78%] rounded-lg border border-border bg-bg px-3 pt-2 pb-8">
-        <span className="text-paused">‖ </span>POST /v1/refunds
-        <TinyButtons />
-      </div>
-      <div className="bg-window absolute top-[46px] left-[14%] w-[58%] rounded-lg border border-border px-3 pt-2 pb-10 shadow-(--window-shadow)">
-        POST /v1/refunds
-        <TinyButtons />
-      </div>
-      <div className="absolute top-[22px] right-[-4px] h-[170px] w-[88px] rounded-[16px] border border-border bg-bg px-2.5 pt-5">
-        <span className="absolute top-1.5 left-1/2 h-1 w-6 -translate-x-1/2 rounded-full bg-fg/12" />
-        POST /v1/refunds
-        <TinyButtons stacked />
-      </div>
-    </div>
-  );
-}
-
-function Scrubbed() {
-  return (
-    <div className={PANEL}>
-      <div className="text-muted">{"{"}</div>
-      <div className="pl-[2ch]">
-        "authorization"<span className="text-muted">:</span>
-      </div>
-      <div className="-indent-[1ch] pl-[5ch] text-ghost">
-        "[REDACTED:
-        <wbr />
-        HYP_GHOST_STRIPE_API_KEY]"
-      </div>
-      <div className="text-muted">{"}"}</div>
-    </div>
-  );
-}
-
-function Rule() {
-  return (
-    <pre className={`sh ${PANEL} overflow-hidden`}>
-      <code>
-        {RULE_LINES.map((line, i) => (
-          <span key={i} className={line.properties.className}>
-            {line.children.map((token, j) => (
-              <span key={j} className={token.properties.className} style={token.properties.style}>
-                {token.children.map((text) => text.value).join("")}
-              </span>
-            ))}
-            {"\n"}
-          </span>
-        ))}
-      </code>
-    </pre>
-  );
-}
+const GROUPS: readonly { title: string; items: readonly Item[] }[] = [
+  {
+    title: "On the wire",
+    items: [
+      { name: "http · https · h2", body: "Placeholders in headers and the URI are swapped in memory, pinned to the key's hosts. Body swap is off unless a secret opts in." },
+      { name: "curl -u", body: "HTTP Basic auth is decoded, swapped, re-encoded, and gets the same host pinning and first-use freeze." },
+      { name: "ws:// · wss://", body: "The upgrade goes through policy and gets the swap. Every server-to-client message is scrubbed." },
+      { name: "ghost postgres · redis", body: "Per-run loopback listeners with random passwords. DROP, FLUSHALL, EVAL and friends freeze mid-statement." },
+      { name: "--aws", body: "SigV4 broker: verifies the ghost signature, re-signs with the real key. iam, sts and organizations freeze." },
+      { name: "sni", body: "The ClientHello must match the CONNECT host. Opt-in splicing for certificate-pinned hosts nothing touches." },
+      { name: "scrub", body: "Raw, base64, hex, percent-encoded, JSON-escaped and reversed echoes, even split across SSE chunks." },
+    ],
+  },
+  {
+    title: "Around the agent",
+    items: [
+      { name: "--strict · linux", body: "Private namespaces with only lo, Landlock over ~/.hyperion and credential paths, seccomp. Kernel 6.7+." },
+      { name: "--strict · macos", body: "Deny-by-default Seatbelt, live-tested on macOS runners in CI. .git hooks and config are read-only." },
+      { name: "--strict · windows", body: "Fails closed (exit 125). Use WSL 2, hyp docker run, or a Linux VM behind hyp gateway." },
+      { name: "--ssh-agent", body: "A private per-run socket. Signatures auto-approve only for verified, allowlisted hosts; the rest freeze." },
+      { name: "hyp policy trust", body: "A repo-local hyperion.toml is pinned by SHA-256. Change it and Hyperion fails closed until you re-trust." },
+      { name: "hyp mcp", body: "Notify-only. It lists what's frozen and has no decide path, so the agent can't approve itself." },
+      { name: "hyp uninstall", body: "Removes the CA, vault, keyring entries, shell hooks and binaries. --dry-run shows every path first." },
+    ],
+  },
+  {
+    title: "How it's checked",
+    items: [
+      { name: "red team", body: "21 findings from an adversarial review, all fixed in v0.3.0." },
+      { name: "cargo-fuzz", body: "SQL and the Postgres wire, RESP, SigV4, git pkt-lines, TLS SNI, ssh-agent frames, policy." },
+      { name: "kani", body: "Escalation terminal states, lease expiry, bounded SNI parsing, destructive-SQL classification." },
+      { name: "forbid(unsafe_code)", body: "In every crate. Secrets are zeroized, compared in constant time, never logged." },
+      { name: "cargo-deny", body: "Advisories, licenses, bans and sources gated on every PR." },
+      { name: "slsa", body: "x86_64 and aarch64 Linux and macOS, x86_64 Windows, plus SHA256SUMS.txt, all attested." },
+    ],
+  },
+];
 
 export function Features() {
   return (
-    <section aria-labelledby="features" className="wrap">
-      <h2 id="features">What it does</h2>
-      <div className="mt-12 grid gap-4 lg:grid-cols-6">
-        <Card
-          wide
-          title="Placeholders, not keys."
-          body="The agent's environment holds placeholders. Hyperion puts the real key on the wire, only for the host it belongs to."
-        >
-          <Placeholders />
-        </Card>
-        <Card
-          wide
-          title="Risky requests wait for you."
-          body="Refunds, merges, deploys and sends pause in flight. One key approves, allows for the session, denies or edits."
-        >
-          <Approval />
-        </Card>
-        <Card
-          title="Answer from anywhere."
-          body="An inline drawer in your terminal, a tmux popup, a prompt in your editor over MCP, or a one-time link on your phone."
-        >
-          <Surfaces />
-        </Card>
-        <Card
-          title="Echoed keys are scrubbed."
-          body="If an API sends a key back, Hyperion removes it before the agent reads it, even in streamed responses."
-        >
-          <Scrubbed />
-        </Card>
-        <Card
-          title="Policy in one file."
-          body="Start from presets for Stripe, GitHub, cloud and messaging, or write your own rules in hyperion.toml."
-        >
-          <Rule />
-        </Card>
+    <Section
+      id="break"
+      n="03"
+      label="what ships in v0.3.0"
+      title={
+        <>
+          We tried to <span className="pix">break</span> it.
+        </>
+      }
+      lede={
+        <p>
+          v0.3.0 is what was left after an adversarial review across the sandbox, the proxy, the protocol guards and the
+          installers. Here is everything that ships, and how it's checked.
+        </p>
+      }
+    >
+      <div className="mt-16 grid grid-cols-2 gap-px border-y border-border bg-border lg:grid-cols-4">
+        {STATS.map((s) => (
+          <div key={s.label} className="bg-bg py-7 pr-4 [&:nth-child(even)]:pl-5 lg:[&:not(:first-child)]:pl-7">
+            <p className="font-pixel text-[64px] leading-none text-fg sm:text-[84px]">{s.n}</p>
+            <p className="mt-4 text-[15px] font-medium">
+              {"href" in s ? (
+                <a href={s.href} className="link">
+                  {s.label}
+                </a>
+              ) : (
+                s.label
+              )}
+            </p>
+            <p className="mt-0.5 font-mono text-[11.5px] text-muted">{s.note}</p>
+          </div>
+        ))}
       </div>
-    </section>
+
+      <div className="mt-16 grid gap-14 lg:grid-cols-3 lg:gap-10">
+        {GROUPS.map((group) => (
+          <div key={group.title}>
+            <h3 className="eyebrow text-soft">{group.title}</h3>
+            <ul className="mt-4 border-t border-border">
+              {group.items.map((item) => (
+                <li key={item.name} className="border-b border-border py-4">
+                  <p className="font-mono text-[12.5px] text-fg">
+                    <span className="tick mr-2.5 mb-[1px] bg-violet" aria-hidden="true" />
+                    {item.name}
+                  </p>
+                  <p className="mt-1.5 text-[14.5px] leading-[1.55] text-soft">{item.body}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-14 grid grid-cols-[minmax(0,1fr)] items-center gap-4 lg:grid-cols-[auto_minmax(0,1fr)] lg:gap-8">
+        <p className="font-mono text-[12px] text-muted">verify any release archive:</p>
+        <InstallCommand command="gh attestation verify hyperion-v0.3.0-<target>.tar.gz --repo aetosdios27/hyperion" />
+      </div>
+    </Section>
   );
 }

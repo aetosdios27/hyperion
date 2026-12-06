@@ -3,15 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hyperion: agents never see your keys</title>
-  <meta name="description" content="Hyperion is a single-binary, zero-trust proxy for AI agents. Agents only ever see placeholder credentials, and risky requests pause until a human approves.">
-  <meta name="theme-color" content="#0B0C0E" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#F4F2ED" media="(prefers-color-scheme: light)">
+  <title>Hyperion — Let it run.</title>
+  <meta name="description" content="Let it run. Your agent calls real APIs holding fake keys (HYP_GHOST_*). The real ones go on the wire outside the agent, and repo deletes, DROP TABLE, anything your policy names freezes mid-flight until you approve it. One Rust binary for Linux, macOS and Windows.">
+  <meta name="theme-color" content="#09090B">
+  <meta name="color-scheme" content="dark">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Hyperion: agents never see your keys">
-  <meta property="og:description" content="Single-binary zero-trust proxy for AI agents. Ghost credentials, and risky requests wait for you.">
+  <meta property="og:title" content="Hyperion — Let it run.">
+  <meta property="og:site_name" content="Hyperion">
+  <meta property="og:description" content="Your agent holds fake keys; the real ones go on the wire outside it. Repo deletes and DROP TABLE freeze mid-flight until you approve. v0.3.0: WebSocket + Basic auth swap, --strict on Linux and macOS.">
   <meta property="og:image" content="assets/og.png">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Hyperion — Let it run.">
+  <meta name="twitter:description" content="Fake keys in the agent, real keys on the wire. Risky requests freeze until you approve.">
   <link rel="icon" href="/assets/favicon.ico" sizes="48x48">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
@@ -20,6 +23,7 @@
   <link rel="alternate" type="text/markdown" href="./agents.md" title="Hyperion Markdown Page (agents.md)">
   <link rel="preload" href="/fonts/GeistPixel-Square.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -74,28 +78,17 @@
     ]
   }
   </script>
-  <script>
-    try {
-      const t = new URLSearchParams(location.search).get("theme");
-      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-    } catch (_) {}
-  </script>
 </head>
-<body>
+<body style="background:#09090b;color:#fafafa">
   <div id="root"></div>
   <noscript>
     <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
-      <h1>Hyperion — Agents get placeholders. You keep the keys.</h1>
+      <h1>Hyperion — Let it run.</h1>
       <p>Single-binary, local-first Rust proxy for AI coding agents. Agents only see <code>HYP_GHOST_*</code> placeholder credentials, real secrets are swapped on the wire and scrubbed from responses, and dangerous outbound requests freeze until you approve.</p>
       <h2>Install &amp; Run</h2>
       <pre><code>curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
-hyp claude</code></pre>
-      <h2>Measured Numbers</h2>
-      <ul>
-        <li>Startup: 4 ms median</li>
-        <li>Idle memory: 13.3 MB</li>
-        <li>Added latency: 0.23 ms median per request</li>
-      </ul>
+hyp claude
+hyp run --strict -- claude   # Linux (Landlock) and macOS (Seatbelt)</code></pre>
       <h2>For AI Agents</h2>
       <ul>
         <li><a href="./llms.txt">llms.txt</a> — concise agent index</li>
