@@ -48,7 +48,8 @@ function relBox(el: HTMLElement | null, origin: DOMRect): Box | null {
   return { x: r.left - origin.left, y: r.top - origin.top, w: r.width, h: r.height };
 }
 
-export function HeroArt() {
+/** `compact`: the phone band under the hero CTA, a cropped mosaic with the FROZEN chip near its top. */
+export function HeroArt({ compact = false }: { compact?: boolean }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chipRef = useRef<HTMLDivElement>(null);
@@ -89,7 +90,7 @@ export function HeroArt() {
 
       // The ghost card's connector runs right, then up into the mosaic.
       if (ghost) {
-        const ac = Math.round((ghost.x + ghost.w + 96) / CELL);
+        const ac = Math.round((ghost.x + ghost.w + (compact ? 24 : 96)) / CELL);
         const ar = Math.floor((ghost.y - 28) / CELL);
         anchor = { x: ac * CELL, y: ar * CELL };
       }
@@ -108,17 +109,19 @@ export function HeroArt() {
         keepOut.push({ x: ghost.x - 10, y: ghost.y - 10, w: ghost.w + 20, h: ghost.h + 20 });
         keepOut.push({ x: ghost.x + ghost.w, y: midY - 5, w: lx - ghost.x - ghost.w + 5, h: 10 });
         keepOut.push({ x: lx - 5, y: anchor.y + SIZE, w: 10, h: midY - anchor.y - SIZE + 5 });
+        keepOut.push({ x: anchor.x - 3, y: anchor.y - 3, w: SIZE + 6, h: SIZE + 6 });
       }
       const blocked = (x: number, y: number) =>
         keepOut.some((k) => x + SIZE > k.x && x < k.x + k.w && y + SIZE > k.y && y < k.y + k.h);
 
       // Blob: an elliptical falloff right of centre, broken up by fbm, fading toward the type.
-      const wide = W >= 560;
-      const bx = W * (wide ? 0.6 : 0.64);
-      const by = H * (wide ? 0.55 : 0.55);
-      const rx = W * (wide ? 0.64 : 0.66);
-      const ry = H * (wide ? 0.56 : 0.62);
-      const fadeSpan = W * (wide ? 0.3 : 0.42);
+      const bx = W * (compact ? 0.62 : 0.6);
+      const by = H * (compact ? 0.58 : 0.55);
+      const rx = W * (compact ? 0.78 : 0.64);
+      const ry = H * (compact ? 0.78 : 0.56);
+      const fadeSpan = W * (compact ? 0.22 : 0.3);
+      // A long dithered fade at the bottom, so the art dissolves instead of ending on a hard row.
+      const bottomFade = H * (compact ? 0.3 : 0.26);
 
       let seed = 0x9e3779b9;
       const rand = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
@@ -145,17 +148,15 @@ export function HeroArt() {
           if (Math.abs(noise(x / 80 + 3, y / 80 + 17) - 0.5) < 0.035) v *= 0.3;
           const leftFade = clamp01(x / fadeSpan);
           v *= leftFade * leftFade;
-          v *= Math.min(1, (H - y) / 60) * Math.min(1, (y + 60) / 140);
+          const bottom = clamp01((H - y - SIZE) / bottomFade);
+          v *= bottom * bottom * Math.min(1, (y + 60) / 140);
 
           const d = BAYER[(r & 3) * 4 + (c & 3)] ?? 0.5;
-          const isAnchor = ghost !== null && x === anchor.x && y === anchor.y;
-          if (isAnchor) {
-            next.push({ x, y, base: 0, d, phase: 0, fixed: 6 });
-            continue;
-          }
+          // The ghost card's anchor is drawn on its own, always lit.
+          if (ghost !== null && x === anchor.x && y === anchor.y) continue;
           if (v < 0.06 + d * 0.16) {
-            // Sparse dark stragglers at the edges.
-            if (scatter > 0.94 && radial > 0.02 && leftFade > 0.15) {
+            // Sparse dark stragglers at the edges (not on the phone band, where they read as broken).
+            if (!compact && scatter > 0.94 && radial > 0.02 && leftFade > 0.15 && bottom > 0.5) {
               next.push({ x, y, base: 0, d, phase: 0, fixed: scatter > 0.98 ? 1 : 0 });
             } else if (v > -0.02) {
               // Just under the threshold: may drift into view.
@@ -256,7 +257,7 @@ export function HeroArt() {
       ctx.fillRect(focal.x, focal.y, SIZE, SIZE);
       ctx.shadowBlur = 0;
 
-      // The ghost card's elbow connector.
+      // The ghost card's elbow connector, ending on a lit cell with a hairline outline.
       if (ghost) {
         const midY = Math.round(ghost.y + ghost.h / 2) + 0.5;
         const ax = Math.round(anchor.x + SIZE / 2) + 0.5;
@@ -265,8 +266,12 @@ export function HeroArt() {
         ctx.beginPath();
         ctx.moveTo(ghost.x + ghost.w, midY);
         ctx.lineTo(ax, midY);
-        ctx.lineTo(ax, anchor.y + SIZE + 3);
+        ctx.lineTo(ax, anchor.y + SIZE);
         ctx.stroke();
+        ctx.fillStyle = RAMP[6];
+        ctx.fillRect(anchor.x, anchor.y, SIZE, SIZE);
+        ctx.strokeStyle = RAMP[4];
+        ctx.strokeRect(anchor.x - 2.5, anchor.y - 2.5, SIZE + 5, SIZE + 5);
       }
     }
 
@@ -326,25 +331,40 @@ export function HeroArt() {
       document.removeEventListener("visibilitychange", sync);
       scope.removeEventListener("pointermove", onPointer as EventListener);
     };
-  }, [reduce]);
+  }, [reduce, compact]);
+
+  // Fade every edge of the art into the page; the phone band fades on all four sides.
+  const mask = compact
+    ? "linear-gradient(to bottom, transparent, #000 14%, #000 72%, transparent), linear-gradient(to right, transparent, #000 10%, #000 90%, transparent)"
+    : "linear-gradient(to bottom, transparent, #000 9%, #000 76%, transparent 98%), linear-gradient(to right, #000 92%, transparent)";
 
   return (
     <div ref={boxRef} className="relative h-full w-full select-none">
-      <canvas ref={canvasRef} aria-hidden="true" className="absolute inset-0 block h-full w-full" />
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className="absolute inset-0 block h-full w-full"
+        style={{ maskImage: mask, WebkitMaskImage: mask, maskComposite: "intersect", WebkitMaskComposite: "source-in" }}
+      />
       <div
         ref={chipRef}
-        className="glass focal-chip absolute top-[44px] left-4 max-w-[calc(100%-32px)] rounded-md px-3.5 py-2.5 font-mono text-[10.5px] leading-[1.5] whitespace-nowrap sm:text-[12px] lg:top-[23%] lg:left-0"
+        className={`glass focal-chip absolute rounded-md px-3.5 py-2.5 font-mono text-[13px] leading-[1.5] whitespace-nowrap ${
+          compact ? "top-3 left-4" : "top-[23%] left-0"
+        }`}
       >
         <div className="flex items-center gap-2.5">
           <span className="pause-glyph" aria-hidden="true" />
           <span className="font-medium tracking-[0.08em] text-violet-hi">FROZEN</span>
-          <span className="truncate">DELETE api.github.com/repos/acme/prod</span>
+          {!compact && <span>DELETE api.github.com/repos/acme/prod</span>}
         </div>
-        <div className="mt-0.5 pl-[23px] text-[0.92em] text-muted">held, not sent · approve / deny</div>
+        {compact && <div className="mt-0.5">DELETE api.github.com/repos/acme/prod</div>}
+        <div className={`mt-0.5 text-muted ${compact ? "" : "pl-[23px]"}`}>held, not sent · approve / deny</div>
       </div>
       <div
         ref={ghostRef}
-        className="glass absolute bottom-[44px] left-4 rounded-md border border-border-strong px-3 py-2 font-mono text-[10.5px] leading-[1.5] whitespace-nowrap sm:text-[11.5px] lg:top-[78%] lg:bottom-auto lg:-left-5"
+        className={`glass absolute rounded-md border border-border-strong px-3 py-2 font-mono text-[13px] leading-[1.5] whitespace-nowrap ${
+          compact ? "bottom-5 left-4" : "top-[76%] -left-5"
+        }`}
       >
         <div>
           GH_TOKEN=<span className="text-violet-hi">HYP_GHOST_GITHUB_TOKEN</span>

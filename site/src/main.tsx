@@ -2,15 +2,18 @@ import { StrictMode, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Closing } from "./Closing";
-import { Comparison } from "./Comparison";
+import { BringProject } from "./BringProject";
+import { Catches } from "./Catches";
 import { Demo } from "./Demo";
-import { Features } from "./Features";
 import { Footer } from "./Footer";
 import { Header } from "./Header";
 import { Hero } from "./Hero";
-import { Limits } from "./Limits";
+import { Install } from "./Install";
 import { Section } from "./Section";
+import { Solved } from "./Solved";
+import { Teams } from "./Teams";
+import { Trust } from "./Trust";
+import { WorksWith } from "./WorksWith";
 import "./index.css";
 
 const toasterStyle = {
@@ -19,7 +22,7 @@ const toasterStyle = {
   "--normal-text": "var(--fg)",
   "--border-radius": "8px",
   fontFamily: "var(--font-mono)",
-  fontSize: "12px",
+  fontSize: "13px",
 } as CSSProperties;
 
 const root = document.getElementById("root");
@@ -35,16 +38,14 @@ createRoot(root).render(
           id="how"
           n="01"
           label="how it works"
-          title={
-            <>
-              The agent holds a <span className="pix">ghost</span>. The wire holds the key.
-            </>
-          }
+          layout="stack"
+          rule={false}
+          title="The agent holds a ghost. The wire holds the key."
           lede={
             <p>
               Run your agent through <code className="ic">hyp</code>. It sees <code className="ic">HYP_GHOST_*</code>{" "}
               placeholders; Hyperion swaps the real key in on the way out, pinned to the host it belongs to, and scrubs
-              it from every reply. Anything your policy names waits for you. Try it:
+              it from every reply. Anything your policy names waits for you.
             </p>
           }
         >
@@ -52,16 +53,13 @@ createRoot(root).render(
             <Demo />
           </div>
         </Section>
-        <div className="border-t border-border">
-          <Comparison />
-        </div>
-        <div className="border-t border-border">
-          <Features />
-        </div>
-        <div className="border-t border-border">
-          <Limits />
-        </div>
-        <Closing />
+        <BringProject />
+        <Catches />
+        <WorksWith />
+        <Solved />
+        <Trust />
+        <Teams />
+        <Install />
       </main>
       <Footer />
       <Toaster
