@@ -240,8 +240,8 @@ pub async fn cmd_docker_run(
 
     if args.lease_scopes.is_empty() {
         return Err(Hint::new(
-            "at least one --lease-scope is required for `hyp docker run`",
-            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
+            "at least one --scope is required for `hyp docker run`",
+            "example: hyp docker run --scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -1080,7 +1080,7 @@ fn validate_docker_args_with_daemon(
     if docker_args.is_empty() {
         return Err(Hint::new(
             "no docker run arguments provided",
-            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
+            "example: hyp docker run --scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -1127,7 +1127,7 @@ fn validate_docker_args_with_daemon(
                 "env-file" => {
                     return Err(Hint::new(
                         "refusing Docker `--env-file`: it could shadow Hyperion's proxy and CA variables",
-                        "pass your .env file to Hyperion instead: `hyp docker run --env-file .env --lease-scope ... -- <image>`",
+                        "pass your .env file to Hyperion instead: `hyp docker run --env-file .env --scope ... -- <image>`",
                     )
                     .into());
                 }
@@ -1330,7 +1330,7 @@ fn validate_docker_args_with_daemon(
     if !found_image {
         return Err(Hint::new(
             "missing container image in docker run arguments",
-            "example: hyp docker run --lease-scope github:read -- --rm alpine curl ...",
+            "example: hyp docker run --scope github:read -- --rm alpine curl ...",
         )
         .into());
     }
@@ -1960,9 +1960,9 @@ mod tests {
     #[test]
     fn cli_requires_at_least_one_lease_scope() {
         let err = Cli::try_parse_from(["hyperion", "docker", "run", "--", "--rm", "alpine"])
-            .expect_err("docker run without --lease-scope must fail");
+            .expect_err("docker run without --scope must fail");
         let msg = err.to_string();
-        assert!(msg.contains("--lease-scope"), "{msg}");
+        assert!(msg.contains("--scope"), "{msg}");
     }
 
     #[test]

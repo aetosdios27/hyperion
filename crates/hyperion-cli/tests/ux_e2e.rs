@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::storage::{
     DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV, VAULT_FILE_FILENAME, VAULT_KEY_FILENAME,
+    load_or_create_vault_key,
 };
 use hyperion_core::{EncryptedFileVault, NOTIFY_SIGNING_SECRET_KEY, SecretValue, SecretVault};
 use serde_json::Value;
@@ -39,20 +41,102 @@ fn no_arg_and_help_render_grouped_overview() {
             "USAGE",
             "QUICK START",
             "RUN",
-            "SECRETS & POLICY",
+            "SECRETS & LEASES",
             "APPROVALS & INTEGRATIONS",
             "SETUP & DIAGNOSTICS",
-            "status",
-            "doctor",
-            "update",
-            "uninstall",
-            "completion",
         ] {
             assert!(
                 stdout.contains(section),
                 "expected section/command '{section}' in output:\n{stdout}"
             );
         }
+        let command_names: Vec<_> = stdout
+            .split_once("\nRUN\n")
+            .expect("start of command groups")
+            .1
+            .split_once("\nFLAGS\n")
+            .expect("end of command groups")
+            .0
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            command_names,
+            [
+                "run", "up", "docker", "env", "secret", "lease", "audit", "mcp", "doctor", "shell",
+                "system"
+            ]
+        );
+    }
+}
+
+#[test]
+fn shell_init_combines_hook_and_completion_with_no_extra_output() {
+    let tmp = tempdir().expect("tempdir");
+    let output = |args: &[&str]| {
+        let out = cli_cmd(tmp.path())
+            .args(args)
+            .output()
+            .expect("shell output");
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        assert!(out.stderr.is_empty(), "{args:?}: {:?}", out.stderr);
+        out.stdout
+    };
+
+    for shell in ["bash", "zsh", "fish"] {
+        let mut expected = output(&["hook", shell]);
+        assert_eq!(expected, output(&["shell", "hook", shell]));
+        expected.push(b'\n');
+        let completion = output(&["completion", shell]);
+        assert_eq!(completion, output(&["shell", "completion", shell]));
+        expected.extend(completion);
+        assert_eq!(expected, output(&["shell", "init", shell]));
+    }
+}
+
+#[test]
+fn webhook_secret_commands_share_the_legacy_vault_entry() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path();
+
+    for (set, remove) in [
+        (
+            &["secret", "set", "--webhook", "--from-stdin"][..],
+            &["notify", "rm-secret"][..],
+        ),
+        (
+            &["notify", "set-secret", "--from-stdin"][..],
+            &["secret", "rm", "--webhook"][..],
+        ),
+    ] {
+        let mut child = cli_cmd(home)
+            .args(set)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn webhook set");
+        let value = "test-only-webhook-signing-input";
+        writeln!(child.stdin.take().expect("child stdin"), "{value}").expect("write secret");
+        let output = child.wait_with_output().expect("wait for webhook set");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
+
+        let key = load_or_create_vault_key(&home.join(VAULT_KEY_FILENAME)).expect("read vault key");
+        let vault = EncryptedFileVault::new(home.join(VAULT_FILE_FILENAME), *key);
+        assert_eq!(
+            vault
+                .get(NOTIFY_SIGNING_SECRET_KEY)
+                .expect("signing secret")
+                .expose(),
+            value
+        );
+
+        let output = cli_cmd(home).args(remove).output().expect("remove secret");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(vault.get(NOTIFY_SIGNING_SECRET_KEY).is_err());
     }
 }
 

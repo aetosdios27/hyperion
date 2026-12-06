@@ -30,8 +30,8 @@ use zeroize::Zeroizing;
 use crate::adapter::{detect_harnesses, install_adapter_config, render_adapter_config};
 use crate::cli::{
     AdapterArgs, AdapterCommand, AdapterInstallArgs, AdapterShowArgs, AuditArgs, Cli, Command,
-    InitArgs, McpArgs, NotifyArgs, NotifyCommand, NotifySetSecretArgs, PromptArgs, RunArgs,
-    SecretArgs, SecretCommand, SecretRmArgs, SecretSetArgs, UpArgs,
+    InitArgs, McpArgs, McpCommand, NotifyArgs, NotifyCommand, PromptArgs, RunArgs, SecretArgs,
+    SecretCommand, SecretRmArgs, SecretSetArgs, ShellCommand, SystemCommand, UpArgs,
 };
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
@@ -131,7 +131,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
     let data_dir = resolve_data_dir(cli.dir)?;
 
     match cli.command {
-        Command::Init(args) => {
+        Command::Init(args)
+        | Command::System {
+            command: SystemCommand::Init(args),
+        } => {
             cmd_init(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -147,6 +150,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             cmd_notify(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Up(args) if args.gateway => {
+            crate::gateway_cmd::cmd_gateway(&data_dir, args.into(), cli.verbose).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Up(args) => {
             cmd_up(&data_dir, args, cli.verbose).await?;
             Ok(ExitCode::SUCCESS)
@@ -157,7 +164,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Lease(args) => cmd_lease(&data_dir, args).await,
-        Command::Policy(args) => {
+        Command::Policy(args)
+        | Command::System {
+            command: SystemCommand::Policy(args),
+        } => {
             crate::policy_cmd::cmd_policy(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -175,7 +185,10 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Prompt(args) => cmd_prompt(args).await,
-        Command::Status(args) => {
+        Command::Status(args)
+        | Command::System {
+            command: SystemCommand::Status(args),
+        } => {
             crate::ux_cmd::cmd_status(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -184,20 +197,38 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
             crate::ux_cmd::cmd_version(args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Update(args) => {
+        Command::Update(args)
+        | Command::System {
+            command: SystemCommand::Update(args),
+        } => {
             crate::update_cmd::cmd_update(args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Uninstall(args) => {
+        Command::Uninstall(args)
+        | Command::System {
+            command: SystemCommand::Uninstall(args),
+        } => {
             crate::uninstall_cmd::cmd_uninstall(&data_dir, args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Completion(args) => {
+        Command::Completion(args)
+        | Command::Shell {
+            command: ShellCommand::Completion(args),
+        } => {
             crate::ux_cmd::cmd_completion(args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Hook(args) => {
+        Command::Hook(args)
+        | Command::Shell {
+            command: ShellCommand::Hook(args),
+        } => {
             crate::hook_cmd::run_hook(args.shell)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Shell {
+            command: ShellCommand::Init(args),
+        } => {
+            crate::ux_cmd::cmd_shell_init(args)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::External(cmd) => {
@@ -245,6 +276,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         )
                     }),
                 strict: false,
+                no_sandbox: false,
                 cmd,
             };
             cmd_run(&data_dir, args, cli.verbose).await
@@ -364,8 +396,12 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<()> {
 
 fn cmd_secret(data_dir: &Path, args: SecretArgs) -> Result<()> {
     match args.command {
+        SecretCommand::Set(args) if args.webhook => {
+            cmd_notify_set_secret(data_dir, args.from_stdin)
+        }
         SecretCommand::Set(set_args) => cmd_secret_set(data_dir, set_args),
         SecretCommand::List => cmd_secret_list(data_dir),
+        SecretCommand::Rm(args) if args.webhook => cmd_notify_rm_secret(data_dir),
         SecretCommand::Rm(rm_args) => cmd_secret_rm(data_dir, rm_args),
     }
 }
@@ -442,7 +478,7 @@ fn read_secret_value(
 fn cmd_secret_list(data_dir: &Path) -> Result<()> {
     let vault = open_vault(data_dir)?;
     let mut keys = vault.list().context("failed to list secrets from vault")?;
-    // Only Ghost secrets; the webhook signing secret is managed by `hyp notify`.
+    // The signing secret is managed separately with `hyp secret set --webhook`.
     keys.retain(|key| is_valid_placeholder(key));
 
     if keys.is_empty() {
@@ -504,15 +540,15 @@ fn cmd_secret_rm(data_dir: &Path, args: SecretRmArgs) -> Result<()> {
 
 fn cmd_notify(data_dir: &Path, args: NotifyArgs) -> Result<()> {
     match args.command {
-        NotifyCommand::SetSecret(set_args) => cmd_notify_set_secret(data_dir, set_args),
+        NotifyCommand::SetSecret(args) => cmd_notify_set_secret(data_dir, args.from_stdin),
         NotifyCommand::RmSecret => cmd_notify_rm_secret(data_dir),
     }
 }
 
 /// Stores the webhook signing secret under [`NOTIFY_SIGNING_SECRET_KEY`], outside the Ghost
 /// namespace, so it never reaches an environment variable or an agent's request.
-fn cmd_notify_set_secret(data_dir: &Path, args: NotifySetSecretArgs) -> Result<()> {
-    let raw_secret = read_secret_value("the webhook signing secret", None, args.from_stdin)?;
+fn cmd_notify_set_secret(data_dir: &Path, from_stdin: bool) -> Result<()> {
+    let raw_secret = read_secret_value("the webhook signing secret", None, from_stdin)?;
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let vault = open_vault(data_dir)?;
     vault
@@ -548,7 +584,7 @@ fn cmd_notify_rm_secret(data_dir: &Path) -> Result<()> {
     } else {
         Err(Hint::new(
             "no webhook signing secret is stored",
-            "store one with: hyp notify set-secret",
+            "store one with: hyp secret set --webhook",
         )
         .into())
     }
@@ -561,7 +597,7 @@ fn load_notify_signing_secret(vault: &dyn SecretVault) -> Result<SecretValue> {
         Ok(secret) if !secret.is_empty() => Ok(secret),
         Ok(_) | Err(VaultError::NotFound(_)) => Err(Hint::new(
             "notifications.webhook_url is set but no webhook signing secret is stored",
-            "store one with: hyp notify set-secret",
+            "store one with: hyp secret set --webhook",
         )
         .into()),
         Err(err) => Err(err).context("failed to read the webhook signing secret from the vault"),
@@ -990,7 +1026,7 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) tunnel: bool,
     pub(crate) surface: ResolvedSurface,
     pub(crate) vault: Arc<dyn SecretVault>,
-    /// Capability Lease every proxied request must satisfy (`hyp run --lease-scope`).
+    /// Capability Lease every proxied request must satisfy (`hyp run --scope`).
     pub(crate) session_lease_id: Option<&'a str>,
     /// Run the proxy as a lease-authenticated gateway data plane (`hyp gateway`,
     /// `hyp docker run`). The control plane must then be on loopback.
@@ -1528,7 +1564,7 @@ pub(crate) async fn start_daemon_with_options(
         (Vec::new(), None)
     } else if params.session_lease_id.is_some() {
         anstream::eprintln!(
-            "  {} Ghost Postgres is disabled for --lease-scope runs; database URLs will not connect",
+            "  {} Ghost Postgres is disabled for --scope runs; database URLs will not connect",
             paint(WARN, "!")
         );
         (Vec::new(), None)
@@ -1574,7 +1610,7 @@ pub(crate) async fn start_daemon_with_options(
         crate::redis_ghost::RedisGhosts::default()
     } else if params.session_lease_id.is_some() {
         anstream::eprintln!(
-            "  {} Ghost Redis is disabled for --lease-scope runs; Redis URLs will not connect",
+            "  {} Ghost Redis is disabled for --scope runs; Redis URLs will not connect",
             paint(WARN, "!")
         );
         crate::redis_ghost::RedisGhosts::default()
@@ -2682,7 +2718,28 @@ pub(crate) async fn wait_for_shutdown_signal() {
 }
 
 async fn cmd_mcp(data_dir: &Path, args: McpArgs) -> Result<()> {
-    run_stdio_mcp_server(args.control_url, data_dir.to_path_buf()).await
+    let control_url = args.control_url;
+    match args.command {
+        Some(McpCommand::Serve) | None => {
+            run_stdio_mcp_server(control_url, data_dir.to_path_buf()).await
+        }
+        Some(McpCommand::Detect) => {
+            cmd_adapter_detect();
+            Ok(())
+        }
+        Some(McpCommand::Print { harness }) => {
+            cmd_adapter_show(AdapterShowArgs {
+                harness,
+                control_url,
+            });
+            Ok(())
+        }
+        Some(McpCommand::Install { harness, apply }) => cmd_adapter_install(AdapterInstallArgs {
+            harness,
+            apply,
+            control_url,
+        }),
+    }
 }
 
 fn cmd_adapter(args: AdapterArgs) -> Result<()> {

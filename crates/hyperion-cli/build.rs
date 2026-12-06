@@ -21,33 +21,32 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=TARGET");
     if let Ok(target) = env::var("TARGET") {
         println!("cargo:rustc-env=HYPERION_BUILD_TARGET={target}");
     }
 
-    let manifest_dir =
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let ui_dist = manifest_dir.join("../../ui/dist");
 
     println!("cargo:rerun-if-changed=../../ui/dist");
     println!("cargo:rerun-if-changed=../../ui/dist/index.html");
 
     if ui_dist.join("index.html").is_file() {
-        let canonical = fs::canonicalize(&ui_dist).expect("failed to canonicalize ui/dist");
+        let canonical = fs::canonicalize(&ui_dist)?;
         println!("cargo:rustc-env=HYPERION_UI_DIST={}", canonical.display());
-        return;
+        return Ok(());
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let fallback_dir = out_dir.join("ui-dist-fallback");
-    fs::create_dir_all(&fallback_dir).expect("failed to create ui-dist-fallback directory");
-    fs::write(fallback_dir.join("index.html"), FALLBACK_INDEX_HTML)
-        .expect("failed to write fallback index.html");
+    fs::create_dir_all(&fallback_dir)?;
+    fs::write(fallback_dir.join("index.html"), FALLBACK_INDEX_HTML)?;
 
     println!(
         "cargo:rustc-env=HYPERION_UI_DIST={}",
         fallback_dir.display()
     );
+    Ok(())
 }

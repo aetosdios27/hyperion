@@ -35,7 +35,6 @@ pub mod ux_cmd;
 pub fn run_main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
-    use clap::Parser;
     use tracing_subscriber::EnvFilter;
 
     // Read the local UTC offset while the process is still single-threaded; the `time`
@@ -64,7 +63,10 @@ pub fn run_main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let cli = cli::Cli::parse();
+    let cli = match cli::Cli::try_parse_invocation(raw_args) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     #[cfg(target_os = "macos")]
     if matches!(&cli.command, cli::Command::Run(args) if args.strict)
         && let Err(err) = sandbox_macos::protect_inherited_descriptors()
