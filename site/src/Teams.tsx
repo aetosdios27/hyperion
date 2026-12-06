@@ -81,12 +81,12 @@ export function Teams() {
   }
 
   return (
-    <section id="teams" aria-labelledby="teams-title" className="relative border-t border-border">
-      <div className="wrap py-20 sm:py-28">
+    <section id="teams" aria-labelledby="teams-title" className="dot-grid border-t border-border">
+      <div className="wrap py-20 sm:py-24">
         <div className="grid gap-12 lg:grid-cols-12 lg:items-center lg:gap-16">
           <div className="lg:col-span-6">
             <p className="eyebrow">
-              <span className="text-muted">07</span>
+              <span className="text-quiet">07</span>
               <span className="pl-3">hyperion cloud · in development</span>
             </p>
             <h2 id="teams-title" className="mt-5">
@@ -167,7 +167,7 @@ export function Teams() {
                 <li key={item.n} className="bg-surface p-6">
                   <p className="font-mono text-[11px] tracking-[0.12em] text-violet-hi">{item.n}</p>
                   <h3 className="mt-3 text-[17px] font-semibold tracking-[-0.015em] text-fg">{item.title}</h3>
-                  <p className="mt-1.5 text-[14px] leading-[1.6] text-soft">{item.body}</p>
+                  <p className="mt-1.5 text-[14px] leading-[1.6] text-muted">{item.body}</p>
                 </li>
               ))}
             </ol>

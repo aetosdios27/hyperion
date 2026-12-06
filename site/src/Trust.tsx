@@ -71,6 +71,7 @@ export function Trust() {
       id="trust"
       n="06"
       label="trust"
+      tone="raised"
       title="What it stops, and what it doesn't."
       lede={
         <p>
@@ -113,7 +114,7 @@ export function Trust() {
                 key={t.threat}
                 className="grid gap-2 border-b border-border py-4 md:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,0.85fr)] md:gap-6"
               >
-                <span className="text-[16px] leading-[1.5] text-fg">{t.threat}</span>
+                <span className="text-[16px] leading-[1.5] text-soft">{t.threat}</span>
                 <span className="font-mono text-[13px] leading-[1.6]">
                   <span className="text-muted md:hidden">default: </span>
                   <VerdictCell verdict={t.run} />
@@ -129,7 +130,7 @@ export function Trust() {
 
         <div>
           <h3 className="eyebrow">not covered</h3>
-          <ul className="mt-3 grid gap-x-8 gap-y-2 text-[15px] leading-[1.55] text-soft sm:grid-cols-2">
+          <ul className="mt-3 grid gap-x-8 gap-y-2 text-[15px] leading-[1.55] text-muted sm:grid-cols-2">
             {NOT_COVERED.map((item) => (
               <li key={item} className="flex gap-2.5">
                 <span className="tick mt-[0.55em]" aria-hidden="true" />

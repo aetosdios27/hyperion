@@ -23,6 +23,7 @@ export function BringProject() {
       id="env"
       n="02"
       label="your .env"
+      tone="grid"
       title="Bring the project you already have."
       lede={
         <>

@@ -122,9 +122,9 @@ export function Install() {
     <section id="install" aria-labelledby="install-title" className="border-t border-border">
       <div className="wrap">
         {/* Rails line up with the footer's hairline grid below. */}
-        <div className="border-x border-border px-4 py-24 text-center sm:px-10 sm:py-32">
+        <div className="dot-grid border-x border-border px-4 py-24 text-center sm:px-10 sm:py-32">
           <p className="eyebrow">
-            <span className="text-muted">08</span>
+            <span className="text-quiet">08</span>
             <span className="px-2 text-faint">·</span>
             <span>install</span>
           </p>
@@ -200,7 +200,7 @@ export function Install() {
             className="mt-14 flex flex-col items-center justify-center gap-y-3.5 font-mono text-[13px] sm:mt-16 sm:flex-row sm:gap-x-6"
           >
             <a href={RELEASE_URL} target="_blank" rel="noreferrer" className={quiet}>
-              {VERSION} release notes <span aria-hidden="true" className={arrow}>↗</span>
+              {VERSION} release notes <span aria-hidden="true" className={arrow}>→</span>
             </a>
             <span aria-hidden="true" className="hidden text-faint sm:inline">·</span>
             <a href={`${SECURITY_PAGE}/#verify`} className={quiet}>
@@ -208,7 +208,7 @@ export function Install() {
             </a>
             <span aria-hidden="true" className="hidden text-faint sm:inline">·</span>
             <a href={REPO_URL} target="_blank" rel="noreferrer" className={quiet}>
-              GitHub <span aria-hidden="true" className={arrow}>↗</span>
+              GitHub <span aria-hidden="true" className={arrow}>→</span>
             </a>
           </nav>
         </div>
