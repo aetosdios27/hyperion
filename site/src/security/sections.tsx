@@ -9,6 +9,7 @@ import {
   STATS,
   TARGETS,
   THREATS,
+  VERSION,
 } from "./content";
 import { C, Command, SectionHead, Verdict } from "./ui";
 
@@ -108,7 +109,7 @@ export function Threats() {
 export function Ships() {
   return (
     <section id="ships" aria-labelledby="ships-title">
-      <SectionHead id="ships" n="02" label="what ships" title="Everything that ships in v0.3.0.">
+      <SectionHead id="ships" n="02" label="what ships" title={`Everything that ships in ${VERSION}.`}>
         <p>
           Grouped by where it acts: on the wire between the agent and upstream, around the agent process, and in how
           the code itself is checked.
@@ -218,7 +219,7 @@ export function Verify() {
             <span className="pr-3 font-mono text-[13px] text-violet-hi">1</span>Verify the archive's provenance
           </p>
           <div className="mt-3">
-            <Command cmd="gh attestation verify hyperion-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion" />
+            <Command cmd={`gh attestation verify hyperion-${VERSION}-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion`} />
           </div>
           <p className="mt-3 text-[14px] leading-[1.6] text-soft">
             The Windows archive is a <C>.zip</C>. Targets:
@@ -252,7 +253,7 @@ export function Verify() {
       <p className="mt-9 text-[15px] text-soft">
         Archives and <C>SHA256SUMS.txt</C> are on the{" "}
         <a href={RELEASE_URL} className="link text-fg">
-          v0.3.0 release page
+          {VERSION} release page
         </a>
         .
       </p>
@@ -312,7 +313,7 @@ export function Report() {
               ["acknowledged", "Within 48 hours of submission."],
               ["triaged", "Within 5 business days, with a severity assessment and remediation plan."],
               ["disclosed", "90-day coordinated window, or earlier once a fix ships on main. Credit on request."],
-              ["supported", "Pre-1.0: only the latest release (v0.3.0) gets fixes. Upgrade with hyp update (Linux, macOS) or re-run the installer."],
+              ["supported", `Pre-1.0: only the latest release (${VERSION}) gets fixes. Upgrade with hyp update (Linux, macOS) or re-run the installer.`],
             ].map(([k, v]) => (
               <div key={k} className="grid grid-cols-[112px_minmax(0,1fr)] gap-4 border-b border-border py-3.5">
                 <dt className="pt-px font-mono text-[13px] text-fg">{k}</dt>

@@ -1,6 +1,6 @@
 # Security Policy & Threat Model
 
-Hyperion is a local-first MITM credential proxy and human-in-the-loop authorization gate for autonomous agents. This document specifies what Hyperion enforces in code as of **v0.3.0**, where its trust boundaries end, what it explicitly does not cover, and how to report vulnerabilities.
+Hyperion is a local-first MITM credential proxy and human-in-the-loop authorization gate for autonomous agents. This document specifies what Hyperion enforces in code as of **v0.3.1**, where its trust boundaries end, what it explicitly does not cover, and how to report vulnerabilities.
 
 Short version: in default mode the agent never holds a real key and cannot send a policy-matched request without you. It can still read files your user can read. `hyp run --strict` closes that gap on Linux and macOS. Hiding the key is half the job; holding the request is the other half.
 
@@ -35,6 +35,8 @@ Every guarantee below corresponds to active enforcement in `hyperion-core`, `hyp
 - **Fail-closed client disconnect cancellation (`AbandonGuard`):** If an agent disconnects while a request is parked in Freeze-and-Escalate, `AbandonGuard` immediately transitions the escalation to `cancelled`, frees the pending slot, invalidates the capability link, and writes the `cancelled` audit row.
 - **Single-use HMAC-SHA256 capability tokens:** Escalation URLs carry tokens signed with an ephemeral 32-byte `OsRng` key (`Zeroizing<[u8; 32]>`), verified in constant time, bound to a single `escalation_id` and expiration timestamp, and backed by a 16-byte random nonce. Viewing (`verify_view`) is non-consuming; deciding (`verify_and_consume`) consumes the nonce once in a bounded replay cache (`16,384` entries, pruning expired nonces).
 - **No tokens in process `argv`:** Native approval surfaces (`tmux` popups, floating terminals) pass capability tokens via an ephemeral `0600` file (`--token-file <path>`) that `hyperion prompt` unlinks immediately on read, keeping raw tokens out of `argv` and process listings.
+- **Hardened terminal approval drawer:** Destructive escalations require typing `yes`+Enter instead of a single keypress; a 150ms paste guard blocks accidental or injected rapid-fire approvals; CONNECT, TOFU, and edit previews are scrubbed of ANSI/control/bidi escapes and secret values before rendering.
+- **Single-request `--push` & TTY-gated `secret export`:** `hyp --push <cmd>` scopes high-risk deploy wire swaps to a single frozen, operator-approved request. `hyp secret export <NAME>` refuses non-TTY stdin/stdout so an agent or background script cannot silently extract raw vault material.
 
 ### Env-Var-Scoped CA Trust Only (Never System or Keychain Trust)
 - Hyperion scopes trust in its local MITM CA (`~/.hyperion/ca.pem` / `ca-bundle.pem`) strictly to wrapped child processes via standard environment variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, etc.).
@@ -160,4 +162,4 @@ Report vulnerabilities privately through GitHub Security Advisories:
 - **Coordinated disclosure:** We target a 90-day coordinated disclosure window (or earlier once a fix is released on `main`). Credit is given in the advisory if requested.
 
 ### Supported Versions
-Hyperion is pre-1.0. Security fixes land on `main` and ship in the next release; only the latest release (currently **v0.3.0**) is supported. Run `hyp update` (Linux/macOS) or re-run the installer to upgrade.
+Hyperion is pre-1.0. Security fixes land on `main` and ship in the next release; only the latest release (currently **v0.3.1**) is supported. Run `hyp update` (Linux/macOS) or re-run the installer to upgrade.

@@ -3,7 +3,7 @@
 > Single-binary, local-first Rust proxy for AI agents. Agents hold `HYP_GHOST_*` placeholders; Hyperion puts the real key on the wire, pinned to its host, scrubs it from responses, and freezes policy-matched requests in flight until a human approves (Freeze-and-Escalate).
 
 - Repository: https://github.com/aetosdios27/hyperion
-- Current release: v0.3.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.0)
+- Current release: v0.3.1 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.1)
 - License: Apache-2.0
 - Architecture: Rust 2024 edition, `#![forbid(unsafe_code)]`, Tokio, `hudsucker` + `rcgen` + `rustls`, `axum`, SQLite WAL (`rusqlite`), embedded Vite web UI.
 
@@ -15,14 +15,14 @@ Prebuilt for Linux `x86_64`/`aarch64`, macOS `aarch64`/`x86_64`, Windows `x86_64
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+curl -fsSL https://runhyperion.dev/install.sh | sh
 # or
 brew install aetosdios27/tap/hyperion
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+irm https://runhyperion.dev/install.ps1 | iex
 ```
 
 From source (Rust 1.88+): `cargo install --path crates/hyperion-cli` installs `hyperion` and `hyp`.
@@ -32,8 +32,9 @@ From source (Rust 1.88+): `cargo install --path crates/hyperion-cli` installs `h
 ## 2. Quickstart
 
 ```bash
-hyp claude                    # shorthand for: hyp run -- claude
-hyp run --strict -- codex     # kernel-enforced sandbox (Linux, macOS)
+hyp claude                    # run Claude Code behind the local proxy
+hyp --strict codex            # shorthand: hyp -S codex (kernel-enforced sandbox)
+hyp --push fly deploy         # single-request high-risk wire swap for deploy CLIs
 ```
 
 On first run Hyperion:
@@ -58,34 +59,27 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 
 | Command | Purpose |
 | :--- | :--- |
-| `hyp <CMD>...` | Shorthand for `hyp run -- <CMD>...` |
-| `hyp run [OPTIONS] -- <CMD>...` | Run a command inside an ephemeral proxy session |
+| `hyp [FLAGS] <CMD>...` | Run a command inside an ephemeral proxy session (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`) |
 | `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`) |
-| `hyp init [--force]` | Initialize `~/.hyperion` explicitly |
-| `hyp secret set\|list\|rm` | Manage vault secrets (`HYP_GHOST_<NAME>`) |
-| `hyp env ghost\|unghost\|status\|hydrate` | Committable ghost `.env`; restore config; inspect; hydrate from a signed bundle, Doppler or 1Password |
-| `hyp lease mint\|list\|revoke\|share` | Capability leases; `share` encrypts secrets to a teammate's SSH key with an expiry |
+| `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
+| `hyp env ghost\|unghost\|status\|share\|import` | Committable ghost `.env`; restore config; inspect; share/import signed SSH bundles, Doppler or 1Password |
+| `hyp lease mint\|list\|revoke` | Capability leases for scoped agent runs and gateways |
 | `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway |
 | `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |
 | `hyp policy status\|trust\|lock` | Pin a repo-local `hyperion.toml` by SHA-256 (anti-tamper) |
-| `hyp notify set-secret\|rm-secret` | HMAC secret for `[notifications].webhook_url` |
-| `hyp audit [--limit N] [--json]` | Local SQLite audit ledger |
-| `hyp status [--json]` | CA, vault, policy, leases, ledger |
-| `hyp doctor [--deep] [--fix] [--json]` | Diagnose; `--deep` runs a live loopback probe across curl, python3, node, bun, deno and SSE |
-| `hyp update [--check] [-y]` | Install the latest release after SHA-256 verification (Linux/macOS) |
-| `hyp uninstall [--dry-run] [--keep-vault] [--keep-binary] [-y]` | Remove CA, vault, OS keyring entries, shell hooks, binaries |
-| `hyp hook <zsh\|bash\|fish>` | Shell hook that auto-routes ghosted directories |
-| `hyp mcp [--control-url URL]` | Notify-only stdio MCP server |
-| `hyp adapter detect\|show\|install` | MCP config for Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code |
-| `hyp prompt <ID> --url <URL> [--token-file PATH]` | Native terminal permission card |
-| `hyp version [--json]`, `hyp completion <shell>` | Version metadata; shell completions |
+| `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code) |
+| `hyp shell hook\|completion\|init` | Shell hook (`zsh`/`bash`/`fish`), completions, and `~/.hyperion` initialization |
+| `hyp status\|audit\|doctor\|update\|uninstall` | Inspection (`--json`), SQLite audit trail, `--deep`/`--fix` diagnostics, verified upgrades, clean removal |
 
-### Key `run` flags
+Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `hyp adapter`, `hyp notify`, `hyp lease share`, `hyp env hydrate`) remain supported for backwards compatibility.
 
-- `--strict`: kernel-enforced sandbox (see section 5). Refuses to start where it cannot be enforced.
+### Key top-level / `run` flags
+
+- `-S`, `--strict`: kernel-enforced sandbox (see section 5). Refuses to start where it cannot be enforced.
+- `--push`: zero-adapter deploy symbiote — scopes a high-risk deploy CLI to a single frozen, host-pinned wire swap.
 - `--aws`: AWS SigV4 credential broker for this run.
 - `--ssh-agent`: per-run ssh-agent socket that gates signatures by destination host.
-- `--lease-scope <SCOPE>` / `--lease-ttl <DUR>`: bind an ephemeral capability lease (built-ins: `github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read`, `resend:send`, `custom:<host>:<METHODS>[:<path>]`, `policy:<name>`).
+- `--scope <SCOPE>` / `--lease-scope <SCOPE>` / `--lease-ttl <DUR>`: bind an ephemeral capability lease (built-ins: `github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read`, `resend:send`, `custom:<host>:<METHODS>[:<path>]`, `policy:<name>`).
 - `--preset <NAME>`: `default`, `stripe`, `github`, `cloud`, `messaging`, `demo`. Repeatable.
 - `--env-file <PATH>`, `-s/--secret ENV_VAR=SECRET_NAME`.
 - `--surface <auto|terminal|tmux|floating|browser|none>`, `--tunnel`, `--public-url`, `--no-popup`, `--no-pty`.
@@ -119,7 +113,7 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 
 ## 6. Approvals
 
-- **Inline terminal drawer:** `[a]` approve, `[s]` allow this method/host/path for the session, `[d]` deny, `[e]` edit (HTTP), `[v]` details.
+- **Inline terminal drawer:** `[a]` approve, `[s]` allow this method/host/path for the session, `[d]` deny, `[e]` edit (HTTP), `[v]` details. Destructive requests require typing `yes`+Enter; a 150ms paste guard blocks injected rapid-fire approvals; CONNECT, TOFU, and edit previews are scrubbed before rendering.
 - **Other surfaces:** `tmux display-popup`, floating terminal, embedded dashboard, `--tunnel` (Cloudflare quick tunnel, escalation pages only), Slack Block Kit and HMAC-SHA256 webhooks.
 - **Capability links:** HMAC-SHA256, bound to one escalation and an expiry, single-use on decide; native prompts read tokens from a `0600` file unlinked on read.
 - **MCP (`hyp mcp`) is notify-only.** Tools: `hyperion_list_pending` and `hyperion_request_approval` (reports where the human approves; cannot approve, deny or edit). Decisions come only from `hyp prompt`, the dashboard, or Slack/webhook.

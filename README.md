@@ -14,7 +14,7 @@ hyp claude
 
 The agent sees `GH_TOKEN=HYP_GHOST_GITHUB_TOKEN`. When it calls `api.github.com`, Hyperion swaps the real token in on the wire, pinned to that host, and scrubs it back out of every response. When it sends `DELETE /repos/acme/prod`, Hyperion holds that exact request, unsent, until you press approve or deny.
 
-**Current release: [v0.3.0](https://github.com/aetosdios27/hyperion/releases/tag/v0.3.0)** · Linux, macOS, Windows · Apache-2.0
+**Current release: [v0.3.1](https://github.com/aetosdios27/hyperion/releases/tag/v0.3.1)** · Linux, macOS, Windows · Apache-2.0
 
 ---
 
@@ -33,14 +33,14 @@ Hyperion does both halves on the same wire:
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
+curl -fsSL https://runhyperion.dev/install.sh | sh
 # or
 brew install aetosdios27/tap/hyperion
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.ps1 | iex
+irm https://runhyperion.dev/install.ps1 | iex
 ```
 
 <details>
@@ -55,9 +55,10 @@ cargo install --path crates/hyperion-cli   # installs both `hyperion` and `hyp`
 Then run your agent through it:
 
 ```bash
-hyp claude                 # same as: hyp run -- claude
-hyp codex
-hyp run -- gh pr list      # gh sees GITHUB_TOKEN=HYP_GHOST_GITHUB_TOKEN
+hyp claude                 # run Claude Code behind the local proxy
+hyp --strict claude        # shorthand: hyp -S claude (kernel-enforced sandbox)
+hyp --scope github:read gh pr list
+hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
 ```
 
 On first run Hyperion creates `~/.hyperion` (local CA, encrypted vault, starter policy, SQLite audit ledger), loads `./.env` ephemerally (secret-looking values become placeholders, config like `PORT` passes through), and applies the `default` policy preset. Your `.env` is not touched.
@@ -74,7 +75,7 @@ hyp doctor --deep          # live loopback probe: CA trust, swap + scrub, SSE fl
 
 ---
 
-## What ships in v0.3.0
+## What ships in v0.3.1
 
 ### Ghost Credentials proxy
 
@@ -90,14 +91,15 @@ hyp doctor --deep          # live loopback probe: CA trust, swap + scrub, SSE fl
 | Ghost Postgres | Under `hyp run`, each Postgres DSN stored as a secret gets a per-run loopback listener with a random password. Hyperion connects upstream with the real credentials over verified TLS. Destructive SQL freezes mid-statement; deny returns SQLSTATE `42501`. |
 | Ghost Redis | Same model for `redis://` and `rediss://`. `FLUSHALL`, `CONFIG`, `EVAL`, `KEYS`, `MONITOR`, Pub/Sub, `DEL` of more than 16 keys and unknown commands freeze. `MULTI` is checked at `EXEC`. Previews show command names and keys, never values. |
 | AWS SigV4 broker | `hyp run --aws`: the child gets a ghost access key and a random per-run secret, empty `~/.aws`, IMDS disabled. Hyperion verifies the ghost signature and re-signs with the real credentials. `iam:*`, `sts:*`, `organizations:*` and destructive actions freeze; credential-returning STS/SSO calls, ghost presigned URLs and signed `aws-chunked` streams are denied. CodeArtifact is denied entirely in this release. |
-| Team hydration | `hyp lease share` encrypts selected secrets to a teammate's SSH key (`age`), signed with ssh-ed25519, with a UTC expiry and host scopes. `hyp env hydrate` verifies the signature before decrypting (`--signer` pins the sender). Also hydrates from Doppler and 1Password. |
+| Team hydration | `hyp env share` encrypts selected secrets to a teammate's SSH key (`age`), signed with ssh-ed25519, with a UTC expiry and host scopes. `hyp env import` verifies the signature before decrypting (`--signer` pins the sender). Also imports from Doppler and 1Password. |
+| Deploy symbiote (`--push`) | `hyp --push <cmd>` (e.g., `hyp --push fly deploy`, `vercel deploy`, `wrangler deploy`) pairs a high-risk deploy command with a single-request host-pinned wire swap that freezes for human approval before leaving. For one-off operator handoffs, `hyp secret export <NAME>` is strictly TTY-gated and never works non-interactively. |
 
 ### Freeze-and-Escalate
 
 - **In-flight pause.** A request matching a `freeze` rule is held inside the proxy before any byte reaches upstream. If the agent disconnects, the escalation is cancelled and its link invalidated.
-- **Approval surfaces.** An inline terminal drawer under the running agent (`[a]` approve · `[s]` allow for session · `[d]` deny · `[e]` edit · `[v]` details), `tmux` popups, a floating terminal, the embedded web dashboard, or `--surface none`. Pick with `--surface auto|terminal|tmux|floating|browser|none`.
+- **Approval surfaces.** An inline terminal drawer under the running agent (`[a]` approve · `[s]` allow for session · `[d]` deny · `[e]` edit · `[v]` details) with typed `yes`+Enter confirmation on destructive requests, a 150ms paste guard, and scrubbed CONNECT/TOFU/edit previews; `tmux` popups, a floating terminal, the embedded web dashboard, or `--surface none`. Pick with `--surface auto|terminal|tmux|floating|browser|none`.
 - **Signed single-use links.** Each escalation gets an HMAC-SHA256 capability URL bound to that escalation and an expiry. Viewing is free; deciding consumes it once. Native prompts read the token from a `0600` file that is unlinked on read, never from `argv`.
-- **Remote approval.** `--tunnel` exposes only the escalation pages through a Cloudflare quick tunnel; Slack and HMAC-signed webhooks (`hyp notify set-secret`) ping you.
+- **Remote approval.** `--tunnel` exposes only the escalation pages through a Cloudflare quick tunnel; Slack and HMAC-signed webhooks (`hyp secret add --webhook`) ping you.
 - **TOFU and session allow.** First use of an unscoped secret on a new host freezes once; `[s]` allows the same method, host and path for the rest of the session.
 - **The agent cannot approve itself.** `hyp mcp` is notify-only: it lists pending escalations and has no decide path. The control plane needs a per-session operator token the child never sees.
 
@@ -120,10 +122,13 @@ Related guards, usable with or without `--strict`:
 ### Leases, containers, operations
 
 ```bash
-hyp run --lease-scope github:read -- <agent>               # every request must fit the scope
+hyp --scope github:read <agent>                            # every request must fit the scope
 hyp lease mint --subject ci-bot --scope stripe:read --ttl 1h
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 hyp gateway                                                # long-lived split-plane egress gateway
+hyp secret ls                                              # list stored vault keys (never values)
+hyp mcp install                                            # wire notify-only MCP into Claude/Codex/Cursor
+hyp shell hook zsh                                         # auto-route ghosted directories
 hyp status --json                                          # CA, vault, policy, leases, ledger
 hyp audit --limit 50                                       # local SQLite audit trail
 hyp doctor --fix                                           # repair permissions, init, legacy CA, symlink
@@ -217,7 +222,7 @@ methods = ["DELETE"]
 - **Supply chain.** `cargo-deny` gates advisories, licenses, bans and sources on every PR. Release archives for all five targets (`x86_64`/`aarch64` Linux, `x86_64`/`aarch64` macOS, `x86_64` Windows) and `SHA256SUMS.txt` carry SLSA build provenance:
 
   ```bash
-  gh attestation verify hyperion-v0.3.0-<target>.tar.gz --repo aetosdios27/hyperion
+  gh attestation verify hyperion-v0.3.1-<target>.tar.gz --repo aetosdios27/hyperion
   ```
 
 Found a hole? See [`SECURITY.md`](./SECURITY.md). Please report privately.
