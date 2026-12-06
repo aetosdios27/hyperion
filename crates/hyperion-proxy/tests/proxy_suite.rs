@@ -1236,6 +1236,68 @@ async fn proxy_never_leaks_ghost_secret_into_anthropic_request_body() {
 }
 
 #[tokio::test]
+async fn credential_bearing_connect_and_tofu_hosts_are_scrubbed() {
+    let fixture = "fake-fixture-key";
+    let shared = make_shared("version = 1", &[("HYP_GHOST_TEST_KEY", fixture)]);
+    let mut events = shared.coordinator.subscribe();
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    let target = format!("{fixture}.example:443");
+    let connect = Request::connect(&target)
+        .body(Body::empty())
+        .expect("CONNECT");
+    assert!(matches!(
+        handler.process_request(connect).await,
+        RequestOrResponse::Request(_)
+    ));
+    let row = shared
+        .ledger
+        .list_audit_events(1)
+        .expect("audit row")
+        .remove(0);
+    let display_host = "[REDACTED:HYP_GHOST_TEST_KEY].example:443";
+    assert_eq!(row.host, display_host);
+
+    let request = Request::get(format!("https://{target}/"))
+        .header("x-api-key", "HYP_GHOST_TEST_KEY")
+        .body(Body::empty())
+        .expect("request");
+    let task = tokio::spawn(async move { handler.process_request(request).await });
+    let created = recv_created(&mut events).await;
+    let detail = shared
+        .ledger
+        .get_escalation(&created.id)
+        .expect("detail")
+        .expect("escalation");
+    assert_eq!(detail.host, display_host);
+    assert_eq!(
+        detail.rule_description.as_deref(),
+        Some(format!("First time sending unscoped secret to {display_host}").as_str())
+    );
+
+    let token = extract_token_from_path(created.capability_path.as_deref().expect("capability"));
+    shared
+        .coordinator
+        .decide(
+            &created.id,
+            &token,
+            DecisionRequest {
+                action: DecisionAction::Deny,
+                edited_headers: None,
+                edited_body: None,
+                reason: None,
+                remember_session: false,
+            },
+            now_ms(),
+        )
+        .await
+        .expect("deny");
+    assert!(matches!(
+        task.await.expect("join"),
+        RequestOrResponse::Response(response) if response.status() == StatusCode::FORBIDDEN
+    ));
+}
+
+#[tokio::test]
 async fn tofu_freezes_unscoped_custom_secret_and_pins_host_on_approve() {
     let shared = make_shared(
         "version = 1",

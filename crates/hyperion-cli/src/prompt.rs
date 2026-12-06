@@ -5,11 +5,13 @@
 //! PTY wrapper.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use crossterm::cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show};
@@ -32,7 +34,7 @@ use hyperion_core::{
     GhostEngine, MAX_BODY_PREVIEW_BYTES, MAX_REQUEST_BODY_BYTES, WsServerEvent,
     is_valid_placeholder,
 };
-use hyperion_proxy::EscalationCoordinator;
+use hyperion_proxy::ProxyShared;
 use hyperion_proxy::escalate::PROTOCOL_HEADER;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -744,6 +746,7 @@ fn decode_email(body: Option<&BTreeMap<String, Value>>) -> RequestIntent {
 #[derive(Debug, Default, Clone)]
 pub struct PromptViewState {
     pub show_payload: bool,
+    /// Scrubbed display text for a replacement. The editable draft stays outside the view.
     pub edited_body: Option<String>,
     pub status_message: Option<String>,
     pub status_is_error: bool,
@@ -924,7 +927,7 @@ fn credential_lines(detail: &EscalationDetail, width: usize) -> Vec<String> {
 }
 
 const ESC_LABEL: &str = "decide later (dashboard)";
-const SHIFT_APPROVE_HINT: &str = "destructive: press Shift+A to approve";
+const DESTRUCTIVE_CONFIRMATION: &[u8] = b"yes";
 const DESTRUCTIVE_SESSION_HINT: &str = "destructive: session approval is disabled";
 
 fn allow_session(detail: &EscalationDetail) -> bool {
@@ -936,11 +939,17 @@ fn action_lines(detail: &EscalationDetail, state: &PromptViewState, cols: usize)
         ("[Enter/d]", "Deny", ERR_BOLD),
         (
             if detail.is_destructive() {
-                "[A]"
+                "[yes + Enter]"
             } else {
                 "[a]"
             },
-            if state.edited_body.is_some() {
+            if detail.is_destructive() {
+                if state.edited_body.is_some() {
+                    "Approve destructive edit"
+                } else {
+                    "Approve destructive request"
+                }
+            } else if state.edited_body.is_some() {
                 "Approve edited"
             } else {
                 "Approve"
@@ -1499,7 +1508,7 @@ enum DecisionBackend {
         token: Zeroizing<String>,
     },
     InProcess {
-        coordinator: Arc<EscalationCoordinator>,
+        shared: Arc<ProxyShared>,
         id: String,
         token: Zeroizing<String>,
         events_rx: broadcast::Receiver<WsServerEvent>,
@@ -1511,14 +1520,20 @@ impl DecisionBackend {
         match self {
             Self::Remote { client, id, token } => client.post_decide(id, token, &req).await,
             Self::InProcess {
-                coordinator,
-                id,
-                token,
-                ..
-            } => coordinator
+                shared, id, token, ..
+            } => shared
+                .coordinator
                 .decide(id, token, req, term::now_ms())
                 .await
                 .map_err(|err| anyhow::anyhow!("{err}")),
+        }
+    }
+
+    async fn scrub_edited_body(&self, body: &str) -> String {
+        match self {
+            Self::InProcess { shared, .. } => shared.scrub_edited_body(body).await,
+            // A remote prompt has no access to the daemon's effective vault and env overlays.
+            Self::Remote { .. } => "[REDACTED]".to_owned(),
         }
     }
 
@@ -1528,7 +1543,7 @@ impl DecisionBackend {
             Self::InProcess {
                 id,
                 events_rx,
-                coordinator,
+                shared,
                 ..
             } => {
                 let mut refresh = refresh;
@@ -1551,7 +1566,8 @@ impl DecisionBackend {
                     }
                 }
                 if refresh {
-                    return coordinator
+                    return shared
+                        .coordinator
                         .get_detail_as_operator(id)
                         .ok()
                         .filter(|detail| detail.status.is_terminal())
@@ -1604,7 +1620,7 @@ pub async fn run_prompt_standalone(
 /// conversation remains visible above without switching to an alternate screen.
 pub(crate) async fn run_prompt_in_process(
     detail: &EscalationDetail,
-    coordinator: Arc<EscalationCoordinator>,
+    shared: Arc<ProxyShared>,
     token: Zeroizing<String>,
     events_rx: broadcast::Receiver<WsServerEvent>,
     dashboard: Option<&RunningDaemon>,
@@ -1615,7 +1631,7 @@ pub(crate) async fn run_prompt_in_process(
 
     let id = detail.id.clone();
     let backend = DecisionBackend::InProcess {
-        coordinator,
+        shared,
         id,
         token,
         events_rx,
@@ -1641,6 +1657,7 @@ fn prompt_input(
     event: io::Result<Option<Event>>,
     detail: &EscalationDetail,
     can_open_dashboard: bool,
+    confirmation: &mut usize,
 ) -> PromptInput {
     use PromptInput::*;
 
@@ -1656,12 +1673,38 @@ fn prompt_input(
         ..
     }) = event
     else {
+        if matches!(event, Event::Paste(_)) {
+            *confirmation = 0;
+        }
         return if matches!(event, Event::Resize(..)) {
             Redraw
         } else {
             Idle
         };
     };
+
+    if detail.is_destructive() {
+        if modifiers.is_empty()
+            && let KeyCode::Char(c) = code
+            && DESTRUCTIVE_CONFIRMATION
+                .get(*confirmation)
+                .copied()
+                .map(char::from)
+                == Some(c)
+        {
+            *confirmation += 1;
+            return Idle;
+        }
+        if *confirmation != 0 {
+            let complete = *confirmation == DESTRUCTIVE_CONFIRMATION.len();
+            *confirmation = 0;
+            return match (code, modifiers, complete) {
+                (KeyCode::Enter, KeyModifiers::NONE, true) => Approve { session: false },
+                (KeyCode::Esc, KeyModifiers::NONE, _) => Redraw,
+                _ => Deny,
+            };
+        }
+    }
 
     if modifiers == KeyModifiers::CONTROL {
         return match code {
@@ -1683,9 +1726,7 @@ fn prompt_input(
         KeyCode::Esc | KeyCode::Char('q' | 'Q') => Dismiss,
         KeyCode::Char('v' | 'V') => Details,
         KeyCode::Char('e' | 'E') if !detail.headers.contains_key(PROTOCOL_HEADER) => Edit,
-        KeyCode::Char('A') if modifiers == KeyModifiers::SHIFT => Approve { session: false },
-        KeyCode::Char('a' | 'A') if detail.is_destructive() => Hint(SHIFT_APPROVE_HINT),
-        KeyCode::Char('a' | 'A') => Approve { session: false },
+        KeyCode::Char('a' | 'A') if !detail.is_destructive() => Approve { session: false },
         KeyCode::Char('s' | 'S') if detail.is_destructive() => Hint(DESTRUCTIVE_SESSION_HINT),
         KeyCode::Char('s' | 'S') if allow_session(detail) => Approve { session: true },
         KeyCode::Char('s' | 'S') => Hint("session approval is unavailable for this protocol"),
@@ -1721,30 +1762,72 @@ fn read_prompt_event() -> io::Result<Option<Event>> {
     }
 }
 
-// A drawer accepts single keys and discards bracketed paste without ever buffering its text.
-#[cfg(unix)]
+const DRAWER_POLL_INTERVAL: Duration = Duration::from_millis(160);
+const DRAWER_QUIET_PERIOD: Duration = Duration::from_millis(150);
+const MAX_DRAWER_HANDOFF: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct DrawerInput {
+    handoff_deadline: Option<Instant>,
+    #[cfg(unix)]
+    keys: VecDeque<Event>,
+    #[cfg(unix)]
     escape: [u8; 16],
+    #[cfg(unix)]
     escape_len: usize,
+    #[cfg(unix)]
     in_paste: bool,
 }
 
-#[cfg(unix)]
 impl DrawerInput {
+    fn after_handoff() -> Self {
+        Self {
+            handoff_deadline: Some(Instant::now() + MAX_DRAWER_HANDOFF),
+            ..Self::default()
+        }
+    }
+
+    fn poll_interval(&self) -> io::Result<Duration> {
+        if let Some(deadline) = self.handoff_deadline {
+            if deadline.saturating_duration_since(Instant::now()) < DRAWER_QUIET_PERIOD {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(DRAWER_QUIET_PERIOD)
+        } else {
+            Ok(DRAWER_POLL_INTERVAL)
+        }
+    }
+
+    #[cfg(unix)]
     fn read(&mut self) -> io::Result<Option<Event>> {
+        self.read_from(&io::stdin())
+    }
+
+    #[cfg(unix)]
+    fn read_from(&mut self, stdin: &impl rustix::fd::AsFd) -> io::Result<Option<Event>> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-        let stdin = io::stdin();
-        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        if let Some(key) = self.keys.pop_front() {
+            return Ok(Some(key));
+        }
+        let mut fds = [PollFd::new(stdin, PollFlags::IN)];
         let timeout = Timespec {
             tv_sec: 0,
-            tv_nsec: 160_000_000,
+            tv_nsec: self.poll_interval()?.subsec_nanos().into(),
         };
         if poll(&mut fds, Some(&timeout))? == 0 {
-            if self.escape_len == 1 && !self.in_paste {
+            if self.handoff_deadline.take().is_some() {
                 self.escape_len = 0;
-                return Ok(Some(Event::Key(KeyCode::Esc.into())));
+                return Ok(None);
+            }
+            if !self.in_paste && self.escape_len != 0 {
+                let code = if self.escape_len == 1 {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::Null
+                };
+                self.escape_len = 0;
+                return Ok(Some(Event::Key(code.into())));
             }
             return Ok(None);
         }
@@ -1755,32 +1838,50 @@ impl DrawerInput {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let mut bytes = [0u8; 1024];
-        let len = rustix::io::read(&stdin, &mut bytes)?;
-        Ok(self.feed(&bytes[..len]).map(Event::Key))
+        let len = rustix::io::read(stdin, &mut bytes)?;
+        if len == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.feed(&bytes[..len]);
+        if self.handoff_deadline.is_some() {
+            // A paste can already be in progress even if the flush removed its opening marker.
+            // Track new paste markers, but discard every decision key until the terminal is quiet.
+            self.keys.clear();
+        }
+        Ok(self.keys.pop_front())
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Option<KeyEvent> {
-        let mut key = None;
+    #[cfg(not(unix))]
+    fn read(&mut self) -> io::Result<Option<Event>> {
+        if self.handoff_deadline.is_none() {
+            return read_prompt_event();
+        }
+        if event::poll(self.poll_interval()?)? {
+            event::read()?;
+        } else {
+            self.handoff_deadline = None;
+        }
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    fn feed(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            if let Some(next) = self.feed_byte(byte) {
-                key.get_or_insert(next);
+            if let Some(event) = self.feed_byte(byte) {
+                self.keys.push_back(event);
             }
         }
-        key
     }
 
-    fn feed_byte(&mut self, byte: u8) -> Option<KeyEvent> {
+    #[cfg(unix)]
+    fn feed_byte(&mut self, byte: u8) -> Option<Event> {
         if byte == 0x1b {
             self.escape[0] = byte;
             self.escape_len = 1;
             return None;
         }
         if self.escape_len == 0 {
-            return if self.in_paste {
-                None
-            } else {
-                drawer_key(byte)
-            };
+            return (!self.in_paste).then(|| Event::Key(drawer_key(byte)));
         }
 
         if let Some(slot) = self.escape.get_mut(self.escape_len) {
@@ -1797,9 +1898,12 @@ impl DrawerInput {
         let escape = &self.escape[..self.escape_len];
         self.escape_len = 0;
         match escape {
-            b"\x1b[200~" => self.in_paste = true,
+            b"\x1b[200~" => {
+                self.in_paste = true;
+                return Some(Event::Paste(String::new()));
+            }
             b"\x1b[201~" => self.in_paste = false,
-            _ if !self.in_paste => return drawer_enhanced_key(escape),
+            _ if !self.in_paste => return drawer_enhanced_key(escape).map(Event::Key),
             _ => {}
         }
         None
@@ -1807,52 +1911,50 @@ impl DrawerInput {
 }
 
 #[cfg(unix)]
-fn drawer_key(byte: u8) -> Option<KeyEvent> {
+fn drawer_key(byte: u8) -> KeyEvent {
     let (code, modifiers) = match byte {
         b'\r' | b'\n' => (KeyCode::Enter, KeyModifiers::NONE),
         0x03 => (KeyCode::Char('c'), KeyModifiers::CONTROL),
         0x04 => (KeyCode::Char('d'), KeyModifiers::CONTROL),
         0x1d => (KeyCode::Char(']'), KeyModifiers::CONTROL),
-        b'a'..=b'z' => (KeyCode::Char(char::from(byte)), KeyModifiers::NONE),
-        b'A'..=b'Z' => (KeyCode::Char(char::from(byte)), KeyModifiers::SHIFT),
-        _ => return None,
+        b' '..=b'~' => (KeyCode::Char(char::from(byte)), KeyModifiers::NONE),
+        _ => (KeyCode::Null, KeyModifiers::NONE),
     };
-    Some(KeyEvent::new(code, modifiers))
+    KeyEvent::new(code, modifiers)
 }
 
 // A child TUI can leave the terminal in enhanced keyboard mode. Accept its CSI-u
-// press events and discard repeats, releases, and unknown sequences.
+// press events and discard repeats/releases. Unknown keys still reach default deny.
 #[cfg(unix)]
 fn drawer_enhanced_key(escape: &[u8]) -> Option<KeyEvent> {
-    let fields = std::str::from_utf8(escape.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?).ok()?;
-    let (code, modifiers) = fields.split_once(';').unwrap_or((fields, "1"));
-    let (modifier, kind) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
-    if kind != "1" {
-        return None;
+    fn decode(escape: &[u8]) -> Option<(u8, KeyModifiers, &str)> {
+        let fields =
+            std::str::from_utf8(escape.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?).ok()?;
+        let (code, modifiers) = fields.split_once(';').unwrap_or((fields, "1"));
+        let (modifier, kind) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
+        let byte = code.split(':').next()?.parse().ok()?;
+        let bits = modifier.parse::<u8>().ok()?.checked_sub(1)?;
+        let modifiers = KeyModifiers::from_bits(bits)?;
+        Some((byte, modifiers, kind))
     }
-    let byte = code.split(':').next()?.parse::<u8>().ok()?;
-    let bits = modifier.parse::<u8>().ok()?.checked_sub(1)?;
-    let modifiers = KeyModifiers::from_bits(bits)?;
-    if byte == 27 && modifiers.is_empty() {
+
+    let Some((byte, modifiers, kind)) = decode(escape) else {
+        return Some(KeyCode::Null.into());
+    };
+    match kind {
+        "1" => {}
+        "2" | "3" => return None,
+        _ => return Some(KeyCode::Null.into()),
+    }
+    if byte == 27 {
         return Some(KeyEvent::new(KeyCode::Esc, modifiers));
     }
     let key = drawer_key(if modifiers == KeyModifiers::SHIFT {
         byte.to_ascii_uppercase()
     } else {
         byte
-    })?;
+    });
     Some(KeyEvent::new(key.code, modifiers | key.modifiers))
-}
-
-#[cfg(not(unix))]
-#[derive(Default)]
-struct DrawerInput {}
-
-#[cfg(not(unix))]
-impl DrawerInput {
-    fn read(&mut self) -> io::Result<Option<Event>> {
-        read_prompt_event()
-    }
 }
 
 fn discard_drawer_input() -> Result<()> {
@@ -1875,10 +1977,11 @@ fn discard_drawer_input() -> Result<()> {
     Ok(())
 }
 
-fn arm_drawer_input() -> Result<()> {
+fn arm_drawer_input() -> Result<DrawerInput> {
     // Discard any input queued during the handoff or while the drawer was rendering.
     discard_drawer_input()?;
-    execute!(io::stderr(), EnableBracketedPaste).context("failed to enable bracketed paste")
+    execute!(io::stderr(), EnableBracketedPaste).context("failed to enable bracketed paste")?;
+    Ok(DrawerInput::after_handoff())
 }
 
 async fn run_interactive_loop(
@@ -1889,17 +1992,19 @@ async fn run_interactive_loop(
 ) -> Result<PromptOutcome> {
     let mut guard = TerminalPromptGuard::enter(mode)?;
     let mut state = PromptViewState::default();
+    let mut edited_draft: Option<Zeroizing<String>> = None;
+    let mut confirmation = 0;
     let mut tick_count: u64 = 0;
     let inline = mode == PromptDisplayMode::InlineDrawer;
-    let mut drawer_input = DrawerInput::default();
-
     if inline {
         discard_drawer_input()?;
     }
     draw_prompt(detail, &state, &mut guard)?;
-    if inline {
-        arm_drawer_input()?;
-    }
+    let mut drawer_input = if inline {
+        arm_drawer_input()?
+    } else {
+        DrawerInput::default()
+    };
 
     loop {
         let expired = term::now_ms() >= detail.expires_at_ms;
@@ -1925,7 +2030,7 @@ async fn run_interactive_loop(
         .context("terminal read task failed")?;
         drawer_input = input_reader;
         tick_count = tick_count.saturating_add(1);
-        let input = prompt_input(event, detail, dashboard.is_some());
+        let input = prompt_input(event, detail, dashboard.is_some(), &mut confirmation);
         let redraw = input != PromptInput::Idle || tick_count.is_multiple_of(6);
         let rearm_drawer = inline && input == PromptInput::Edit;
         match input {
@@ -1938,9 +2043,9 @@ async fn run_interactive_loop(
             PromptInput::Details => state.show_payload = !state.show_payload,
             PromptInput::Edit => {
                 // A truncated or redacted preview cannot serve as the original body.
-                let initial = state
-                    .edited_body
-                    .as_deref()
+                let initial = edited_draft
+                    .as_ref()
+                    .map(|draft| draft.as_str())
                     .or_else(|| {
                         (!detail.body_truncated)
                             .then_some(detail.body_preview.as_deref())
@@ -1951,7 +2056,9 @@ async fn run_interactive_loop(
                 let edited = edit_body_interactive(initial);
                 guard.resume()?;
                 if let Some(body) = edited? {
-                    state.edited_body = Some(body);
+                    let body = Zeroizing::new(body);
+                    state.edited_body = Some(backend.scrub_edited_body(&body).await);
+                    edited_draft = Some(body);
                     state.show_payload = true;
                     state.status_message = None;
                 } else {
@@ -1962,7 +2069,7 @@ async fn run_interactive_loop(
                 let session = matches!(input, PromptInput::Approve { session: true });
                 let approving = matches!(input, PromptInput::Approve { .. });
                 let edited_body = if approving {
-                    state.edited_body.clone()
+                    edited_draft.as_ref().map(|draft| draft.to_string())
                 } else {
                     None
                 };
@@ -2007,8 +2114,7 @@ async fn run_interactive_loop(
             draw_prompt(detail, &state, &mut guard)?;
         }
         if rearm_drawer {
-            drawer_input = DrawerInput::default();
-            arm_drawer_input()?;
+            drawer_input = arm_drawer_input()?;
         }
     }
 }
@@ -2342,18 +2448,97 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn drawer_discards_paste_tail_until_the_terminal_is_quiet() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader, mut writer) = UnixStream::pair().expect("input stream");
+        let mut input = DrawerInput::after_handoff();
+        writer.write_all(b"denied\x1b[201~").expect("paste tail");
+        assert!(input.read_from(&reader).expect("paste drain").is_none());
+        assert!(input.handoff_deadline.is_some());
+        assert!(input.read_from(&reader).expect("quiet interval").is_none());
+        assert!(input.handoff_deadline.is_none());
+        writer.write_all(b"v").expect("fresh key");
+        assert_eq!(
+            input.read_from(&reader).expect("key"),
+            Some(Event::Key(KeyCode::Char('v').into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn drawer_ignores_split_bracketed_paste_and_accepts_fresh_keys() {
         let mut input = DrawerInput::default();
-        for bytes in [b"\x1b[2".as_slice(), b"00~", b"Aade", b"\x1b[", b"201~"] {
-            assert_eq!(input.feed(bytes), None);
+        for bytes in [b"\x1b[2".as_slice(), b"00~", b"yes\r", b"\x1b[", b"201~"] {
+            input.feed(bytes);
         }
-        assert_eq!(input.feed(b"\x1b[A"), None, "arrow sequence is not Shift+A");
-        assert_eq!(input.feed(b"\x1b[97;2:2u"), None, "repeat is not a press");
-        let fresh = input.feed(b"A").map(Event::Key);
+        assert_eq!(input.keys.pop_front(), Some(Event::Paste(String::new())));
+        input.feed(b"\x1b[97;2:2u");
+        assert!(input.keys.is_empty(), "repeat is not a press");
+        input.feed(b"v");
         assert_eq!(
-            prompt_input(Ok(fresh), &github_delete(), true),
-            PromptInput::Approve { session: false }
+            input.keys.pop_front(),
+            Some(Event::Key(KeyCode::Char('v').into()))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_drawer_keys_reach_default_deny() {
+        for bytes in [b"1".as_slice(), b"!", b"\x1b[A", "é".as_bytes()] {
+            let mut input = DrawerInput::default();
+            input.feed(bytes);
+            assert_eq!(
+                prompt_input(Ok(input.keys.pop_front()), &github_delete(), true, &mut 0),
+                PromptInput::Deny
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edited_preview_uses_daemon_vault_redaction_before_rendering() {
+        use hyperion_core::{
+            AuditLedger, CapabilityTokenService, InMemoryVault, PolicyEngine, SecretValue,
+            SecretVault,
+        };
+        use hyperion_proxy::EscalationCoordinator;
+
+        let vault = Arc::new(InMemoryVault::new());
+        let secret = "fake-fixture-credential";
+        vault
+            .set("HYP_GHOST_TEST_KEY", SecretValue::new(secret))
+            .expect("test secret");
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+        let coordinator = Arc::new(EscalationCoordinator::new(
+            Arc::clone(&ledger),
+            Arc::new(CapabilityTokenService::generate()),
+        ));
+        let shared = Arc::new(ProxyShared::new(
+            Arc::new(PolicyEngine::from_toml("version = 1").expect("policy")),
+            vault,
+            Arc::clone(&coordinator),
+            ledger,
+        ));
+        let detail = github_delete();
+        let backend = DecisionBackend::InProcess {
+            shared,
+            id: detail.id.clone(),
+            token: Zeroizing::new(String::new()),
+            events_rx: coordinator.subscribe(),
+        };
+        let draft = format!("body={secret}");
+        let view = PromptViewState {
+            show_payload: true,
+            edited_body: Some(backend.scrub_edited_body(&draft).await),
+            ..Default::default()
+        };
+        for render in [
+            render_card(&detail, &view, 11_000, 88),
+            render_inline_drawer(&detail, &view, 11_000, 88).join("\n"),
+        ] {
+            assert!(render.contains("body=[REDACTED:HYP_GHOST_TEST_KEY]"));
+            assert!(!render.contains(secret));
+        }
     }
 
     #[test]
@@ -2444,7 +2629,7 @@ mod tests {
         assert!(!plain.contains("private-neighbor-value"));
         assert!(plain.contains("[Esc] decide later (dashboard)"));
         assert!(plain.contains("[Enter/d] Deny"));
-        assert!(plain.contains("[A] Approve"));
+        assert!(plain.contains("[yes + Enter] Approve destructive request"));
         assert!(!plain.contains("[s]"));
     }
 
@@ -2453,7 +2638,7 @@ mod tests {
         let mut detail = github_delete();
         let press = |code, modifiers| Ok(Some(Event::Key(KeyEvent::new(code, modifiers))));
         let key = |c| press(KeyCode::Char(c), KeyModifiers::NONE);
-        let input = |event, detail: &EscalationDetail| prompt_input(event, detail, false);
+        let input = |event, detail: &EscalationDetail| prompt_input(event, detail, false, &mut 0);
         assert_eq!(
             input(press(KeyCode::Enter, KeyModifiers::NONE), &detail),
             PromptInput::Deny
@@ -2463,21 +2648,15 @@ mod tests {
             input(press(KeyCode::Esc, KeyModifiers::NONE), &detail),
             PromptInput::Dismiss
         );
-        assert_eq!(
-            input(key('a'), &detail),
-            PromptInput::Hint(SHIFT_APPROVE_HINT)
-        );
-        assert_eq!(
-            input(key('A'), &detail),
-            PromptInput::Hint(SHIFT_APPROVE_HINT)
-        );
+        assert_eq!(input(key('a'), &detail), PromptInput::Deny);
+        assert_eq!(input(key('A'), &detail), PromptInput::Deny);
         assert_eq!(
             input(key('s'), &detail),
             PromptInput::Hint(DESTRUCTIVE_SESSION_HINT)
         );
         assert_eq!(
             input(press(KeyCode::Char('A'), KeyModifiers::SHIFT), &detail),
-            PromptInput::Approve { session: false }
+            PromptInput::Deny
         );
         assert_eq!(
             input(press(KeyCode::Char('d'), KeyModifiers::CONTROL), &detail),
@@ -2486,7 +2665,7 @@ mod tests {
         let dashboard_key = || press(KeyCode::Char(']'), KeyModifiers::CONTROL);
         assert_eq!(input(dashboard_key(), &detail), PromptInput::Deny);
         assert_eq!(
-            prompt_input(dashboard_key(), &detail, true),
+            prompt_input(dashboard_key(), &detail, true, &mut 0),
             PromptInput::OpenDashboard
         );
         for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::BrokenPipe] {
@@ -2494,10 +2673,7 @@ mod tests {
         }
         detail.rule_id = None;
         detail.approval.destructive = true;
-        assert_eq!(
-            input(key('a'), &detail),
-            PromptInput::Hint(SHIFT_APPROVE_HINT)
-        );
+        assert_eq!(input(key('a'), &detail), PromptInput::Deny);
         detail.approval.destructive = false;
         assert_eq!(
             input(key('a'), &detail),
@@ -2506,6 +2682,33 @@ mod tests {
         assert_eq!(
             input(key('s'), &detail),
             PromptInput::Approve { session: true }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destructive_drawer_requires_lowercase_yes_then_enter() {
+        let detail = github_delete();
+        let decide = |bytes: &[u8]| {
+            let mut input = DrawerInput::default();
+            input.feed(bytes);
+            let mut confirmation = 0;
+            input.keys.into_iter().find_map(|event| {
+                let action = prompt_input(Ok(Some(event)), &detail, false, &mut confirmation);
+                (action != PromptInput::Idle).then_some(action)
+            })
+        };
+        for input in [b"A".as_slice(), b"Yes\r", b"ye\r", b"yes!\r"] {
+            assert_eq!(decide(input), Some(PromptInput::Deny));
+        }
+        assert_eq!(
+            decide(b"ye\x1b[200~s\r\x1b[201~\r"),
+            Some(PromptInput::Deny)
+        );
+        assert_eq!(decide(b"yes"), None);
+        assert_eq!(
+            decide(b"yes\r"),
+            Some(PromptInput::Approve { session: false })
         );
     }
 

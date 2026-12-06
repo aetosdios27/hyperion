@@ -577,7 +577,7 @@ pub(crate) struct RunningDaemon {
     tunnel: Option<TunnelHandle>,
     pub(crate) ca_cert_path: PathBuf,
     pub(crate) ca_bundle_path: PathBuf,
-    coordinator: Arc<EscalationCoordinator>,
+    shared: Arc<ProxyShared>,
     shutdown_tx: broadcast::Sender<()>,
     /// Sticky shutdown signal for cancelling in-flight control/relay requests without racing.
     shutdown_watch_tx: tokio::sync::watch::Sender<bool>,
@@ -616,6 +616,91 @@ struct PolicyInfo {
     default_preset_auto_applied: bool,
 }
 
+fn dashboard_runtime_dir() -> Result<PathBuf> {
+    let dir =
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+            let runtime = PathBuf::from(runtime);
+            check_private_runtime_dir(&runtime)?;
+            runtime.join("hyperion")
+        } else {
+            let home = resolve_data_dir(None)?;
+            create_private_runtime_dir(&home)?;
+            home.join("run")
+        };
+    create_private_runtime_dir(&dir)?;
+    Ok(dir)
+}
+
+fn create_private_runtime_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    check_private_runtime_dir(path)
+}
+
+fn check_private_runtime_dir(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let private = path.is_absolute() && metadata.is_dir();
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::MetadataExt;
+        private
+            && metadata.uid() == rustix::process::getuid().as_raw()
+            && metadata.mode() & 0o777 == 0o700
+    };
+    if !private {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory is not private",
+        ));
+    }
+    Ok(())
+}
+
+fn write_dashboard_handoff(
+    dir: &Path,
+    addr: SocketAddr,
+    code: &str,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("dashboard-")
+        .suffix(".html")
+        .tempfile_in(dir)?;
+    write!(
+        file,
+        r#"<!doctype html><meta name="referrer" content="no-referrer"><title>Hyperion</title><script>location.replace("http://{addr}/#code={code}")</script>"#
+    )?;
+    file.flush()?;
+    Ok(file)
+}
+
+fn dashboard_launcher(path: &Path) -> TokioCommand {
+    let mut launcher = if cfg!(target_os = "macos") {
+        TokioCommand::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut command = TokioCommand::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        TokioCommand::new("xdg-open")
+    };
+    // Suppress opener diagnostics and pass only the private file's path.
+    launcher
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    launcher
+}
+
 impl RunningDaemon {
     /// The child-facing DSN for a granted Ghost Postgres placeholder: this run's listener and
     /// per-run password. `None` when no listener runs (no grants, gateway, or leased run).
@@ -645,26 +730,17 @@ impl RunningDaemon {
         let Some(code) = self.control_state.mint_dashboard_code() else {
             return;
         };
-        let url = Zeroizing::new(format!("{}/#code={}", self.dashboard_url(), code.as_str()));
-        let mut launcher = if cfg!(target_os = "macos") {
-            TokioCommand::new("open")
-        } else if cfg!(target_os = "windows") {
-            let mut command = TokioCommand::new("rundll32.exe");
-            command.arg("url.dll,FileProtocolHandler");
-            command
-        } else {
-            TokioCommand::new("xdg-open")
-        };
-
-        // Browser helpers may include the URL in errors. Keep their output off the terminal.
-        if launcher
-            .arg(url.as_str())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_err()
-        {
+        let opened = (|| -> Result<()> {
+            let dir = dashboard_runtime_dir()?;
+            let file = write_dashboard_handoff(&dir, self.control_addr, &code)?;
+            let path = file.path().to_owned();
+            if !self.control_state.register_dashboard_handoff(&code, file) {
+                bail!("dashboard handoff expired");
+            }
+            dashboard_launcher(&path).spawn()?;
+            Ok(())
+        })();
+        if opened.is_err() {
             self.control_state.consume_dashboard_code(&code);
             anstream::eprintln!("Could not launch the dashboard browser");
         }
@@ -726,7 +802,7 @@ impl RunningDaemon {
             pg_proxy.shutdown().await;
         }
         self.redis_ghosts.shutdown().await;
-        self.coordinator.cancel_all_pending();
+        self.shared.coordinator.cancel_all_pending();
         let _ = self.shutdown_watch_tx.send(true);
         let _ = self.shutdown_tx.send(());
         if let Some(notifier_task) = self.notifier_task {
@@ -740,7 +816,7 @@ impl RunningDaemon {
         // Dropping the last coordinator handle closes the event channel, letting the feed
         // render any final audit rows (e.g. cancelled escalations) before it exits.
         drop(self.control_state);
-        drop(self.coordinator);
+        drop(self.shared);
         drop(liveness_lock);
         let stats = self.feed.finish(Duration::from_millis(500)).await;
         proxy_result.and(server_result).map(|()| stats)
@@ -1537,7 +1613,7 @@ pub(crate) async fn start_daemon_with_options(
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
     let mut proxy_rx = shutdown_tx.subscribe();
     let policy_engine = Arc::clone(&shared.policy);
-    let handler = HyperionProxyHandler::new(shared);
+    let handler = HyperionProxyHandler::new(Arc::clone(&shared));
     let proxy_task = tokio::spawn(async move {
         start_proxy(
             proxy_listener,
@@ -1560,7 +1636,7 @@ pub(crate) async fn start_daemon_with_options(
         tunnel,
         ca_cert_path,
         ca_bundle_path,
-        coordinator,
+        shared,
         shutdown_tx,
         shutdown_watch_tx,
         server_task,
@@ -1896,7 +1972,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
     let ssh_agent = match crate::ssh_agent_cmd::start_for_run(
         args.ssh_agent,
         &daemon.policy_engine,
-        &daemon.coordinator,
+        &daemon.shared.coordinator,
     )
     .await
     {
@@ -2048,7 +2124,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
             env_remove: &child_env_remove,
-            coordinator: Arc::clone(&daemon.coordinator),
+            shared: &daemon.shared,
             dashboard: can_open_dashboard.then_some(&daemon),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
             strict_env_file: strict_run.as_ref().and_then(StrictRun::env_file),

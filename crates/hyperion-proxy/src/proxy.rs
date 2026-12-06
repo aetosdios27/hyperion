@@ -53,6 +53,8 @@ pub const TOFU_SECRET_HOST_PIN_RULE_ID: &str = "tofu-secret-host-pin";
 
 const MAX_SESSION_ALLOWS: usize = 256;
 const MAX_TOFU_PINS: usize = 256;
+const MAX_CONCURRENT_APPROVAL_SCRUBBERS: usize = 4;
+const REDACTED: &str = "[REDACTED]";
 
 /// Shared immutable/thread-safe dependencies used by every proxy request handler.
 pub struct ProxyShared {
@@ -66,6 +68,7 @@ pub struct ProxyShared {
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
     aws_broker: Option<Arc<crate::aws_broker::AwsBroker>>,
+    scrubber_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyShared {
@@ -88,6 +91,9 @@ impl ProxyShared {
             session_allows: RwLock::new(BTreeSet::new()),
             tofu_pins: RwLock::new(BTreeSet::new()),
             aws_broker: None,
+            scrubber_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_APPROVAL_SCRUBBERS,
+            )),
         }
     }
 
@@ -133,6 +139,26 @@ impl ProxyShared {
     /// The Capability Lease gate every request passes through.
     pub fn lease_gate(&self) -> &LeaseGate {
         &self.lease_gate
+    }
+
+    async fn load_approval_scrubber(&self) -> Option<StreamScrubber> {
+        let vault = Arc::clone(&self.vault);
+        // Keep the slot in the blocking task: cancellation of the caller must not
+        // release the slot while the vault read is still running.
+        let permit = Arc::clone(&self.scrubber_slots).try_acquire_owned().ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            approval_scrubber(vault.as_ref())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Scrubs a replacement payload before the local approval drawer displays it.
+    pub async fn scrub_edited_body(&self, body: &str) -> String {
+        let scrubber = self.load_approval_scrubber().await;
+        scrub_preview_text(scrubber.as_ref(), body)
     }
 
     pub fn is_session_allowed(&self, method: &str, host: &str, path: &str) -> bool {
@@ -247,7 +273,7 @@ pub struct HyperionProxyHandler {
     /// Gateway mode: the lease that authenticated the `CONNECT` this handler's tunnel was
     /// opened with. Every inner request is authorized live against it.
     tunnel_lease_id: Option<Arc<str>>,
-    /// Normalized host extracted from the `CONNECT` request authority so `should_intercept_tls`
+    /// Host extracted from the `CONNECT` request authority so `should_intercept_tls`
     /// can verify that the TLS ClientHello SNI agrees with the CONNECT target before splicing.
     connect_authority_host: Option<String>,
 }
@@ -367,7 +393,7 @@ impl HyperionProxyHandler {
 
     /// Gateway `CONNECT`: authenticate, then bind the lease to this handler, which hudsucker
     /// clones into every request decrypted from the tunnel.
-    fn open_gateway_tunnel(
+    async fn open_gateway_tunnel(
         &mut self,
         req: Request<Body>,
         credentials: ProxyCredentials,
@@ -375,8 +401,10 @@ impl HyperionProxyHandler {
         let host = extract_request_host(req.uri(), req.headers());
         match self.admit_gateway_request(req.uri().authority().is_some(), &host, credentials) {
             Ok(lease_id) => {
+                let scrubber = self.shared.load_approval_scrubber().await;
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    scrubber.as_ref(),
                     PolicyAction::Allow,
                     None,
                     None,
@@ -386,7 +414,7 @@ impl HyperionProxyHandler {
                 req.into()
             }
             Err(denial) => {
-                let row = connect_audit_event(&req, PolicyAction::Deny, None, None, None);
+                let row = connect_audit_event(&req, None, PolicyAction::Deny, None, None, None);
                 self.deny_at_ingress(denial, row).into()
             }
         }
@@ -412,7 +440,7 @@ impl HyperionProxyHandler {
         self.connect_authority_host = req
             .uri()
             .authority()
-            .map(|a| normalize_host(a.host()))
+            .map(|a| a.host().to_owned())
             .filter(|host| !host.is_empty());
     }
 
@@ -452,13 +480,14 @@ impl HyperionProxyHandler {
         let Some(authority_host) = self
             .connect_authority_host
             .as_deref()
+            .map(normalize_host)
             .filter(|host| !host.is_empty())
         else {
             return SniDecision::Reject;
         };
         let normalized_sni = sni.map(normalize_host).unwrap_or_default();
         if normalized_sni.is_empty() {
-            if self.host_is_policy_bound(authority_host) {
+            if self.host_is_policy_bound(&authority_host) {
                 return SniDecision::Reject;
             }
             return SniDecision::Mitm;
@@ -557,17 +586,22 @@ impl HttpHandler for HyperionProxyHandler {
         if self.decide_tls_sni(sni, self.has_active_lease()) != SniDecision::Reject {
             return false;
         }
-        let authority = self.connect_authority_host.clone().unwrap_or_default();
+        let scrubber = self.shared.load_approval_scrubber().await;
+        let authority = scrub_audit_host(
+            scrubber.as_ref(),
+            self.connect_authority_host.as_deref().unwrap_or_default(),
+        );
+        let sni = sni.map(|host| scrub_audit_host(scrubber.as_ref(), host));
         let msg = format!(
             "TLS SNI {} does not match CONNECT host; closed",
-            sanitize_host_for_audit(sni.unwrap_or("<none>"))
+            sni.as_deref().unwrap_or("<none>")
         );
-        warn!(host = %sanitize_host_for_audit(&authority), "{msg}");
+        warn!(host = %authority, "{msg}");
         self.record_and_publish(AuditEvent {
             id: generate_id("req"),
             ts_ms: current_time_ms(),
             method: http::Method::CONNECT.as_str().to_owned(),
-            host: sanitize_host_for_audit(&authority),
+            host: authority,
             path: String::new(),
             action: PolicyAction::Deny,
             rule_id: Some(SNI_MISMATCH_RULE_ID.to_owned()),
@@ -590,7 +624,6 @@ impl HttpHandler for HyperionProxyHandler {
         let sni = client_hello.server_name();
         let decision = self.decide_tls_sni(sni, self.has_active_lease());
         tracing::debug!(
-            sni = sni.unwrap_or("<none>"),
             decision = ?decision,
             "SNI-selective TLS routing"
         );
@@ -607,15 +640,17 @@ impl HttpHandler for HyperionProxyHandler {
         _prefix: &[u8],
     ) -> bool {
         let msg = "CONNECT tunnel payload is neither TLS nor HTTP/1; closed";
-        let sanitized = sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers()));
-        warn!(host = %sanitized, "{msg}");
-        self.record_and_publish(connect_audit_event(
+        let scrubber = self.shared.load_approval_scrubber().await;
+        let row = connect_audit_event(
             req,
+            scrubber.as_ref(),
             PolicyAction::Deny,
             None,
             Some(msg.to_owned()),
             self.tunnel_lease_id.as_deref().map(ToOwned::to_owned),
-        ));
+        );
+        warn!(host = %row.host, "{msg}");
+        self.record_and_publish(row);
         false
     }
 
@@ -715,6 +750,7 @@ impl HyperionProxyHandler {
                 let msg = "nested CONNECT is not permitted inside an active gateway tunnel";
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    None,
                     PolicyAction::Deny,
                     None,
                     Some(msg.to_owned()),
@@ -730,6 +766,7 @@ impl HyperionProxyHandler {
                 let msg = "protocol upgrades (such as WebSocket) are not permitted under capability leases";
                 self.record_and_publish(connect_audit_event(
                     &req,
+                    None,
                     PolicyAction::Deny,
                     None,
                     Some(msg.to_owned()),
@@ -738,10 +775,12 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, msg).into();
             }
             if self.shared.is_gateway() {
-                return self.open_gateway_tunnel(req, credentials);
+                return self.open_gateway_tunnel(req, credentials).await;
             }
+            let scrubber = self.shared.load_approval_scrubber().await;
             self.record_and_publish(connect_audit_event(
                 &req,
+                scrubber.as_ref(),
                 PolicyAction::Allow,
                 None,
                 None,
@@ -769,14 +808,6 @@ impl HyperionProxyHandler {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
-        let (audit_path, audit_host) = {
-            let scrubber = approval_scrubber(self.shared.vault.as_ref());
-            (
-                scrub_preview_text(scrubber.as_ref(), &path),
-                scrub_preview_text(scrubber.as_ref(), &sanitize_host_for_audit(&host)),
-            )
-        };
-
         // Gateway ingress runs before the body is read, so an unauthenticated client cannot
         // make the gateway buffer anything. Inside a tunnel, the lease that authenticated the
         // CONNECT is bound to every request; any credentials sent inside are ignored.
@@ -802,12 +833,13 @@ impl HyperionProxyHandler {
             match admitted {
                 Ok(lease_id) => Some(lease_id),
                 Err(denial) => {
+                    // Unadmitted requests must never trigger a vault lookup for audit fields.
                     let row = AuditEvent {
                         id: request_id,
                         ts_ms,
                         method,
-                        host: audit_host,
-                        path: audit_path,
+                        host: REDACTED.to_owned(),
+                        path: REDACTED.to_owned(),
                         action: PolicyAction::Deny,
                         rule_id: None,
                         ghost_placeholders: Vec::new(),
@@ -824,6 +856,13 @@ impl HyperionProxyHandler {
         } else {
             drop(credentials);
             None
+        };
+        let (audit_path, audit_host) = {
+            let scrubber = self.shared.load_approval_scrubber().await;
+            (
+                scrub_preview_text(scrubber.as_ref(), &path),
+                scrub_audit_host(scrubber.as_ref(), &host),
+            )
         };
         let ingress_lease_id = bound_lease_id
             .clone()
@@ -1044,12 +1083,11 @@ impl HyperionProxyHandler {
                     && !self.shared.is_tofu_pinned(ph, &host)
             });
             if has_unpinned_custom {
-                let normalized_host = normalize_host(&host);
                 effective_action = PolicyAction::Freeze;
                 effective_rule_id = Some(TOFU_SECRET_HOST_PIN_RULE_ID.to_owned());
                 rule_label = Some("First use of unscoped credential".to_owned());
                 effective_rule_description = Some(format!(
-                    "First time sending unscoped secret to {normalized_host}"
+                    "First time sending unscoped secret to {audit_host}"
                 ));
             }
         }
@@ -1102,11 +1140,10 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::FORBIDDEN, &msg).into();
             }
             PolicyAction::Freeze => {
-                let preview = ApprovalPreview::new(
-                    approval_scrubber(self.shared.vault.as_ref()).as_ref(),
-                    &headers_vec,
-                    &body_bytes,
-                );
+                let preview = {
+                    let scrubber = self.shared.load_approval_scrubber().await;
+                    ApprovalPreview::new(scrubber.as_ref(), &headers_vec, &body_bytes)
+                };
                 let mut freeze_req = FreezeRequest {
                     approval: ApprovalMetadata {
                         scheme: meta.scheme.clone(),
@@ -2517,6 +2554,7 @@ pub const SNI_MISMATCH_RULE_ID: &str = "tls-sni-mismatch";
 
 fn connect_audit_event(
     req: &Request<Body>,
+    scrubber: Option<&StreamScrubber>,
     action: PolicyAction,
     status_code: Option<u16>,
     error: Option<String>,
@@ -2526,7 +2564,7 @@ fn connect_audit_event(
         id: generate_id("req"),
         ts_ms: current_time_ms(),
         method: http::Method::CONNECT.as_str().to_owned(),
-        host: sanitize_host_for_audit(&extract_request_host(req.uri(), req.headers())),
+        host: scrub_audit_host(scrubber, &extract_request_host(req.uri(), req.headers())),
         path: String::new(),
         action,
         rule_id: None,
@@ -2700,11 +2738,15 @@ fn approval_scrubber(vault: &dyn SecretVault) -> Option<StreamScrubber> {
     Some(StreamScrubber::new(&secrets))
 }
 
+fn scrub_audit_host(scrubber: Option<&StreamScrubber>, host: &str) -> String {
+    scrub_preview_text(scrubber, &sanitize_host_for_audit(host))
+}
+
 fn scrub_preview_text(scrubber: Option<&StreamScrubber>, input: &str) -> String {
     scrubber
         .and_then(|scrubber| scrubber.scrub_message(input.as_bytes(), MAX_REQUEST_BODY_BYTES))
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_else(|| "[REDACTED]".to_owned())
+        .unwrap_or_else(|| REDACTED.to_owned())
 }
 
 fn headers_to_btreemap(headers: &[(String, String)]) -> BTreeMap<String, String> {
@@ -3034,6 +3076,86 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn gateway_ingress_skips_vault_io_until_admitted_and_loads_off_worker() {
+        use base64::Engine as _;
+        use hyperion_core::{
+            CapabilityScope, CapabilityTokenService, SecretValue, VaultError, mint_lease,
+        };
+
+        #[derive(Default)]
+        struct ObservedVault(Mutex<Vec<std::thread::ThreadId>>);
+
+        impl SecretVault for ObservedVault {
+            fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+                Err(VaultError::NotFound(placeholder.to_owned()))
+            }
+
+            fn set(&self, _: &str, _: SecretValue) -> Result<(), VaultError> {
+                unreachable!("read-only test vault")
+            }
+
+            fn remove(&self, _: &str) -> Result<bool, VaultError> {
+                unreachable!("read-only test vault")
+            }
+
+            fn list(&self) -> Result<Vec<String>, VaultError> {
+                self.0
+                    .lock()
+                    .expect("vault reads")
+                    .push(std::thread::current().id());
+                Ok(Vec::new())
+            }
+        }
+
+        let vault = Arc::new(ObservedVault::default());
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+        let coordinator = Arc::new(EscalationCoordinator::new(
+            Arc::clone(&ledger),
+            Arc::new(CapabilityTokenService::generate()),
+        ));
+        let shared = Arc::new(
+            ProxyShared::new(
+                Arc::new(PolicyEngine::from_toml("version = 1").expect("policy")),
+                vault.clone(),
+                coordinator,
+                Arc::clone(&ledger),
+            )
+            .with_gateway_mode(),
+        );
+        let mut handler = HyperionProxyHandler::new(shared);
+        let uri = "https://api.github.com/repos/example/test";
+        let request = Request::get(uri).body(Body::empty()).expect("request");
+        assert!(matches!(
+            handler.process_request(request).await,
+            RequestOrResponse::Response(response)
+                if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        ));
+        assert!(vault.0.lock().expect("vault reads").is_empty());
+
+        let lease = mint_lease(
+            "test",
+            vec![CapabilityScope::GithubRead],
+            60_000,
+            current_time_ms(),
+        )
+        .expect("lease");
+        ledger.insert_lease(&lease.lease).expect("save lease");
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!("lease:{}", lease.token.expose()));
+        let request = Request::get(uri)
+            .header(header::PROXY_AUTHORIZATION, format!("Basic {credentials}"))
+            .body(Body::empty())
+            .expect("request");
+        assert!(matches!(
+            handler.process_request(request).await,
+            RequestOrResponse::Request(_)
+        ));
+        let reads = vault.0.lock().expect("vault reads");
+        assert_eq!(reads.len(), 1);
+        assert_ne!(reads[0], std::thread::current().id());
+    }
+
     fn enc_headers(value: &str) -> Vec<(String, String)> {
         vec![
             ("content-type".to_owned(), "text/plain".to_owned()),
@@ -3344,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn record_connect_authority_normalizes_host() {
+    fn connect_authority_preserves_wire_host_for_audit_and_normalizes_for_sni() {
         let vault = Arc::new(hyperion_core::InMemoryVault::new());
         let mut handler = make_sni_test_handler(
             r#"
@@ -3363,7 +3485,11 @@ mod tests {
         handler.record_connect_authority(&req);
         assert_eq!(
             handler.connect_authority_host.as_deref(),
-            Some("api.example.com")
+            Some("API.Example.COM.")
+        );
+        assert_eq!(
+            handler.decide_tls_sni(Some("api.example.com"), false),
+            SniDecision::Splice
         );
     }
 }

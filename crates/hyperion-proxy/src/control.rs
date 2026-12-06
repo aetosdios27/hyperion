@@ -70,6 +70,7 @@ fn try_generate_token() -> Option<Zeroizing<String>> {
 struct DashboardCode {
     digest: [u8; 32],
     expires: Instant,
+    handoff: Option<tempfile::NamedTempFile>,
 }
 
 /// Shared state for both the local control plane and the public relay router.
@@ -128,8 +129,43 @@ impl ControlState {
         *pending = Some(DashboardCode {
             digest: ticket_digest(&code),
             expires: Instant::now() + DASHBOARD_CODE_TTL,
+            handoff: None,
         });
         Some(code)
+    }
+
+    /// Keeps the private launch file alive until redemption, expiry, or daemon shutdown.
+    pub fn register_dashboard_handoff(
+        &self,
+        candidate: &str,
+        file: tempfile::NamedTempFile,
+    ) -> bool {
+        let Ok(mut pending) = self.dashboard_code.lock() else {
+            return false;
+        };
+        let Some(code) = pending.as_mut().filter(|code| {
+            code.expires > Instant::now()
+                && code.handoff.is_none()
+                && bool::from(code.digest.ct_eq(&ticket_digest(candidate)))
+        }) else {
+            return false;
+        };
+        code.handoff = Some(file);
+
+        let expires = code.expires;
+        let pending = Arc::downgrade(&self.dashboard_code);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if let Some(state) = pending.upgrade()
+                && let Ok(mut pending) = state.lock()
+                && pending
+                    .as_ref()
+                    .is_some_and(|code| code.expires <= Instant::now())
+            {
+                pending.take();
+            }
+        });
+        true
     }
 
     /// Removes a matching code atomically. A wrong code leaves the live code available.
@@ -817,6 +853,9 @@ mod tests {
 
         let state = state().with_allowed_port(8788);
         let code = state.mint_dashboard_code().expect("dashboard code");
+        let file = tempfile::NamedTempFile::new().expect("handoff file");
+        let path = file.path().to_owned();
+        assert!(state.register_dashboard_handoff(&code, file));
         assert!(
             state.mint_dashboard_code().is_none(),
             "only one outstanding code"
@@ -850,6 +889,7 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(success.status(), StatusCode::OK);
+        assert!(!path.exists(), "redemption removes the launch file");
         assert_eq!(success.headers()["cache-control"], "no-store");
         assert!(!success.headers().contains_key("set-cookie"));
         let body = to_bytes(success.into_body(), 128)
@@ -874,6 +914,32 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unused_dashboard_handoff_is_removed_at_expiry() {
+        let state = state();
+        let code = state.mint_dashboard_code().expect("dashboard code");
+        let file = tempfile::NamedTempFile::new().expect("handoff file");
+        let path = file.path().to_owned();
+        let expires = super::Instant::now() + super::Duration::from_millis(100);
+        state
+            .dashboard_code
+            .lock()
+            .expect("code lock")
+            .as_mut()
+            .expect("pending code")
+            .expires = expires;
+        assert!(state.register_dashboard_handoff(&code, file));
+        assert!(path.exists());
+        tokio::time::timeout(super::Duration::from_secs(2), async {
+            while path.exists() {
+                tokio::time::sleep(super::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expiry removes the launch file without a request");
+        assert!(!state.consume_dashboard_code(&code));
     }
 
     #[test]

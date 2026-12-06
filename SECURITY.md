@@ -125,10 +125,9 @@ Both platforms share the same contract: the child may open TCP connections only 
 
 Press `Ctrl+]` during an interactive `hyp run` using the terminal approval surface. For foreground `hyp up` and `hyp gateway`, press `o`. The shortcut is available from a direct operator terminal. Multiplexer and automated runner sessions continue to use their existing approval surfaces.
 
-Hyperion generates a random, single-use code that expires after 30 seconds. It opens the loopback dashboard with the code in the URL fragment. The page removes the fragment and exchanges the code over the same origin for the operator token, which it holds in page memory until the page closes or reloads.
+Hyperion generates a random, single-use code that expires after 30 seconds. The browser launcher receives the path to a temporary HTML file with mode `0600` in a per-user directory with mode `0700` under `$XDG_RUNTIME_DIR` or `~/.hyperion/run`. The file navigates to the loopback dashboard, which clears the URL fragment and exchanges the code over the same origin for the operator token. The dashboard holds the operator token in page memory until the page closes or reloads. Hyperion removes the handoff file on redemption or expiry.
 
-- A process running as the same OS user could race the browser to redeem the code within its lifetime.
-- On Linux, browser-launch arguments are visible in `/proc`. A process that can read those arguments may see the code while it is valid.
+A process running as the same OS user could read the handoff file and race the browser to redeem the code within its lifetime.
 
 ## 3. Explicit Non-Goals & Known Limits
 

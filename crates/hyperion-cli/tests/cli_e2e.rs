@@ -1559,15 +1559,16 @@ fn e2e_session_output_has_no_dashboard_credentials() {
 fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output() {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     let tmp = tempdir().expect("tempdir");
-    let browser_url = tmp.path().join("launch-url");
+    let browser_arg = tmp.path().join("launch-path");
     write_executable_script(
         &tmp.path().join("xdg-open"),
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$BROWSER_TEST_URL\"\nprintf '%s' \"$1\" >&2\n",
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$BROWSER_TEST_ARG\"\nprintf '%s' \"$1\" >&2\n",
     );
     let path = std::env::join_paths(std::iter::once(tmp.path().to_path_buf()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -1583,7 +1584,11 @@ fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output(
     command.env("HOME", tmp.path());
     command.env("HYPERION_HOME", tmp.path().join("data"));
     command.env(DISABLE_KEYRING_ENV, "1");
-    command.env("BROWSER_TEST_URL", &browser_url);
+    command.env("BROWSER_TEST_ARG", &browser_arg);
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir(&runtime).expect("runtime dir");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("private runtime");
+    command.env("XDG_RUNTIME_DIR", &runtime);
     command.env("NO_COLOR", "1");
     command.args([
         "run",
@@ -1625,22 +1630,33 @@ fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output(
     writer.flush().expect("flush shortcut");
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let launch_url = loop {
-        if let Ok(value) = fs::read_to_string(&browser_url)
-            && value.len() >= 64
-            && value
-                .rsplit_once("#code=")
-                .is_some_and(|(_, code)| code.len() == 64)
+    let handoff = loop {
+        if let Ok(value) = fs::read_to_string(&browser_arg)
+            && value.ends_with(".html")
         {
-            break value;
+            break std::path::PathBuf::from(value);
         }
-        assert!(Instant::now() < deadline, "browser helper did not run");
+        assert!(
+            Instant::now() < deadline,
+            "browser did not receive a file path"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
-    let (base, code) = launch_url
-        .trim_end_matches('/')
-        .split_once("/#code=")
-        .expect("code fragment");
+    let parent = runtime.join("hyperion");
+    assert_eq!(handoff.parent(), Some(parent.as_path()));
+    for (path, expected) in [(&handoff, 0o600), (&parent, 0o700)] {
+        let permissions = fs::metadata(path).expect("handoff metadata").permissions();
+        assert_eq!(permissions.mode() & 0o777, expected);
+    }
+    let html = fs::read_to_string(&handoff).expect("handoff page");
+    let launch_url = html
+        .split_once(r#"location.replace(""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(url, _)| url)
+        .expect("dashboard redirect");
+    let (base, code) = launch_url.split_once("/#code=").expect("code fragment");
+    assert_eq!(code.len(), 64);
+    assert!(!handoff.to_string_lossy().contains(code));
     let address = base.strip_prefix("http://").expect("loopback URL");
     let exchange = serde_json::json!({ "code": code }).to_string();
     let mut stream = TcpStream::connect(address).expect("control connection");
@@ -1660,6 +1676,7 @@ fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output(
         response.starts_with("HTTP/1.1 200 "),
         "dashboard exchange failed"
     );
+    assert!(!handoff.exists(), "redemption removes the handoff file");
     let (_, body) = response.split_once("\r\n\r\n").expect("response body");
     let credential: serde_json::Value = serde_json::from_str(body).expect("credential JSON");
     let token = credential["token"].as_str().expect("operator token");

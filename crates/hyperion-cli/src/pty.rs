@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
 use hyperion_core::{PROXY_ENV_VARS, SecretValue, WsServerEvent};
-use hyperion_proxy::EscalationCoordinator;
+use hyperion_proxy::ProxyShared;
 use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
@@ -40,7 +40,7 @@ pub struct PtyRunConfig<'a> {
     pub secret_env_bindings: &'a [(String, String)],
     /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
     pub env_remove: &'a [&'a str],
-    pub coordinator: Arc<EscalationCoordinator>,
+    pub shared: &'a Arc<ProxyShared>,
     pub(crate) dashboard: Option<&'a crate::commands::RunningDaemon>,
     /// v0.4: per-run ssh-agent proxy socket, when enabled.
     pub ssh_auth_sock: Option<&'a Path>,
@@ -270,7 +270,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
         }
     }
 
-    let mut events_rx = config.coordinator.subscribe();
+    let mut events_rx = config.shared.coordinator.subscribe();
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -358,10 +358,10 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
             ev = events_rx.recv() => {
                 match ev {
                     Ok(WsServerEvent::EscalationCreated { escalation }) => {
-                        let overlay_rx = config.coordinator.subscribe();
+                        let overlay_rx = config.shared.coordinator.subscribe();
                         if let Some(cap_path) = escalation.capability_path.as_deref()
                             && let Some(token) = extract_token_from_capability_path(cap_path)
-                            && let Ok(detail) = config.coordinator.get_detail(
+                            && let Ok(detail) = config.shared.coordinator.get_detail(
                                 &escalation.id,
                                 &token,
                                 term::now_ms(),
@@ -373,7 +373,7 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
 
                             let outcome = run_prompt_in_process(
                                 &detail,
-                                Arc::clone(&config.coordinator),
+                                Arc::clone(config.shared),
                                 token,
                                 overlay_rx,
                                 config.dashboard,
