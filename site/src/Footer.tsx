@@ -1,24 +1,33 @@
-import { REPO_URL } from "./links";
+import { REPO_URL, SECURITY_URL, VERSION } from "./links";
+import { Mark } from "./Mark";
 
 const LINKS = [
-  ["GitHub", REPO_URL],
-  ["Releases", `${REPO_URL}/releases`],
-  ["Security", `${REPO_URL}/blob/main/SECURITY.md`],
-  ["Brand", `${REPO_URL}/tree/main/assets/brand`],
+  ["github", REPO_URL],
+  ["releases", `${REPO_URL}/releases`],
+  ["security", SECURITY_URL],
+  ["brand", `${REPO_URL}/tree/main/assets/brand`],
   ["llms.txt", "./llms.txt"],
-  ["Apache-2.0", `${REPO_URL}/blob/main/LICENSE`],
 ] as const;
 
 export function Footer() {
   return (
-    <footer className="wrap mt-24 pb-10 sm:mt-32">
-      <nav aria-label="Footer" className="flex flex-wrap justify-center gap-x-6 text-[13px] text-muted">
-        {LINKS.map(([label, href]) => (
-          <a key={label} href={href} className="inline-flex h-9 items-center">
-            {label}
-          </a>
-        ))}
-      </nav>
+    <footer className="border-t border-border">
+      <div className="wrap flex flex-col gap-6 py-10 sm:flex-row sm:items-center sm:justify-between">
+        <span className="flex items-center gap-2.5">
+          <Mark size={16} />
+          <span className="font-pixel text-[18px] leading-none">hyperion</span>
+          <span className="pl-2 font-mono text-[11.5px] text-muted">
+            {VERSION} · <a href={`${REPO_URL}/blob/main/LICENSE`} className="hover:text-fg">apache-2.0</a>
+          </span>
+        </span>
+        <nav aria-label="Footer" className="flex flex-wrap gap-x-6 gap-y-2 font-mono text-[12px] text-muted">
+          {LINKS.map(([label, href]) => (
+            <a key={label} href={href} className="transition-colors hover:text-fg">
+              {label}
+            </a>
+          ))}
+        </nav>
+      </div>
     </footer>
   );
 }

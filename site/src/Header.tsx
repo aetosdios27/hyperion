@@ -1,87 +1,51 @@
 import { useEffect, useState } from "react";
-import NumberFlow from "@number-flow/react";
-import { Button } from "@/components/ui/button";
 import { DOCS_URL, REPO_URL } from "./links";
 import { Mark } from "./Mark";
-import { Star } from "./Star";
 
-const STARS_API = "https://api.github.com/repos/aetosdios27/hyperion";
-const CACHE_KEY = "hyperion-stars";
-const CACHE_MS = 10 * 60 * 1000;
-// A tiny count is anti-social-proof, so it only shows from here up.
-const MIN_STARS = 10;
-
-function readCache(): number | null {
-  try {
-    const cached: unknown = JSON.parse(sessionStorage.getItem(CACHE_KEY) ?? "null");
-    if (
-      typeof cached === "object" &&
-      cached !== null &&
-      "n" in cached &&
-      "at" in cached &&
-      typeof cached.n === "number" &&
-      typeof cached.at === "number" &&
-      Date.now() - cached.at < CACHE_MS
-    ) {
-      return cached.n;
-    }
-  } catch {}
-  return null;
-}
-
-function useStars(): number | null {
-  const [stars, setStars] = useState(readCache);
-
-  useEffect(() => {
-    if (stars !== null) return;
-    const controller = new AbortController();
-    fetch(STARS_API, { headers: { Accept: "application/vnd.github+json" }, signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((body: unknown) => {
-        if (typeof body !== "object" || body === null || !("stargazers_count" in body)) return;
-        const n = body.stargazers_count;
-        if (typeof n !== "number") return;
-        setStars(n);
-        try {
-          sessionStorage.setItem(CACHE_KEY, JSON.stringify({ n, at: Date.now() }));
-        } catch {}
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [stars]);
-
-  return stars;
-}
+const NAV = [
+  ["how it works", "#how"],
+  ["we tried to break it", "#break"],
+  ["docs", DOCS_URL],
+  ["github", REPO_URL],
+] as const;
 
 export function Header() {
-  const stars = useStars();
+  // Transparent over the hero art; an obsidian bar with a hairline once the page scrolls.
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 8);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   return (
-    <header className="wrap flex h-16 items-center justify-between">
-      <span className="flex items-center gap-2.5">
-        <Mark size={18} />
-        <span className="font-pixel text-[26.32px] leading-none">hyperion</span>
-      </span>
-      <nav aria-label="Primary" className="flex items-center gap-3 text-sm text-muted sm:gap-5">
-        <a href={DOCS_URL} className="inline-flex h-9 items-center">
-          Docs
+    <header
+      className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ease-out ${
+        scrolled ? "glass border-border" : "border-transparent"
+      }`}
+    >
+      <div className="wrap grid h-16 grid-cols-[1fr_auto] items-center md:grid-cols-[1fr_auto_1fr]">
+        <a href="#top" className="flex items-center gap-2.5 justify-self-start" aria-label="Hyperion home">
+          <Mark size={18} />
+          <span className="font-pixel text-[21px] leading-none tracking-[-0.01em]">hyperion</span>
         </a>
-        <a href={REPO_URL} className="inline-flex h-9 items-center gap-1.5">
-          GitHub
-          {/* Phones have room for the links but not the count. */}
-          {stars !== null && stars >= MIN_STARS && (
-            <span className="hidden items-center gap-1 tabular-nums sm:inline-flex">
-              <Star size={12} />
-              <NumberFlow value={stars} format={{ notation: "compact", maximumFractionDigits: 1 }} />
-            </span>
-          )}
-        </a>
-        <Button asChild className="px-3">
-          <a href="#install" className="no-underline">
+        <nav aria-label="Primary" className="hidden items-center gap-8 font-mono text-[12.5px] text-soft md:flex">
+          {NAV.map(([label, href]) => (
+            <a key={label} href={href} className="transition-colors duration-150 hover:text-fg">
+              {label}
+            </a>
+          ))}
+        </nav>
+        <span className="hud-brackets relative inline-flex justify-self-end transition-transform duration-150 ease-out active:scale-[0.97]">
+          <a
+            href="#install"
+            className="inline-flex h-9 items-center justify-center bg-violet/12 px-5 font-mono text-[12.5px] font-medium tracking-[0.08em] text-violet-hi transition-colors duration-150 ease-out hover:bg-violet/22"
+          >
             Install
           </a>
-        </Button>
-      </nav>
+        </span>
+      </div>
     </header>
   );
 }
