@@ -1,112 +1,60 @@
-import { ICONS, type IconName } from "./brandIcons";
-
-type Glyph = { icon: IconName } | { stroke: "key" | "cloud" };
-type Item = Glyph & { name: string; mono?: true; note?: string };
+// Official wordmarks (svgl.app / Wikimedia Commons), shown monochrome. `h` is the optical height in px.
+type Logo = { file: string; name: string; h: number };
 
 // Stock tools that run through Hyperion unmodified.
-const TOOLS: readonly Item[] = [
-  { icon: "claude", name: "Claude Code" },
-  { icon: "github", name: "gh", mono: true },
-  { icon: "curl", name: "curl", mono: true },
-  { icon: "git", name: "git", mono: true },
-  { icon: "postgresql", name: "psql", mono: true },
-  { icon: "redis", name: "Redis" },
-  { icon: "docker", name: "Docker", note: "hyp docker" },
-  { stroke: "key", name: "ssh-agent", mono: true },
-  { stroke: "cloud", name: "AWS", note: "SigV4" },
+const TOOLS: readonly Logo[] = [
+  { file: "claude", name: "Claude Code", h: 30 },
+  { file: "github", name: "GitHub CLI", h: 26 },
+  { file: "curl", name: "curl", h: 30 },
+  { file: "git", name: "Git", h: 34 },
+  { file: "postgresql", name: "PostgreSQL", h: 42 },
+  { file: "redis", name: "Redis", h: 28 },
+  { file: "docker", name: "Docker", h: 26 },
+  { file: "aws", name: "AWS", h: 34 },
 ];
 
-// APIs with a built-in binding: the key is pinned to these hosts with no config.
-const KEYS: readonly Item[] = [
-  { icon: "openai", name: "OpenAI" },
-  { icon: "anthropic", name: "Anthropic" },
-  { icon: "gemini", name: "Gemini" },
-  { icon: "github", name: "GitHub" },
-  { icon: "stripe", name: "Stripe" },
-  { icon: "cloudflare", name: "Cloudflare" },
-  { icon: "vercel", name: "Vercel" },
-  { icon: "slack", name: "Slack" },
-  { icon: "flydotio", name: "Fly.io" },
-  { icon: "resend", name: "Resend" },
-  { icon: "sendgrid", name: "SendGrid" },
+// APIs with a built-in binding: the key is pinned to their hosts with no config.
+const KEYS: readonly Logo[] = [
+  { file: "openai", name: "OpenAI", h: 64 },
+  { file: "anthropic", name: "Anthropic", h: 17 },
+  { file: "gemini", name: "Gemini", h: 34 },
+  { file: "stripe", name: "Stripe", h: 40 },
+  { file: "cloudflare", name: "Cloudflare", h: 38 },
+  { file: "vercel", name: "Vercel", h: 24 },
+  { file: "slack", name: "Slack", h: 30 },
+  { file: "resend", name: "Resend", h: 22 },
 ];
 
-const STROKES = {
-  key: (
-    <>
-      <circle cx="7.5" cy="15.5" r="4.5" />
-      <path d="m10.7 12.3 9.8-9.8M17 6l3 3M14.5 8.5l2 2" />
-    </>
-  ),
-  cloud: <path d="M17.5 19H7a5 5 0 1 1 1.1-9.88A6 6 0 0 1 19.6 11 4 4 0 0 1 17.5 19Z" />,
-};
-
-function Icon(g: Glyph) {
-  const cls = "size-[clamp(20px,2vw,26px)] shrink-0 transition-colors duration-300";
-  if ("icon" in g) {
-    return (
-      <svg viewBox="0 0 24 24" className={cls} fill="currentColor" aria-hidden="true">
-        <path d={ICONS[g.icon]} />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className={cls}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
+function Row({ label, logos, reverse }: { label: string; logos: readonly Logo[]; reverse?: true }) {
+  const list = (dupe: boolean) => (
+    <ul
+      className={`flex shrink-0 items-center ${dupe ? "marquee-dupe" : ""}`}
+      aria-hidden={dupe || undefined}
+      aria-label={dupe ? undefined : label}
     >
-      {STROKES[g.stroke]}
-    </svg>
+      {logos.map((l) => (
+        <li key={l.file} className="flex h-16 shrink-0 items-center px-[clamp(28px,3.6vw,56px)]">
+          <img
+            src={`/logos/${l.file}.svg`}
+            alt={dupe ? "" : l.name}
+            style={{ height: l.h }}
+            className="logo w-auto max-w-none"
+            draggable={false}
+          />
+        </li>
+      ))}
+    </ul>
   );
-}
-
-function Chip({ item }: { item: Item }) {
   return (
-    <li className="group flex shrink-0 items-center gap-3 px-[clamp(18px,2.4vw,36px)] text-muted transition-colors duration-300 hover:text-fg">
-      <Icon {...item} />
-      <span
-        className={`whitespace-nowrap leading-none ${
-          item.mono
-            ? "font-mono text-[clamp(19px,1.9vw,26px)] tracking-[-0.02em]"
-            : "text-[clamp(20px,2vw,28px)] font-semibold tracking-[-0.03em]"
-        }`}
-      >
-        {item.name}
-        {item.note && (
-          <span className="ml-2 align-middle font-mono text-[12px] font-normal tracking-normal text-faint group-hover:text-muted">
-            {item.note}
-          </span>
-        )}
-      </span>
-    </li>
-  );
-}
-
-function Row({ label, items, reverse }: { label: string; items: readonly Item[]; reverse?: true }) {
-  return (
-    <div className="marquee group/row border-t border-border py-7 sm:py-9" data-reverse={reverse ? "" : undefined}>
-      <p className="wrap eyebrow mb-6 text-muted">
+    <div className="marquee border-t border-border py-8 sm:py-10" data-reverse={reverse ? "" : undefined}>
+      <p className="wrap eyebrow mb-4 text-muted">
         <span className="tick mr-3 bg-violet-hi" aria-hidden="true" />
         {label}
       </p>
       <div className="marquee-mask overflow-hidden">
         <div className="marquee-track flex w-max">
-          <ul className="flex shrink-0 items-center" aria-label={label}>
-            {items.map((it) => (
-              <Chip key={it.name} item={it} />
-            ))}
-          </ul>
-          <ul className="marquee-dupe flex shrink-0 items-center" aria-hidden="true">
-            {items.map((it) => (
-              <Chip key={it.name} item={it} />
-            ))}
-          </ul>
+          {list(false)}
+          {list(true)}
         </div>
       </div>
     </div>
@@ -135,12 +83,13 @@ export function WorksWith() {
         </div>
       </div>
       <div className="mt-14">
-        <Row label="runs unmodified" items={TOOLS} />
-        <Row label="keys pinned out of the box" items={KEYS} reverse />
+        <Row label="runs unmodified" logos={TOOLS} />
+        <Row label="keys pinned out of the box" logos={KEYS} reverse />
       </div>
       <div className="border-t border-border">
         <p className="wrap py-4 font-mono text-[11px] text-faint">
-        Any other API: a [secrets.NAME] scope in hyperion.toml, or it freezes on first contact. Logos are trademarks of their owners.
+          Also built in: Fly.io, SendGrid. Any other API: a [secrets.NAME] scope in hyperion.toml, or it freezes on first
+          contact. Logos are trademarks of their owners.
         </p>
       </div>
     </section>
