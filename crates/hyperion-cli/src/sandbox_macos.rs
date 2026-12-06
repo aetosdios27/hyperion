@@ -160,22 +160,11 @@ pub fn build_seatbelt_profile(spec: &MacosSeatbeltSpec<'_>) -> Result<String> {
 (allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))
 (allow system-fcntl)
-(allow sysctl-read
-  (sysctl-name-prefix "hw.")
-  (sysctl-name-prefix "machdep.cpu.")
-  (sysctl-name "kern.argmax")
-  (sysctl-name "kern.boottime")
-  (sysctl-name "kern.hostname")
-  (sysctl-name "kern.maxfilesperproc")
-  (sysctl-name "kern.osproductversion")
-  (sysctl-name "kern.osrelease")
-  (sysctl-name "kern.ostype")
-  (sysctl-name "kern.osversion")
-  (sysctl-name "kern.version")
-  (sysctl-name "sysctl.proc_cputype")
-  (sysctl-name "sysctl.proc_translated"))
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
 (allow mach-lookup
   (global-name "com.apple.logd")
+  (global-name "com.apple.system.logger")
   (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-ioctl (literal "/dev/tty"))
 (allow file-read-metadata (literal "/etc") (literal "/var") (literal "/tmp"))
@@ -322,7 +311,7 @@ pub fn build_seatbelt_profile(spec: &MacosSeatbeltSpec<'_>) -> Result<String> {
     // Block input injection into the caller's terminal and fcntls that mutate
     // files through read-only descriptors (F_MAKECOMPRESSED, F_TRANSFEREXTENTS).
     profile.push_str(&format!(
-        "(deny file-ioctl (ioctl-command {DARWIN_TIOCSTI}))\n(deny system-fcntl (fcntl-command 80 110))\n"
+        "(deny file-ioctl (ioctl-command {DARWIN_TIOCSTI}))\n(deny system-fcntl (fcntl-command 80))\n(deny system-fcntl (fcntl-command 110))\n"
     ));
     Ok(profile)
 }
@@ -827,17 +816,9 @@ mod tests {
         ));
         assert!(profile.contains("(allow signal (target same-sandbox))"));
         assert!(!profile.contains("(allow signal (target self))"));
-        for name in [
-            "kern.hostname",
-            "kern.osproductversion",
-            "kern.boottime",
-            "sysctl.proc_translated",
-            "sysctl.proc_cputype",
-            "kern.maxfilesperproc",
-        ] {
-            assert!(profile.contains(&format!("(sysctl-name \"{name}\")")));
-        }
-        assert!(profile.contains(r#"(sysctl-name-prefix "machdep.cpu.")"#));
+        assert!(profile.contains("(allow sysctl-read)"));
+        assert!(profile.contains(r#"(deny sysctl-read (sysctl-name-prefix "kern.proc"))"#));
+        assert!(profile.contains(r#"(global-name "com.apple.system.logger")"#));
     }
 
     #[test]
@@ -1152,12 +1133,27 @@ mod tests {
             .env_clear()
             .output()
             .expect("launch Seatbelt");
-        assert!(
-            output.status.success(),
-            "Seatbelt test failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        if !output.status.success() {
+            let sandbox_log = Command::new("/usr/bin/log")
+                .args([
+                    "show",
+                    "--last",
+                    "30s",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    r#"subsystem == "com.apple.sandbox.reporting""#,
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_else(|e| format!("failed to query sandbox log: {e}"));
+            panic!(
+                "Seatbelt test failed ({:?}):\nstdout:\n{}\nstderr:\n{}\nsandbox log:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                sandbox_log,
+            );
+        }
     }
 }
