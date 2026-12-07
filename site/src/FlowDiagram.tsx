@@ -24,15 +24,15 @@ type Verdict = "approved" | "denied" | "timeout" | null;
 type State = { mode: Mode; phase: Phase; verdict: Verdict; run: number };
 
 const DURATION: Record<Exclude<Phase, "held">, number> = {
-  request: 1150,
-  check: 950,
-  upstream: 1200,
-  return: 1500,
-  bounce: 1100,
-  rest: 2000,
+  request: 2100,
+  check: 2100,
+  upstream: 2300,
+  return: 2500,
+  bounce: 2100,
+  rest: 2800,
 };
 /** How long a frozen call waits before the demo answers for you. Pinned by a click: the real timeout story. */
-const HOLD_AUTO = 3000;
+const HOLD_AUTO = 4200;
 const HOLD_PINNED = 9000;
 
 const SCENE = {
@@ -414,21 +414,21 @@ function Traces({
         </g>
 
         {/* Signal pulses */}
-        {motionOn && s.phase === "request" && <Pulse key={`w1${k}`} d={w1.d} len={w1.len} duration={0.95} />}
+        {motionOn && s.phase === "request" && <Pulse key={`w1${k}`} d={w1.d} len={w1.len} duration={1.35} />}
         {motionOn && s.phase === "bounce" && (
-          <Pulse key={`b${k}`} d={w1.d} len={w1.len} color={AMBER} duration={0.9} reverse />
+          <Pulse key={`b${k}`} d={w1.d} len={w1.len} color={AMBER} duration={1.3} reverse />
         )}
         {motionOn && vaultLive && (s.phase === "check" || (v.approved && s.phase === "upstream")) && (
-          <Pulse key={`v${k}`} d={riser.d} len={riser.len} duration={0.6} dash={16} />
+          <Pulse key={`v${k}`} d={riser.d} len={riser.len} duration={0.95} dash={16} />
         )}
         {motionOn && s.phase === "held" && (
-          <Pulse key={`h${k}`} d={riser.d} len={riser.len} color={AMBER} duration={0.9} dash={14} reverse repeat />
+          <Pulse key={`h${k}`} d={riser.d} len={riser.len} color={AMBER} duration={1.2} dash={14} reverse repeat />
         )}
         {motionOn && s.phase === "upstream" && (
-          <Pulse key={`u${k}`} d={toTarget.d} len={toTarget.len} duration={0.9} delay={v.approved ? 0.35 : 0} />
+          <Pulse key={`u${k}`} d={toTarget.d} len={toTarget.len} duration={1.35} delay={v.approved ? 0.45 : 0} />
         )}
         {motionOn && s.phase === "return" && (
-          <Pulse key={`r${k}`} d={ret.d} len={ret.len} duration={1.25} dash={40} />
+          <Pulse key={`r${k}`} d={ret.d} len={ret.len} duration={1.75} dash={40} />
         )}
       </svg>
 
