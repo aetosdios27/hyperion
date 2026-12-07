@@ -1,0 +1,43 @@
+---
+title: "Strict OS Sandbox (--strict)"
+description: "Kernel-enforced filesystem and network isolation on Linux (Landlock + namespaces + seccomp) and macOS (Seatbelt)."
+---
+
+In default mode (`hyp claude`), real keys never enter the agent's environment, prompts, or logs — **but** a hostile process running as the same OS user can still read `~/.hyperion`, `~/.ssh`, `~/.aws`, or open a raw socket that ignores `HTTP_PROXY`.
+
+`hyp --strict claude` (shorthand: **`hyp -S claude`**) closes that gap at the OS kernel boundary. If enforcement cannot be guaranteed, Hyperion **refuses to start (exit `125`)** rather than running unconfined. Run `hyp doctor` to verify your platform.
+
+## Platform enforcement
+
+<Tabs items={['Linux (Kernel 6.7+)', 'macOS (Seatbelt)', 'Windows']}>
+<Tab value="Linux (Kernel 6.7+)">
+
+Requires Linux 6.7+, Landlock ABI 4+, and unprivileged user namespaces (no root required; refuses to run as root or with `CAP_SYS_ADMIN`):
+
+- **Private namespaces:** Runs the agent in isolated user, network, PID, and mount namespaces whose only network interface is `lo`. Hyperion re-exposes its proxy and Ghost DB listeners on the exact loopback ports via per-run UNIX-socket forwarders; no external IP is routable.
+- **Landlock filesystem wall:** Hides `~/.hyperion` and credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.config/gh`, …). Makes `$HOME` and policies read-only; restricts writes to the workspace and `/tmp`.
+- **`.env` masking:** Loaded `.env` / `--env-file` paths are masked with read-only `/dev/null` binds inside the private mount namespace.
+- **seccomp:** Blocks kernel keyrings (`keyctl`, `add_key`, `request_key`), `io_uring`, and non-IP socket families.
+
+</Tab>
+<Tab value="macOS (Seatbelt)">
+
+Uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt profile (live-tested on macOS runners in CI):
+
+- **Credential & vault isolation:** Hides `~/.hyperion`, loaded `.env` files, `~/.ssh`, `~/.aws`, `~/Library`, and `/Library/Keychains`.
+- **Git tamper protection:** `.git/config`, `.git/hooks`, `.git/modules`, shell rc files, `.claude/`, and `.mcp.json` are read-only and cannot be unlinked or hard-linked.
+- **Network wall:** Outbound TCP allowed **only** to this run's Hyperion proxy and Ghost DB listener ports on `localhost`. Unix-domain socket connections and `TIOCSTI` terminal injection are denied.
+
+</Tab>
+<Tab value="Windows">
+
+`--strict` fails closed (`exit 125`) on native Windows.
+
+Use **WSL 2** with a Linux 6.7+ kernel and Landlock enabled, **`hyp docker run`**, or a remote Linux VM behind **`hyp gateway`**.
+
+</Tab>
+</Tabs>
+
+## Additional strict-mode hardening
+- Ambient secret-named environment variables are stripped from the child environment.
+- `defaults.unmatched_action = "allow"` is automatically tightened to **`freeze`**.
