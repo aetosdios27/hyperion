@@ -1,11 +1,12 @@
 // Official wordmarks (svgl.app / Wikimedia Commons), rendered monochrome in one unified marquee.
-type Logo = { file: string; name: string; h: number };
+type Logo = { file: string; name: string; h: number; y?: number };
 
 const LOGOS: readonly Logo[] = [
   { file: "claude", name: "Claude Code", h: 24 },
   { file: "openai", name: "OpenAI", h: 48 },
   { file: "anthropic", name: "Anthropic", h: 15 },
-  { file: "gemini", name: "Gemini", h: 28 },
+  // The sparkle above the "i" occupies the top 40% of gemini.svg's viewBox; nudge up to align the wordmark baseline.
+  { file: "gemini", name: "Gemini", h: 28, y: -5 },
   { file: "github", name: "GitHub", h: 24 },
   { file: "stripe", name: "Stripe", h: 32 },
   { file: "postgresql", name: "PostgreSQL", h: 34 },
@@ -32,7 +33,7 @@ function Strip({ dupe }: { dupe: boolean }) {
           <img
             src={`/logos/${l.file}.svg`}
             alt={dupe ? "" : l.name}
-            style={{ height: l.h }}
+            style={l.y ? { height: l.h, transform: `translateY(${l.y}px)` } : { height: l.h }}
             className="logo w-auto max-w-none"
             draggable={false}
           />
