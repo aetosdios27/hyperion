@@ -1,32 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { motion, useReducedMotion } from "motion/react";
 import Scritto from "@scritto/react";
 import { InstallCommand } from "./InstallCommand";
 import { RED_TEAM_PR, SECURITY_PAGE, SECURITY_URL, VERSION } from "./links";
+import { SandboxWall } from "./SandboxWall";
 import { Section } from "./Section";
-
-const SANDBOX_SURFACES = [
-  {
-    target: "~/.hyperion & .env",
-    defaultState: "readable by same user",
-    strictState: "invisible (Landlock / Seatbelt)",
-  },
-  {
-    target: "~/.ssh & ~/.aws",
-    defaultState: "readable by same user",
-    strictState: "hidden from agent",
-  },
-  {
-    target: "Direct TCP sockets",
-    defaultState: "can bypass HTTP_PROXY",
-    strictState: "lo only · forced via Hyperion",
-  },
-  {
-    target: ".git/config & hooks",
-    defaultState: "writable by agent",
-    strictState: "read-only (macOS Seatbelt)",
-  },
-] as const;
 
 type Verdict = { v: "stopped" | "not" | "partial"; text: string };
 const stopped: Verdict = { v: "stopped", text: "stopped" };
@@ -71,9 +48,7 @@ function VerdictCell({ verdict }: { verdict: Verdict }) {
 }
 
 export function Trust() {
-  const reduced = useReducedMotion();
   const [seen, setSeen] = useState(false);
-  const [strict, setStrict] = useState(true);
   const countRef = useRef<HTMLAnchorElement>(null);
 
   useEffect(() => {
@@ -126,63 +101,7 @@ export function Trust() {
           </span>
         </a>
 
-        {/* Interactive OS sandbox wall visualizer: flip default vs --strict */}
-        <div className="border border-border bg-surface p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3.5 font-mono text-[12px]">
-            <div className="flex items-center gap-1.5" role="tablist" aria-label="Isolation mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={!strict}
-                onClick={() => setStrict(false)}
-                className={`cursor-pointer border px-3 py-1 transition-colors ${
-                  !strict
-                    ? "border-[#f5b942]/70 bg-[#f5b942]/14 text-[#f5b942]"
-                    : "border-border bg-bg text-muted hover:text-soft"
-                }`}
-              >
-                $ hyp claude
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={strict}
-                onClick={() => setStrict(true)}
-                className={`cursor-pointer border px-3 py-1 transition-colors ${
-                  strict
-                    ? "border-violet-hi/70 bg-violet/16 text-fg"
-                    : "border-border bg-bg text-muted hover:text-soft"
-                }`}
-              >
-                $ hyp --strict claude
-              </button>
-            </div>
-            <span className={`text-[11px] uppercase tracking-[0.08em] ${strict ? "text-violet-hi" : "text-[#f5b942]"}`}>
-              <Scritto value={strict ? "kernel wall active" : "cooperative proxy only"} respectMotionPreference />
-            </span>
-          </div>
-
-          <ul className="mt-3.5 grid gap-2 sm:grid-cols-2">
-            {SANDBOX_SURFACES.map((s) => (
-              <motion.li
-                key={s.target}
-                layout={!reduced}
-                className={`flex items-center justify-between gap-3 border bg-bg px-3.5 py-2.5 font-mono text-[12px] transition-colors duration-200 ${
-                  strict ? "border-violet-hi/40" : "border-border"
-                }`}
-              >
-                <span className="text-fg">{s.target}</span>
-                <span
-                  className={`shrink-0 text-right text-[11px] ${
-                    strict ? "text-violet-hi" : "text-muted"
-                  }`}
-                >
-                  {strict ? `■ ${s.strictState}` : `○ ${s.defaultState}`}
-                </span>
-              </motion.li>
-            ))}
-          </ul>
-        </div>
+        <SandboxWall />
 
         {/* Threats. A table on desktop, stacked rows on phones. */}
         <div>
