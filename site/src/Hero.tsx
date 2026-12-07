@@ -11,7 +11,7 @@ const META = [
 export function Hero() {
   return (
     // Pulled up under the transparent header so the mosaic runs to the top of the page.
-    <section id="top" className="relative -mt-16 overflow-hidden">
+    <section id="top" className="relative -mt-[72px] overflow-hidden">
       <div className="wrap relative z-10 grid lg:min-h-[820px] lg:grid-cols-2">
         <div className="flex min-w-0 flex-col pt-[104px] lg:pt-[176px] lg:pb-14">
           <p className="eyebrow text-soft">
