@@ -350,42 +350,13 @@
 
 /* ---- Header: cockpit telemetry bar ---- */
 
-/* Status hairline across the top edge: a faint rail with one violet pulse sweeping it. */
+/* Status hairline across the top edge: a dead-quiet static rail, no motion. */
 .scan-rail {
   position: absolute;
   inset: 0 0 auto;
   height: 1px;
-  overflow: hidden;
   pointer-events: none;
   background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.07) 20%, rgb(255 255 255 / 0.07) 80%, transparent);
-}
-.scan-rail::after {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 28%;
-  background: linear-gradient(90deg, transparent, var(--violet-lit) 50%, transparent);
-  box-shadow: 0 0 12px 1px rgb(155 126 255 / 0.55);
-  transform: translateX(-100%);
-  animation: scan-sweep 9s var(--ease-in-out) infinite;
-}
-@keyframes scan-sweep {
-  0% {
-    transform: translateX(-100%);
-    opacity: 0;
-  }
-  8% {
-    opacity: 1;
-  }
-  55% {
-    transform: translateX(380%);
-    opacity: 0.9;
-  }
-  62%,
-  100% {
-    transform: translateX(380%);
-    opacity: 0;
-  }
 }
 
 /* Telemetry live indicator: a true circle, so it stays round. */
@@ -419,7 +390,7 @@
 }
 
 /* Nav: borderless mono links. Hover throws a soft violet spotlight from below and snaps four
-   corner brackets onto the link; the current section keeps a violet pip. */
+   corner brackets onto the link; the current page or section keeps the reticle locked on. */
 .nav-spot {
   --bracket-color: var(--violet-hi);
   --bracket-size: 6px;
@@ -494,23 +465,13 @@
     transform: none;
   }
 }
-.nav-pip {
-  width: 4px;
-  height: 4px;
-  flex: none;
-  margin-left: -10px;
-  background: var(--violet-hi);
-  box-shadow: 0 0 6px rgb(139 102 255 / 0.9);
-  opacity: 0;
-  transform: scale(0);
-  transition:
-    opacity 160ms var(--ease-out),
-    transform 200ms var(--ease-out);
-}
 .nav-spot[data-current] {
   color: var(--fg);
 }
-.nav-spot[data-current] .nav-pip {
+.nav-spot[data-current]::before {
+  opacity: 1;
+}
+.nav-spot[data-current]::after {
   opacity: 1;
   transform: none;
 }
@@ -567,17 +528,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .scan-rail::after {
-    animation: none;
-    transform: translateX(60%);
-    opacity: 0.5;
-  }
   .live-dot::after {
     animation: none;
     opacity: 0;
   }
+  .nav-spot::before,
   .nav-spot::after,
-  .nav-pip,
   .ghost-star {
     transition: none;
   }
