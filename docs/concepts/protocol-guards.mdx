@@ -1,0 +1,40 @@
+---
+title: "Protocol Guards"
+description: "Wire-level inspection for Postgres, Redis, AWS SigV4, ssh-agent, Git force-pushes, and --push deploys."
+---
+
+Hyperion inspects more than HTTP. Every guard below runs inside the same static Rust binary.
+
+## Ghost Postgres
+For any Postgres DSN stored in your vault or `.env`, `hyp run` binds a per-run loopback Postgres v3 listener with a random password and connects upstream over verified TLS.
+- Destructive SQL (`DROP TABLE`, `TRUNCATE`, `DELETE` without safe constraints, etc.) freezes mid-statement.
+- Deny or timeout returns SQLSTATE `42501` — the table stays untouched.
+
+## Ghost Redis
+Same per-run loopback model for `redis://` and `rediss://`.
+- Freezes `FLUSHALL`, `FLUSHDB`, `CONFIG`, `EVAL`, `KEYS`, `MONITOR`, Pub/Sub, `DEL` of more than 16 keys, and unknown commands.
+- `MULTI` transactions are inspected at `EXEC`. Previews show command names and keys only, never values.
+
+## AWS SigV4 Credential Broker (`--aws`)
+Run with `hyp --aws <cmd>`:
+- The child receives a ghost `AWS_ACCESS_KEY_ID`, a random per-run ghost secret, an empty `~/.aws`, and IMDS disabled.
+- Hyperion verifies the ghost SigV4 signature and re-signs outbound requests with real vault credentials.
+- `iam:*`, `sts:*`, `organizations:*`, and destructive actions freeze; credential-returning STS/SSO actions, ghost presigned URLs, signed `aws-chunked` streams, and CodeArtifact are denied fail-closed.
+
+## SSH-Agent Sign Gate (`--ssh-agent`)
+- Exposes a private per-run `SSH_AUTH_SOCK` in a `0700` directory (without `--ssh-agent`, `SSH_AUTH_SOCK` is stripped from the child).
+- Auto-approves signatures only for allowlisted hosts proven by a Hyperion-verified `session-bind` and a `known_hosts` snapshot; everything else freezes.
+- Key add, remove, and lock requests are refused before reaching your real agent.
+
+## Git Force-Push Guard (on by default)
+- Inspects HTTPS `git-receive-pack` traffic and freezes deletions or non-fast-forward force-pushes to `main`/`master` (fast-forwards are verified via a hash-verified commit walk).
+- Disable only if needed via `[git_guard] enabled = false` in `hyperion.toml`.
+
+## Deploy Symbiote (`hyp --push`)
+For high-risk deploy CLIs (`fly deploy`, `vercel deploy`, `wrangler deploy`) without custom adapters:
+
+```bash
+hyp --push fly deploy
+```
+
+Scopes the wire swap to a single frozen, operator-approved high-risk request. For one-off manual operator handoffs, `hyp secret export <NAME>` is strictly TTY-gated and refuses non-interactive stdin/stdout.

@@ -1,0 +1,9 @@
+target/
+.git/
+site/
+docs/
+assets/
+ui/node_modules/
+ui/dist/
+*.png
+*.log

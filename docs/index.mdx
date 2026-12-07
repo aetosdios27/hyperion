@@ -1,0 +1,57 @@
+---
+title: "Introduction"
+description: "Local-first zero-trust credential proxy and mid-flight approval gate for AI agents. One Rust binary."
+---
+
+**Let it run.** Give your agent fake keys (`HYP_GHOST_*`). Hyperion swaps in the real ones outside the agent — pinned to their intended host — scrubs them from every response, and freezes `DELETE`, `DROP TABLE`, or any risky call mid-flight until you approve it.
+
+Hyperion is one static Rust binary (`#![forbid(unsafe_code)]`, Apache-2.0, zero cloud account, zero telemetry) that works with **Claude Code**, **Codex**, **OpenCode**, **`gh`**, **`curl`**, **`psql`**, and your own scripts without modifying a line of code.
+
+```bash
+hyp claude          # run with your existing ./.env, untouched
+hyp -S claude       # --strict: kernel-enforced Landlock / Seatbelt sandbox
+```
+
+## Why Hyperion?
+
+Traditional secret managers (`doppler run`, `op run`) inject real keys directly into the agent's environment. Short-lived tokens are still real keys for their lifetime. Plain credential proxies hide the token — and then happily inject it straight into `DELETE /repos/acme/prod`.
+
+Hyperion solves **both halves on the same wire**:
+
+<CardGroup cols={2}>
+  <Card title="Ghost Credentials" icon="key" href="/concepts/ghost-credentials">
+    The agent only ever holds `HYP_GHOST_*` placeholders. Real secrets are swapped in memory at the proxy boundary, pinned to their host, and scrubbed from every response.
+  </Card>
+  <Card title="Freeze-and-Escalate" icon="hand" href="/concepts/freeze-and-escalate">
+    Policy-matched HTTP requests and SQL statements pause mid-flight before a byte leaves your machine. Approve, deny, or edit the exact payload from your terminal.
+  </Card>
+  <Card title="Protocol Guards" icon="shield-halved" href="/concepts/protocol-guards">
+    Native wire inspection for HTTP/1.1, HTTP/2, WebSocket, Postgres v3, Redis RESP, AWS SigV4, `ssh-agent`, and HTTPS Git force-pushes.
+  </Card>
+  <Card title="Strict OS Sandbox" icon="lock" href="/concepts/strict-sandbox">
+    `hyp --strict` locks the agent inside Linux namespaces + Landlock + seccomp or macOS Seatbelt so it cannot read `~/.hyperion`, `~/.ssh`, or bypass the proxy.
+  </Card>
+</CardGroup>
+
+## Architecture at a glance
+
+```text
+  agent / CLI  (env & memory hold HYP_GHOST_* only)
+       │  HTTP/1.1 · HTTP/2 · WebSocket · Postgres · Redis · AWS SigV4 · ssh-agent
+       ▼
+  hyperion (local, 127.0.0.1, one Rust process)
+       ├─ 1. policy           presets + hyperion.toml → allow / deny / freeze
+       ├─ 2. lease gate       host, method, scheme, port, path
+       ├─ 3. ghost vault      host-pinned swap in zeroized memory
+       ├─ 4. freeze gate      park exact request until [a] approve / [d] deny / [e] edit
+       └─ 5. scrub + audit    redact every encoding on reply; SQLite WAL ledger
+       │  real credentials exist only here, on the wire
+       ▼
+  upstream  (GitHub, Stripe, OpenAI, Anthropic, AWS, Postgres, Redis, …)
+```
+
+## Explore the docs
+
+- **[Quickstart](/quickstart):** Install in 10 seconds and run the 15-second safe demo.
+- **[Security Architecture & Internals](/internals/security):** Threat model, cryptography, capability tokens, 21 red-team findings, 6 Kani harnesses, 12 fuzz targets, and SLSA verification.
+- **[CLI Reference](/reference/cli):** Every `hyp` command, flag, and legacy alias.

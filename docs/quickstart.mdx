@@ -1,0 +1,71 @@
+---
+title: "Quickstart"
+description: "Install Hyperion in 10 seconds and run your first protected agent session."
+---
+
+## 1. Install
+
+<Tabs>
+  <Tab title="macOS / Linux">
+    ```bash
+    curl -fsSL https://runhyperion.dev/install.sh | sh
+    ```
+    Verifies SHA-256 checksums and SLSA provenance automatically. Installs both `hyperion` and `hyp`.
+  </Tab>
+  <Tab title="Homebrew">
+    ```bash
+    brew install aetosdios27/tap/hyperion
+    ```
+  </Tab>
+  <Tab title="Windows (PowerShell)">
+    ```powershell
+    irm https://runhyperion.dev/install.ps1 | iex
+    ```
+  </Tab>
+  <Tab title="Cargo (from source)">
+    ```bash
+    git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo install --path crates/hyperion-cli
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+**CA trust is per-process, never system-wide.** Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. Never install `~/.hyperion/ca.pem` into your OS trust store or macOS Keychain.
+</Note>
+
+## 2. Run your agent
+
+```bash
+hyp claude                       # loads ./.env ephemerally, leaves disk untouched
+hyp -S claude                    # --strict: kernel-enforced Linux/macOS sandbox
+hyp codex                        # works with Codex, OpenCode, Cursor, gh, curl, psql
+hyp --scope github:read gh pr list
+```
+
+On first run, Hyperion:
+1. Initializes `~/.hyperion` (local CA, encrypted vault, starter `hyperion.toml`, SQLite WAL audit ledger).
+2. Loads `./.env` into an in-memory session vault: secret-looking values become `HYP_GHOST_*` placeholders, while non-secrets like `PORT=3000` pass through untouched.
+3. Applies the `default` policy preset (freezes destructive GitHub, Stripe, Vercel/Fly/Cloudflare, and Slack/Resend/SendGrid calls).
+
+## 3. Try the 15-second safe demo (no real keys)
+
+```bash
+printf 'DEMO_API_KEY=sk_live_demo_only_999\n' > /tmp/demo.env
+hyp run --preset demo --env-file /tmp/demo.env -- sh -c \
+  'curl -sS -X POST https://httpbin.org/post -H "Authorization: Bearer $DEMO_API_KEY" -d "{\"ok\":true}"'
+```
+
+1. The `POST` freezes mid-flight in your terminal drawer.
+2. Press **`a`** to approve: Hyperion swaps in `sk_live_demo_only_999` on the wire.
+3. Look at the echoed response from `httpbin.org`:
+   `"Authorization": "Bearer [REDACTED:HYP_GHOST_DEMO_API_KEY]"` — scrubbed before your agent ever reads it.
+
+## 4. Commit a safe `.env` to git
+
+When you want a `.env` file you can commit without leaking secrets:
+
+```bash
+hyp env ghost       # moves raw values into ~/.hyperion vault, writes HYP_GHOST_* back
+hyp env status      # shows which keys are ghosted, missing, or still exposed
+hyp doctor --deep   # live loopback probe across curl, python3, node, bun, deno, and SSE
+```

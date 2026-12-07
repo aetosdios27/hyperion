@@ -1,0 +1,64 @@
+---
+title: "Policy (hyperion.toml)"
+description: "Configure presets, custom allow/deny/freeze rules, secret host scopes, and anti-tamper pinning."
+---
+
+Hyperion loads policy from `~/.hyperion/hyperion.toml` or a **trusted** repo-local `hyperion.toml`. Rules evaluate top-to-bottom; first match wins.
+
+## Built-in presets
+
+When your policy defines no rules, Hyperion applies the `default` preset automatically (disable with `--no-default-preset`):
+
+| Preset | Freezes |
+| :--- | :--- |
+| `default` | `stripe` + `github` + `cloud` + `messaging` |
+| `github` | Every `DELETE` on `api.github.com` (`gh repo delete`), releases, PR merges, git ref mutations |
+| `stripe` | Writes to charges, refunds, transfers, payouts, payment intents, subscriptions |
+| `cloud` | Writes to `api.vercel.com`, `api.machines.dev`, `api.cloudflare.com` |
+| `messaging` | Slack `chat.postMessage`, Resend `/emails*`, SendGrid `/v3/mail/send*` |
+| `demo` | `httpbin.org` writes (for trying Freeze-and-Escalate without real keys) |
+
+## Full schema example
+
+```toml
+version = 1
+
+[defaults]
+unmatched_action = "allow"          # allow | deny | freeze (forced to freeze in --strict)
+escalation_timeout_secs = 300       # max 3600
+max_request_body_bytes = 1048576    # 1 MiB cap
+max_response_body_bytes = 4194304   # 4 MiB cap
+tofu_pin_unscoped_secrets = true
+splice_unmatched_tls = false
+
+[secrets.CUSTOM_API_KEY]
+hosts = ["api.example.com"]
+allow_body = false                  # opt-in only if API requires credentials in request body
+
+[[rules]]
+id = "freeze-stripe-charges"
+description = "Require human approval for Stripe charges"
+action = "freeze"                   # allow | deny | freeze
+hosts = ["api.stripe.com"]
+methods = ["POST"]
+paths = ["/v1/charges*"]
+timeout_secs = 300
+
+[[rules]]
+id = "deny-prod-deletes"
+action = "deny"
+hosts = ["*.prod.internal"]
+methods = ["DELETE"]
+```
+
+## Policy anti-tamper
+
+A repo-local `hyperion.toml` is only honored after you pin its SHA-256 into your user-owned trust store (`~/.hyperion/trusted-policies.json`):
+
+```bash
+hyp policy trust    # pin current repo hyperion.toml SHA-256
+hyp policy lock     # write hyperion.lock for team verification
+hyp policy status   # inspect active policy digest and trust state
+```
+
+If an agent modifies `hyperion.toml` inside your repository, Hyperion fails closed and writes a tamper event to the audit ledger until you re-trust it from your own shell.
