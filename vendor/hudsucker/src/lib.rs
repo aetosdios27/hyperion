@@ -114,6 +114,11 @@ pub enum WebSocketContext {
 ///
 /// Each request/response pair is passed to the same instance of the handler.
 pub trait HttpHandler: Clone + Send + Sync + 'static {
+    /// Hyperion patch: decides whether to accept a TCP peer before reading any bytes.
+    fn allow_connection(&self, _peer_addr: SocketAddr) -> bool {
+        true
+    }
+
     /// This handler will be called for each HTTP request. It can either return
     /// a modified request, or a response. If a request is returned, it will
     /// be sent to the upstream server. If a response is returned, it will

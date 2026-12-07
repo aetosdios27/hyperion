@@ -138,6 +138,16 @@ hyp uninstall --dry-run                                    # see exactly what wo
 
 `hyp uninstall` removes the local CA, vault, OS keyring entries, data directory, the `hyp hook` lines in `.zshrc`/`.bashrc`/`config.fish`, and the installed binaries. `--keep-vault` keeps your secrets and scopes, `--keep-binary` keeps `hyp`, `--yes` skips the prompt.
 
+### Remote egress gateways
+
+Run `hyp gateway --tailscale` on a connected Tailscale host to serve lease-authenticated proxy traffic on its Tailscale IPv4 at port 8787. The startup banner gives the agent's `HTTPS_PROXY` setting and CA certificate path.
+
+For WireGuard or another private network, bind the host's tunnel or bridge address and allow the agent subnet. Repeat `--allow-cidr` for multiple IPv4 or IPv6 networks. The control plane stays on host loopback.
+
+```bash
+hyp gateway --listen 10.0.0.1:8787 --allow-cidr 10.0.0.0/24
+```
+
 ---
 
 ## How it works
@@ -231,7 +241,6 @@ Found a hole? See [`SECURITY.md`](./SECURITY.md). Please report privately.
 
 ## Not shipped yet
 
-- Remote multi-host egress gateways over Tailscale / WireGuard.
 - Live token and dollar spend limits per lease.
 
 ---

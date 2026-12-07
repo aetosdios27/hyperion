@@ -15,7 +15,7 @@ use hyperion_core::{
     build_ghost_postgres_session_dsn, ghost_pg_user_for, is_valid_placeholder, parse_postgres_dsn,
 };
 use hyperion_proxy::{
-    ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
+    CidrNet, ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
     HyperionProxyHandler, LEASE_AUDIT_RULE_ID, LocalCa, PgProxyConfig, PgProxyHandle, ProxyShared,
     generate_operator_token, local_router, relay_router, start_pg_proxy, start_proxy,
 };
@@ -1101,6 +1101,7 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) proxy_addr: SocketAddr,
     /// Already-bound proxy listener; when set, `proxy_addr` is ignored.
     pub(crate) proxy_listener: Option<TcpListener>,
+    pub(crate) allow_cidrs: Vec<CidrNet>,
     pub(crate) control_addr: SocketAddr,
     pub(crate) relay_addr: Option<SocketAddr>,
     pub(crate) public_url: Option<&'a str>,
@@ -1472,7 +1473,8 @@ pub(crate) async fn start_daemon_with_options(
         Arc::clone(&coordinator),
         ledger,
     )
-    .with_allow_push(options.allow_push);
+    .with_allow_push(options.allow_push)
+    .with_allow_cidrs(params.allow_cidrs);
     if let Some(lease_id) = params.session_lease_id {
         shared = shared.with_session_lease(lease_id);
     }
@@ -1807,6 +1809,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
         no_default_preset: args.no_default_preset,
         proxy_addr: args.proxy_addr,
         proxy_listener: None,
+        allow_cidrs: Vec::new(),
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
@@ -2038,6 +2041,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             no_default_preset: args.no_default_preset,
             proxy_addr: args.proxy_addr,
             proxy_listener: None,
+            allow_cidrs: Vec::new(),
             control_addr: args.control_addr,
             relay_addr: args.relay_addr,
             public_url: args.public_url.as_deref(),

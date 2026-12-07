@@ -6,6 +6,7 @@ use {aws_credential_types as _, aws_sigv4 as _, aws_smithy_runtime_api as _};
 
 pub mod aws_broker;
 pub mod ca;
+pub mod cidr;
 pub mod control;
 pub mod error;
 pub mod escalate;
@@ -26,6 +27,7 @@ pub use ca::{
     CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_LOCK_FILENAME, CA_LOCK_TIMEOUT,
     CaInspection, CaLock, DEFAULT_CA_CACHE_SIZE, LocalCa,
 };
+pub use cidr::{CidrNet, ParseCidrError};
 pub use control::{
     ControlState, OPERATOR_TOKEN_HEADER, WS_PROTOCOL, WS_TICKET_TTL_MS, generate_operator_token,
     local_router, relay_router,

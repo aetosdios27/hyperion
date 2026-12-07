@@ -8,6 +8,7 @@ use clap::{
 };
 use hyperion_core::CapabilityScope;
 use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
+use hyperion_proxy::CidrNet;
 
 use crate::adapter::HarnessKind;
 use crate::lease_cmd::{parse_lease_ttl, parse_scope_arg};
@@ -608,10 +609,17 @@ pub struct GatewayArgs {
     )]
     pub no_env_file: bool,
 
-    /// Address to bind the lease-authenticated proxy data plane (defaults to loopback; pass a
-    /// trusted bridge IP like 172.17.0.1:8787 for containers).
-    #[arg(long, alias = "proxy-addr", default_value = DEFAULT_PROXY_ADDR)]
-    pub listen: SocketAddr,
+    /// Proxy data-plane bind address (default 127.0.0.1:8787, or the local Tailscale IPv4 with --tailscale).
+    #[arg(long, alias = "proxy-addr")]
+    pub listen: Option<SocketAddr>,
+
+    /// Bind to the local Tailscale IPv4 and allow connections from Tailscale source ranges.
+    #[arg(long)]
+    pub tailscale: bool,
+
+    /// Allow proxy connections from this source IPv4 or IPv6 CIDR (repeatable).
+    #[arg(long = "allow-cidr", value_name = "CIDR")]
+    pub allow_cidrs: Vec<CidrNet>,
 
     /// Address to bind the host-loopback control-plane dashboard & API (must be loopback).
     #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
@@ -655,7 +663,9 @@ impl From<UpArgs> for GatewayArgs {
             no_default_preset: args.no_default_preset,
             env_files: args.env_files,
             no_env_file: args.no_env_file,
-            listen: args.proxy_addr,
+            listen: Some(args.proxy_addr),
+            tailscale: false,
+            allow_cidrs: Vec::new(),
             control_addr: args.control_addr,
             relay_addr: args.relay_addr,
             public_url: args.public_url,

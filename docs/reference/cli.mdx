@@ -25,6 +25,13 @@ description: "Complete v0.3.1 command and flag reference for hyp / hyperion."
 Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `hyp adapter`, `hyp notify`, `hyp lease share`, `hyp env hydrate`) remain supported for backwards compatibility.
 </Note>
 
+## Remote gateway flags
+
+- **`--tailscale`** Binds the proxy to the IPv4 reported by `tailscale ip -4` on port 8787. An explicit `--listen` must use that same IPv4 and can set a different port. Adds `100.64.0.0/10` and `fd7a:115c:a1e0::/48` to the source allowlist.
+- **`--allow-cidr <CIDR>`** Allows TCP connections from any matching IPv4 or IPv6 source range. Repeat the flag to add ranges. For WireGuard, choose the tunnel address and agent subnet, such as `hyp gateway --listen 10.0.0.1:8787 --allow-cidr 10.0.0.0/24`.
+
+Mint a scoped lease on the gateway with `hyp lease mint --subject remote-agent --scope github:read`. Copy the gateway's public CA certificate from `~/.hyperion/ca.pem` to the remote agent. Set `HTTPS_PROXY` to `http://lease:<token>@<gateway-ip>:8787` and set `SSL_CERT_FILE` to the copied certificate path. The control plane stays on host loopback.
+
 ## Key run flags
 
 - **`-S`, `--strict`:** Enable kernel-enforced OS sandbox (Linux Landlock + namespaces + seccomp, macOS Seatbelt). Refuses to start (exit `125`) if unenforceable.

@@ -1,7 +1,12 @@
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::time::Instant;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use hyperion_core::protocol::DEFAULT_PROXY_ADDR;
+use hyperion_proxy::CidrNet;
+use tokio::io::AsyncReadExt;
 
 use crate::cli::GatewayArgs;
 use crate::commands::{
@@ -11,9 +16,14 @@ use crate::popup::{SurfaceContext, resolve_surface};
 use crate::storage::{load_env_file_vault_with_auto, open_vault};
 use crate::term::{self, BOLD, DIM, LINK, OK, paint};
 
+const TAILSCALE_IPV4_CIDR: &str = "100.64.0.0/10";
+const TAILSCALE_IPV6_CIDR: &str = "fd7a:115c:a1e0::/48";
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(5);
+const TAILSCALE_SETUP_HINT: &str = "install Tailscale, run `tailscale up`, and verify that `tailscale ip -4` prints this host's tailnet IPv4";
+
 /// Runs Hyperion's split-plane egress gateway (`hyp gateway`).
 ///
-/// The data plane (`--listen`, default `0.0.0.0:8787`) accepts ONLY lease-authenticated HTTP/S
+/// The data plane (`--listen`, default `127.0.0.1:8787`) accepts ONLY lease-authenticated HTTP/S
 /// proxy traffic (`Proxy-Authorization: Basic base64("lease:<token>")`), rejects host-local
 /// targets, and never exposes `/api/audit`, `/api/events`, or the vault. The control plane
 /// (`--control-addr`, default `127.0.0.1:8788`) stays strictly on host loopback.
@@ -25,7 +35,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
                 "refusing to bind gateway control plane on non-loopback address {}",
                 args.control_addr
             ),
-            "keep --control-addr on 127.0.0.1 / ::1; only --listen faces containers",
+            "keep --control-addr on 127.0.0.1 or ::1; use --listen for remote agents or containers",
         )
         .into());
     }
@@ -34,7 +44,36 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         validate_public_url(public_url)?;
     }
 
-    if !args.listen.ip().is_loopback() {
+    let default_listen: SocketAddr = DEFAULT_PROXY_ADDR.parse()?;
+    let mut allow_cidrs = args.allow_cidrs;
+    let listen = if args.tailscale {
+        let tailnet_v4: CidrNet = TAILSCALE_IPV4_CIDR.parse()?;
+        if let Some(explicit) = args.listen
+            && !tailnet_v4.contains(explicit.ip())
+        {
+            return Err(term::Hint::new(
+                "--tailscale requires --listen to use the host's Tailscale IPv4",
+                "omit --listen to auto-bind, or pass the address from `tailscale ip -4` and a port",
+            )
+            .into());
+        }
+        let ip = detect_tailscale_ipv4(tailnet_v4).await?;
+        if let Some(explicit) = args.listen
+            && explicit.ip() != ip
+        {
+            return Err(term::Hint::new(
+                format!("--listen must use this host's Tailscale IPv4 ({ip})"),
+                "omit --listen to auto-bind, or use the detected IP and your desired port",
+            )
+            .into());
+        }
+        allow_cidrs.extend([tailnet_v4, TAILSCALE_IPV6_CIDR.parse()?]);
+        SocketAddr::from((ip, args.listen.unwrap_or(default_listen).port()))
+    } else {
+        args.listen.unwrap_or(default_listen)
+    };
+
+    if !args.tailscale && !listen.ip().is_loopback() {
         anstream::eprintln!(
             "  {} {}",
             paint(crate::term::WARN, "!"),
@@ -42,7 +81,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
                 DIM,
                 format!(
                     "binding plaintext proxy data plane on non-loopback {} — only expose this on a trusted container bridge or encrypted tunnel",
-                    args.listen
+                    listen
                 )
             )
         );
@@ -64,8 +103,9 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         config_path: args.config.as_deref(),
         presets: &args.presets,
         no_default_preset: args.no_default_preset,
-        proxy_addr: args.listen,
+        proxy_addr: listen,
         proxy_listener: None,
+        allow_cidrs,
         control_addr: args.control_addr,
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
@@ -82,7 +122,6 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
 
     let can_open_dashboard = has_operator_terminal();
     if verbose {
-        let proxy_port = daemon.proxy_addr.port();
         let data_plane = format!(
             "http://{} {}",
             daemon.proxy_addr,
@@ -93,11 +132,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
             paint(LINK, daemon.dashboard_url()),
             paint(DIM, "· host loopback only")
         );
-        let ca_cert = format!(
-            "{} {}",
-            term::tilde(&daemon.ca_cert_path),
-            paint(DIM, "· mount read-only into container")
-        );
+        let ca_cert = term::tilde(&daemon.ca_cert_path);
         daemon.print_banner_with(
             &paint(
                 OK,
@@ -125,45 +160,8 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
             );
         }
 
-        let ca_display = daemon.ca_cert_path.display();
-        anstream::eprintln!("  {}", paint(BOLD, "Container wiring (Docker / sandbox)"));
-        anstream::eprintln!(
-            "  {}",
-            paint(
-                DIM,
-                "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
-            )
-        );
-        if daemon.proxy_addr.ip().is_loopback() {
-            anstream::eprintln!(
-                "  {}",
-                paint(
-                    DIM,
-                    format!(
-                        "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
-                        daemon.proxy_addr
-                    )
-                )
-            );
-            anstream::eprintln!(
-                "  {}",
-                paint(
-                    DIM,
-                    format!(
-                        "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
-                    )
-                )
-            );
-        } else {
-            anstream::eprintln!(
-                "  {}",
-                paint(
-                    DIM,
-                    format!(
-                        "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
-                    )
-                )
-            );
+        if !args.tailscale {
+            print_container_wiring(daemon.proxy_addr, &daemon.ca_cert_path);
         }
         anstream::eprintln!();
         anstream::eprintln!(
@@ -178,6 +176,21 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
             Some(&label),
             can_open_dashboard.then_some("o"),
         );
+    }
+
+    if args.tailscale {
+        anstream::eprintln!("  {}", paint(BOLD, "Connect a remote agent"));
+        anstream::eprintln!("  On the gateway, mint a scoped lease:");
+        anstream::eprintln!("    hyp lease mint --subject remote-agent --scope github:read");
+        anstream::eprintln!(
+            "  Copy {} to ~/.hyperion/ca.pem on the agent and set TOKEN to the minted lease.",
+            term::tilde(&daemon.ca_cert_path)
+        );
+        anstream::eprintln!(
+            "    export HTTPS_PROXY=\"http://lease:$TOKEN@{}\"",
+            daemon.proxy_addr
+        );
+        anstream::eprintln!("    export SSL_CERT_FILE=\"$HOME/.hyperion/ca.pem\"");
     }
 
     daemon.wait_for_operator(can_open_dashboard).await;
@@ -195,6 +208,95 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         )
     );
     Ok(())
+}
+
+fn print_container_wiring(proxy_addr: SocketAddr, ca_cert_path: &Path) {
+    let proxy_port = proxy_addr.port();
+    let ca_display = ca_cert_path.display();
+    anstream::eprintln!("  {}", paint(BOLD, "Container wiring (Docker / sandbox)"));
+    anstream::eprintln!(
+        "  {}",
+        paint(
+            DIM,
+            "1. Mint a scoped lease on the host:  TOKEN=$(hyp lease mint --subject sandbox --scope github:read)"
+        )
+    );
+    if proxy_addr.ip().is_loopback() {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Listening on loopback ({}) — for isolated sandboxes, bind a container bridge instead\n     (never use --network=host for untrusted containers; it exposes the loopback control plane):",
+                    proxy_addr
+                )
+            )
+        );
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "   hyp gateway --listen 172.17.0.1:{proxy_port}\n   docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                )
+            )
+        );
+    } else {
+        anstream::eprintln!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "2. Run container:  docker run --add-host=host.docker.internal:host-gateway \\\n     -v {ca_display}:/etc/hyperion/ca.pem:ro \\\n     -e HTTPS_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e HTTP_PROXY=http://lease:$TOKEN@host.docker.internal:{proxy_port} \\\n     -e SSL_CERT_FILE=/etc/hyperion/ca.pem \\\n     -e NODE_EXTRA_CA_CERTS=/etc/hyperion/ca.pem <image>"
+                )
+            )
+        );
+    }
+}
+
+async fn detect_tailscale_ipv4(network: CidrNet) -> Result<Ipv4Addr> {
+    const MAX_OUTPUT_BYTES: usize = 64;
+    let output = tokio::time::timeout(TAILSCALE_TIMEOUT, async {
+        let mut child = tokio::process::Command::new("tailscale")
+            .args(["ip", "-4"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().context("missing Tailscale stdout")?;
+        let mut output = Vec::new();
+        stdout
+            .take((MAX_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        anyhow::ensure!(
+            output.len() <= MAX_OUTPUT_BYTES,
+            "Tailscale IPv4 output exceeded the expected length"
+        );
+        let status = child.wait().await?;
+        anyhow::ensure!(status.success(), "Tailscale exited with {status}");
+        Ok::<_, anyhow::Error>(output)
+    })
+    .await
+    .map_err(|_| term::Hint::new("`tailscale ip -4` timed out", TAILSCALE_SETUP_HINT))?
+    .context(term::Hint::new(
+        "could not run `tailscale ip -4` successfully",
+        TAILSCALE_SETUP_HINT,
+    ))?;
+
+    validate_tailscale_ipv4(&output, network).ok_or_else(|| {
+        term::Hint::new(
+            "`tailscale ip -4` did not report a single IPv4 in 100.64.0.0/10",
+            TAILSCALE_SETUP_HINT,
+        )
+        .into()
+    })
+}
+
+fn validate_tailscale_ipv4(output: &[u8], network: CidrNet) -> Option<Ipv4Addr> {
+    let value: Ipv4Addr = std::str::from_utf8(output).ok()?.trim().parse().ok()?;
+    network.contains(value.into()).then_some(value)
 }
 
 pub(crate) fn validate_public_url(raw: &str) -> Result<()> {
@@ -270,6 +372,53 @@ mod tests {
             .expect_err("non-loopback control_addr must be refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("non-loopback"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn tailscale_refuses_explicit_non_tailnet_binds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for listen in ["0.0.0.0:8787", "127.0.0.1:8787", "[::]:8787"] {
+            let cli = Cli::try_parse_from(["hyp", "gateway", "--tailscale", "--listen", listen])
+                .expect("parse gateway args");
+            let Command::Gateway(args) = cli.command else {
+                panic!("expected Gateway command");
+            };
+            let err = cmd_gateway(dir.path(), args, false)
+                .await
+                .expect_err("must refuse an explicit non-tailnet bind");
+            assert!(err.downcast_ref::<term::Hint>().is_some());
+            assert!(err.to_string().contains("--tailscale requires --listen"));
+        }
+    }
+
+    #[test]
+    fn tailscale_ip_output_must_contain_one_ipv4_in_the_tailnet_range() -> Result<()> {
+        let network = TAILSCALE_IPV4_CIDR.parse()?;
+        assert_eq!(
+            validate_tailscale_ipv4(b"100.64.0.0\n", network),
+            Some(Ipv4Addr::new(100, 64, 0, 0))
+        );
+        assert_eq!(
+            validate_tailscale_ipv4(b"100.127.255.255\r\n", network),
+            Some(Ipv4Addr::new(100, 127, 255, 255))
+        );
+        for bad in [
+            b"".as_slice(),
+            b"\xff",
+            b"0.0.0.0",
+            b"100.63.255.255",
+            b"100.128.0.0",
+            b"127.0.0.1",
+            b"fd7a:115c:a1e0::1",
+            b"100.64.0.1\n100.64.0.2",
+            b"100.64.0.1/32",
+        ] {
+            assert!(
+                validate_tailscale_ipv4(bad, network).is_none(),
+                "accepted {bad:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

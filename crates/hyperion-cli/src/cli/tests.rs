@@ -320,10 +320,13 @@ fn unified_flags_parse_with_new_and_legacy_names() {
             panic!("expected up --gateway");
         };
         assert!(args.gateway);
-        assert_eq!(GatewayArgs::from(args).listen.port(), 9123);
+        assert_eq!(
+            GatewayArgs::from(args).listen,
+            Some(address.parse().expect("address"))
+        );
         assert!(matches!(
             parse(&["gateway", listen, address]).command,
-            Command::Gateway(args) if args.listen.port() == 9123
+            Command::Gateway(args) if args.listen.is_some_and(|addr| addr.port() == 9123)
         ));
         assert_eq!(
             run(&["run", listen, address, "--", "claude"])
