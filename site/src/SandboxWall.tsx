@@ -208,33 +208,19 @@ export function SandboxWall() {
               <li
                 key={s.target}
                 ref={register[`c${i}` as "c0"]}
-                className={`relative overflow-hidden border px-3 py-2 font-mono transition-[border-color,background-color] duration-300 ${
+                className={`border px-3 py-2 font-mono transition-[border-color,background-color] duration-300 ${
                   strict ? "border-border bg-bg/40" : "border-amber/35 bg-bg"
                 }`}
               >
-                {/* lock bar */}
-                <motion.span
-                  aria-hidden="true"
-                  className="absolute inset-y-0 left-0 w-[3px] origin-top bg-[#ff4d5a] shadow-[0_0_12px_rgb(255_77_90/0.55)]"
-                  initial={false}
-                  animate={{ scaleY: strict ? 1 : 0 }}
-                  transition={{ duration: reduced ? 0 : 0.35, delay: reduced ? 0 : i * 0.05, ease: EASE_OUT }}
-                />
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`truncate text-[12px] transition-colors duration-300 ${strict ? "text-muted" : "text-fg"}`}
-                  >
-                    {s.target}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={`h-[6px] w-[6px] shrink-0 transition-colors duration-300 ${strict ? "bg-[#ff4d5a]" : "bg-amber"}`}
-                  />
-                </div>
+                <span
+                  className={`block truncate text-[12px] transition-colors duration-300 ${strict ? "text-muted" : "text-fg"}`}
+                >
+                  {s.target}
+                </span>
                 <p
                   className={`mt-0.5 text-[10.5px] transition-colors duration-300 ${strict ? "text-[#ff4d5a]/85" : "text-amber"}`}
                 >
-                  {strict ? `■ ${s.shut}` : `○ ${s.open}`}
+                  {strict ? s.shut : s.open}
                 </p>
               </li>
             ))}
