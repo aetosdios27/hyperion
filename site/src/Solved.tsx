@@ -64,8 +64,8 @@ export function Solved() {
       }
       lede={
         <p>
-          A proxy that swaps your real token will swap it straight into{" "}
-          <code className="ic">DELETE /repos/acme/prod</code>. Hyperion holds that exact request until you decide.
+          A proxy that hides your token will still inject it straight into{" "}
+          <code className="ic">DELETE /repos/acme/prod</code>. Hyperion freezes that exact request until you approve it.
         </p>
       }
     >

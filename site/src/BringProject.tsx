@@ -22,19 +22,18 @@ export function BringProject() {
     <Section
       id="env"
       label="your .env"
-      title="Bring the project you already have."
+      title="Keep your .env. Change nothing."
       lede={
         <>
           <p>
-            Your app&apos;s keys live in <code className="ic">./.env</code>, and the agent needs them to run your code
-            and tests. <code className="ic">hyp run</code> loads that file into a session-only vault and starts the agent
-            with ghosts in their place. Config like <code className="ic">PORT</code> passes through, and the file on disk
-            is never touched.
+            Your agent needs <code className="ic">./.env</code> to run tests, not to steal your keys.{" "}
+            <code className="ic">hyp claude</code> loads your secrets into an in-memory vault and hands the agent safe
+            placeholders instead. Non-secrets like <code className="ic">PORT</code> pass right through, and your file on
+            disk is untouched.
           </p>
           <p className="mt-4">
-            <code className="ic">hyp claude</code> is the same thing, shorter. When you want a{" "}
-            <code className="ic">.env</code> you can commit, <code className="ic">hyp env ghost</code> moves the values
-            into the vault.
+            Want a <code className="ic">.env</code> you can safely commit to git? Run{" "}
+            <code className="ic">hyp env ghost</code> to replace every raw key with a placeholder.
           </p>
         </>
       }
@@ -76,8 +75,8 @@ export function BringProject() {
           </Pane>
         </div>
         <p className="px-1 font-mono text-[13px] leading-[1.6] text-muted">
-          When your code calls Stripe, the real key goes out to Stripe&apos;s hosts only. Sent anywhere else, it stays a
-          ghost.
+          Your Stripe key only ever leaves for <span className="text-soft">api.stripe.com</span>. Sent anywhere else, it
+          stays a useless placeholder.
         </p>
       </div>
     </Section>
