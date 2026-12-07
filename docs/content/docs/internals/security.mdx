@@ -5,7 +5,7 @@ description: "Threat model, cryptography, memory hygiene, capability tokens, for
 
 Hyperion is a **local-first, zero-cloud** credential proxy and authorization gate. Unlike cloud secret platforms that must defend multi-tenant servers, root KMS hierarchies, and SAML/SSO control planes, Hyperion keeps every secret strictly on your machine and enforces isolation in Rust (`#![forbid(unsafe_code)]`) and the OS kernel.
 
-This page specifies what Hyperion enforces in code as of **v0.3.1**, where its trust boundaries end, and how every release is verified.
+This page specifies what Hyperion enforces in code as of **v0.3.2**, where its trust boundaries end, and how every release is verified.
 
 ## 1. Cryptography & Memory Hygiene
 
@@ -53,7 +53,7 @@ Every failure mode defaults to **deny**:
 - **SLSA build provenance** on all 5 release targets (`x86_64`/`aarch64` Linux & macOS, `x86_64` Windows) and `SHA256SUMS.txt`:
 
 ```bash
-gh attestation verify hyperion-v0.3.1-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion
+gh attestation verify hyperion-v0.3.2-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion
 gh attestation verify SHA256SUMS.txt --repo aetosdios27/hyperion
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```

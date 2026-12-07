@@ -3,7 +3,8 @@
 > Let it run. Your agent calls real APIs holding fake keys (`HYP_GHOST_*`). Hyperion, a single-binary local Rust proxy, puts the real key on the wire outside the agent, pinned to the host it belongs to, and freezes policy-matched requests (repo deletes, `DROP TABLE`, Stripe refunds) mid-flight until a human approves.
 
 - Repository: https://github.com/aetosdios27/hyperion
-- Current release: v0.3.1 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.1)
+- Current release: v0.3.2 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.2)
+- Documentation: https://docs.runhyperion.dev
 - License: Apache-2.0
 - Platforms: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`); release archives carry SLSA build provenance
 - Safety: `#![forbid(unsafe_code)]`, 6 Kani model-checking harnesses and 12 fuzz targets in CI, `cargo-deny`, 21 red-team findings fixed in v0.3.0, no cloud account, no telemetry
@@ -25,7 +26,7 @@ hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
 
 On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secrets become `HYP_GHOST_*` placeholders; config like `PORT` passes through; the file is not modified), applies the `default` policy preset, and runs the agent behind the local proxy.
 
-## What ships in v0.3.1
+## What ships in v0.3.2
 
 1. **Ghost Credentials:** host-pinned swap in headers and URIs over HTTP/1.1, HTTP/2, HTTPS and WebSocket upgrades; HTTP Basic auth (`curl -u`) decoded and swapped; responses and WebSocket server messages scrubbed for raw, percent, Base64 (incl. phase-shifted Basic), hex, JSON-escaped and reversed forms. TOFU host pinning for custom secrets. LLM request bodies never get substitution.
 2. **Protocol guards:** per-run Ghost Postgres and Ghost Redis loopback proxies (destructive SQL and commands freeze), AWS SigV4 broker (`--aws`), ssh-agent sign gate (`--ssh-agent`), git force-push guard, SNI-checked TLS with opt-in splicing.
