@@ -29,7 +29,7 @@ export function Hero() {
             <code className="ic">DELETE</code>, <code className="ic">DROP TABLE</code>, or any risky call mid-flight
             until you approve it.
           </p>
-          <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-4 lg:mt-9">
+          <div className="mt-8 flex flex-col items-start gap-3.5 lg:mt-9">
             <CopyPill />
             <a href="#env" className="font-mono text-[13px] text-soft transition-colors hover:text-fg">
               works with your existing .env →
