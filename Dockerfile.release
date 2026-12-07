@@ -1,0 +1,26 @@
+# Lightweight release Dockerfile used by GitHub Actions to package prebuilt multi-arch Linux binaries.
+# Expects `linux/amd64/hyperion` and `linux/arm64/hyperion` in the build context.
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --uid 10001 hyperion
+
+COPY linux/${TARGETARCH}/hyperion /usr/local/bin/hyperion
+RUN chmod 0755 /usr/local/bin/hyperion \
+    && ln -s /usr/local/bin/hyperion /usr/local/bin/hyp
+
+USER hyperion
+WORKDIR /home/hyperion
+ENV HYPERION_DATA_DIR=/home/hyperion/.hyperion
+
+LABEL org.opencontainers.image.source="https://github.com/aetosdios27/hyperion"
+LABEL org.opencontainers.image.description="Local-first zero-trust credential proxy & freeze-and-escalate gate for AI agents."
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+
+EXPOSE 8787 8788
+ENTRYPOINT ["/usr/local/bin/hyperion"]
+CMD ["gateway", "--listen", "0.0.0.0:8787"]
