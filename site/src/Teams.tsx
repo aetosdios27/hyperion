@@ -138,7 +138,7 @@ export function Teams() {
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 bg-fg px-4 font-mono text-[12.5px] font-medium tracking-[0.02em] text-bg transition-colors duration-150 hover:bg-violet-hi hover:text-[#09090b] disabled:cursor-wait disabled:opacity-60"
+                    className="hud inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 bg-violet/16 px-4 font-mono text-[12.5px] font-medium tracking-[0.03em] text-fg transition-colors duration-150 hover:bg-violet/26 disabled:cursor-wait disabled:opacity-60"
                   >
                     <Scritto value={submitting ? "Sending…" : "Request access"} respectMotionPreference />
                     {!submitting && <span aria-hidden="true">→</span>}
