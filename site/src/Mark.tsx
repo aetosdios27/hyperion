@@ -1,13 +1,14 @@
-// The 3x3 dot-grid H: centres on a 5/12/19 grid of 24, radius 2.35. The top and
-// bottom centre dots are the muted off-dots.
-const DOTS = [5, 12, 19].flatMap((cy) => [5, 12, 19].map((cx) => ({ cx, cy, off: cx === 12 && cy !== 12 })));
+// Hyperion Eye-H mark: two concave gate pillars with a watcher aperture at the center.
+const LEFT_PILLAR = "M2 2 H9.5 C5.1 6.2 5.1 17.8 9.5 22 H2 Z";
+const RIGHT_PILLAR = "M22 2 H14.5 C18.9 6.2 18.9 17.8 14.5 22 H22 Z";
+const EYE_LENS = "M6.2 12 C8.4 8.7 15.6 8.7 17.8 12 C15.6 15.3 8.4 15.3 6.2 12 Z";
 
 export function Mark({ size }: { size: number }) {
   return (
-    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className="shrink-0">
-      {DOTS.map(({ cx, cy, off }) => (
-        <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r={2.35} fill={off ? "var(--off)" : "var(--fg)"} />
-      ))}
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true" className="shrink-0">
+      <path d={LEFT_PILLAR} fill="var(--fg)" />
+      <path d={RIGHT_PILLAR} fill="var(--fg)" />
+      <path d={EYE_LENS} fill="var(--violet-hi)" />
     </svg>
   );
 }
