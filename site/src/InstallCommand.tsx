@@ -65,49 +65,74 @@ export function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-const HERO_AGENTS = ["claude", "codex", "opencode", "cursor", "your-agent"] as const;
+const HERO_TARGETS = [
+  { id: "claude", label: "claude", cmd: "hyp claude" },
+  { id: "codex", label: "codex", cmd: "hyp codex" },
+  { id: "opencode", label: "opencode", cmd: "hyp opencode" },
+  { id: "curl", label: "curl", cmd: "hyp curl api.stripe.com/v1/charges" },
+  { id: "psql", label: "psql", cmd: "hyp psql $DATABASE_URL" },
+] as const;
 
-/** Compact hero HUD copy pill: cycles `hyp <agent>` smoothly with Scritto so no agent feels excluded. */
-export function CopyPill({ command }: { command?: string }) {
-  const [idx, setIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
-  const active = command ?? `hyp ${HERO_AGENTS[idx]}`;
-  const { copied, copy, ref } = useCopy(active);
+type HeroTargetId = (typeof HERO_TARGETS)[number]["id"];
 
-  useEffect(() => {
-    if (command || paused || copied) return;
-    const id = window.setInterval(() => {
-      setIdx((n) => (n + 1) % HERO_AGENTS.length);
-    }, 2400);
-    return () => window.clearInterval(id);
-  }, [command, paused, copied]);
+/**
+ * Kiban-style tabbed hero command bar: all supported agents/CLIs visible at a glance,
+ * clicking any tab morphs the command with Scritto, and the copy icon copies cleanly with zero width jump.
+ */
+export function CopyPill() {
+  const [target, setTarget] = useState<HeroTargetId>("claude");
+  const active = HERO_TARGETS.find((t) => t.id === target) ?? HERO_TARGETS[0];
+  const { copied, copy, ref } = useCopy(active.cmd);
 
   return (
-    <button
-      type="button"
-      onClick={copy}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
-      aria-label={`Copy ${active}`}
-      className="hud group inline-flex h-12 min-w-[216px] cursor-pointer items-center justify-between gap-3.5 bg-violet/12 pr-4 pl-5 font-mono text-[15px] font-medium tracking-[0.03em] text-fg hover:bg-violet/20"
-    >
-      <span className="inline-flex items-center gap-3">
-        <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
-          $
-        </span>
-        <code ref={ref} className="whitespace-nowrap">
-          <Scritto value={copied ? "copied" : active} respectMotionPreference />
-        </code>
-      </span>
-      <span className="shrink-0 text-violet-hi/80 transition-colors group-hover:text-violet-hi">
-        <CopyGlyph copied={copied} />
-      </span>
-      <span className="sr-only" aria-live="polite">
-        {copied ? "Copied" : ""}
-      </span>
-    </button>
+    <div className="w-full max-w-[460px]">
+      <div className="flex items-center justify-between gap-2 border border-b-0 border-border-strong bg-surface/80 px-1.5 py-1">
+        <div role="tablist" aria-label="Choose agent or CLI" className="flex flex-wrap items-center gap-0.5">
+          {HERO_TARGETS.map((t) => {
+            const on = t.id === target;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                onClick={() => setTarget(t.id)}
+                className={`cursor-pointer px-2.5 py-1 font-mono text-[11.5px] transition-colors ${
+                  on
+                    ? "bg-violet/20 text-fg shadow-[inset_0_-1.5px_0_var(--violet-hi)]"
+                    : "text-muted hover:text-soft"
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+        <span className="hidden pr-2 font-mono text-[11px] text-muted sm:inline">zero config</span>
+      </div>
+
+      <div className="hud flex h-12 items-center justify-between gap-3 bg-violet/12 pr-2 pl-4 font-mono text-[14px] font-medium text-fg">
+        <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+          <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
+            $
+          </span>
+          <code ref={ref} title={active.cmd} className="truncate whitespace-nowrap">
+            <Scritto value={active.cmd} respectMotionPreference />
+          </code>
+        </div>
+        <button
+          type="button"
+          onClick={copy}
+          aria-label={copied ? "Copied" : `Copy ${active.cmd}`}
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center border border-transparent text-violet-hi/85 transition-colors hover:border-violet-hi/40 hover:bg-violet/16 hover:text-violet-hi"
+        >
+          <CopyGlyph copied={copied} />
+          <span className="sr-only" aria-live="polite">
+            {copied ? "Copied" : ""}
+          </span>
+        </button>
+      </div>
+    </div>
   );
 }
 
