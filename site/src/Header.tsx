@@ -64,7 +64,7 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
         scrolled ? "glass border-border" : "border-transparent"
       }`}
     >
-      {/* Status hairline: a faint rail with one violet pulse sweeping across it. */}
+      {/* Status hairline: a dead-quiet static rail along the top edge. */}
       <div aria-hidden="true" className="scan-rail" />
       <div className="wrap grid h-[72px] grid-cols-[1fr_auto] items-center gap-x-4 lg:grid-cols-[1fr_auto_1fr]">
         <div className="flex min-w-0 items-center gap-5 justify-self-start">
@@ -100,7 +100,6 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
                 data-current={current || undefined}
                 className="nav-spot flex h-9 items-center gap-2 px-3 xl:px-3.5"
               >
-                <span aria-hidden="true" className="nav-pip" />
                 {item.label}
                 {item.external && (
                   <span aria-hidden="true" className="-ml-1 text-[10px] text-quiet">
@@ -134,12 +133,12 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
           </a>
           <a
             href={`${prefix}#install`}
-            className="hud install-cta group inline-flex h-10 items-center gap-3 border border-violet/45 bg-violet/10 pr-[5px] pl-4 font-mono text-[13px] font-medium text-fg"
+            className="hud install-cta group inline-flex h-9 items-center gap-2 border border-violet/45 bg-violet/10 px-4 font-mono text-[13px] font-medium text-fg"
           >
             install
             <span
               aria-hidden="true"
-              className="grid size-7 place-items-center bg-violet text-[13px] transition-transform duration-200 ease-out group-hover:translate-x-0.5"
+              className="text-violet-lit transition-transform duration-200 ease-out group-hover:translate-x-0.5"
             >
               →
             </span>
