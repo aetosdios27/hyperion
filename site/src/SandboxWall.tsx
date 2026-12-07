@@ -145,7 +145,7 @@ export function SandboxWall() {
         {/* Inside: the agent's process and its one door out */}
         <div className="relative z-10 flex flex-col">
           <p className="eyebrow !text-[10.5px]">inside · agent process</p>
-          <div className="mt-3 flex flex-1 flex-col justify-center sm:gap-[34px] sm:pr-2">
+          <div className="mt-3 flex flex-1 flex-col justify-center sm:gap-[34px] sm:pr-4">
             <div ref={register.agent} className="border border-border-strong bg-bg px-3 py-2.5 font-mono">
               <div className="flex items-center justify-between gap-2 text-[12.5px]">
                 <span className="text-fg">claude</span>
