@@ -1,0 +1,37 @@
+---
+title: "CLI Reference"
+description: "Complete v0.3.1 command and flag reference for hyp / hyperion."
+---
+
+`hyp` and `hyperion` are identical entrypoints to the same binary.
+
+## Top-level commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `hyp [FLAGS] <CMD>...` | Run any agent or CLI behind an ephemeral local proxy (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`) |
+| `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`) |
+| `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
+| `hyp env ghost\|unghost\|status\|share\|import` | Committable ghost `.env`; restore config; inspect; share/import signed SSH bundles, Doppler, or 1Password |
+| `hyp lease mint\|list\|revoke` | Mint and revoke scoped capability leases |
+| `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway |
+| `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |
+| `hyp policy status\|trust\|lock` | Pin repo-local `hyperion.toml` by SHA-256 (anti-tamper) |
+| `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code) |
+| `hyp shell hook\|completion\|init` | Shell auto-routing hook (`zsh`/`bash`/`fish`), completions, and `~/.hyperion` init |
+| `hyp status\|audit\|doctor\|update\|uninstall` | Inspection (`--json`), SQLite audit trail, `--deep`/`--fix` probes, verified upgrades, clean removal |
+
+<Note>
+Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `hyp adapter`, `hyp notify`, `hyp lease share`, `hyp env hydrate`) remain supported for backwards compatibility.
+</Note>
+
+## Key run flags
+
+- **`-S`, `--strict`:** Enable kernel-enforced OS sandbox (Linux Landlock + namespaces + seccomp, macOS Seatbelt). Refuses to start (exit `125`) if unenforceable.
+- **`--push`:** Single-request high-risk wire swap for deploy CLIs (`fly deploy`, `vercel deploy`, `wrangler deploy`).
+- **`--scope <SCOPE>` / `--lease-scope <SCOPE>` / `--lease-ttl <DUR>`:** Bind an ephemeral capability lease (`github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read`, `resend:send`, `custom:<host>:<METHODS>[:<path>]`, `policy:<name>`).
+- **`--aws`:** Enable AWS SigV4 credential broker.
+- **`--ssh-agent`:** Enable per-run `SSH_AUTH_SOCK` host-verified signature gate.
+- **`--preset <NAME>`:** `default`, `stripe`, `github`, `cloud`, `messaging`, `demo` (repeatable).
+- **`--surface <auto|terminal|tmux|floating|browser|none>`:** Choose approval surface (`--tunnel` enables Cloudflare quick tunnel for escalation pages only).
+- **`-v`, `--verbose`:** Print full multi-line startup diagnostics instead of the default 1-line compact status strip.

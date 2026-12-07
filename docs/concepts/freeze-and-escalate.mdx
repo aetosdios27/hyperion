@@ -1,0 +1,38 @@
+---
+title: "Freeze-and-Escalate"
+description: "Mid-flight request parking, hardened terminal approvals, capability URLs, and remote notifications."
+---
+
+When an outbound HTTP request or SQL/Redis statement matches a `freeze` rule, Hyperion parks that **exact live request** in memory (`tokio::sync::oneshot`) before a single byte reaches upstream.
+
+- **Approve (`a`):** Resumes the exact parked request on the wire.
+- **Allow for session (`s`):** Approves and allows the same `(method, host, path)` for the rest of the session.
+- **Edit (`e`, HTTP only):** Modify headers or body before sending.
+- **Deny (`d`):** Returns `403` (or SQLSTATE `42501` for Postgres) to the agent; upstream never sees the request.
+- **Timeout or disconnect:** Fails closed immediately. If the agent disconnects while frozen, `AbandonGuard` cancels the escalation and invalidates its capability link.
+
+## Hardened terminal approval drawer
+
+In an interactive `hyp <agent>` session, frozen requests slide open an inline terminal drawer directly below the running agent:
+
+- **Typed `yes`+Enter confirmation** on destructive operations so an accidental keystroke cannot approve a repo delete or `DROP TABLE`.
+- **150ms paste guard** blocking injected or accidental rapid-fire approvals.
+- **Scrubbed previews:** CONNECT, TOFU, and edit previews strip ANSI/control/bidi escapes and secret values before rendering and clearly label agent-supplied text as untrusted context.
+- **Dashboard shortcut (`Ctrl+]`):** Opens the local embedded dashboard using a single-use 30-second code delivered via a `0600` ephemeral HTML handoff file (never `#token=` in URLs or `argv`).
+
+## Approval surfaces
+
+Pick a surface with `--surface auto|terminal|tmux|floating|browser|none`:
+
+| Surface | Behavior |
+| :--- | :--- |
+| `terminal` | Inline drawer below the running agent |
+| `tmux` | `tmux display-popup` (reads token from `0600` file, unlinked on read) |
+| `floating` | Floating terminal prompt window |
+| `browser` | Local embedded dashboard (`127.0.0.1:8788`) |
+| `--tunnel` | Exposes **only** escalation pages via Cloudflare quick tunnel (audit/events endpoints return `403`) |
+| Slack / Webhooks | Block Kit or HMAC-SHA256 signed webhooks (`hyp secret add --webhook`) |
+
+<Warning>
+**The agent cannot approve itself.** `hyp mcp` is strictly notify-only: it exposes `hyperion_list_pending` and `hyperion_request_approval` to report pending escalations and has no approve, deny, or edit path.
+</Warning>
