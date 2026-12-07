@@ -123,11 +123,7 @@ export function Install() {
       <div className="wrap">
         {/* Rails line up with the footer's hairline grid below. */}
         <div className="border-x border-border px-4 py-24 text-center sm:px-10 sm:py-32">
-          <p className="eyebrow">
-            <span className="text-quiet">08</span>
-            <span className="px-2 text-faint">·</span>
-            <span>install</span>
-          </p>
+          <p className="eyebrow">install</p>
           <h2 id="install-title" className="mt-6 text-[clamp(48px,7vw,96px)] leading-[0.95]">
             One binary.
             <br />

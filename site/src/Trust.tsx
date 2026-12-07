@@ -69,7 +69,6 @@ export function Trust() {
   return (
     <Section
       id="trust"
-      n="06"
       label="trust"
       title="What it stops, and what it doesn't."
       lede={

@@ -50,17 +50,15 @@ export function WorksWith() {
       <div className="wrap pt-20 sm:pt-24">
         <div className="grid gap-4 lg:grid-cols-12 lg:items-end lg:gap-16">
           <div className="lg:col-span-6">
-            <p className="eyebrow !text-[#09090b]/80">
-              <span className="text-[#09090b]/55">04</span>
-              <span className="pl-3">works with</span>
-            </p>
+            <p className="eyebrow !text-[#09090b]/75">works with</p>
             <h2 id="works-with-title" className="mt-5 text-[#09090b]">
               Works with what you run.
             </h2>
           </div>
           <p className="max-w-[520px] text-[17px] leading-[1.6] text-[#09090b]/80 lg:col-span-6 lg:pb-1.5 sm:text-[18px]">
-            Stock binaries and your own scripts, unmodified. HTTP goes through the proxy. Postgres and Redis get per-run
-            ghost listeners, ssh-agent a private per-run socket, AWS a SigV4 re-signer.
+            Use your existing binaries and scripts without changing a line. HTTP traffic routes through the proxy,
+            Postgres and Redis run behind per-session ghost listeners, ssh-agent gets an isolated socket, and AWS
+            requests are re-signed with SigV4 on the fly.
           </p>
         </div>
       </div>
