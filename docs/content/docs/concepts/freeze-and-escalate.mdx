@@ -33,6 +33,6 @@ Pick a surface with `--surface auto|terminal|tmux|floating|browser|none`:
 | `--tunnel` | Exposes **only** escalation pages via Cloudflare quick tunnel (audit/events endpoints return `403`) |
 | Slack / Webhooks | Block Kit or HMAC-SHA256 signed webhooks (`hyp secret add --webhook`) |
 
-<Warning>
-**The agent cannot approve itself.** `hyp mcp` is strictly notify-only: it exposes `hyperion_list_pending` and `hyperion_request_approval` to report pending escalations and has no approve, deny, or edit path.
-</Warning>
+<Callout type="warn" title="The agent cannot approve itself">
+`hyp mcp` is strictly notify-only: it exposes `hyperion_list_pending` and `hyperion_request_approval` to report pending escalations and has no approve, deny, or edit path.
+</Callout>

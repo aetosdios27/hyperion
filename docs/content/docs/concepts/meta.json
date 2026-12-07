@@ -1,0 +1,4 @@
+{
+  "title": "Core Concepts",
+  "pages": ["ghost-credentials", "freeze-and-escalate", "protocol-guards", "strict-sandbox"]
+}

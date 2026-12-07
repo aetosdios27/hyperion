@@ -5,33 +5,41 @@ description: "Install Hyperion in 10 seconds and run your first protected agent 
 
 ## 1. Install
 
-<Tabs>
-  <Tab title="macOS / Linux">
-    ```bash
-    curl -fsSL https://runhyperion.dev/install.sh | sh
-    ```
-    Verifies SHA-256 checksums and SLSA provenance automatically. Installs both `hyperion` and `hyp`.
-  </Tab>
-  <Tab title="Homebrew">
-    ```bash
-    brew install aetosdios27/tap/hyperion
-    ```
-  </Tab>
-  <Tab title="Windows (PowerShell)">
-    ```powershell
-    irm https://runhyperion.dev/install.ps1 | iex
-    ```
-  </Tab>
-  <Tab title="Cargo (from source)">
-    ```bash
-    git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo install --path crates/hyperion-cli
-    ```
-  </Tab>
+<Tabs items={['macOS / Linux', 'Homebrew', 'Windows (PowerShell)', 'Cargo (from source)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL https://runhyperion.dev/install.sh | sh
+```
+Verifies SHA-256 checksums and SLSA provenance automatically. Installs both `hyperion` and `hyp`.
+
+</Tab>
+<Tab value="Homebrew">
+
+```bash
+brew install aetosdios27/tap/hyperion
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+irm https://runhyperion.dev/install.ps1 | iex
+```
+
+</Tab>
+<Tab value="Cargo (from source)">
+
+```bash
+git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo install --path crates/hyperion-cli
+```
+
+</Tab>
 </Tabs>
 
-<Note>
-**CA trust is per-process, never system-wide.** Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. Never install `~/.hyperion/ca.pem` into your OS trust store or macOS Keychain.
-</Note>
+<Callout title="CA trust is per-process, never system-wide">
+Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. Never install `~/.hyperion/ca.pem` into your OS trust store or macOS Keychain.
+</Callout>
 
 ## 2. Run your agent
 

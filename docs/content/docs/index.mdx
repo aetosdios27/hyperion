@@ -3,6 +3,8 @@ title: "Introduction"
 description: "Local-first zero-trust credential proxy and mid-flight approval gate for AI agents. One Rust binary."
 ---
 
+import { KeyRound, Hand, ShieldHalf, Lock } from 'lucide-react';
+
 **Let it run.** Give your agent fake keys (`HYP_GHOST_*`). Hyperion swaps in the real ones outside the agent — pinned to their intended host — scrubs them from every response, and freezes `DELETE`, `DROP TABLE`, or any risky call mid-flight until you approve it.
 
 Hyperion is one static Rust binary (`#![forbid(unsafe_code)]`, Apache-2.0, zero cloud account, zero telemetry) that works with **Claude Code**, **Codex**, **OpenCode**, **`gh`**, **`curl`**, **`psql`**, and your own scripts without modifying a line of code.
@@ -18,20 +20,20 @@ Traditional secret managers (`doppler run`, `op run`) inject real keys directly 
 
 Hyperion solves **both halves on the same wire**:
 
-<CardGroup cols={2}>
-  <Card title="Ghost Credentials" icon="key" href="/concepts/ghost-credentials">
+<Cards>
+  <Card title="Ghost Credentials" icon={<KeyRound />} href="/concepts/ghost-credentials">
     The agent only ever holds `HYP_GHOST_*` placeholders. Real secrets are swapped in memory at the proxy boundary, pinned to their host, and scrubbed from every response.
   </Card>
-  <Card title="Freeze-and-Escalate" icon="hand" href="/concepts/freeze-and-escalate">
+  <Card title="Freeze-and-Escalate" icon={<Hand />} href="/concepts/freeze-and-escalate">
     Policy-matched HTTP requests and SQL statements pause mid-flight before a byte leaves your machine. Approve, deny, or edit the exact payload from your terminal.
   </Card>
-  <Card title="Protocol Guards" icon="shield-halved" href="/concepts/protocol-guards">
+  <Card title="Protocol Guards" icon={<ShieldHalf />} href="/concepts/protocol-guards">
     Native wire inspection for HTTP/1.1, HTTP/2, WebSocket, Postgres v3, Redis RESP, AWS SigV4, `ssh-agent`, and HTTPS Git force-pushes.
   </Card>
-  <Card title="Strict OS Sandbox" icon="lock" href="/concepts/strict-sandbox">
+  <Card title="Strict OS Sandbox" icon={<Lock />} href="/concepts/strict-sandbox">
     `hyp --strict` locks the agent inside Linux namespaces + Landlock + seccomp or macOS Seatbelt so it cannot read `~/.hyperion`, `~/.ssh`, or bypass the proxy.
   </Card>
-</CardGroup>
+</Cards>
 
 ## Architecture at a glance
 

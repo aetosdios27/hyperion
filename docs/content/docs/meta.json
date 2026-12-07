@@ -1,0 +1,14 @@
+{
+  "title": "Hyperion",
+  "pages": [
+    "---Get Started---",
+    "index",
+    "quickstart",
+    "---Core Concepts---",
+    "...concepts",
+    "---Reference---",
+    "...reference",
+    "---Internals---",
+    "...internals"
+  ]
+}
