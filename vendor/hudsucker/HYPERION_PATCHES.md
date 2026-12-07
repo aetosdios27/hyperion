@@ -56,6 +56,9 @@ breaks Hyperion's fail-closed rule.
 10. **WebSocket message and frame limits.** Both directions use Hyperion’s corresponding
     request or response body cap. An incoming frame or message that exceeds the limit, or a
     scrubbed message that grows beyond it, closes the relay with code `1009`.
+11. **New `HttpHandler::allow_connection` hook.** The TCP accept loop consults it before
+    handing the stream to hyper. Hyperion uses the socket peer address to enforce the
+    configured source CIDR allowlist.
 
 `should_intercept_connect` returning `false` still tunnels as upstream does. Hyperion
 returns `false` from `should_intercept_tls` only for SNI-selective splicing, after

@@ -335,6 +335,7 @@ pub async fn cmd_docker_run(
             no_default_preset: args.no_default_preset,
             proxy_addr: resolved_listen_addr,
             proxy_listener: resolved_proxy_listener,
+            allow_cidrs: Vec::new(),
             control_addr: args.control_addr,
             relay_addr: args.relay_addr,
             public_url: args.public_url.as_deref(),

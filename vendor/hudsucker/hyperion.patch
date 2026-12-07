@@ -62,7 +62,19 @@ diff -ruN a/src/lib.rs b/src/lib.rs
  pub use noop::*;
  pub use proxy::*;
 
-@@ -131,6 +136,24 @@
+@@ -109,6 +114,11 @@
+ ///
+ /// Each request/response pair is passed to the same instance of the handler.
+ pub trait HttpHandler: Clone + Send + Sync + 'static {
++    /// Hyperion patch: decides whether to accept a TCP peer before reading any bytes.
++    fn allow_connection(&self, _peer_addr: SocketAddr) -> bool {
++        true
++    }
++
+     /// This handler will be called for each HTTP request. It can either return
+     /// a modified request, or a response. If a request is returned, it will
+     /// be sent to the upstream server. If a response is returned, it will
+@@ -131,6 +141,24 @@
          async { res }
      }
 
@@ -87,7 +99,7 @@ diff -ruN a/src/lib.rs b/src/lib.rs
      /// This handler will be called if a proxy request fails. Default response
      /// is a 502 Bad Gateway.
      fn handle_error(
-@@ -157,6 +180,33 @@
+@@ -157,6 +185,33 @@
          async { true }
      }
 
@@ -121,7 +133,7 @@ diff -ruN a/src/lib.rs b/src/lib.rs
      /// Whether a TLS connection should be intercepted. Defaults to `true` for
      /// all connections.
      fn should_intercept_tls(
-@@ -173,54 +223,75 @@
+@@ -173,54 +228,75 @@
  /// Messages sent over the same WebSocket Stream are passed to the same instance
  /// of the handler.
  pub trait WebSocketHandler: Clone + Send + Sync + 'static {
@@ -1149,7 +1161,17 @@ diff -ruN a/src/proxy/mod.rs b/src/proxy/mod.rs
          let client = self
              .client
              .unwrap_or_else(|| {
-@@ -147,7 +147,7 @@
+@@ -142,12 +142,17 @@
+                         }
+                     };
+
++                    // Hyperion patch: reject disallowed peers before starting the HTTP server.
++                    if !self.http_handler.allow_connection(client_addr) {
++                        continue;
++                    }
++
+                     let client = client.clone();
+                     let server = server.clone();
                      let ca = Arc::clone(&self.ca);
                      let http_handler = self.http_handler.clone();
                      let websocket_handler = self.websocket_handler.clone();
@@ -1158,7 +1180,7 @@ diff -ruN a/src/proxy/mod.rs b/src/proxy/mod.rs
 
                      shutdown.spawn_task_fn(move |guard| async move {
                          let conn = server.serve_connection_with_upgrades(
-@@ -159,8 +159,10 @@
+@@ -159,8 +164,10 @@
                                      server: server.clone(),
                                      http_handler: http_handler.clone(),
                                      websocket_handler: websocket_handler.clone(),
