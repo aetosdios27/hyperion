@@ -1,14 +1,34 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import Scritto from "@scritto/react";
 import { Section } from "./Section";
 
-function Pane({ label, note, children }: { label: string; note?: ReactNode; children: ReactNode }) {
+type EnvMode = "ephemeral" | "ghost";
+
+function Pane({
+  label,
+  note,
+  accent = false,
+  children,
+}: {
+  label: string;
+  note?: ReactNode;
+  accent?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <div className="min-w-0 border border-border bg-bg">
-      <div className="flex h-10 items-center justify-between gap-3 border-b border-border px-4 font-mono text-[13px]">
+    <div
+      className={`min-w-0 border bg-bg transition-colors duration-200 ${
+        accent ? "border-violet-hi/55" : "border-border"
+      }`}
+    >
+      <div className="flex h-10 items-center justify-between gap-3 border-b border-border px-4 font-mono text-[12.5px]">
         <span className="text-soft">{label}</span>
-        {note && <span className="text-muted">{note}</span>}
+        {note && <span className={accent ? "text-violet-hi" : "text-muted"}>{note}</span>}
       </div>
-      <pre className="px-4 py-3.5 font-mono text-[13.5px] leading-[1.75] whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</pre>
+      <pre className="px-4 py-3.5 font-mono text-[13px] leading-[1.75] whitespace-pre-wrap [overflow-wrap:anywhere]">
+        {children}
+      </pre>
     </div>
   );
 }
@@ -18,6 +38,10 @@ const Dim = ({ children }: { children: ReactNode }) => <span className="text-mut
 const Ghost = ({ children }: { children: ReactNode }) => <span className="text-violet-hi">{children}</span>;
 
 export function BringProject() {
+  const reduced = useReducedMotion();
+  const [mode, setMode] = useState<EnvMode>("ephemeral");
+  const isGhost = mode === "ghost";
+
   return (
     <Section
       id="env"
@@ -39,20 +63,71 @@ export function BringProject() {
       }
     >
       <div className="grid gap-3 border border-border bg-surface p-3 sm:p-4">
-        <Pane label="./.env" note="your app's keys · untouched">
-          <Key>STRIPE_SECRET_KEY</Key>=sk_live_<Dim>••••••••</Dim>
-          {"\n"}
-          <Key>GITHUB_TOKEN</Key>=ghp_<Dim>••••••••</Dim>
-          {"\n"}
-          <Key>PORT</Key>=3000
-        </Pane>
-
-        <div className="flex items-center gap-3 px-1 py-1 font-mono text-[14px]">
-          <span className="text-violet-hi">$</span>
-          <span className="text-fg">hyp run -- claude</span>
-          <span className="h-px flex-1 bg-border-strong" aria-hidden="true" />
-          <span className="text-muted">or: hyp claude</span>
+        {/* Interactive mode toggle: ephemeral session vs committable ghost .env */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3 font-mono text-[12px]">
+          <div className="flex items-center gap-1.5" role="tablist" aria-label=".env handling mode">
+            {(
+              [
+                ["ephemeral", "$ hyp claude"],
+                ["ghost", "$ hyp env ghost"],
+              ] as const
+            ).map(([id, label]) => {
+              const on = mode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={on}
+                  onClick={() => setMode(id)}
+                  className={`cursor-pointer border px-3 py-1 transition-colors ${
+                    on
+                      ? "border-violet-hi/70 bg-violet/16 text-fg"
+                      : "border-border bg-bg text-muted hover:text-soft"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-[11.5px] text-muted">
+            <Scritto value={isGhost ? "git-safe .env on disk" : "ephemeral · disk untouched"} respectMotionPreference />
+          </span>
         </div>
+
+        <Pane
+          label="./.env"
+          note={isGhost ? "rewritten · safe to commit" : "your app's keys · untouched"}
+          accent={isGhost}
+        >
+          <motion.div
+            key={mode}
+            initial={reduced ? false : { opacity: 0.45, y: 2 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+          >
+            <Key>STRIPE_SECRET_KEY</Key>=
+            {isGhost ? (
+              <Ghost>HYP_GHOST_STRIPE_SECRET_KEY</Ghost>
+            ) : (
+              <>
+                sk_live_<Dim>••••••••</Dim>
+              </>
+            )}
+            {"\n"}
+            <Key>GITHUB_TOKEN</Key>=
+            {isGhost ? (
+              <Ghost>HYP_GHOST_GITHUB_TOKEN</Ghost>
+            ) : (
+              <>
+                ghp_<Dim>••••••••</Dim>
+              </>
+            )}
+            {"\n"}
+            <Key>PORT</Key>=3000
+          </motion.div>
+        </Pane>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <Pane label="claude's env" note="what the agent holds">
@@ -64,16 +139,17 @@ export function BringProject() {
             {"\n"}
             <Key>PORT</Key>=3000
           </Pane>
-          <Pane label="on the wire" note="swapped by Hyperion">
-            <Dim>→ api.stripe.com</Dim>
+          <Pane label="on the wire" note="host-pinned by Hyperion">
+            <Dim>→ api.stripe.com</Dim> <span className="text-violet-hi">✓ pinned</span>
             {"\n"}
             <Key>Bearer</Key> sk_live_<Dim>••••••••</Dim>
             {"\n"}
-            <Dim>→ api.github.com</Dim>
+            <Dim>→ evil.attacker.io</Dim> <span className="text-[#f5b942]">× unpinned</span>
             {"\n"}
-            <Key>Bearer</Key> ghp_<Dim>••••••••</Dim>
+            <Key>Bearer</Key> <Ghost>HYP_GHOST_STRIPE_SECRET_KEY</Ghost>
           </Pane>
         </div>
+
         <p className="px-1 font-mono text-[13px] leading-[1.6] text-muted">
           Your Stripe key only ever leaves for <span className="text-soft">api.stripe.com</span>. Sent anywhere else, it
           stays a useless placeholder.
