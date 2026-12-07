@@ -15,23 +15,24 @@ export function Hero() {
       <div className="wrap relative z-10 grid lg:min-h-[820px] lg:grid-cols-2">
         <div className="flex min-w-0 flex-col pt-[104px] lg:pt-[176px] lg:pb-14">
           <p className="eyebrow text-soft">
-            <span className="whitespace-nowrap">Works with Claude Code,</span>{" "}
-            <span className="whitespace-nowrap">gh, curl and psql.</span>{" "}
-            <span className="whitespace-nowrap text-violet-hi">Unmodified.</span>
+            <span className="whitespace-nowrap">For Claude Code, Codex,</span>{" "}
+            <span className="whitespace-nowrap">gh, curl &amp; psql.</span>{" "}
+            <span className="whitespace-nowrap text-violet-hi">Zero config.</span>
           </p>
           <h1 className="mt-7 text-[clamp(80px,11.2vw,164px)] leading-[0.86] lg:mt-9">
             <span className="block tracking-[-0.035em] [word-spacing:0.06em]">Let it</span>
             <span className="pix block">run.</span>
           </h1>
           <p className="mt-8 max-w-[460px] text-[17px] leading-[1.55] text-soft lg:mt-10">
-            Your agent calls real APIs holding <strong className="font-semibold text-fg">fake keys</strong>. The real
-            ones go on the wire outside the agent. Repo deletes, <code className="ic">DROP TABLE</code>, anything your
-            policy names <strong className="font-semibold text-fg">freezes mid-flight</strong> until you approve it.
+            Give your agent <strong className="font-semibold text-fg">fake keys</strong>. Hyperion swaps in the real
+            ones outside the agent — and <strong className="font-semibold text-fg">freezes</strong>{" "}
+            <code className="ic">DELETE</code>, <code className="ic">DROP TABLE</code>, or any risky call mid-flight
+            until you approve it.
           </p>
           <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-4 lg:mt-9">
             <CopyPill command="hyp claude" />
             <a href="#env" className="font-mono text-[13px] text-soft transition-colors hover:text-fg">
-              your .env stays as it is →
+              works with your existing .env →
             </a>
           </div>
           <p className="order-last mt-6 flex flex-wrap gap-x-2 gap-y-1 font-mono text-[13px] text-muted lg:order-none lg:mt-auto lg:pt-20">

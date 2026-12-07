@@ -62,7 +62,7 @@ export function Footer() {
               </a>
               <div className="mt-auto">
                 <p className="max-w-[380px] text-[15px] leading-[1.6] text-soft">
-                  Ghost credentials, mid-flight request freezes and OS sandboxing for AI agents. One Rust binary.
+                  Fake keys for your agents. Real approval gates for you. One Rust binary.
                 </p>
                 <p className="mt-4 font-mono text-[12px] tracking-[0.02em] text-muted">Apache-2.0 · open source</p>
               </div>

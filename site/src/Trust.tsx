@@ -70,12 +70,13 @@ export function Trust() {
     <Section
       id="trust"
       label="trust"
-      title="What it stops, and what it doesn't."
+      title="What it stops — and where the wall is."
       lede={
         <p>
-          The same user can read your files in default mode, and that includes Hyperion&apos;s vault.{" "}
-          <code className="ic">--strict</code> is the wall: on Linux and macOS the vault, loaded .env files and
-          credential paths are invisible to the agent, and the only route out is Hyperion.
+          Run <code className="ic">hyp --strict claude</code> on Linux or macOS and the OS locks the agent in:{" "}
+          <code className="ic">~/.hyperion</code>, <code className="ic">.env</code> files,{" "}
+          <code className="ic">~/.ssh</code>, and <code className="ic">~/.aws</code> vanish from disk, and every socket
+          must go through Hyperion. (In default mode, a same-user process can still read your files.)
         </p>
       }
     >

@@ -49,12 +49,12 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
             </a>
           ))}
         </nav>
-        <div className="flex items-center gap-2 justify-self-end">
+        <div className="flex items-center gap-2.5 justify-self-end">
           <a
             href={REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="group hidden h-9 items-center gap-2 border border-border-strong bg-surface px-3.5 font-mono text-[12.5px] tracking-[0.01em] text-fg shadow-[inset_0_1px_0_rgb(255_255_255/0.07)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-violet-hi/60 hover:bg-raised hover:shadow-[inset_0_1px_0_rgb(155_126_255/0.28)] sm:inline-flex"
+            className="hud hud-star group hidden h-9 items-center gap-2 bg-[#f5b942]/10 px-3.5 font-mono text-[12.5px] font-medium tracking-[0.01em] text-fg transition-colors hover:bg-[#f5b942]/18 sm:inline-flex"
           >
             <svg
               viewBox="0 0 16 16"
@@ -62,7 +62,7 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
               height="13"
               fill="currentColor"
               aria-hidden="true"
-              className="text-violet-hi transition-transform duration-200 group-hover:scale-110"
+              className="text-[#f5b942] transition-transform duration-200 group-hover:rotate-12 group-hover:scale-110"
             >
               <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z" />
             </svg>

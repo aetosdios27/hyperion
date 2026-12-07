@@ -86,13 +86,13 @@ export function Teams() {
       <div className="wrap py-20 sm:py-24">
         <div className="grid gap-12 lg:grid-cols-12 lg:items-center lg:gap-16">
           <div className="lg:col-span-6">
-            <p className="eyebrow">hyperion cloud · in development</p>
+            <p className="eyebrow">hyperion cloud · early access</p>
             <h2 id="teams-title" className="mt-5">
               Hyperion for <span className="pix">teams.</span>
             </h2>
             <p className="mt-5 max-w-[480px] text-[17px] leading-[1.6] text-soft">
-              The CLI is free and Apache-2.0. We&apos;re building the team control plane with a small group of design
-              partners.
+              The local CLI is free and Apache-2.0 forever. Hyperion Cloud brings shared vaults, Slack approvals, and
+              org-wide kill switches to your whole engineering team.
             </p>
 
             {status.kind === "done" ? (
@@ -152,7 +152,7 @@ export function Teams() {
                       {status.message}
                     </span>
                   ) : (
-                    <span className="text-muted">One field. No spam, no sales sequence.</span>
+                    <span className="text-muted">One field. No spam, no sales calls.</span>
                   )}
                 </p>
               </form>

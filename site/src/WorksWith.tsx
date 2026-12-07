@@ -52,13 +52,12 @@ export function WorksWith() {
           <div className="lg:col-span-6">
             <p className="eyebrow !text-[#09090b]/75">works with</p>
             <h2 id="works-with-title" className="mt-5 text-[#09090b]">
-              Works with what you run.
+              Works with your stack.
             </h2>
           </div>
           <p className="max-w-[520px] text-[17px] leading-[1.6] text-[#09090b]/80 lg:col-span-6 lg:pb-1.5 sm:text-[18px]">
-            Use your existing binaries and scripts without changing a line. HTTP traffic routes through the proxy,
-            Postgres and Redis run behind per-session ghost listeners, ssh-agent gets an isolated socket, and AWS
-            requests are re-signed with SigV4 on the fly.
+            No SDKs, no wrappers, no code changes. HTTP routes through the proxy, Postgres and Redis get per-session
+            listeners, ssh-agent runs behind an approval socket, and AWS requests are re-signed on the fly.
           </p>
         </div>
       </div>
@@ -73,8 +72,8 @@ export function WorksWith() {
       </div>
 
       <p className="wrap py-5 font-mono text-[12px] leading-[1.6] text-[#09090b]/75">
-        Also built in: Fly.io, SendGrid. Any other API: a <span className="font-medium text-[#09090b]">[secrets.NAME]</span>{" "}
-        scope in <span className="font-medium text-[#09090b]">hyperion.toml</span>, or it freezes on first contact.{" "}
+        Plus Fly.io, SendGrid, and any custom API — pin a host in <span className="font-medium text-[#09090b]">hyperion.toml</span>,
+        or approve it the first time your agent calls it.{" "}
         <span className="text-[#09090b]/60">Logos are trademarks of their owners.</span>
       </p>
     </section>
