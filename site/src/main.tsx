@@ -36,10 +36,8 @@ createRoot(root).render(
         <Hero />
         <Section
           id="how"
-          n="01"
           label="how it works"
           layout="stack"
-          rule={false}
           title="The agent holds a ghost. The wire holds the key."
           lede={
             <p>

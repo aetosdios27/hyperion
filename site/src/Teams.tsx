@@ -86,10 +86,7 @@ export function Teams() {
       <div className="wrap py-20 sm:py-24">
         <div className="grid gap-12 lg:grid-cols-12 lg:items-center lg:gap-16">
           <div className="lg:col-span-6">
-            <p className="eyebrow">
-              <span className="text-quiet">07</span>
-              <span className="pl-3">hyperion cloud · in development</span>
-            </p>
+            <p className="eyebrow">hyperion cloud · in development</p>
             <h2 id="teams-title" className="mt-5">
               Hyperion for <span className="pix">teams.</span>
             </h2>
@@ -108,7 +105,7 @@ export function Teams() {
               </div>
             ) : (
               <form onSubmit={onSubmit} className="mt-8 max-w-[480px]">
-                <div className="flex flex-col gap-2 sm:flex-row sm:gap-0">
+                <div className="flex flex-col gap-1.5 border border-border-strong bg-surface p-1.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] transition-[border-color,box-shadow] duration-200 focus-within:border-violet-hi/70 focus-within:shadow-[inset_0_1px_0_rgb(155_126_255/0.25),0_0_0_1px_rgb(155_126_255/0.18)] sm:flex-row sm:items-center">
                   <label className="min-w-0 flex-1">
                     <span className="sr-only">Work email</span>
                     <SmoothInput
@@ -119,7 +116,7 @@ export function Teams() {
                       value={email}
                       onChange={setEmail}
                       placeholder="you@company.com"
-                      className="h-12 w-full border border-border-strong bg-surface px-4 font-mono text-[13.5px] text-fg placeholder:text-muted transition-[border-color,box-shadow] duration-150 focus:border-violet-hi focus:shadow-[inset_0_0_0_1px_rgb(139_102_255/0.35)] focus:outline-none sm:border-r-0"
+                      className="h-10 w-full bg-transparent px-3 font-mono text-[13.5px] text-fg placeholder:text-muted focus:outline-none"
                     />
                   </label>
 
@@ -141,7 +138,7 @@ export function Teams() {
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="hud inline-flex h-12 shrink-0 cursor-pointer items-center justify-center gap-2 bg-violet/16 px-5 font-mono text-[13px] font-medium tracking-[0.04em] text-fg transition-colors hover:bg-violet/26 disabled:cursor-wait disabled:opacity-60"
+                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 bg-fg px-4 font-mono text-[12.5px] font-medium tracking-[0.02em] text-bg transition-colors duration-150 hover:bg-violet-hi hover:text-[#09090b] disabled:cursor-wait disabled:opacity-60"
                   >
                     <Scritto value={submitting ? "Sending…" : "Request access"} respectMotionPreference />
                     {!submitting && <span aria-hidden="true">→</span>}

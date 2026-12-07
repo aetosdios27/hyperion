@@ -21,7 +21,6 @@ export function BringProject() {
   return (
     <Section
       id="env"
-      n="02"
       label="your .env"
       title="Bring the project you already have."
       lede={

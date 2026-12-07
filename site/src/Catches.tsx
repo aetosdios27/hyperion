@@ -51,7 +51,6 @@ export function Catches() {
   return (
     <Section
       id="catches"
-      n="03"
       label="on the wire"
       layout="stack"
       title="What it catches."

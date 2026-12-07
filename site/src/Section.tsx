@@ -1,12 +1,11 @@
 import type { ReactNode } from "react";
 
 /**
- * A numbered page section. `split` puts the heading in a left column and the content on the right;
+ * A page section. `split` puts the heading in a left column and the content on the right;
  * `stack` puts a two-column heading (title left, lede right) above full-width content.
  */
 export function Section({
   id,
-  n,
   label,
   title,
   lede,
@@ -15,21 +14,15 @@ export function Section({
   children,
 }: {
   id: string;
-  n: string;
   label: string;
   title: ReactNode;
   lede?: ReactNode;
   layout?: "split" | "stack";
-  /** A hairline above the section. Off for the first section, which follows the hero art. */
+  /** A hairline above the section. Off only right after a full-bleed colored band. */
   rule?: boolean;
   children: ReactNode;
 }) {
-  const eyebrow = (
-    <p className="eyebrow">
-      <span className="text-quiet">{n}</span>
-      <span className="pl-3">{label}</span>
-    </p>
-  );
+  const eyebrow = <p className="eyebrow">{label}</p>;
   const heading = (
     <h2 id={`${id}-title`} className="mt-5">
       {title}
