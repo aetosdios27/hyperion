@@ -32,6 +32,7 @@ use tokio::net::TcpListener;
 use tracing::{error, warn};
 
 use crate::ca::{DEFAULT_CA_CACHE_SIZE, LocalCa};
+use crate::cidr::CidrNet;
 use crate::control::{ControlState, local_router, relay_router};
 use crate::error::ProxyError;
 use crate::escalate::{
@@ -67,6 +68,7 @@ pub struct ProxyShared {
     pub ledger: Arc<AuditLedger>,
     lease_gate: LeaseGate,
     gateway: bool,
+    allow_cidrs: Vec<CidrNet>,
     allow_push: bool,
     session_allows: RwLock<BTreeSet<(String, String, String)>>,
     tofu_pins: RwLock<BTreeSet<(String, String)>>,
@@ -90,6 +92,7 @@ impl ProxyShared {
             coordinator,
             lease_gate,
             gateway: false,
+            allow_cidrs: Vec::new(),
             allow_push: false,
             ledger,
             session_allows: RwLock::new(BTreeSet::new()),
@@ -133,6 +136,12 @@ impl ProxyShared {
     /// not proxy requests get `404`, and the gateway never proxies to host-local addresses.
     pub fn with_gateway_mode(mut self) -> Self {
         self.gateway = true;
+        self
+    }
+
+    /// Limits TCP peers before HTTP parsing. An empty list places no source-IP restriction.
+    pub fn with_allow_cidrs(mut self, allow_cidrs: Vec<CidrNet>) -> Self {
+        self.allow_cidrs = allow_cidrs;
         self
     }
 
@@ -552,6 +561,16 @@ impl HyperionProxyHandler {
 }
 
 impl HttpHandler for HyperionProxyHandler {
+    fn allow_connection(&self, peer_addr: SocketAddr) -> bool {
+        let peer_ip = peer_addr.ip().to_canonical();
+        let allow_cidrs = &self.shared.allow_cidrs;
+        if allow_cidrs.is_empty() || allow_cidrs.iter().any(|net| net.contains(peer_ip)) {
+            return true;
+        }
+        warn!(%peer_addr, "Rejected proxy connection outside the source CIDR allowlist");
+        false
+    }
+
     async fn handle_request(
         &mut self,
         _ctx: &HttpContext,

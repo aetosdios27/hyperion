@@ -39,6 +39,80 @@ fn cli_cmd(home: &std::path::Path) -> Command {
     cmd
 }
 
+// Linux routes the whole 127.0.0.0/8 block through loopback without configuring aliases.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gateway_allow_cidr_closes_disallowed_tcp_peer_before_http() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpSocket, TcpStream};
+    use tokio::time::timeout;
+
+    let home = tempdir().expect("tempdir");
+    let mut gateway = tokio::process::Command::from(cli_cmd(home.path()));
+    let mut child = gateway
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--control-addr",
+            "127.0.0.1:0",
+            "--allow-cidr",
+            "10.0.0.0/24",
+            "--allow-cidr",
+            "127.0.0.1/32",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start gateway");
+    let mut lines = BufReader::new(child.stderr.take().expect("gateway stderr")).lines();
+    let addr: SocketAddr = timeout(Duration::from_secs(10), async {
+        let mut startup = String::new();
+        while let Some(line) = lines.next_line().await.expect("read gateway stderr") {
+            if let Some((_, banner)) = line.split_once("gateway http://") {
+                return banner
+                    .split_whitespace()
+                    .next()
+                    .expect("proxy address")
+                    .parse()
+                    .expect("valid proxy address");
+            }
+            startup.push_str(&line);
+            startup.push('\n');
+        }
+        panic!("gateway exited before becoming ready:\n{startup}");
+    })
+    .await
+    .expect("gateway startup timeout");
+
+    let mut allowed = TcpStream::connect(addr).await.expect("allowed TCP peer");
+    allowed.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n").await.expect("write CONNECT");
+    let mut status = String::new();
+    timeout(
+        Duration::from_secs(2),
+        BufReader::new(allowed).read_line(&mut status),
+    )
+    .await
+    .expect("allowed peer response timeout")
+    .expect("read proxy response");
+    assert!(status.starts_with("HTTP/1.1 407 "), "{status:?}");
+
+    let peer = TcpSocket::new_v4().expect("create TCP socket");
+    peer.bind("127.0.0.2:0".parse().expect("disallowed source address"))
+        .expect("bind disallowed source address");
+    let mut denied = peer.connect(addr).await.expect("TCP handshake");
+    let result = timeout(Duration::from_secs(2), denied.read(&mut [0u8; 1]))
+        .await
+        .expect("gateway must close the idle disallowed peer");
+    assert!(
+        matches!(result, Ok(0))
+            || result.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+
+    child.kill().await.expect("stop test gateway");
+}
+
 #[test]
 fn starter_config_toml_parses_cleanly() {
     PolicyEngine::from_toml(STARTER_CONFIG_TOML).expect("starter hyperion.toml must be valid");

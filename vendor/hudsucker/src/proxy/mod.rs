@@ -142,6 +142,11 @@ where
                         }
                     };
 
+                    // Hyperion patch: reject disallowed peers before starting the HTTP server.
+                    if !self.http_handler.allow_connection(client_addr) {
+                        continue;
+                    }
+
                     let client = client.clone();
                     let server = server.clone();
                     let ca = Arc::clone(&self.ca);

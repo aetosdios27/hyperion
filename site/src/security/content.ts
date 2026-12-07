@@ -144,7 +144,6 @@ export const NOT_COVERED = [
 ] as const;
 
 export const NOT_SHIPPED = [
-  "Remote multi-host egress gateways over Tailscale / WireGuard.",
   "Live token and dollar spend limits per lease.",
 ] as const;
 
