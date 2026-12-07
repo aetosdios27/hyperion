@@ -1,7 +1,9 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import Scritto from "@scritto/react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ClaudeGlyph, CurlGlyph, OpenAIGlyph, OpenCodeGlyph, PostgresGlyph } from "./TargetGlyphs";
 
 const REVERT_MS = 1600;
 
@@ -66,53 +68,106 @@ export function CopyGlyph({ copied }: { copied: boolean }) {
 }
 
 const HERO_TARGETS = [
-  { id: "claude", label: "claude", cmd: "hyp claude" },
-  { id: "codex", label: "codex", cmd: "hyp codex" },
-  { id: "opencode", label: "opencode", cmd: "hyp opencode" },
-  { id: "curl", label: "curl", cmd: "hyp curl api.stripe.com/v1/charges" },
-  { id: "psql", label: "psql", cmd: "hyp psql $DATABASE_URL" },
+  { id: "claude", name: "Claude Code", cmd: "hyp claude", Glyph: ClaudeGlyph },
+  { id: "codex", name: "Codex", cmd: "hyp codex", Glyph: OpenAIGlyph },
+  { id: "opencode", name: "OpenCode", cmd: "hyp opencode", Glyph: OpenCodeGlyph },
+  { id: "curl", name: "curl", cmd: "hyp curl api.stripe.com/v1/charges", Glyph: CurlGlyph },
+  { id: "psql", name: "psql", cmd: "hyp psql $DATABASE_URL", Glyph: PostgresGlyph },
 ] as const;
 
 type HeroTargetId = (typeof HERO_TARGETS)[number]["id"];
 
 /**
- * Kiban-style tabbed hero command bar: all supported agents/CLIs visible at a glance,
- * clicking any tab morphs the command with Scritto, and the copy icon copies cleanly with zero width jump.
+ * The hero command instrument: one reticle-framed unit. A rail of monochrome target marks on top
+ * (a violet cell with an LED tick slides to the active one), the live command below it morphing
+ * with Scritto, and a fixed-size copy cell, so nothing reflows when the target or copy state changes.
  */
 export function CopyPill() {
   const [target, setTarget] = useState<HeroTargetId>("claude");
-  const active = HERO_TARGETS.find((t) => t.id === target) ?? HERO_TARGETS[0];
+  const index = HERO_TARGETS.findIndex((t) => t.id === target);
+  const active = HERO_TARGETS[index] ?? HERO_TARGETS[0];
   const { copied, copy, ref } = useCopy(active.cmd);
+  const reduce = useReducedMotion();
+  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const panelId = useId();
+
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    let next = step === undefined ? -1 : (index + step + HERO_TARGETS.length) % HERO_TARGETS.length;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = HERO_TARGETS.length - 1;
+    const t = HERO_TARGETS[next];
+    if (!t) return;
+    e.preventDefault();
+    setTarget(t.id);
+    tabs.current[next]?.focus();
+  }
 
   return (
-    <div className="w-full max-w-[460px]">
-      <div className="flex items-center justify-between gap-2 border border-b-0 border-border-strong bg-surface/80 px-1.5 py-1">
-        <div role="tablist" aria-label="Choose agent or CLI" className="flex flex-wrap items-center gap-0.5">
-          {HERO_TARGETS.map((t) => {
+    <div className="reticle w-full max-w-[460px] border border-border-strong bg-surface">
+      <div className="flex h-11 items-stretch justify-between border-b border-border">
+        <div
+          role="tablist"
+          aria-label="Run with"
+          onKeyDown={onKeyDown}
+          className="flex items-stretch"
+        >
+          {HERO_TARGETS.map((t, i) => {
             const on = t.id === target;
             return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={on}
-                onClick={() => setTarget(t.id)}
-                className={`cursor-pointer px-2.5 py-1 font-mono text-[11.5px] transition-colors ${
-                  on
-                    ? "bg-violet/20 text-fg shadow-[inset_0_-1.5px_0_var(--violet-hi)]"
-                    : "text-muted hover:text-soft"
-                }`}
-              >
-                {t.label}
-              </button>
+              <Tooltip key={t.id}>
+                <TooltipTrigger asChild>
+                  <button
+                    ref={(el) => {
+                      tabs.current[i] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    aria-selected={on}
+                    aria-controls={panelId}
+                    aria-label={t.name}
+                    tabIndex={on ? 0 : -1}
+                    onClick={() => setTarget(t.id)}
+                    className={`relative grid w-11 cursor-pointer place-items-center transition-colors duration-150 focus-visible:z-10 focus-visible:outline-offset-[-3px] sm:w-12 ${
+                      on ? "text-fg" : "text-muted hover:bg-white/[0.03] hover:text-soft"
+                    }`}
+                  >
+                    {on && (
+                      <motion.span
+                        layoutId="hero-target"
+                        aria-hidden="true"
+                        transition={reduce ? { duration: 0 } : { type: "spring", duration: 0.38, bounce: 0.12 }}
+                        className="absolute inset-0 bg-violet/16"
+                      >
+                        <span className="absolute inset-x-0 -bottom-px h-[2px] bg-violet-hi shadow-[0_0_10px_var(--violet-hi)]" />
+                      </motion.span>
+                    )}
+                    <span className="relative">
+                      <t.Glyph size={16} />
+                    </span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t.name}</TooltipContent>
+              </Tooltip>
             );
           })}
         </div>
-        <span className="hidden pr-2 font-mono text-[11px] text-muted sm:inline">zero config</span>
+        <span
+          aria-hidden="true"
+          className="flex min-w-0 items-center gap-2 overflow-hidden pr-3.5 pl-2 font-mono text-[11px] tracking-[0.08em] whitespace-nowrap text-muted uppercase"
+        >
+          <span className="size-[5px] shrink-0 bg-violet-hi shadow-[0_0_6px_var(--violet-hi)]" />
+          <Scritto value={active.name} respectMotionPreference />
+        </span>
       </div>
 
-      <div className="hud flex h-12 items-center justify-between gap-3 bg-violet/12 pr-2 pl-4 font-mono text-[14px] font-medium text-fg">
-        <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-label={active.name}
+        className="flex h-[52px] items-stretch bg-violet/[0.07]"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden pr-2 pl-3.5 font-mono text-[13px] font-medium text-fg sm:pl-4 sm:text-[14px]">
           <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
             $
           </span>
@@ -124,9 +179,13 @@ export function CopyPill() {
           type="button"
           onClick={copy}
           aria-label={copied ? "Copied" : `Copy ${active.cmd}`}
-          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center border border-transparent text-violet-hi/85 transition-colors hover:border-violet-hi/40 hover:bg-violet/16 hover:text-violet-hi"
+          className={`group grid w-12 shrink-0 cursor-pointer place-items-center border-l border-border transition-colors duration-150 ${
+            copied ? "bg-violet/22 text-violet-hi" : "text-soft hover:bg-violet/14 hover:text-fg"
+          }`}
         >
-          <CopyGlyph copied={copied} />
+          <span className="transition-transform duration-100 ease-out group-active:scale-[0.86] motion-reduce:transition-none">
+            <CopyGlyph copied={copied} />
+          </span>
           <span className="sr-only" aria-live="polite">
             {copied ? "Copied" : ""}
           </span>
