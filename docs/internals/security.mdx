@@ -1,0 +1,63 @@
+---
+title: "Security Architecture & Internals"
+description: "Threat model, cryptography, memory hygiene, capability tokens, formal verification (Kani), fuzzing, and SLSA provenance."
+---
+
+Hyperion is a **local-first, zero-cloud** credential proxy and authorization gate. Unlike cloud secret platforms that must defend multi-tenant servers, root KMS hierarchies, and SAML/SSO control planes, Hyperion keeps every secret strictly on your machine and enforces isolation in Rust (`#![forbid(unsafe_code)]`) and the OS kernel.
+
+This page specifies what Hyperion enforces in code as of **v0.3.1**, where its trust boundaries end, and how every release is verified.
+
+## 1. Cryptography & Memory Hygiene
+
+- **Encrypted local vault & OS keyring:** Secrets live in your OS keyring with an encrypted local fallback (`~/.hyperion/vault.enc`). Decrypted values are never written to disk, child environments, logs, or SQLite audit rows.
+- **Zeroized memory & constant-time comparison:** Secret values are wrapped in `SecretValue(Zeroizing<String>)` (`zeroize`), compared in constant time (`subtle::ConstantTimeEq`), and render as `[REDACTED]` in `Debug` and `Display`.
+- **Single-use HMAC-SHA256 capability tokens:** Every frozen escalation receives a capability URL signed with an ephemeral 32-byte `OsRng` key (`Zeroizing<[u8; 32]>`), bound to `(escalation_id, expires_at)` plus a 16-byte random nonce. Viewing (`verify_view`) is non-consuming; deciding (`verify_and_consume`) consumes the nonce once in a bounded replay cache (16,384 entries).
+- **No secrets or tokens in `argv`:** Native approval prompts (`tmux`, floating terminals) read tokens from an ephemeral `0600` file (`--token-file`) unlinked immediately on read. Dashboard sign-in (`Ctrl+]`) uses a single-use 30-second code delivered via a `0600` HTML handoff file in a `0700` directory — never `#token=` in scrollback or process arguments.
+- **Env-var-scoped CA trust only:** Hyperion hands its local MITM CA (`~/.hyperion/ca.pem`) only to wrapped child processes via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. **Never install `~/.hyperion/ca.pem` into your OS trust store or macOS Keychain.**
+
+## 2. Fail-Closed Invariants
+
+Every failure mode defaults to **deny**:
+- Empty/malformed request host or method → unconditional deny.
+- Request body > 1 MiB, response body > 4 MiB, or stream read errors → fail closed.
+- Unknown `CONNECT` tunnels (payload neither TLS nor HTTP/1) → closed and audited.
+- TLS `ClientHello` SNI mismatch against `CONNECT` host → closed and audited.
+- Escalation queue exhaustion (256 pending cap) or timeout (default 300s) → denied.
+- Agent disconnect while frozen (`AbandonGuard`) → escalation immediately cancelled, link invalidated.
+- Unsupported response compression (`br`, `zstd`, stacked) or `gzip`/`deflate` exceeding 16 MiB / 20x ratio → `502 Bad Gateway`.
+- Strict public relay (`--tunnel` / `--relay`) → path allowlist middleware rejects `/api/audit`, `/api/events`, `/api/health`, `/`, and any traversal sequence with `403 Forbidden`.
+
+## 3. Threat Model & Trust Boundaries
+
+| Threat | Default (`hyp claude`) | Strict (`hyp -S claude`) / Docker |
+| :--- | :--- | :--- |
+| Prompt injection triggers destructive API/SQL write | **Stopped** (policy + freeze) | **Stopped** |
+| Agent echoes key into context, logs, or git commit | **Stopped** (placeholders + scrub) | **Stopped** |
+| Agent sends key to attacker domain | **Stopped** (host pinning + TOFU) | **Stopped** |
+| Agent reads `~/.hyperion`, `~/.ssh`, `~/.aws` or bypasses `HTTP_PROXY` | **Not stopped** (same OS user) | **Stopped** (Landlock / Seatbelt) |
+| Agent plants git hook or rewrites `.git/config` | **Not stopped** | **macOS only** (Seatbelt read-only) |
+| Root or same-UID `ptrace` attacker on same kernel | **Not stopped** | **Not stopped** |
+
+### Explicit non-goals
+1. Custom client-side HMAC signing schemes other than AWS SigV4.
+2. Arbitrary raw TCP/UDP protocols other than Postgres, Redis, and `ssh-agent`.
+3. Clients with hard-coded TLS certificate pins (use opt-in `[defaults] splice_unmatched_tls = true` for untouched pinned hosts).
+4. Native Windows `--strict` (fails closed with exit `125`; use WSL 2 with Linux 6.7+ Landlock or `hyp docker run`).
+
+## 4. Verification & Supply Chain
+
+- **21 red-team findings fixed:** Full adversarial review across the sandbox, proxy, protocol guards, installers, and docs remediated in [PR #64](https://github.com/aetosdios27/hyperion/pull/64).
+- **6 Kani (CBMC) bounded model-checking harnesses** run as a required CI gate: escalation terminal states, fail-closed lease evaluation/expiry, bounded SNI parsing & splicing, and destructive-SQL classification.
+- **12 `cargo-fuzz` targets** over every parser that reads agent-controlled bytes (Postgres SQL & wire, RESP commands/replies/scrubber, AWS SigV4, git pkt-lines, TLS SNI, ssh-agent frames, policy).
+- **`#![forbid(unsafe_code)]`** enforced workspace-wide + **`cargo-deny`** gating advisories, licenses, and sources on every PR.
+- **SLSA build provenance** on all 5 release targets (`x86_64`/`aarch64` Linux & macOS, `x86_64` Windows) and `SHA256SUMS.txt`:
+
+```bash
+gh attestation verify hyperion-v0.3.1-x86_64-unknown-linux-gnu.tar.gz --repo aetosdios27/hyperion
+gh attestation verify SHA256SUMS.txt --repo aetosdios27/hyperion
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+## 5. Reporting a Vulnerability
+
+Do not open a public GitHub issue. Report privately via [GitHub Security Advisories](https://github.com/aetosdios27/hyperion/security/advisories/new) (48h acknowledgment, 5-day triage, 90-day coordinated disclosure).
