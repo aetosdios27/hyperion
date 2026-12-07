@@ -245,7 +245,7 @@
   border-right: 1.5px solid #0d0b18;
 }
 
-/* HUD corner brackets, used on exactly two buttons: the hero copy CTA and the teams submit.
+/* HUD corner brackets for the primary buttons (header CTAs, install copy, teams submit).
    The class goes on the button itself, so the brackets sit on its border box corners. */
 .hud {
   --bracket-color: var(--violet-hi);
@@ -293,6 +293,57 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .hud {
+    transition: none;
+  }
+}
+
+/* Reticle frame for a whole instrument (the hero command bar): the same corner brackets as .hud,
+   drawn on an overlay so they sit on top of the hairline border and children, with no press scale. */
+.reticle {
+  --bracket-color: var(--violet-hi);
+  --bracket-size: 8px;
+  --bracket-weight: 1.5px;
+  position: relative;
+}
+.reticle::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: 2;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-image:
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color));
+  background-size:
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size);
+  background-position:
+    0 0, 0 0,
+    100% 0, 100% 0,
+    0 100%, 0 100%,
+    100% 100%, 100% 100%;
+  transition: background-size 200ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .reticle:hover {
+    --bracket-size: 11px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reticle::after {
     transition: none;
   }
 }
