@@ -1,5 +1,4 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import Scritto from "@scritto/react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -65,7 +64,7 @@ export function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-/** The hero's `$ hyp claude` copy CTA: one of the page's two HUD-bracketed buttons. */
+/** The hero's primary 1-line install copy CTA: HUD-bracketed button. */
 export function CopyPill({ command }: { command: string }) {
   const { copied, copy, ref } = useCopy(command);
   return (
@@ -73,15 +72,15 @@ export function CopyPill({ command }: { command: string }) {
       type="button"
       onClick={copy}
       aria-label={`Copy ${command}`}
-      className="hud group inline-flex h-12 cursor-pointer items-center gap-3.5 bg-violet/12 pr-4 pl-5 font-mono text-[15px] font-medium tracking-[0.04em] text-fg hover:bg-violet/20"
+      className="hud group inline-flex h-12 max-w-full cursor-pointer items-center gap-3 bg-violet/12 pr-4 pl-4 font-mono text-[13px] font-medium tracking-[0.01em] text-fg hover:bg-violet/20 sm:pr-4 sm:pl-5 sm:text-[13.5px]"
     >
-      <span className="text-violet-hi select-none" aria-hidden="true">
+      <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
         $
       </span>
-      <code ref={ref}>
-        <Scritto value={copied ? "copied" : command} respectMotionPreference />
+      <code ref={ref} className="truncate whitespace-nowrap">
+        {copied ? "copied to clipboard" : command}
       </code>
-      <span className="text-violet-hi/80 transition-colors group-hover:text-violet-hi">
+      <span className="shrink-0 text-violet-hi/80 transition-colors group-hover:text-violet-hi">
         <CopyGlyph copied={copied} />
       </span>
       <span className="sr-only" aria-live="polite">

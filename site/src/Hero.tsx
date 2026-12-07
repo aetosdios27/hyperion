@@ -29,11 +29,19 @@ export function Hero() {
             <code className="ic">DELETE</code>, <code className="ic">DROP TABLE</code>, or any risky call mid-flight
             until you approve it.
           </p>
-          <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-4 lg:mt-9">
-            <CopyPill command="hyp claude" />
-            <a href="#env" className="font-mono text-[13px] text-soft transition-colors hover:text-fg">
-              works with your existing .env →
-            </a>
+          <div className="mt-8 flex flex-col items-start gap-3.5 lg:mt-9">
+            <CopyPill command="curl -fsSL https://runhyperion.dev/install.sh | sh" />
+            <p className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[13px] text-soft">
+              <span>
+                then run <code className="ic text-fg">hyp claude</code>
+              </span>
+              <span aria-hidden="true" className="text-faint">
+                ·
+              </span>
+              <a href="#env" className="transition-colors hover:text-fg">
+                works with your existing .env →
+              </a>
+            </p>
           </div>
           <p className="order-last mt-6 flex flex-wrap gap-x-2 gap-y-1 font-mono text-[13px] text-muted lg:order-none lg:mt-auto lg:pt-20">
             {META.map((group, g) => (
