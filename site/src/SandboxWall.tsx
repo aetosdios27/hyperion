@@ -13,6 +13,7 @@ const SURFACES = [
 ] as const;
 
 const ANCHORS = ["agent", "proxy", "wall", "c0", "c1", "c2", "c3"] as const;
+const RED = "#ff4d5a";
 
 /**
  * The --strict boundary as a floor plan: the agent's process on one side, your secrets on the other,
@@ -52,10 +53,10 @@ export function SandboxWall() {
         />
         <span
           className={`inline-flex items-center gap-2 border px-2 py-[3px] font-mono text-[10.5px] tracking-[0.08em] uppercase transition-colors duration-300 ${
-            strict ? "border-violet-hi/50 text-violet-lit" : "border-amber/50 text-amber"
+            strict ? "border-[#ff4d5a]/55 text-[#ff4d5a]" : "border-amber/50 text-amber"
           }`}
         >
-          <span className={`h-[6px] w-[6px] ${strict ? "bg-violet-lit" : "bg-amber"}`} aria-hidden="true" />
+          <span className={`h-[6px] w-[6px] ${strict ? "bg-[#ff4d5a]" : "bg-amber"}`} aria-hidden="true" />
           <Scritto value={strict ? "kernel wall active" : "cooperative proxy only"} respectMotionPreference />
         </span>
       </div>
@@ -129,7 +130,7 @@ export function SandboxWall() {
                         )}
                         {strict && (
                           <g transform={`translate(${stopX - 6} ${C.cy})`}>
-                            <path d="M-3.5 -3.5 L3.5 3.5 M3.5 -3.5 L-3.5 3.5" stroke={VIOLET} strokeWidth={1.5} />
+                            <path d="M-3.5 -3.5 L3.5 3.5 M3.5 -3.5 L-3.5 3.5" stroke={RED} strokeWidth={1.5} />
                           </g>
                         )}
                       </g>
@@ -171,9 +172,9 @@ export function SandboxWall() {
             className="relative flex min-h-6 w-full items-center justify-center overflow-hidden sm:min-h-0 sm:w-[22px]"
             initial={false}
             animate={{
-              backgroundColor: strict ? VIOLET : "rgb(245 185 66 / 0)",
+              backgroundColor: strict ? RED : "rgb(245 185 66 / 0)",
               boxShadow: strict
-                ? "0 0 0 1px rgb(155 126 255 / 0.9), 0 0 36px rgb(155 126 255 / 0.4)"
+                ? "0 0 0 1px rgb(255 77 90 / 0.9), 0 0 38px rgb(255 77 90 / 0.42)"
                 : "0 0 0 1px rgb(245 185 66 / 0)",
             }}
             transition={{ duration: reduced ? 0 : 0.5, ease: EASE_OUT }}
@@ -214,7 +215,7 @@ export function SandboxWall() {
                 {/* lock bar */}
                 <motion.span
                   aria-hidden="true"
-                  className="absolute inset-y-0 left-0 w-[3px] origin-top bg-violet-lit"
+                  className="absolute inset-y-0 left-0 w-[3px] origin-top bg-[#ff4d5a] shadow-[0_0_12px_rgb(255_77_90/0.55)]"
                   initial={false}
                   animate={{ scaleY: strict ? 1 : 0 }}
                   transition={{ duration: reduced ? 0 : 0.35, delay: reduced ? 0 : i * 0.05, ease: EASE_OUT }}
@@ -227,11 +228,11 @@ export function SandboxWall() {
                   </span>
                   <span
                     aria-hidden="true"
-                    className={`h-[6px] w-[6px] shrink-0 transition-colors duration-300 ${strict ? "bg-violet-lit" : "bg-amber"}`}
+                    className={`h-[6px] w-[6px] shrink-0 transition-colors duration-300 ${strict ? "bg-[#ff4d5a]" : "bg-amber"}`}
                   />
                 </div>
                 <p
-                  className={`mt-0.5 text-[10.5px] transition-colors duration-300 ${strict ? "text-violet-lit/80" : "text-amber"}`}
+                  className={`mt-0.5 text-[10.5px] transition-colors duration-300 ${strict ? "text-[#ff4d5a]/85" : "text-amber"}`}
                 >
                   {strict ? `■ ${s.shut}` : `○ ${s.open}`}
                 </p>
