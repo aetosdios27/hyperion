@@ -52,6 +52,10 @@
   /* Violet text: 4.9:1 on --bg. */
   --violet-hi: #8b66ff;
   --violet-wash: rgb(106 60 255 / 0.08);
+  /* The lit violet of a live wire and the proxy plate. */
+  --violet-lit: #9b7eff;
+  /* Warm amber: frozen, held, exposed. The only second hue, and only for that meaning. */
+  --amber: #f5b942;
   color-scheme: dark;
 }
 
@@ -85,6 +89,8 @@
   --color-violet: var(--violet);
   --color-violet-hi: var(--violet-hi);
   --color-violet-wash: var(--violet-wash);
+  --color-violet-lit: var(--violet-lit);
+  --color-amber: var(--amber);
 }
 
 @layer base {
