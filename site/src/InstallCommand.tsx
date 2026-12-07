@@ -65,36 +65,41 @@ export function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-/** The hero's primary 1-line install copy CTA: HUD-bracketed button. */
-export function CopyPill({ command }: { command: string }) {
-  const { copied, copy, ref } = useCopy(command);
+const HERO_AGENTS = ["claude", "codex", "opencode", "cursor", "your-agent"] as const;
+
+/** Compact hero HUD copy pill: cycles `hyp <agent>` smoothly with Scritto so no agent feels excluded. */
+export function CopyPill({ command }: { command?: string }) {
+  const [idx, setIdx] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const active = command ?? `hyp ${HERO_AGENTS[idx]}`;
+  const { copied, copy, ref } = useCopy(active);
+
+  useEffect(() => {
+    if (command || paused || copied) return;
+    const id = window.setInterval(() => {
+      setIdx((n) => (n + 1) % HERO_AGENTS.length);
+    }, 2400);
+    return () => window.clearInterval(id);
+  }, [command, paused, copied]);
+
   return (
     <button
       type="button"
       onClick={copy}
-      aria-label={`Copy ${command}`}
-      className="hud group inline-flex h-12 max-w-full cursor-pointer items-center gap-3 bg-violet/12 pr-4 pl-4 font-mono text-[13px] font-medium tracking-[0.01em] text-fg hover:bg-violet/20 sm:pr-4 sm:pl-5 sm:text-[13.5px]"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
+      aria-label={`Copy ${active}`}
+      className="hud group inline-flex h-12 min-w-[216px] cursor-pointer items-center justify-between gap-3.5 bg-violet/12 pr-4 pl-5 font-mono text-[15px] font-medium tracking-[0.03em] text-fg hover:bg-violet/20"
     >
-      <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
-        $
-      </span>
-      <span className="grid min-w-0 items-center text-left">
-        <code
-          ref={ref}
-          className={`col-start-1 row-start-1 truncate whitespace-nowrap transition-[opacity,filter,transform] duration-200 ease-out motion-reduce:transition-none ${
-            copied ? "scale-[0.98] opacity-0 blur-[4px]" : "scale-100 opacity-100 blur-0"
-          }`}
-        >
-          {command}
-        </code>
-        <span
-          aria-hidden={!copied}
-          className={`col-start-1 row-start-1 whitespace-nowrap text-violet-hi transition-[opacity,filter,transform] duration-200 ease-out motion-reduce:transition-none ${
-            copied ? "scale-100 opacity-100 blur-0" : "pointer-events-none scale-[0.98] opacity-0 blur-[4px]"
-          }`}
-        >
-          <Scritto value={copied ? "copied" : "copy"} respectMotionPreference />
+      <span className="inline-flex items-center gap-3">
+        <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
+          $
         </span>
+        <code ref={ref} className="whitespace-nowrap">
+          <Scritto value={copied ? "copied" : active} respectMotionPreference />
+        </code>
       </span>
       <span className="shrink-0 text-violet-hi/80 transition-colors group-hover:text-violet-hi">
         <CopyGlyph copied={copied} />

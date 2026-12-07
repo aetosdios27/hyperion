@@ -1,4 +1,5 @@
 import { KeyArt } from "./KeyArt";
+import { CopyPill } from "./InstallCommand";
 import { VERSION } from "./links";
 
 // Two groups that each stay on one line, so a wrap never strands "· v0.3.0".
@@ -29,12 +30,7 @@ export function Hero() {
             until you approve it.
           </p>
           <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-4 lg:mt-9">
-            <a
-              href="#install"
-              className="hud inline-flex h-12 items-center gap-2.5 bg-violet/14 px-5 font-mono text-[14px] font-medium tracking-[0.03em] text-fg transition-colors hover:bg-violet/24"
-            >
-              install hyperion <span aria-hidden="true">→</span>
-            </a>
+            <CopyPill />
             <a href="#env" className="font-mono text-[13px] text-soft transition-colors hover:text-fg">
               works with your existing .env →
             </a>
