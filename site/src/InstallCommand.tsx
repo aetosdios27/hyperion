@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
+import Scritto from "@scritto/react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -77,9 +78,24 @@ export function CopyPill({ command }: { command: string }) {
       <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
         $
       </span>
-      <code ref={ref} className="truncate whitespace-nowrap">
-        {copied ? "copied to clipboard" : command}
-      </code>
+      <span className="grid min-w-0 items-center text-left">
+        <code
+          ref={ref}
+          className={`col-start-1 row-start-1 truncate whitespace-nowrap transition-[opacity,filter,transform] duration-200 ease-out motion-reduce:transition-none ${
+            copied ? "scale-[0.98] opacity-0 blur-[4px]" : "scale-100 opacity-100 blur-0"
+          }`}
+        >
+          {command}
+        </code>
+        <span
+          aria-hidden={!copied}
+          className={`col-start-1 row-start-1 whitespace-nowrap text-violet-hi transition-[opacity,filter,transform] duration-200 ease-out motion-reduce:transition-none ${
+            copied ? "scale-100 opacity-100 blur-0" : "pointer-events-none scale-[0.98] opacity-0 blur-[4px]"
+          }`}
+        >
+          <Scritto value={copied ? "copied" : "copy"} respectMotionPreference />
+        </span>
+      </span>
       <span className="shrink-0 text-violet-hi/80 transition-colors group-hover:text-violet-hi">
         <CopyGlyph copied={copied} />
       </span>
