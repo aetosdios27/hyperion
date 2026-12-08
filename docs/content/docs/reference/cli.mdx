@@ -9,12 +9,12 @@ description: "Complete v0.4.0 command and flag reference for hyp / hyperion."
 
 | Command | Purpose |
 | :--- | :--- |
-| `hyp [FLAGS] <CMD>...` | Run any agent or CLI behind an ephemeral local proxy (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`) |
-| `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`) |
+| `hyp [FLAGS] <CMD>...` | Run any agent or CLI behind an ephemeral local proxy (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`, `--notify-desktop`) |
+| `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`, `--notify-desktop`) |
 | `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
 | `hyp env ghost\|unghost\|status\|share\|import` | Committable ghost `.env`; restore config; inspect; share/import signed SSH bundles, Doppler, or 1Password |
-| `hyp lease mint\|list\|revoke` | Mint and revoke scoped capability leases |
-| `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway |
+| `hyp lease mint\|list\|inspect\|revoke` | Mint, inspect usage/budgets (`--max-spend`, `--max-tokens`), and revoke scoped capability leases |
+| `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway (`--tailscale`, `--allow-cidr`, `--notify-desktop`) |
 | `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |
 | `hyp policy status\|trust\|lock` | Pin repo-local `hyperion.toml` by SHA-256 (anti-tamper) |
 | `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code) |
@@ -41,4 +41,22 @@ Mint a scoped lease on the gateway with `hyp lease mint --subject remote-agent -
 - **`--ssh-agent`:** Enable per-run `SSH_AUTH_SOCK` host-verified signature gate.
 - **`--preset <NAME>`:** `default`, `stripe`, `github`, `cloud`, `messaging`, `demo` (repeatable).
 - **`--surface <auto|terminal|tmux|floating|browser|none>`:** Choose approval surface (`--tunnel` enables Cloudflare quick tunnel for escalation pages only).
+- **`--notify-desktop`:** Fire a native OS desktop notification (`notify-send` on Linux, `osascript` on macOS) whenever a request freezes (also supported on `hyp up` and `hyp gateway`).
 - **`-v`, `--verbose`:** Print full multi-line startup diagnostics instead of the default 1-line compact status strip.
+
+## Lease spend & token limits
+
+```bash
+hyp lease mint \
+  --subject llm-agent \
+  --scope custom:api.anthropic.com:POST:/v1 \
+  --ttl 1h \
+  --max-spend 5.00 \
+  --max-tokens 100000
+
+hyp lease inspect <lease_id>
+```
+
+- **`--max-spend <USD>`:** Cap estimated USD spend for the lease across Anthropic Messages, OpenAI Chat/Responses, and Gemini API responses (JSON and SSE). Exceeded leases fail closed with `HTTP 402`.
+- **`--max-tokens <N>`:** Cap total input + output tokens for the lease. Exceeded leases fail closed with `HTTP 429`.
+- Running totals persist in SQLite across restarts.

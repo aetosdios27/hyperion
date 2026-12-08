@@ -17,6 +17,12 @@ curl -fsSL https://runhyperion.dev/install.sh | sh
 irm https://runhyperion.dev/install.ps1 | iex
 ```
 
+```bash
+# Docker & Agent Skill
+docker pull ghcr.io/aetosdios27/hyperion:latest
+npx skills add aetosdios27/hyperion
+```
+
 ## Run
 
 ```bash
@@ -31,7 +37,8 @@ hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.gith
 A proxy that swaps in your real token will swap it straight into `DELETE /repos/acme/prod`. Hyperion holds that exact request, unsent, until you decide.
 
 - **Ghost Credentials:** the agent sees `GH_TOKEN=HYP_GHOST_GITHUB_TOKEN`. The real key is swapped in on the wire, only for its own host, over HTTP, HTTPS, WebSocket and HTTP Basic auth, and scrubbed out of every response in every common encoding.
-- **Freeze-and-Escalate:** policy-matched requests wait in flight. Approve, deny, edit or allow for session from your terminal, tmux, the dashboard, a `--tunnel` link or Slack. The agent cannot approve itself: `hyp mcp` is notify-only.
+- **Freeze-and-Escalate:** policy-matched requests wait in flight. Approve, deny, edit or allow for session from your terminal, tmux, the AMOLED dashboard, a `--tunnel` link, desktop notifications (`--notify-desktop`), or Slack / Discord / `ntfy.sh` / HMAC webhooks. The agent cannot approve itself: `hyp mcp` is notify-only.
+- **Scoped leases, spend limits & remote gateways:** `hyp lease mint --max-spend 5.00 --max-tokens 100000` caps live LLM token/USD spend per lease (HTTP 402/429 fail-closed, persisted in SQLite). `hyp gateway --tailscale` and `--allow-cidr` let remote VPS agents use your local vault over Tailscale or WireGuard without storing keys on the remote host.
 - **Protocol guards:** Ghost Postgres and Ghost Redis freeze destructive statements; the AWS broker re-signs SigV4; the ssh-agent gate holds signatures for unknown hosts; force-pushes to `main` freeze.
 - **`--strict`:** Linux Landlock + namespaces + seccomp, or macOS Seatbelt. In default mode a same-user process can still read your files; `--strict` makes that a wall.
 

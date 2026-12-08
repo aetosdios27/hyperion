@@ -26,6 +26,14 @@ brew install aetosdios27/tap/hyperion
 irm https://runhyperion.dev/install.ps1 | iex
 ```
 
+```bash
+# Docker (multi-arch linux/amd64 + linux/arm64)
+docker pull ghcr.io/aetosdios27/hyperion:latest
+
+# Agent Skill (Claude Code, Codex, Cursor, OpenCode)
+npx skills add aetosdios27/hyperion
+```
+
 From source (Rust 1.88+): `cargo install --path crates/hyperion-cli` installs `hyperion` and `hyp`.
 
 ---
@@ -60,12 +68,12 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 
 | Command | Purpose |
 | :--- | :--- |
-| `hyp [FLAGS] <CMD>...` | Run a command inside an ephemeral proxy session (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`) |
-| `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`) |
+| `hyp [FLAGS] <CMD>...` | Run a command inside an ephemeral proxy session (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`, `--notify-desktop`) |
+| `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`, `--notify-desktop`) |
 | `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
 | `hyp env ghost\|unghost\|status\|share\|import` | Committable ghost `.env`; restore config; inspect; share/import signed SSH bundles, Doppler or 1Password |
-| `hyp lease mint\|list\|revoke` | Capability leases for scoped agent runs and gateways |
-| `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway |
+| `hyp lease mint\|list\|inspect\|revoke` | Scoped capability leases with live `--max-spend` / `--max-tokens` limits (HTTP 402/429 fail-closed) |
+| `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway (`--tailscale`, `--allow-cidr`, `--notify-desktop`) |
 | `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |
 | `hyp policy status\|trust\|lock` | Pin a repo-local `hyperion.toml` by SHA-256 (anti-tamper) |
 | `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code) |
@@ -115,7 +123,7 @@ Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `
 ## 6. Approvals
 
 - **Inline terminal drawer:** `[a]` approve, `[s]` allow this method/host/path for the session, `[d]` deny, `[e]` edit (HTTP), `[v]` details. Destructive requests require typing `yes`+Enter; a 150ms paste guard blocks injected rapid-fire approvals; CONNECT, TOFU, and edit previews are scrubbed before rendering.
-- **Other surfaces:** `tmux display-popup`, floating terminal, embedded dashboard, `--tunnel` (Cloudflare quick tunnel, escalation pages only), Slack Block Kit and HMAC-SHA256 webhooks.
+- **Other surfaces:** `tmux display-popup`, floating terminal, embedded AMOLED dashboard, `--tunnel` (Cloudflare quick tunnel, escalation pages only), native desktop alerts (`--notify-desktop`), Slack Block Kit, Discord embeds, `ntfy.sh`, and HMAC-SHA256 webhooks.
 - **Capability links:** HMAC-SHA256, bound to one escalation and an expiry, single-use on decide; native prompts read tokens from a `0600` file unlinked on read.
 - **MCP (`hyp mcp`) is notify-only.** Tools: `hyperion_list_pending` and `hyperion_request_approval` (reports where the human approves; cannot approve, deny or edit). Decisions come only from `hyp prompt`, the dashboard, or Slack/webhook.
 
