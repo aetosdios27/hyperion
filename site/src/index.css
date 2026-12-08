@@ -594,86 +594,263 @@
   }
 }
 
-/* Logo rails: two copies of the list, slid by exactly one copy's width. */
-.marquee-mask {
-  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+/* ---- Works with: the blueprint grid ---- */
+
+/* A faint violet bloom behind the bus, so the node reads as the light source of the field. */
+.ww-field {
+  background: radial-gradient(ellipse 46% 30% at 56% 44%, rgb(106 60 255 / 0.11), transparent 72%);
 }
-.marquee-track {
-  animation: marquee 48s linear infinite;
+
+/* Dashed slots: the grid draws its top and left edges, each slot its right and bottom, so every
+   line is drawn once. */
+.ww-grid {
+  --ww-line: rgb(255 255 255 / 0.09);
+  border-top: 1px dashed var(--ww-line);
+  border-left: 1px dashed var(--ww-line);
 }
-.marquee[data-reverse] .marquee-track {
-  animation-direction: reverse;
-  animation-duration: 56s;
+.ww-slot {
+  position: relative;
+  aspect-ratio: 1;
+  min-width: 0;
+  border-right: 1px dashed var(--ww-line);
+  border-bottom: 1px dashed var(--ww-line);
 }
-[data-paused] .marquee-track,
-.marquee:hover .marquee-track {
-  animation-play-state: paused;
+/* An empty slot keeps a faint registration cross at its center. */
+.ww-empty::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 7px;
+  height: 7px;
+  translate: -50% -50%;
+  background:
+    linear-gradient(rgb(255 255 255 / 0.12), rgb(255 255 255 / 0.12)) center / 100% 1px no-repeat,
+    linear-gradient(rgb(255 255 255 / 0.12), rgb(255 255 255 / 0.12)) center / 1px 100% no-repeat;
 }
-@keyframes marquee {
-  to {
-    transform: translateX(-50%);
+
+.ww-tile {
+  z-index: 3;
+  display: block;
+  padding: 0;
+  background: none;
+  color: var(--soft);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ww-tile:focus-visible {
+  outline: none;
+}
+/* The seated tile: a solid square inset in its dashed slot. */
+.ww-face {
+  --bracket-color: var(--violet-lit);
+  --bracket-size: 7px;
+  --bracket-weight: 1.5px;
+  position: absolute;
+  inset: 9%;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  transition:
+    color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    background-color 180ms var(--ease-out),
+    box-shadow 220ms var(--ease-out);
+}
+/* Violet corner ticks that lock onto the active tile. */
+.ww-face::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-image:
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color)),
+    linear-gradient(var(--bracket-color), var(--bracket-color));
+  background-size:
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size),
+    var(--bracket-size) var(--bracket-weight),
+    var(--bracket-weight) var(--bracket-size);
+  background-position:
+    0 0, 0 0,
+    100% 0, 100% 0,
+    0 100%, 0 100%,
+    100% 100%, 100% 100%;
+  opacity: 0;
+  transform: scale(1.14);
+  transition:
+    opacity 160ms var(--ease-out),
+    transform 220ms var(--ease-out);
+}
+.ww-tile[data-on] {
+  color: var(--fg);
+}
+.ww-tile[data-on] .ww-face {
+  border-color: rgb(155 126 255 / 0.45);
+  background-color: #0e0b1a;
+  box-shadow:
+    inset 0 0 18px rgb(106 60 255 / 0.16),
+    0 0 26px rgb(106 60 255 / 0.18);
+}
+.ww-tile[data-on] .ww-face::after {
+  opacity: 1;
+  transform: none;
+}
+.ww-tile:focus-visible .ww-face {
+  outline: 1.5px solid var(--violet-hi);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ww-face,
+  .ww-face::after {
+    transition: none;
+  }
+}
+
+/* Wiring: every tile is traced to the bus; the live route is lit and carries one packet. */
+.ww-rail path,
+.ww-trace path,
+.ww-lit path {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+  stroke-linejoin: miter;
+}
+.ww-rail path {
+  stroke: rgb(255 255 255 / 0.06);
+  stroke-width: 1px;
+}
+.ww-trace path {
+  stroke: rgb(255 255 255 / 0.17);
+  stroke-width: 1px;
+}
+.ww-lit path {
+  stroke: var(--violet-lit);
+  stroke-width: 1.5px;
+  filter: drop-shadow(0 0 3px rgb(155 126 255 / 0.75));
+}
+/* The packet's dash is normalized by pathLength, which only holds in user space, so it scales with
+   the grid (0.036 cells is ~3px on desktop, ~2px on phones) instead of using a non-scaling stroke. */
+.ww-lit .ww-packet {
+  vector-effect: none;
+  stroke: #efe9ff;
+  stroke-width: 0.036;
+  stroke-linecap: square;
+  stroke-dasharray: 0.14 3;
+  stroke-dashoffset: 0.14;
+  filter: drop-shadow(0 0 4px var(--violet-lit)) drop-shadow(0 0 10px rgb(106 60 255 / 0.9));
+  animation: 2.8s var(--ease-in-out) infinite;
+}
+.ww-lit .ww-packet-in {
+  animation-name: ww-packet-in;
+}
+.ww-lit .ww-packet-out {
+  animation-name: ww-packet-out;
+}
+/* In on the agent's trace, held at the node, then out to the upstream. */
+@keyframes ww-packet-in {
+  0% {
+    stroke-dashoffset: 0.14;
+  }
+  34%,
+  100% {
+    stroke-dashoffset: -1;
+  }
+}
+@keyframes ww-packet-out {
+  0%,
+  60% {
+    stroke-dashoffset: 0.14;
+  }
+  94%,
+  100% {
+    stroke-dashoffset: -1;
+  }
+}
+
+/* The Hyperion node: the proxy plate from the flow diagram, scaled down to sit on the bus. */
+.ww-node-plate {
+  position: absolute;
+  inset: 0;
+  translate: 4px 4px;
+  border: 1px solid rgb(139 102 255 / 0.45);
+  background: rgb(106 60 255 / 0.08);
+}
+.ww-node-face {
+  position: relative;
+  display: flex;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--violet-lit);
+  background: var(--violet-lit);
+  color: #09090b;
+  box-shadow:
+    0 0 0 1px rgb(155 126 255 / 0.25),
+    0 0 32px rgb(155 126 255 / 0.26);
+  animation: ww-hold 2.8s var(--ease-in-out) infinite;
+}
+.ww-node-led {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  background: #09090b;
+  animation: ww-led 2.8s steps(1) infinite;
+}
+/* The hold: while the packet is inside, the node flares and its LED blinks. */
+@keyframes ww-hold {
+  0%,
+  30%,
+  66%,
+  100% {
+    box-shadow:
+      0 0 0 1px rgb(155 126 255 / 0.25),
+      0 0 32px rgb(155 126 255 / 0.26);
+  }
+  42%,
+  54% {
+    box-shadow:
+      0 0 0 1px rgb(155 126 255 / 0.5),
+      0 0 52px rgb(155 126 255 / 0.55);
+  }
+}
+@keyframes ww-led {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  36%,
+  44%,
+  52% {
+    opacity: 1;
+  }
+  40%,
+  48% {
+    opacity: 0.2;
+  }
+  60% {
+    opacity: 0.35;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .marquee-track {
-    animation: none;
-    width: auto;
-    justify-content: center;
-  }
-  .marquee-track > ul {
-    flex: 1 1 100%;
-    flex-wrap: wrap;
-    justify-content: center;
-    row-gap: 20px;
-  }
-  .marquee-dupe {
+  .ww-lit .ww-packet {
     display: none;
   }
-  .marquee-mask {
-    mask-image: none;
+  .ww-node-face,
+  .ww-node-led {
+    animation: none;
   }
 }
 
-/* The violet chapter break: luminous electric violet with crisp obsidian (#09090b) ink and black monochrome logos. */
-.band {
-  --band-top: #9b7eff;
-  --band-bottom: #8665ff;
-  position: relative;
-  isolation: isolate;
-  background: linear-gradient(180deg, var(--band-top) 0%, var(--band-bottom) 100%);
-  color: #09090b;
-}
-.band::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background-image:
-    radial-gradient(ellipse 60% 90% at 10% 0%, rgb(255 255 255 / 0.2), transparent 60%),
-    radial-gradient(ellipse 70% 80% at 100% 100%, rgb(9 9 11 / 0.08), transparent 70%);
-}
-.band ::selection {
-  background: #09090b;
-  color: #fafafa;
-}
-.band :focus-visible {
-  outline-color: #09090b;
-}
-.band .logo {
-  filter: brightness(0);
-  opacity: 0.85;
-}
-.band .logo:hover {
-  opacity: 1;
-}
-
-/* Wordmarks render as one flat ink so the rail reads as a set, not a sticker sheet. */
-.logo {
-  filter: brightness(0) invert(1);
-  opacity: 0.55;
-  transition: opacity 300ms ease;
-}
-.logo:hover {
-  opacity: 1;
-}
