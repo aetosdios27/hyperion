@@ -5,7 +5,7 @@
 //! stream is not a terminal or `NO_COLOR` is set, so piped output stays plain text.
 
 use std::fmt::{self, Display};
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -274,69 +274,6 @@ pub fn read_hidden_line() -> io::Result<Zeroizing<String>> {
     Ok(line)
 }
 
-/// Strips control characters and caps length so untrusted HTTP request paths cannot
-/// inject newlines or shell/AppleScript control sequences into desktop notifications.
-fn sanitize_notification_text(raw: &str) -> String {
-    const MAX_LEN: usize = 200;
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_LEN)
-        .collect();
-    cleaned.trim().to_owned()
-}
-
-/// Best-effort desktop notification (no-op when unavailable or not on a terminal).
-///
-/// SECURITY: Never pass capability URLs or `?token=...` into desktop notifications;
-/// `argv` is visible in `/proc/<pid>/cmdline` and notification daemons persist history.
-fn notify_desktop(title: &str, body: &str) {
-    if !io::stderr().is_terminal() {
-        return;
-    }
-    let title = sanitize_notification_text(title);
-    let body = sanitize_notification_text(body);
-    #[cfg(target_os = "linux")]
-    let cmd = {
-        let mut cmd = std::process::Command::new("notify-send");
-        cmd.args(["--app-name=Hyperion", "--urgency=critical", &title, &body]);
-        cmd
-    };
-    #[cfg(target_os = "macos")]
-    let cmd = {
-        let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let mut cmd = std::process::Command::new("osascript");
-        cmd.args([
-            "-e",
-            &format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape(&body),
-                escape(&title)
-            ),
-        ]);
-        cmd
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut cmd = cmd;
-        if let Ok(mut child) = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            // Reap the child process off the async executor so it never becomes a zombie.
-            drop(tokio::task::spawn_blocking(move || {
-                let _ = child.wait();
-            }));
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (title, body);
-    }
-}
-
 fn bell() {
     let mut err = io::stderr();
     let _ = err.write_all(b"\x07");
@@ -465,26 +402,12 @@ fn handle_event(
                 return;
             }
             let url = escalation_url(base_url, escalation);
-            // Only ring the bell or fire an OS desktop notification when Hyperion is running
-            // detached (floating/browser). When a native host surface (inline PTY drawer, tmux
-            // popup, or silent/MCP-managed ADE surface) is active, stay completely quiet so
-            // external OS toasts never clutter the host UI.
+            // Ring the terminal bell for detached approval surfaces.
             if matches!(
                 surface,
                 crate::popup::ResolvedSurface::Floating | crate::popup::ResolvedSurface::Browser
             ) {
                 bell();
-                // Never include the signed capability URL/token in desktop notifications (argv is
-                // visible in /proc/<pid>/cmdline and notification daemons persist history).
-                notify_desktop(
-                    "Hyperion: request frozen",
-                    &format!(
-                        "{} {}{} needs a decision — check Hyperion terminal or dashboard",
-                        escalation.method,
-                        display_host(&escalation.host),
-                        escalation.path
-                    ),
-                );
             }
             let token = escalation
                 .capability_path
@@ -1088,18 +1011,6 @@ mod tests {
         assert_eq!(s.denied, 1);
         assert_eq!(s.held_denied, 1);
         assert_eq!(s.held_approved, 0);
-    }
-
-    #[test]
-    fn notification_text_strips_control_chars_and_bounds_length() {
-        let raw = "POST api.example.com/v1/charges\n\"injected\"\t\x07";
-        let clean = sanitize_notification_text(raw);
-        assert!(!clean.contains('\n'));
-        assert!(!clean.contains('\t'));
-        assert!(!clean.contains('\x07'));
-
-        let long = "a".repeat(500);
-        assert_eq!(sanitize_notification_text(&long).chars().count(), 200);
     }
 
     #[test]
