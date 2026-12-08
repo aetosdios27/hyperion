@@ -10,6 +10,7 @@ use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token}
 use crate::protocol::{
     AuditEvent, EscalationDetail, EscalationStatus, EscalationSummary, PolicyAction,
 };
+use crate::spend::{LeaseBudget, LlmUsage, SpendLimitConfig};
 
 /// Audit history with timing derived from the matching escalation, when one exists.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -357,7 +358,11 @@ impl AuditLedger {
                 created_at_ms INTEGER NOT NULL,
                 expires_at_ms INTEGER NOT NULL,
                 revoked_at_ms INTEGER,
-                token_hash TEXT NOT NULL UNIQUE
+                token_hash TEXT NOT NULL UNIQUE,
+                max_spend_usd_micros TEXT,
+                max_total_tokens TEXT,
+                spent_usd_micros TEXT NOT NULL DEFAULT '0',
+                spent_tokens TEXT NOT NULL DEFAULT '0'
             );
 
             CREATE INDEX IF NOT EXISTS idx_leases_created_at
@@ -376,6 +381,18 @@ impl AuditLedger {
                 conn.execute_batch(
                     "ALTER TABLE escalations ADD COLUMN approval_json TEXT NOT NULL DEFAULT '{}';",
                 )?;
+            }
+            for (column, definition) in [
+                ("max_spend_usd_micros", "TEXT"),
+                ("max_total_tokens", "TEXT"),
+                ("spent_usd_micros", "TEXT NOT NULL DEFAULT '0'"),
+                ("spent_tokens", "TEXT NOT NULL DEFAULT '0'"),
+            ] {
+                if !table_has_column(&conn, "leases", column)? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE leases ADD COLUMN {column} {definition};"
+                    ))?;
+                }
             }
             Ok(())
         })();
@@ -881,8 +898,9 @@ impl AuditLedger {
         conn.execute(
             "
             INSERT INTO leases (
-                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash,
+                    max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ",
             params![
                 lease.id,
@@ -892,6 +910,14 @@ impl AuditLedger {
                 expires_at_ms,
                 revoked_at_ms,
                 lease.token_hash,
+                lease
+                    .budget
+                    .limits
+                    .max_spend_usd_micros
+                    .map(|v| v.to_string()),
+                lease.budget.limits.max_total_tokens.map(|v| v.to_string()),
+                lease.budget.spent_usd_micros.to_string(),
+                lease.budget.spent_tokens.to_string(),
             ],
         )?;
         Ok(())
@@ -903,7 +929,8 @@ impl AuditLedger {
             .query_row(
                 "
                 SELECT
-                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash,
+                    max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
                 FROM leases
                 WHERE id = ?1
                 ",
@@ -929,7 +956,8 @@ impl AuditLedger {
             .query_row(
                 "
                 SELECT
-                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                    id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash,
+                    max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
                 FROM leases
                 WHERE token_hash = ?1
                 ",
@@ -958,7 +986,8 @@ impl AuditLedger {
         let mut stmt = conn.prepare(
             "
             SELECT
-                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash,
+                    max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
             FROM leases
             ORDER BY created_at_ms DESC, id ASC
             LIMIT ?1
@@ -985,7 +1014,8 @@ impl AuditLedger {
         let mut stmt = conn.prepare(
             "
             SELECT
-                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash
+                id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash,
+                    max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
             FROM leases
             WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1
             ORDER BY created_at_ms DESC, id ASC
@@ -999,6 +1029,46 @@ impl AuditLedger {
             leases.push(decode_lease_row(row_res?)?);
         }
         Ok(leases)
+    }
+
+    /// Charge every distinct lease that authorized a response in one transaction.
+    /// The immediate write lock prevents lost increments across ledger connections.
+    pub fn record_lease_usage(
+        &self,
+        lease_ids: &[String],
+        usage: &LlmUsage,
+    ) -> Result<(), LedgerError> {
+        let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        for (index, id) in lease_ids.iter().enumerate() {
+            if lease_ids[..index].contains(id) {
+                continue;
+            }
+            let row = tx
+                .query_row(
+                    "SELECT max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
+                 FROM leases WHERE id = ?1",
+                    [id],
+                    |row| read_lease_budget_row(row, 0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    LedgerError::CorruptedData("lease missing while recording usage".to_owned())
+                })?;
+            let mut budget = decode_lease_budget_row(row)?;
+            budget.record(usage);
+            tx.execute(
+                "UPDATE leases SET spent_usd_micros = ?1, spent_tokens = ?2 WHERE id = ?3",
+                params![
+                    budget.spent_usd_micros.to_string(),
+                    budget.spent_tokens.to_string(),
+                    id
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Atomically revokes an active lease and fsyncs the WAL commit (`synchronous = FULL`)
@@ -1043,7 +1113,52 @@ fn is_valid_sha256_hex(digest: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-type RawLeaseRow = (String, String, String, i64, i64, Option<i64>, String);
+// Decimal TEXT preserves the full u64 range without SQLite's signed INTEGER
+// limit or coercion to an imprecise REAL when counters overflow.
+type RawLeaseBudget = (Option<String>, Option<String>, String, String);
+type RawLeaseRow = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    String,
+    RawLeaseBudget,
+);
+
+fn read_lease_budget_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<RawLeaseBudget> {
+    Ok((
+        row.get(offset)?,
+        row.get(offset + 1)?,
+        row.get(offset + 2)?,
+        row.get(offset + 3)?,
+    ))
+}
+
+fn decode_lease_budget_row(raw: RawLeaseBudget) -> Result<LeaseBudget, LedgerError> {
+    fn parse(value: &str, field: &str) -> Result<u64, LedgerError> {
+        value
+            .parse()
+            .map_err(|_| LedgerError::CorruptedData(format!("invalid {field}")))
+    }
+    let (max_spend, max_tokens, spent, tokens) = raw;
+    Ok(LeaseBudget {
+        limits: SpendLimitConfig {
+            max_spend_usd_micros: max_spend
+                .map(|v| parse(&v, "max_spend_usd_micros"))
+                .transpose()?,
+            max_total_tokens: max_tokens
+                .map(|v| parse(&v, "max_total_tokens"))
+                .transpose()?,
+        },
+        spent_usd_micros: parse(&spent, "spent_usd_micros")?,
+        spent_tokens: parse(&tokens, "spent_tokens")?,
+    })
+}
 
 fn read_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawLeaseRow> {
     Ok((
@@ -1054,11 +1169,13 @@ fn read_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawLeaseRow> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
+        read_lease_budget_row(row, 7)?,
     ))
 }
 
 fn decode_lease_row(raw: RawLeaseRow) -> Result<Lease, LedgerError> {
-    let (id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash) = raw;
+    let (id, subject, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms, token_hash, budget) =
+        raw;
     let scopes: Vec<CapabilityScope> = serde_json::from_str(&scopes_json)?;
     let revoked_at_ms = revoked_at_ms
         .map(|v| from_sqlite_i64(v, "revoked_at_ms"))
@@ -1072,6 +1189,7 @@ fn decode_lease_row(raw: RawLeaseRow) -> Result<Lease, LedgerError> {
         expires_at_ms: from_sqlite_i64(expires_at_ms, "expires_at_ms")?,
         revoked_at_ms,
         token_hash,
+        budget: decode_lease_budget_row(budget)?,
     })
 }
 
@@ -1418,6 +1536,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn migrates_pre_budget_lease_rows_and_preserves_live_tokens() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_lease.db");
+        let minted = crate::mint_lease("legacy", vec![CapabilityScope::GithubRead], 60_000, 2_000)
+            .expect("mint");
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE leases (
+                    id TEXT PRIMARY KEY, subject TEXT NOT NULL, scopes_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                    revoked_at_ms INTEGER, token_hash TEXT NOT NULL UNIQUE
+                );",
+            )
+            .expect("legacy schema");
+            conn.execute(
+                "INSERT INTO leases VALUES (?1, 'legacy', ?2, 2000, 62000, NULL, ?3)",
+                params![
+                    minted.lease.id,
+                    serde_json::to_string(&minted.lease.scopes).expect("scopes"),
+                    minted.lease.token_hash
+                ],
+            )
+            .expect("legacy row");
+        }
+
+        let ledger = AuditLedger::open(&db_path).expect("migrate");
+        let lease = ledger
+            .find_lease_by_token(minted.token.expose())
+            .expect("lookup")
+            .expect("lease");
+        assert_eq!(lease, minted.lease);
+        assert_eq!(lease.budget, LeaseBudget::default());
+    }
+
+    #[test]
+    fn concurrent_usage_updates_survive_reopening_and_preserve_full_range_limits() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("budget.db");
+        let mut minted =
+            crate::mint_lease("test", vec![CapabilityScope::GithubRead], 60_000, 2_000)
+                .expect("mint");
+        minted.lease.budget.limits = SpendLimitConfig {
+            max_spend_usd_micros: Some(u64::MAX),
+            max_total_tokens: Some(u64::MAX),
+        };
+        let id = minted.lease.id.clone();
+        let usage = crate::extract_llm_usage(
+            "api.openai.com",
+            "application/json",
+            br#"{"model":"gpt-4o","usage":{"input_tokens":4,"output_tokens":1}}"#,
+        )
+        .expect("usage");
+        {
+            let first = AuditLedger::open(&db_path).expect("ledger");
+            first.insert_lease(&minted.lease).expect("insert");
+            let second = AuditLedger::open(&db_path).expect("second connection");
+            std::thread::scope(|scope| {
+                for conn in [first, second] {
+                    let usage = &usage;
+                    let ids = [id.clone(), id.clone()];
+                    scope.spawn(move || {
+                        for _ in 0..25 {
+                            conn.record_lease_usage(&ids, usage).expect("record usage");
+                        }
+                    });
+                }
+            });
+        }
+        let ledger = AuditLedger::open(db_path).expect("reopen");
+        let lease = ledger.get_lease(&id).expect("lookup").expect("lease");
+        assert_eq!(lease.budget.limits, minted.lease.budget.limits);
+        assert_eq!(lease.budget.spent_tokens, 250);
+        assert_eq!(lease.budget.spent_usd_micros, 1_000);
+        assert_eq!(
+            ledger.list_active_leases(2_000, 1).expect("list")[0].budget,
+            lease.budget,
+        );
+        assert!(
+            ledger
+                .record_lease_usage(&[id.clone(), "lease_missing".to_owned()], &usage)
+                .is_err()
+        );
+        assert_eq!(
+            ledger
+                .get_lease(&id)
+                .expect("lookup")
+                .expect("lease")
+                .budget,
+            lease.budget
+        );
     }
 
     #[test]

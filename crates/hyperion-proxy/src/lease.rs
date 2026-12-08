@@ -19,12 +19,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use http::HeaderMap;
 use http::header::HeaderName;
+use http::{HeaderMap, StatusCode};
 use hyperion_core::{
-    AuditLedger, CustomLeaseScope, Lease, LeaseDecision, LeaseDenyReason, LeaseStatus, RequestMeta,
-    is_well_formed_lease_token,
+    AuditLedger, BudgetDecision, CustomLeaseScope, Lease, LeaseDecision, LeaseDenyReason,
+    LeaseStatus, LlmUsage, RequestMeta, is_well_formed_lease_token,
 };
 use serde::Serialize;
 use tracing::error;
@@ -108,6 +109,8 @@ pub enum LeaseRejectReason {
     Expired,
     /// The lease is active but none of its scopes cover this method / host / path.
     ScopeMismatch,
+    SpendLimitExceeded,
+    TokenLimitExceeded,
     /// The ledger could not be read; enforcement fails closed.
     Unverifiable,
 }
@@ -120,6 +123,8 @@ impl LeaseRejectReason {
             Self::Revoked => "revoked",
             Self::Expired => "expired",
             Self::ScopeMismatch => "scope_mismatch",
+            Self::SpendLimitExceeded => "spend_limit_exceeded",
+            Self::TokenLimitExceeded => "token_limit_exceeded",
             Self::Unverifiable => "unverifiable",
         }
     }
@@ -135,6 +140,8 @@ impl LeaseRejectReason {
             Self::Revoked,
             Self::Expired,
             Self::ScopeMismatch,
+            Self::SpendLimitExceeded,
+            Self::TokenLimitExceeded,
             Self::Unverifiable,
         ]
         .into_iter()
@@ -149,6 +156,8 @@ impl LeaseRejectReason {
             Self::Revoked => "capability lease has been revoked",
             Self::Expired => "capability lease has expired",
             Self::ScopeMismatch => "request is outside the capability lease's scopes",
+            Self::SpendLimitExceeded => "capability lease budget exceeded: dollar limit reached",
+            Self::TokenLimitExceeded => "capability lease budget exceeded: token limit reached",
             Self::Unverifiable => "capability lease could not be verified",
         }
     }
@@ -188,7 +197,15 @@ impl LeaseRejection {
         )
     }
 
-    /// JSON body for the `403 Forbidden` returned to the client. Never echoes the token.
+    pub const fn status(&self) -> StatusCode {
+        match self.reason {
+            LeaseRejectReason::SpendLimitExceeded => StatusCode::PAYMENT_REQUIRED,
+            LeaseRejectReason::TokenLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::FORBIDDEN,
+        }
+    }
+
+    /// JSON body returned to the client. Never echoes the token.
     pub fn response_json(&self) -> Vec<u8> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -216,12 +233,37 @@ pub struct LeaseGrant {
     pub matched_scope: String,
 }
 
+pub(crate) struct AuthorizedLeases {
+    pub primary: LeaseGrant,
+    pub ids: Vec<String>,
+    pub limited: bool,
+}
+
+impl AuthorizedLeases {
+    fn include(grants: &mut Option<Self>, grant: LeaseGrant, limited: bool) {
+        if let Some(grants) = grants {
+            if !grants.ids.contains(&grant.lease_id) {
+                grants.ids.push(grant.lease_id.clone());
+            }
+            grants.primary = grant;
+            grants.limited |= limited;
+        } else {
+            *grants = Some(Self {
+                ids: vec![grant.lease_id.clone()],
+                primary: grant,
+                limited,
+            });
+        }
+    }
+}
+
 /// Evaluates requests against Capability Leases stored in the [`AuditLedger`].
 #[derive(Clone)]
 pub struct LeaseGate {
     ledger: Arc<AuditLedger>,
     session_lease_id: Option<String>,
     custom_scopes: Arc<BTreeMap<String, CustomLeaseScope>>,
+    accounting_failed: Arc<AtomicBool>,
 }
 
 impl LeaseGate {
@@ -230,6 +272,7 @@ impl LeaseGate {
             ledger,
             session_lease_id: None,
             custom_scopes: Arc::new(BTreeMap::new()),
+            accounting_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -300,7 +343,7 @@ impl LeaseGate {
             }
         };
         match lease.status_at(now_ms) {
-            LeaseStatus::Active => Ok(()),
+            LeaseStatus::Active => check_budget(&lease),
             LeaseStatus::Revoked => Err(rejection(Some(&lease.id), LeaseRejectReason::Revoked)),
             LeaseStatus::Expired => Err(rejection(Some(&lease.id), LeaseRejectReason::Expired)),
         }
@@ -334,7 +377,23 @@ impl LeaseGate {
         meta: &RequestMeta,
         now_ms: u64,
     ) -> Result<Option<LeaseGrant>, LeaseRejection> {
-        let mut grant = None;
+        self.authorize_with_budget(bound_lease_id, presented, meta, now_ms)
+            .map(|grants| grants.map(|grants| grants.primary))
+    }
+
+    pub(crate) fn authorize_with_budget(
+        &self,
+        bound_lease_id: Option<&str>,
+        presented: &PresentedLease,
+        meta: &RequestMeta,
+        now_ms: u64,
+    ) -> Result<Option<AuthorizedLeases>, LeaseRejection> {
+        if self.applies_to_bound(bound_lease_id, presented)
+            && self.accounting_failed.load(Ordering::Acquire)
+        {
+            return Err(rejection(None, LeaseRejectReason::Unverifiable));
+        }
+        let mut grants = None;
 
         for lease_id in [self.session_lease_id.as_deref(), bound_lease_id]
             .into_iter()
@@ -348,7 +407,11 @@ impl LeaseGate {
                     return Err(rejection(Some(lease_id), LeaseRejectReason::Unverifiable));
                 }
             };
-            grant = Some(evaluate(&lease, meta, now_ms, &self.custom_scopes)?);
+            AuthorizedLeases::include(
+                &mut grants,
+                evaluate(&lease, meta, now_ms, &self.custom_scopes)?,
+                lease.budget.limits.is_limited(),
+            );
         }
 
         match presented {
@@ -365,11 +428,23 @@ impl LeaseGate {
                         return Err(rejection(None, LeaseRejectReason::Unverifiable));
                     }
                 };
-                grant = Some(evaluate(&lease, meta, now_ms, &self.custom_scopes)?);
+                AuthorizedLeases::include(
+                    &mut grants,
+                    evaluate(&lease, meta, now_ms, &self.custom_scopes)?,
+                    lease.budget.limits.is_limited(),
+                );
             }
         }
 
-        Ok(grant)
+        Ok(grants)
+    }
+
+    pub(crate) fn record_usage(&self, ids: &[String], usage: &LlmUsage) -> std::io::Result<()> {
+        self.ledger.record_lease_usage(ids, usage).map_err(|err| {
+            self.accounting_failed.store(true, Ordering::Release);
+            error!(error = %err, "failed to record lease usage; lease authorization disabled");
+            std::io::Error::other("lease usage could not be recorded")
+        })
     }
 }
 
@@ -388,12 +463,34 @@ fn evaluate(
     custom_scopes: &BTreeMap<String, CustomLeaseScope>,
 ) -> Result<LeaseGrant, LeaseRejection> {
     match lease.evaluate_with_scopes(meta, now_ms, custom_scopes) {
-        LeaseDecision::Allow { matched_scope } => Ok(LeaseGrant {
-            lease_id: lease.id.clone(),
-            matched_scope,
-        }),
+        LeaseDecision::Allow { matched_scope } => {
+            check_budget(lease)?;
+            Ok(LeaseGrant {
+                lease_id: lease.id.clone(),
+                matched_scope,
+            })
+        }
         LeaseDecision::Deny { reason } => Err(rejection(Some(&lease.id), reason.into())),
     }
+}
+
+fn check_budget(lease: &Lease) -> Result<(), LeaseRejection> {
+    let BudgetDecision::Exceeded {
+        spent_usd_micros,
+        limit_usd_micros,
+        ..
+    } = lease.budget.decision()
+    else {
+        return Ok(());
+    };
+    let reason = if spent_usd_micros == u64::MAX
+        || limit_usd_micros.is_some_and(|limit| spent_usd_micros >= limit)
+    {
+        LeaseRejectReason::SpendLimitExceeded
+    } else {
+        LeaseRejectReason::TokenLimitExceeded
+    };
+    Err(rejection(Some(&lease.id), reason))
 }
 
 fn rejection(lease_id: Option<&str>, reason: LeaseRejectReason) -> LeaseRejection {

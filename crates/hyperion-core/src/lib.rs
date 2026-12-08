@@ -21,6 +21,7 @@ pub mod presets;
 pub mod protocol;
 pub mod redis_resp;
 pub mod sni;
+pub mod spend;
 pub mod ssh_agent_policy;
 pub mod ssh_agent_wire;
 pub mod token;
@@ -99,6 +100,10 @@ pub use redis_resp::{
 pub use sni::{
     MAX_TLS_CLIENT_HELLO_BYTES, MAX_TLS_RECORDS_PER_HELLO, SniDecision, SniParseStatus,
     decide_sni_action, parse_client_hello_sni,
+};
+pub use spend::{
+    BudgetDecision, LeaseBudget, LlmUsage, LlmUsageInspector, SpendLimitConfig, SpendTracker,
+    SpendTrackerError, extract_llm_usage, is_metered_llm_host,
 };
 pub use ssh_agent_policy::{KnownHosts, SignDecision, SignVerdict, SshAgentConfig, SshAgentPolicy};
 pub use token::{CapabilityTokenService, TokenError, VerifiedToken};

@@ -1,4 +1,4 @@
-//! `hyp lease mint|list|revoke` and the ephemeral session lease behind
+//! `hyp lease mint|list|inspect|revoke` and the ephemeral session lease behind
 //! `hyp run --lease-scope`.
 //!
 //! Raw lease tokens are printed exactly once (by `mint`) and never stored, logged, or
@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hyperion_core::{
-    AuditLedger, CapabilityScope, Lease, LeaseStatus, MAX_SUBJECT_LEN, mint_lease,
+    AuditLedger, CapabilityScope, Lease, LeaseBudget, LeaseStatus, MAX_SUBJECT_LEN,
+    SpendLimitConfig, mint_lease,
 };
 use serde::Serialize;
 
-use crate::cli::{LeaseArgs, LeaseCommand, LeaseListArgs, LeaseMintArgs, LeaseRevokeArgs};
+use crate::cli::{
+    LeaseArgs, LeaseCommand, LeaseInspectArgs, LeaseListArgs, LeaseMintArgs, LeaseRevokeArgs,
+};
 use crate::storage::{AUDIT_DB_FILENAME, ensure_data_dir};
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, paint};
 
@@ -102,6 +105,34 @@ pub fn parse_lease_ttl(raw: &str) -> Result<Duration, String> {
     Ok(ttl)
 }
 
+/// Parses a plain nonnegative decimal amount into integer micro-dollars.
+pub fn parse_spend_usd(raw: &str) -> Result<u64, String> {
+    const MICROS_PER_DOLLAR: u64 = 1_000_000;
+    fn digits(text: &str) -> bool {
+        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    let invalid = || "expected a nonnegative USD amount with up to six decimal places".to_owned();
+    let overflow = || "USD amount is too large".to_owned();
+    let (dollars, fraction) = match raw.split_once('.') {
+        Some((dollars, fraction)) if digits(fraction) && fraction.len() <= 6 => (dollars, fraction),
+        Some(_) => return Err(invalid()),
+        None => (raw, ""),
+    };
+    if !digits(dollars) {
+        return Err(invalid());
+    }
+    let dollars = dollars.parse::<u64>().map_err(|_| overflow())?;
+    let fraction_micros = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>().map_err(|_| invalid())? * 10_u64.pow(6 - fraction.len() as u32)
+    };
+    dollars
+        .checked_mul(MICROS_PER_DOLLAR)
+        .and_then(|micros| micros.checked_add(fraction_micros))
+        .ok_or_else(overflow)
+}
+
 /// Parses one `--scope` / `--lease-scope` value.
 pub fn parse_scope_arg(raw: &str) -> Result<CapabilityScope, String> {
     CapabilityScope::parse(raw).map_err(|err| format!("{err} ({SCOPE_HELP})"))
@@ -112,6 +143,9 @@ pub async fn cmd_lease(data_dir: &Path, args: LeaseArgs) -> Result<ExitCode> {
     match args.command {
         LeaseCommand::Mint(mint) => cmd_lease_mint(data_dir, mint).map(|()| ExitCode::SUCCESS),
         LeaseCommand::List(list) => cmd_lease_list(data_dir, list).map(|()| ExitCode::SUCCESS),
+        LeaseCommand::Inspect(inspect) => {
+            cmd_lease_inspect(data_dir, inspect).map(|()| ExitCode::SUCCESS)
+        }
         LeaseCommand::Revoke(revoke) => cmd_lease_revoke(data_dir, revoke),
         LeaseCommand::Share(share) => crate::hydrate_cmd::run_lease_share(data_dir, share)
             .await
@@ -139,6 +173,54 @@ struct LeaseView<'a> {
     revoked_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget: Option<BudgetView>,
+}
+
+#[derive(Serialize)]
+struct BudgetView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_spend_usd_micros: Option<u64>,
+    spent_usd_micros: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_usd_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_total_tokens: Option<u64>,
+    spent_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_tokens: Option<u64>,
+}
+
+impl BudgetView {
+    fn new(budget: LeaseBudget) -> Option<Self> {
+        if budget == LeaseBudget::default() {
+            return None;
+        }
+        let max_spend = budget.limits.max_spend_usd_micros;
+        let max_tokens = budget.limits.max_total_tokens;
+        Some(Self {
+            max_spend_usd_micros: max_spend,
+            spent_usd_micros: budget.spent_usd_micros,
+            remaining_usd_micros: max_spend
+                .map(|limit| limit.saturating_sub(budget.spent_usd_micros)),
+            max_total_tokens: max_tokens,
+            spent_tokens: budget.spent_tokens,
+            remaining_tokens: max_tokens.map(|limit| limit.saturating_sub(budget.spent_tokens)),
+        })
+    }
+
+    fn summary(&self) -> String {
+        let usd = |micros: u64| format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000);
+        let mut spend = format!("{} spent", usd(self.spent_usd_micros));
+        if let Some(remaining) = self.remaining_usd_micros {
+            spend.push_str(&format!(", {} left", usd(remaining)));
+        }
+        let mut tokens = format!("{} tokens used", self.spent_tokens);
+        if let Some(remaining) = self.remaining_tokens {
+            tokens.push_str(&format!(", {remaining} left"));
+        }
+        format!("{spend} · {tokens}")
+    }
 }
 
 impl<'a> LeaseView<'a> {
@@ -152,6 +234,7 @@ impl<'a> LeaseView<'a> {
             expires_at_ms: lease.expires_at_ms,
             revoked_at_ms: lease.revoked_at_ms,
             token: None,
+            budget: BudgetView::new(lease.budget),
         }
     }
 }
@@ -177,13 +260,17 @@ fn ttl_ms(ttl: Duration) -> u64 {
 fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
     let ledger = open_ledger(data_dir)?;
     let now = term::now_ms();
-    let minted = mint_lease(
+    let mut minted = mint_lease(
         args.subject,
         dedupe_scopes(args.scopes),
         ttl_ms(args.ttl),
         now,
     )
     .context("failed to mint lease")?;
+    minted.lease.budget.limits = SpendLimitConfig {
+        max_spend_usd_micros: args.max_spend_usd_micros,
+        max_total_tokens: args.max_total_tokens,
+    };
     ledger
         .insert_lease(&minted.lease)
         .context("failed to store lease")?;
@@ -228,6 +315,9 @@ fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
             )
         )
     );
+    if let Some(budget) = BudgetView::new(lease.budget) {
+        anstream::eprintln!("{}", term::kv("budget", budget.summary()));
+    }
     anstream::eprintln!(
         "    {}",
         paint(
@@ -316,6 +406,9 @@ fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
             paint(status_style, format!("{:<7}", status.as_str())),
             paint(DIM, relative_to(lease.expires_at_ms, now))
         );
+        if let Some(budget) = BudgetView::new(lease.budget) {
+            anstream::println!("    {}", paint(DIM, budget.summary()));
+        }
     }
     let noun = if leases.len() == 1 { "lease" } else { "leases" };
     let scope_note = if args.all {
@@ -344,18 +437,51 @@ fn is_valid_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> {
-    let id = args.lease_id.trim();
+fn checked_lease_id(raw: &str) -> Result<&str> {
+    let id = raw.trim();
     if !is_valid_lease_id(id) {
-        // Never echo the raw argument: operators can accidentally paste a `hyp_lease_*` bearer
-        // token here, and echoing it would leak the credential to stderr or logs.
+        // Operators can accidentally paste a bearer token. Keep it out of errors.
         return Err(Hint::new(
             "invalid lease id (expected format: lease_<id>, not a bearer token)",
             "find the lease id with: hyp lease list --all",
         )
         .into());
     }
+    Ok(id)
+}
 
+fn cmd_lease_inspect(data_dir: &Path, args: LeaseInspectArgs) -> Result<()> {
+    let id = checked_lease_id(&args.lease_id)?;
+    let lease = open_ledger(data_dir)?
+        .get_lease(id)
+        .context("failed to look up lease")?
+        .ok_or_else(|| {
+            Hint::new(
+                "no matching lease found",
+                "list every lease with: hyp lease list --all",
+            )
+        })?;
+    let view = LeaseView::new(&lease, term::now_ms());
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&view).context("failed to serialize lease")?
+        );
+    } else {
+        anstream::println!("{}", term::kv("id", view.id));
+        anstream::println!("{}", term::kv("subject", view.subject));
+        anstream::println!("{}", term::kv("scopes", view.scopes.join(", ")));
+        anstream::println!("{}", term::kv("status", view.status.as_str()));
+        anstream::println!("{}", term::kv("expires", term::clock(view.expires_at_ms)));
+        if let Some(budget) = view.budget {
+            anstream::println!("{}", term::kv("budget", budget.summary()));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_lease_revoke(data_dir: &Path, args: LeaseRevokeArgs) -> Result<ExitCode> {
+    let id = checked_lease_id(&args.lease_id)?;
     let ledger = open_ledger(data_dir)?;
     let now = term::now_ms();
 
@@ -551,6 +677,34 @@ fn compact_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_micro_dollars_without_rounding_or_signs() {
+        assert_eq!(parse_spend_usd("5.00"), Ok(5_000_000));
+        assert_eq!(parse_spend_usd("0.000001"), Ok(1));
+        assert_eq!(parse_spend_usd("0"), Ok(0));
+        assert_eq!(parse_spend_usd("18446744073709.551615"), Ok(u64::MAX));
+        for bad in [
+            "",
+            "NaN",
+            "inf",
+            "-0",
+            "-1",
+            "+1",
+            "1e3",
+            "1,000",
+            "1.0000001",
+            "1.",
+            ".50",
+            "1.2.3",
+            " 5",
+            "18446744073709.551616",
+            "18446744073710",
+            "18446744073709551616",
+        ] {
+            assert!(parse_spend_usd(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     #[test]
     fn parses_human_lease_ttls() {
