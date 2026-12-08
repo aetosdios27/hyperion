@@ -17,6 +17,7 @@ pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 pub mod redis_proxy;
+mod spend;
 pub mod ssh_agent;
 
 pub use aws_broker::{
