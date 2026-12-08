@@ -33,20 +33,24 @@ pub enum HarnessKind {
     /// T3 Code orchestrator / desktop ADE.
     #[value(name = "t3")]
     T3,
+    /// Google Antigravity CLI (`agy`) / IDE.
+    #[value(name = "antigravity", alias = "agy")]
+    Antigravity,
 }
 
 impl HarnessKind {
     /// All supported harnesses in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
         Self::Cursor,
         Self::VsCode,
         Self::T3,
+        Self::Antigravity,
     ];
 
-    /// Short CLI identifier (`claude`, `codex`, `opencode`, `cursor`, `vscode`, `t3`).
+    /// Short CLI identifier (`claude`, `codex`, `opencode`, `cursor`, `vscode`, `t3`, `antigravity`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -55,6 +59,7 @@ impl HarnessKind {
             Self::Cursor => "cursor",
             Self::VsCode => "vscode",
             Self::T3 => "t3",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -67,6 +72,7 @@ impl HarnessKind {
             Self::Cursor => "Cursor",
             Self::VsCode => "VS Code",
             Self::T3 => "T3 Code",
+            Self::Antigravity => "Antigravity (agy)",
         }
     }
 
@@ -79,6 +85,7 @@ impl HarnessKind {
             Self::Cursor => "MCP notify-only tools (stdio server)",
             Self::VsCode => "MCP notify-only tools (stdio server)",
             Self::T3 => "MCP notify-only tools (stdio server)",
+            Self::Antigravity => "MCP notify-only tools (stdio server)",
         }
     }
 
@@ -86,9 +93,12 @@ impl HarnessKind {
     pub const fn config_format(self) -> ConfigFormat {
         match self {
             Self::Codex => ConfigFormat::Toml,
-            Self::Claude | Self::OpenCode | Self::Cursor | Self::VsCode | Self::T3 => {
-                ConfigFormat::Json
-            }
+            Self::Claude
+            | Self::OpenCode
+            | Self::Cursor
+            | Self::VsCode
+            | Self::T3
+            | Self::Antigravity => ConfigFormat::Json,
         }
     }
 }
@@ -242,6 +252,18 @@ pub fn detect_harnesses_with(
                         signals.push("~/.t3");
                     }
                 }
+                HarnessKind::Antigravity => {
+                    if env_has_nonempty(env, "ANTIGRAVITY_AGENT")
+                        || env_has_prefix(env, "ANTIGRAVITY_")
+                    {
+                        signals.push("active env");
+                    }
+                    if path_exists(home_dir, ".gemini/config") {
+                        signals.push("~/.gemini/config");
+                    } else if path_exists(home_dir, ".config/antigravity") {
+                        signals.push("~/.config/antigravity");
+                    }
+                }
             }
 
             let detected = !signals.is_empty();
@@ -280,6 +302,9 @@ pub fn default_config_path(kind: HarnessKind, home_dir: Option<&Path>, cwd: &Pat
         HarnessKind::T3 => home_dir
             .map(|h| h.join(".t3").join("mcp.json"))
             .unwrap_or_else(|| PathBuf::from(".t3/mcp.json")),
+        HarnessKind::Antigravity => home_dir
+            .map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
+            .unwrap_or_else(|| PathBuf::from(".gemini/config/mcp_config.json")),
     }
 }
 
@@ -447,6 +472,27 @@ pub fn render_adapter_config(
                 notes: "T3 Code registers `hyp mcp` as a stdio MCP server. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
             }
         }
+        HarnessKind::Antigravity => {
+            let agy_json = json!({
+                "mcpServers": {
+                    "hyperion": {
+                        "command": hyperion_bin,
+                        "args": args,
+                        "env": {
+                            "HYPERION_CONTROL_URL": control_url
+                        }
+                    }
+                }
+            });
+            AdapterSnippet {
+                kind,
+                format: ConfigFormat::Json,
+                config_path: "~/.gemini/config/mcp_config.json".to_owned(),
+                snippet: pretty_json(&agy_json),
+                extra_config: None,
+                notes: "Antigravity (`agy`) registers `hyp mcp` as a stdio MCP server in `~/.gemini/config/mcp_config.json`. Approvals stay out-of-band (`hyp prompt`, dashboard, Slack/Discord/ntfy/webhook): the MCP tools only list and report pending escalations and can never approve one.".to_owned(),
+            }
+        }
     }
 }
 
@@ -548,7 +594,7 @@ fn merge_json_config(
     };
 
     let (section_key, server_entry) = match kind {
-        HarnessKind::Claude | HarnessKind::Cursor | HarnessKind::T3 => (
+        HarnessKind::Claude | HarnessKind::Cursor | HarnessKind::T3 | HarnessKind::Antigravity => (
             "mcpServers",
             json!({
                 "command": hyperion_bin,
@@ -671,4 +717,39 @@ fn env_has_prefix(env: &BTreeMap<String, String>, prefix: &str) -> bool {
 
 fn path_exists(home_dir: Option<&Path>, rel: &str) -> bool {
     home_dir.is_some_and(|h| h.join(rel).exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_detected_via_env_and_installs_mcp_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut env = BTreeMap::new();
+        env.insert("ANTIGRAVITY_AGENT".to_owned(), "1".to_owned());
+
+        let detected = detect_harnesses_with(Some(dir.path()), dir.path(), &env);
+        let agy = detected
+            .into_iter()
+            .find(|d| d.kind == HarnessKind::Antigravity)
+            .expect("antigravity harness present");
+        assert!(agy.detected);
+        assert_eq!(
+            agy.config_path,
+            dir.path().join(".gemini/config/mcp_config.json")
+        );
+
+        let outcome = install_adapter_to_path(
+            HarnessKind::Antigravity,
+            &agy.config_path,
+            "hyperion",
+            "http://127.0.0.1:8788",
+            true,
+        )
+        .expect("install antigravity mcp config");
+        assert!(outcome.applied);
+        let parsed: Value = serde_json::from_str(&outcome.merged_content).expect("valid json");
+        assert_eq!(parsed["mcpServers"]["hyperion"]["command"], "hyperion");
+    }
 }
