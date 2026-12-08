@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import Scritto from "@scritto/react";
 import { toast } from "sonner";
@@ -67,6 +67,46 @@ export function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
+/** Fades a horizontally scrolling line at whichever edge still hides text. */
+export function useEdgeFade<T extends HTMLElement>(key: string) {
+  const ref = useRef<T>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.scrollLeft = 0;
+    const update = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      setEdges({ start: el.scrollLeft > 1, end: max - el.scrollLeft > 1 });
+    };
+    update();
+    // Watch the content too: a Scritto morph changes the line's width after the key changes.
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, [key]);
+
+  const fade = 32;
+  const mask =
+    edges.start || edges.end
+      ? `linear-gradient(to right, ${edges.start ? `transparent, #000 ${fade}px` : "#000"}, ${
+          edges.end ? `#000 calc(100% - ${fade}px), transparent` : "#000"
+        })`
+      : undefined;
+  return { ref, style: mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined };
+}
+
+const INSTALL_METHODS = [
+  { id: "curl", name: "Install script", cmd: "curl -fsSL https://runhyperion.dev/install.sh | sh" },
+  { id: "brew", name: "Homebrew", cmd: "brew install aetosdios27/tap/hyperion" },
+] as const;
+
 const HERO_TARGETS = [
   { id: "claude", name: "Claude Code", cmd: "hyp claude", Glyph: ClaudeGlyph },
   { id: "codex", name: "Codex", cmd: "hyp codex", Glyph: OpenAIGlyph },
@@ -75,75 +115,195 @@ const HERO_TARGETS = [
   { id: "psql", name: "psql", cmd: "hyp psql $DATABASE_URL", Glyph: PostgresGlyph },
 ] as const;
 
-type HeroTargetId = (typeof HERO_TARGETS)[number]["id"];
+/** Arrow / Home / End move through a tablist and take focus with them. */
+function rovingKeys(e: KeyboardEvent, index: number, count: number, go: (next: number) => void) {
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+  let next = step === undefined ? -1 : (index + step + count) % count;
+  if (e.key === "Home") next = 0;
+  if (e.key === "End") next = count - 1;
+  if (next < 0) return;
+  e.preventDefault();
+  go(next);
+}
+
+const SPRING = { type: "spring", duration: 0.38, bounce: 0.12 } as const;
+
+/** The sliding violet cell under the active tab; its bottom edge lights the seam into the command row. */
+function ActiveCell({ id }: { id: string }) {
+  const reduce = useReducedMotion();
+  return (
+    <motion.span
+      layoutId={id}
+      aria-hidden="true"
+      transition={reduce ? { duration: 0 } : SPRING}
+      className="absolute inset-0 bg-violet/16"
+    >
+      <span className="absolute inset-x-0 -bottom-px h-[2px] bg-violet-hi shadow-[0_0_10px_var(--violet-hi)]" />
+    </motion.span>
+  );
+}
 
 /**
- * The hero command instrument: one reticle-framed unit. A rail of monochrome target marks on top
- * (a violet cell with an LED tick slides to the active one), the live command below it morphing
- * with Scritto, and a fixed-size copy cell, so nothing reflows when the target or copy state changes.
+ * "01 INSTALL" → "01 COPIED". The label sits alone on the left of its strip and the tabs are pinned
+ * right, so the morph can change its length without moving anything else.
  */
-export function CopyPill() {
-  const [target, setTarget] = useState<HeroTargetId>("claude");
-  const index = HERO_TARGETS.findIndex((t) => t.id === target);
-  const active = HERO_TARGETS[index] ?? HERO_TARGETS[0];
-  const { copied, copy, ref } = useCopy(active.cmd);
-  const reduce = useReducedMotion();
-  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
-  const panelId = useId();
+function StepLabel({ n, children }: { n: string; children: ReactNode }) {
+  return (
+    <span className="flex min-w-0 items-center gap-2.5 overflow-hidden pl-3.5 font-mono text-[11px] tracking-[0.08em] whitespace-nowrap text-soft uppercase sm:pl-4">
+      <span className="text-violet-hi tabular-nums">{n}</span>
+      {children}
+    </span>
+  );
+}
 
-  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
-    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-    let next = step === undefined ? -1 : (index + step + HERO_TARGETS.length) % HERO_TARGETS.length;
-    if (e.key === "Home") next = 0;
-    if (e.key === "End") next = HERO_TARGETS.length - 1;
-    const t = HERO_TARGETS[next];
-    if (!t) return;
-    e.preventDefault();
-    setTarget(t.id);
-    tabs.current[next]?.focus();
-  }
+/** One copyable line: violet `$`, the command (scrolls sideways with edge fades if it can't fit), a fixed copy cell. */
+function CommandLine({ id, label, cmd, copy }: { id: string; label: string; cmd: string; copy: ReturnType<typeof useCopy> }) {
+  const fade = useEdgeFade<HTMLDivElement>(cmd);
+  return (
+    <div id={id} role="tabpanel" aria-label={label} className="flex h-12 items-stretch bg-violet/[0.07]">
+      <span aria-hidden="true" className="flex shrink-0 items-center pl-3.5 font-mono text-[13px] text-violet-hi select-none sm:pl-4 sm:text-[13.5px]">
+        $
+      </span>
+      <div
+        ref={fade.ref}
+        style={fade.style}
+        className="flex min-w-0 flex-1 items-center [scrollbar-width:none] overflow-x-auto pr-3 pl-2.5 font-mono text-[13px] font-medium whitespace-nowrap text-fg sm:text-[13.5px] [&::-webkit-scrollbar]:hidden"
+      >
+        {/* max-content width: Scritto lets multi-word values wrap, so the line has to be given room to stay one line. */}
+        <code ref={copy.ref} title={cmd} className="w-max shrink-0 whitespace-nowrap">
+          <Scritto value={cmd} respectMotionPreference />
+        </code>
+      </div>
+      <button
+        type="button"
+        onClick={copy.copy}
+        aria-label={copy.copied ? "Copied" : `Copy ${cmd}`}
+        className={`group grid w-12 shrink-0 cursor-pointer place-items-center border-l border-border transition-colors duration-150 ${
+          copy.copied ? "bg-violet/22 text-violet-hi" : "text-soft hover:bg-violet/14 hover:text-fg"
+        }`}
+      >
+        <span className="transition-transform duration-100 ease-out group-active:scale-[0.86] motion-reduce:transition-none">
+          <CopyGlyph copied={copy.copied} />
+        </span>
+        <span className="sr-only" aria-live="polite">
+          {copy.copied ? "Copied" : ""}
+        </span>
+      </button>
+    </div>
+  );
+}
+
+/**
+ * The hero command instrument: one reticle-framed unit holding the whole first run, in order.
+ *   01 install — install script or Homebrew, as a quiet text switch
+ *   02 run     — a rail of monochrome target marks, the live command morphing with Scritto
+ * Each step is a 36px control strip over a 48px command line with a fixed-size copy cell; commands
+ * never wrap (they scroll sideways behind an edge fade), so switching or copying never reflows anything.
+ */
+export function HeroCommands() {
+  const [methodIndex, setMethodIndex] = useState(0);
+  const [targetIndex, setTargetIndex] = useState(0);
+  const method = INSTALL_METHODS[methodIndex] ?? INSTALL_METHODS[0];
+  const target = HERO_TARGETS[targetIndex] ?? HERO_TARGETS[0];
+  const installCopy = useCopy(method.cmd);
+  const runCopy = useCopy(target.cmd);
+  const methodTabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const targetTabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const installPanel = useId();
+  const runPanel = useId();
+
+  const strip = "flex h-9 items-stretch justify-between gap-3 border-b border-border";
+  const tab = "relative grid cursor-pointer place-items-center transition-colors duration-150 focus-visible:z-10 focus-visible:outline-offset-[-3px]";
+  const idle = "text-muted hover:bg-white/[0.03] hover:text-soft";
 
   return (
-    <div className="reticle w-full max-w-[460px] border border-border-strong bg-surface">
-      <div className="flex h-11 items-stretch justify-between border-b border-border">
+    <div className="reticle w-full max-w-[520px] border border-border-strong bg-surface">
+      <div className={strip}>
+        <StepLabel n="01">
+          <Scritto value={installCopy.copied ? "copied" : "install"} respectMotionPreference />
+        </StepLabel>
+        <div
+          role="tablist"
+          aria-label="Install with"
+          onKeyDown={(e) =>
+            rovingKeys(e, methodIndex, INSTALL_METHODS.length, (i) => {
+              setMethodIndex(i);
+              methodTabs.current[i]?.focus();
+            })
+          }
+          className="flex items-stretch"
+        >
+          {INSTALL_METHODS.map((m, i) => {
+            const on = i === methodIndex;
+            return (
+              <button
+                key={m.id}
+                ref={(el) => {
+                  methodTabs.current[i] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                aria-controls={installPanel}
+                aria-label={m.name}
+                tabIndex={on ? 0 : -1}
+                onClick={() => setMethodIndex(i)}
+                className={`${tab} w-14 font-mono text-[12px] ${on ? "text-fg" : idle}`}
+              >
+                {on && <ActiveCell id="hero-method" />}
+                <span className="relative">{m.id}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {/* The seam between the two steps is the instrument's one strong rule. */}
+      <div className="border-b border-border-strong">
+        <CommandLine id={installPanel} label={method.name} cmd={method.cmd} copy={installCopy} />
+      </div>
+
+      <div className={strip}>
+        <StepLabel n="02">
+          {/* Phones only have room for the verb; the target's name rides along from sm up. */}
+          <Scritto className="sm:hidden" value={runCopy.copied ? "copied" : "run"} respectMotionPreference />
+          <Scritto
+            className="hidden sm:inline"
+            value={runCopy.copied ? "copied" : `run · ${target.name}`}
+            respectMotionPreference
+          />
+        </StepLabel>
         <div
           role="tablist"
           aria-label="Run with"
-          onKeyDown={onKeyDown}
+          onKeyDown={(e) =>
+            rovingKeys(e, targetIndex, HERO_TARGETS.length, (i) => {
+              setTargetIndex(i);
+              targetTabs.current[i]?.focus();
+            })
+          }
           className="flex items-stretch"
         >
           {HERO_TARGETS.map((t, i) => {
-            const on = t.id === target;
+            const on = i === targetIndex;
             return (
               <Tooltip key={t.id}>
                 <TooltipTrigger asChild>
                   <button
                     ref={(el) => {
-                      tabs.current[i] = el;
+                      targetTabs.current[i] = el;
                     }}
                     type="button"
                     role="tab"
                     aria-selected={on}
-                    aria-controls={panelId}
+                    aria-controls={runPanel}
                     aria-label={t.name}
                     tabIndex={on ? 0 : -1}
-                    onClick={() => setTarget(t.id)}
-                    className={`relative grid w-11 cursor-pointer place-items-center transition-colors duration-150 focus-visible:z-10 focus-visible:outline-offset-[-3px] sm:w-12 ${
-                      on ? "text-fg" : "text-muted hover:bg-white/[0.03] hover:text-soft"
-                    }`}
+                    onClick={() => setTargetIndex(i)}
+                    className={`${tab} w-10 sm:w-11 ${on ? "text-fg" : idle}`}
                   >
-                    {on && (
-                      <motion.span
-                        layoutId="hero-target"
-                        aria-hidden="true"
-                        transition={reduce ? { duration: 0 } : { type: "spring", duration: 0.38, bounce: 0.12 }}
-                        className="absolute inset-0 bg-violet/16"
-                      >
-                        <span className="absolute inset-x-0 -bottom-px h-[2px] bg-violet-hi shadow-[0_0_10px_var(--violet-hi)]" />
-                      </motion.span>
-                    )}
+                    {on && <ActiveCell id="hero-target" />}
                     <span className="relative">
-                      <t.Glyph size={16} />
+                      <t.Glyph size={15} />
                     </span>
                   </button>
                 </TooltipTrigger>
@@ -152,45 +312,8 @@ export function CopyPill() {
             );
           })}
         </div>
-        <span
-          aria-hidden="true"
-          className="flex min-w-0 items-center gap-2 overflow-hidden pr-3.5 pl-2 font-mono text-[11px] tracking-[0.08em] whitespace-nowrap text-muted uppercase"
-        >
-          <span className="size-[5px] shrink-0 bg-violet-hi shadow-[0_0_6px_var(--violet-hi)]" />
-          <Scritto value={active.name} respectMotionPreference />
-        </span>
       </div>
-
-      <div
-        id={panelId}
-        role="tabpanel"
-        aria-label={active.name}
-        className="flex h-[52px] items-stretch bg-violet/[0.07]"
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden pr-2 pl-3.5 font-mono text-[13px] font-medium text-fg sm:pl-4 sm:text-[14px]">
-          <span className="shrink-0 text-violet-hi select-none" aria-hidden="true">
-            $
-          </span>
-          <code ref={ref} title={active.cmd} className="truncate whitespace-nowrap">
-            <Scritto value={active.cmd} respectMotionPreference />
-          </code>
-        </div>
-        <button
-          type="button"
-          onClick={copy}
-          aria-label={copied ? "Copied" : `Copy ${active.cmd}`}
-          className={`group grid w-12 shrink-0 cursor-pointer place-items-center border-l border-border transition-colors duration-150 ${
-            copied ? "bg-violet/22 text-violet-hi" : "text-soft hover:bg-violet/14 hover:text-fg"
-          }`}
-        >
-          <span className="transition-transform duration-100 ease-out group-active:scale-[0.86] motion-reduce:transition-none">
-            <CopyGlyph copied={copied} />
-          </span>
-          <span className="sr-only" aria-live="polite">
-            {copied ? "Copied" : ""}
-          </span>
-        </button>
-      </div>
+      <CommandLine id={runPanel} label={target.name} cmd={target.cmd} copy={runCopy} />
     </div>
   );
 }

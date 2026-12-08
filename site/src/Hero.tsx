@@ -1,5 +1,5 @@
 import { KeyArt } from "./KeyArt";
-import { CopyPill } from "./InstallCommand";
+import { HeroCommands } from "./InstallCommand";
 import { VERSION } from "./links";
 
 // Two groups that each stay on one line, so a wrap never strands "· v0.3.0".
@@ -13,29 +13,29 @@ export function Hero() {
     // Pulled up under the transparent header so the mosaic runs to the top of the page.
     <section id="top" className="relative -mt-[72px] overflow-hidden">
       <div className="wrap relative z-10 grid lg:min-h-[820px] lg:grid-cols-2">
-        <div className="flex min-w-0 flex-col pt-[104px] lg:pt-[176px] lg:pb-14">
+        <div className="flex min-w-0 flex-col pt-[104px] lg:pt-[140px] lg:pb-12">
           <p className="eyebrow text-soft">
             <span className="whitespace-nowrap">For Claude Code, Codex,</span>{" "}
             <span className="whitespace-nowrap">gh, curl &amp; psql.</span>{" "}
             <span className="whitespace-nowrap text-violet-hi">Zero config.</span>
           </p>
-          <h1 className="mt-7 text-[clamp(80px,11.2vw,164px)] leading-[0.86] lg:mt-9">
+          <h1 className="mt-7 text-[clamp(80px,11.2vw,164px)] leading-[0.86] lg:mt-8">
             <span className="block tracking-[-0.035em] [word-spacing:0.06em]">Let it</span>
             <span className="pix block">run.</span>
           </h1>
-          <p className="mt-8 max-w-[460px] text-[17px] leading-[1.55] text-soft lg:mt-10">
+          <p className="mt-8 max-w-[460px] text-[17px] leading-[1.55] text-soft lg:mt-9">
             Give your agent <strong className="font-semibold text-fg">fake keys</strong>. Hyperion swaps in the real
             ones outside the agent — and <strong className="font-semibold text-fg">freezes</strong>{" "}
             <code className="ic">DELETE</code>, <code className="ic">DROP TABLE</code>, or any risky call mid-flight
             until you approve it.
           </p>
           <div className="mt-8 flex flex-col items-start gap-3.5 lg:mt-9">
-            <CopyPill />
+            <HeroCommands />
             <a href="#env" className="font-mono text-[13px] text-soft transition-colors hover:text-fg">
               works with your existing .env →
             </a>
           </div>
-          <p className="order-last mt-6 flex flex-wrap gap-x-2 gap-y-1 font-mono text-[13px] text-muted lg:order-none lg:mt-auto lg:pt-20">
+          <p className="order-last mt-6 flex flex-wrap gap-x-2 gap-y-1 font-mono text-[13px] text-muted lg:order-none lg:mt-auto lg:pt-12">
             {META.map((group, g) => (
               <span key={g} className="whitespace-nowrap">
                 {g > 0 && (
