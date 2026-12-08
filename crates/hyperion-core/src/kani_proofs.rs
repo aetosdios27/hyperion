@@ -87,6 +87,7 @@ fn proof_lease_revoked_and_expired_always_fail_closed() {
         expires_at_ms,
         revoked_at_ms,
         token_hash: String::new(),
+        budget: crate::LeaseBudget::default(),
     };
 
     let req = RequestMeta {
@@ -143,6 +144,7 @@ fn proof_lease_empty_scopes_always_fail_closed() {
         expires_at_ms,
         revoked_at_ms,
         token_hash: String::new(),
+        budget: crate::LeaseBudget::default(),
     };
 
     let req = RequestMeta {
@@ -201,6 +203,7 @@ fn proof_lease_status_precedence_and_boundary() {
         expires_at_ms,
         revoked_at_ms,
         token_hash: String::new(),
+        budget: crate::LeaseBudget::default(),
     };
 
     let status = lease.status_at(now_ms);

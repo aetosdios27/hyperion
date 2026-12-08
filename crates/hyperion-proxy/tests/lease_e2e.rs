@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::HeaderMap as AxumHeaderMap;
 use axum::routing::any;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::header::{self, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -1078,4 +1079,262 @@ async fn declarative_policy_scope_in_hyperion_toml_enforced_end_to_end() {
     .await;
     assert_eq!(json["reason"], "scope_mismatch");
     assert_eq!(json["lease_id"], missing_id.as_str());
+}
+
+const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+const SPEND_POLICY: &str = r#"
+version = 1
+[defaults]
+unmatched_action = "allow"
+max_response_body_bytes = 128
+"#;
+
+fn mint_budget(ledger: &AuditLedger, limits: hyperion_core::SpendLimitConfig) -> (String, String) {
+    let scope = CapabilityScope::parse("custom:api.openai.com:POST:/v1").expect("scope");
+    let mut minted = mint_lease("metered", vec![scope], 60_000, now_ms()).expect("mint lease");
+    minted.lease.budget.limits = limits;
+    ledger.insert_lease(&minted.lease).expect("insert lease");
+    (minted.lease.id, minted.token.expose().to_owned())
+}
+
+fn llm_request(token: Option<&str>, json: &'static str, ghost: bool) -> Request<Body> {
+    let mut req = Request::post(OPENAI_CHAT_URL).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        req = req.header(LEASE_HEADER, token);
+    }
+    if ghost {
+        req = req.header(header::AUTHORIZATION, "Bearer HYP_GHOST_OPENAI_API_KEY");
+    }
+    req.body(Body::from(json)).expect("request")
+}
+
+async fn assert_budget_denial(
+    h: &Harness,
+    handler: &mut HyperionProxyHandler,
+    token: Option<&str>,
+    lease_id: &str,
+    status: StatusCode,
+    reason: &str,
+) {
+    let (actual, denied) = answered_locally(handler, llm_request(token, "{}", false)).await;
+    assert_eq!(actual, status);
+    assert_eq!(denied.headers()[header::CONTENT_TYPE], "application/json");
+    let body = denied
+        .into_body()
+        .collect()
+        .await
+        .expect("denial")
+        .to_bytes();
+    let text = std::str::from_utf8(&body).expect("denial text");
+    assert!(!text.contains("hyp_lease_"));
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("denial JSON");
+    assert_eq!(json["error"], LEASE_DENIED_ERROR);
+    assert_eq!(json["reason"], reason);
+    assert_eq!(json["lease_id"], lease_id);
+    assert!(text.contains("budget exceeded"));
+    let event = latest_event(&h.ledger);
+    assert_eq!(event.lease_id.as_deref(), Some(lease_id));
+    assert_eq!(event.action, PolicyAction::Deny);
+    assert_eq!(event.status_code, Some(status.as_u16()));
+    assert_eq!(event.rule_id.as_deref(), Some(LEASE_AUDIT_RULE_ID));
+    assert!(
+        event
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains(reason))
+    );
+}
+
+#[tokio::test]
+async fn fixed_json_charge_persists_and_denies_the_next_request_after_restart() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.db");
+    let (id, token) = {
+        let ledger = Arc::new(AuditLedger::open(&path).expect("ledger"));
+        let (id, token) = mint_budget(
+            &ledger,
+            hyperion_core::SpendLimitConfig {
+                max_spend_usd_micros: Some(30),
+                max_total_tokens: None,
+            },
+        );
+        let h = harness(SPEND_POLICY, None, ledger);
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        let outbound = forwarded(&mut handler, llm_request(Some(&token), "{}", false)).await;
+        assert!(!outbound.headers().contains_key(LEASE_HEADER));
+
+        let payload = r#"{"model":"gpt-4o","usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+        let res = Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, payload.len())
+            .body(Body::from(payload))
+            .expect("response");
+        let out = handler.process_response(res).await;
+        let mut body = out.into_body();
+        // Delivery of the last data frame follows the ledger commit.
+        let frame = body.frame().await.expect("frame").expect("data");
+        assert_eq!(frame.into_data().expect("data"), payload);
+        let budget = h
+            .ledger
+            .get_lease(&id)
+            .expect("read")
+            .expect("lease")
+            .budget;
+        assert_eq!(budget.spent_usd_micros, 30);
+        assert_eq!(budget.spent_tokens, 6);
+
+        assert_budget_denial(
+            &h,
+            &mut handler,
+            Some(&token),
+            &id,
+            StatusCode::PAYMENT_REQUIRED,
+            "spend_limit_exceeded",
+        )
+        .await;
+        (id, token)
+    };
+
+    let ledger = Arc::new(AuditLedger::open(&path).expect("reopen ledger"));
+    let h = harness(SPEND_POLICY, None, ledger);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    assert_budget_denial(
+        &h,
+        &mut handler,
+        Some(&token),
+        &id,
+        StatusCode::PAYMENT_REQUIRED,
+        "spend_limit_exceeded",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sse_charge_uses_late_usage_and_each_distinct_authorizing_lease() {
+    use http_body_util::StreamBody;
+
+    const SECRET: &str = "sk-live-openai-test-value";
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (session_id, session_token) = mint_budget(
+        &ledger,
+        hyperion_core::SpendLimitConfig {
+            max_spend_usd_micros: None,
+            max_total_tokens: Some(20),
+        },
+    );
+    let (header_id, header_token) =
+        mint_budget(&ledger, hyperion_core::SpendLimitConfig::default());
+    let h = harness(SPEND_POLICY, Some(&session_id), ledger);
+    h.shared
+        .vault
+        .set("HYP_GHOST_OPENAI_API_KEY", SecretValue::new(SECRET))
+        .expect("set secret");
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+
+    for token in [&session_token, &header_token] {
+        let outbound = forwarded(&mut handler, llm_request(Some(token),
+            r#"{"stream":true,"stream_options":{"include_usage":false,"include_obfuscation":false}}"#,
+            true,
+        )).await;
+        assert_eq!(outbound.headers()[header::ACCEPT_ENCODING], "identity");
+        assert_eq!(
+            outbound.headers()[header::AUTHORIZATION],
+            format!("Bearer {SECRET}")
+        );
+        let bytes = outbound
+            .into_body()
+            .collect()
+            .await
+            .expect("request body")
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON request");
+        assert_eq!(json["stream_options"]["include_usage"], true);
+        assert_eq!(json["stream_options"]["include_obfuscation"], false);
+
+        let first = format!(
+            "data: {{\"delta\":\"{SECRET} {}\"}}\r\n\r\n",
+            "x".repeat(1024)
+        );
+        let (release, wait) = oneshot::channel::<()>();
+        let stream = futures_util::stream::once(async move {
+            Ok(http_body::Frame::data(Bytes::from(first)))
+        })
+        .chain(futures_util::stream::once(async move {
+            wait.await.expect("release final event");
+            Ok(http_body::Frame::data(Bytes::from_static(
+                b"data: {\"model\":\"gpt-4o-mini\",\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+            )))
+        }));
+        let res = Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(StreamBody::new(stream)))
+            .expect("response");
+        let mut body = handler.process_response(res).await.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first frame should stream")
+            .expect("first frame")
+            .expect("data");
+        assert!(!String::from_utf8_lossy(&first.into_data().expect("data")).contains(SECRET));
+        release.send(()).expect("release stream");
+        let tail = body.collect().await.expect("tail").to_bytes();
+        assert!(!String::from_utf8_lossy(&tail).contains(SECRET));
+        assert!(String::from_utf8_lossy(&tail).contains("[DONE]"));
+    }
+
+    let read_tokens = |id| {
+        h.ledger
+            .get_lease(id)
+            .expect("read")
+            .expect("lease")
+            .budget
+            .spent_tokens
+    };
+    assert_eq!(read_tokens(&session_id), 20);
+    assert_eq!(read_tokens(&header_id), 10);
+
+    assert_budget_denial(
+        &h,
+        &mut handler,
+        Some(&header_token),
+        &session_id,
+        StatusCode::TOO_MANY_REQUESTS,
+        "token_limit_exceeded",
+    )
+    .await;
+    assert_budget_denial(
+        &h,
+        &mut handler,
+        None,
+        &session_id,
+        StatusCode::TOO_MANY_REQUESTS,
+        "token_limit_exceeded",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn budget_overflow_is_persisted_as_a_veto() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (id, token) = mint_budget(&ledger, hyperion_core::SpendLimitConfig::default());
+    let usage = hyperion_core::extract_llm_usage(
+        "api.openai.com",
+        "application/json",
+        br#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":12}}"#,
+    )
+    .expect("usage");
+    ledger
+        .record_lease_usage(std::slice::from_ref(&id), &usage)
+        .expect("record full u64 counters");
+    let h = harness(SPEND_POLICY, None, ledger);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    assert_budget_denial(
+        &h,
+        &mut handler,
+        Some(&token),
+        &id,
+        StatusCode::PAYMENT_REQUIRED,
+        "spend_limit_exceeded",
+    )
+    .await;
 }

@@ -23,10 +23,11 @@ use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
-    MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction, PolicyEngine, RequestMeta,
-    SecretVault, SniDecision, StreamScrubber, default_allowed_hosts_for_placeholder,
-    host_matches_pattern, is_destructive_rule, is_hop_by_hop_header, is_llm_api_host,
-    is_unscoped_custom_placeholder, normalize_host, validate_response_encoding,
+    LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction,
+    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber,
+    default_allowed_hosts_for_placeholder, host_matches_pattern, is_destructive_rule,
+    is_hop_by_hop_header, is_llm_api_host, is_metered_llm_host, is_unscoped_custom_placeholder,
+    normalize_host, validate_response_encoding,
 };
 use tokio::net::TcpListener;
 use tracing::{error, warn};
@@ -45,6 +46,7 @@ use crate::gateway::{
 };
 use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
 use crate::notify::EscalationNotifier;
+use crate::spend::{ResponseMeter, enable_openai_stream_usage};
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
 /// via an operator's session-scoped approval.
@@ -253,6 +255,8 @@ struct InFlightRequest {
     escalation_status: Option<EscalationStatus>,
     lease_id: Option<String>,
     injected: Vec<InjectedSecret>,
+    metered_host: Option<String>,
+    metered_lease_ids: Vec<String>,
     /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
     aws_brokered: bool,
 }
@@ -376,7 +380,7 @@ impl HyperionProxyHandler {
             IngressDenial::Lease(rejection) => (
                 AuditEvent {
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
-                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    status_code: Some(rejection.status().as_u16()),
                     error: Some(rejection.audit_message()),
                     lease_id: rejection.lease_id.clone(),
                     ..row
@@ -999,29 +1003,39 @@ impl HyperionProxyHandler {
         // Freeze-and-Escalate, Ghost Credential substitution, and upstream forwarding. A lease
         // can only veto; an allowed request still goes through the policy below.
         let bound = bound_lease_id.as_deref();
-        let active_lease_id =
-            match lease_gate.authorize_bound(bound, &presented_lease, &meta, current_time_ms()) {
-                Ok(grant) => grant.map(|g| g.lease_id),
-                Err(rejection) => {
-                    self.record_and_publish(AuditEvent {
-                        id: request_id,
-                        ts_ms,
-                        method,
-                        host: audit_host,
-                        path: audit_path,
-                        action: PolicyAction::Deny,
-                        rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
-                        ghost_placeholders: placeholders,
-                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
-                        escalation_id: None,
-                        escalation_status: None,
-                        latency_ms: Some(elapsed_ms(started_at)),
-                        error: Some(rejection.audit_message()),
-                        lease_id: rejection.lease_id.clone(),
-                    });
-                    return lease_denied_response(&rejection).into();
-                }
-            };
+        let authorized_leases = match lease_gate.authorize_with_budget(
+            bound,
+            &presented_lease,
+            &meta,
+            current_time_ms(),
+        ) {
+            Ok(grants) => grants,
+            Err(rejection) => {
+                self.record_and_publish(AuditEvent {
+                    id: request_id,
+                    ts_ms,
+                    method,
+                    host: audit_host,
+                    path: audit_path,
+                    action: PolicyAction::Deny,
+                    rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                    ghost_placeholders: placeholders,
+                    status_code: Some(rejection.status().as_u16()),
+                    escalation_id: None,
+                    escalation_status: None,
+                    latency_ms: Some(elapsed_ms(started_at)),
+                    error: Some(rejection.audit_message()),
+                    lease_id: rejection.lease_id.clone(),
+                });
+                return lease_denied_response(&rejection).into();
+            }
+        };
+
+        let active_lease_id = authorized_leases
+            .as_ref()
+            .map(|grants| grants.primary.lease_id.clone());
+        let metered_host = (authorized_leases.is_some() && is_metered_llm_host(&host))
+            .then(|| normalize_host(&host));
 
         let policy_match = self.shared.policy.evaluate(&meta);
 
@@ -1408,7 +1422,7 @@ impl HyperionProxyHandler {
                     action: PolicyAction::Deny,
                     rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
                     ghost_placeholders: placeholders,
-                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    status_code: Some(rejection.status().as_u16()),
                     escalation_id,
                     escalation_status,
                     latency_ms: Some(elapsed_ms(started_at)),
@@ -1511,7 +1525,7 @@ impl HyperionProxyHandler {
                 secret_scopes,
             ),
         };
-        let substituted = match substitution {
+        let mut substituted = match substitution {
             Ok(sub) => sub,
             Err(err) => {
                 let msg = format!("ghost substitution failed closed: {err}");
@@ -1569,6 +1583,23 @@ impl HyperionProxyHandler {
         // it came from.
         new_headers.remove(LEASE_HEADER);
         new_headers.remove(header::PROXY_AUTHORIZATION);
+
+        if let Some(metered_host) = metered_host.as_deref() {
+            new_headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            if metered_host == "api.openai.com"
+                && method == "POST"
+                && parts.uri.path().trim_end_matches('/') == "/v1/chat/completions"
+                && authorized_leases
+                    .as_ref()
+                    .is_some_and(|grants| grants.limited)
+                && let Some(body) = enable_openai_stream_usage(&substituted.body)
+            {
+                substituted.body = body;
+            }
+        }
 
         // Recompute Content-Length cleanly since we buffered/possibly modified the body.
         // Note: `GhostEngine::substitute_request` already enforces `Accept-Encoding: identity`
@@ -1767,6 +1798,8 @@ impl HyperionProxyHandler {
             escalation_status,
             lease_id: active_lease_id,
             injected: all_injected,
+            metered_host,
+            metered_lease_ids: authorized_leases.map_or_else(Vec::new, |grants| grants.ids),
             aws_brokered: aws_was_brokered,
         });
 
@@ -1786,7 +1819,7 @@ impl HyperionProxyHandler {
         res: Response<Body>,
         websocket_rejection: bool,
     ) -> Response<Body> {
-        let Some(in_flight) = self.take_in_flight() else {
+        let Some(mut in_flight) = self.take_in_flight() else {
             return res;
         };
         let res = if in_flight.aws_brokered && !res.status().is_success() {
@@ -1802,8 +1835,27 @@ impl HyperionProxyHandler {
         };
 
         let status_code = res.status().as_u16();
-
-        if in_flight.injected.is_empty() {
+        let max_response_body_bytes = self.shared.policy.defaults().max_response_body_bytes;
+        let mut meter = in_flight
+            .metered_host
+            .as_deref()
+            .zip(
+                res.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+            )
+            .and_then(|(host, content_type)| {
+                LlmUsageInspector::new(host, content_type, max_response_body_bytes)
+            })
+            .map(|inspector| {
+                ResponseMeter::new(
+                    inspector,
+                    self.shared.lease_gate().clone(),
+                    std::mem::take(&mut in_flight.metered_lease_ids),
+                )
+            });
+        let has_injected = !in_flight.injected.is_empty();
+        if !has_injected && meter.is_none() {
             self.record_and_publish(in_flight.into_audit(res.status(), None));
             return res;
         }
@@ -1869,6 +1921,12 @@ impl HyperionProxyHandler {
                         return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
                     }
                 };
+
+                if let Some(meter) = meter.take()
+                    && meter.record(&decompressed).await.is_err()
+                {
+                    return self.accounting_error(in_flight);
+                }
 
                 // The body is now plain bytes, so drop the encoding headers before redaction
                 // (which otherwise rejects any compressed Content-Encoding).
@@ -1965,6 +2023,15 @@ impl HyperionProxyHandler {
             return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
         }
 
+        if !has_injected {
+            let body = match meter {
+                Some(meter) => meter.wrap(body),
+                None => body,
+            };
+            self.record_and_publish(in_flight.into_audit(parts.status, None));
+            return Response::from_parts(parts, body);
+        }
+
         if is_streaming {
             // Scrub response headers using the same rules, then wrap the body in a
             // rolling sliding-window streaming redactor without buffering the full stream.
@@ -2002,6 +2069,10 @@ impl HyperionProxyHandler {
             new_headers.remove(header::CONTENT_LENGTH);
             parts.headers = new_headers;
 
+            let body = match meter {
+                Some(meter) => meter.wrap(body),
+                None => body,
+            };
             let streaming_body = StreamingRedactorBody::new(body, in_flight.injected);
 
             self.record_and_publish(AuditEvent {
@@ -2025,7 +2096,6 @@ impl HyperionProxyHandler {
         }
 
         // Fixed-length non-streaming response: buffer up to `max_response_body_bytes` and redact.
-        let max_response_body_bytes = self.shared.policy.defaults().max_response_body_bytes;
         let body_bytes = match read_body_bounded(body, max_response_body_bytes).await {
             Ok(bytes) => bytes,
             Err(BodyReadError::TooLarge { max }) => {
@@ -2071,6 +2141,12 @@ impl HyperionProxyHandler {
                 return plain_error_response(StatusCode::BAD_GATEWAY, &msg);
             }
         };
+
+        if let Some(meter) = meter
+            && meter.record(&body_bytes).await.is_err()
+        {
+            return self.accounting_error(in_flight);
+        }
 
         let redacted = match self.shared.ghost.redact_response(
             &resp_headers_vec,
@@ -2126,6 +2202,13 @@ impl HyperionProxyHandler {
         });
 
         Response::from_parts(parts, Body::from(redacted.body))
+    }
+
+    fn accounting_error(&self, in_flight: InFlightRequest) -> Response<Body> {
+        let status = StatusCode::BAD_GATEWAY;
+        let message = "lease usage could not be recorded";
+        self.record_and_publish(in_flight.into_audit(status, Some(message.to_owned())));
+        plain_error_response(status, message)
     }
 }
 
@@ -2593,12 +2676,12 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// `403 Forbidden` with a JSON body describing a lease veto (never the token itself).
+/// JSON body describing a lease veto (never the token itself).
 fn lease_denied_response(rejection: &LeaseRejection) -> Response<Body> {
     let bytes = rejection.response_json();
     let len = bytes.len();
     let mut res = Response::new(Body::from(bytes));
-    *res.status_mut() = StatusCode::FORBIDDEN;
+    *res.status_mut() = rejection.status();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

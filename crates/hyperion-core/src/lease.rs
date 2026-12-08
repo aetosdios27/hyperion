@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 use crate::ghost::{SecretValue, host_matches_pattern};
 use crate::policy::{RequestMeta, normalize_host};
 
+use crate::spend::LeaseBudget;
+
 pub const LEASE_ID_PREFIX: &str = "lease_";
 pub const LEASE_TOKEN_PREFIX: &str = "hyp_lease_";
 pub const MAX_SUBJECT_LEN: usize = 128;
@@ -619,6 +621,8 @@ pub struct Lease {
     pub expires_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
     pub token_hash: String,
+    #[serde(default)]
+    pub budget: LeaseBudget,
 }
 
 impl Lease {
@@ -794,6 +798,7 @@ pub fn mint_lease(
         expires_at_ms,
         revoked_at_ms: None,
         token_hash,
+        budget: LeaseBudget::default(),
     };
 
     Ok(LeaseMintResult { lease, token })
