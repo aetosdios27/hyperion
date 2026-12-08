@@ -3,7 +3,7 @@
 > Single-binary, local-first Rust proxy for AI agents. Agents hold `HYP_GHOST_*` placeholders; Hyperion puts the real key on the wire, pinned to its host, scrubs it from responses, and freezes policy-matched requests in flight until a human approves (Freeze-and-Escalate).
 
 - Repository: https://github.com/aetosdios27/hyperion
-- Current release: v0.3.2 (https://github.com/aetosdios27/hyperion/releases/tag/v0.3.2)
+- Current release: v0.4.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.4.0)
 - Documentation: https://docs.runhyperion.dev
 - License: Apache-2.0
 - Architecture: Rust 2024 edition, `#![forbid(unsafe_code)]`, Tokio, `hudsucker` + `rcgen` + `rustls`, `axum`, SQLite WAL (`rusqlite`), embedded Vite web UI.
