@@ -38,7 +38,9 @@ hyp gateway --tailscale                 # keep vault on your laptop, run agents 
 hyp lease mint --subject bot --scope custom:api.anthropic.com:POST:/v1 --max-spend 5.00
 ```
 
-Try a 15-second safe demo with zero real keys: [`./docs/demo-15s.sh`](./docs/demo-15s.sh).
+<p align="center">
+  <img alt="Hyperion live demo: hyp claude launches with HYP_GHOST_GITHUB_TOKEN, GET passes and scrubs the response, DELETE api.github.com/repos/acme/prod freezes mid-flight in the AMOLED gate and is denied before a single byte leaves." src="assets/brand/gif/hyperion-demo.gif" width="100%">
+</p>
 
 ## What it does
 
