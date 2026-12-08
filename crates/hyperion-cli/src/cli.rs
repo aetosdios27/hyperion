@@ -565,6 +565,10 @@ pub struct UpArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
+
     /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
     #[arg(
         long = "surface",
@@ -637,6 +641,10 @@ pub struct GatewayArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
+
     /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
     #[arg(
         long = "surface",
@@ -670,6 +678,7 @@ impl From<UpArgs> for GatewayArgs {
             relay_addr: args.relay_addr,
             public_url: args.public_url,
             tunnel: args.tunnel,
+            notify_desktop: args.notify_desktop,
             surface: args.surface,
             no_popup: args.no_popup,
         }
@@ -851,6 +860,10 @@ pub struct RunArgs {
     /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
+
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
 
     /// Wrap the target command with `sandbox-agent`.
     #[arg(long, hide = true)]

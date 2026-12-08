@@ -133,6 +133,12 @@ pub struct NotificationsConfig {
     pub webhook_url: Option<String>,
     #[serde(default)]
     pub slack_webhook_url: Option<String>,
+    #[serde(default)]
+    pub discord_webhook_url: Option<String>,
+    #[serde(default)]
+    pub ntfy_url: Option<String>,
+    #[serde(default)]
+    pub desktop: bool,
     #[serde(default = "default_notification_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -148,6 +154,12 @@ impl std::fmt::Debug for NotificationsConfig {
                 "slack_webhook_url",
                 &self.slack_webhook_url.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "discord_webhook_url",
+                &self.discord_webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ntfy_url", &self.ntfy_url.as_ref().map(|_| "<redacted>"))
+            .field("desktop", &self.desktop)
             .field("timeout_secs", &self.timeout_secs)
             .finish()
     }
@@ -158,15 +170,22 @@ impl Default for NotificationsConfig {
         Self {
             webhook_url: None,
             slack_webhook_url: None,
+            discord_webhook_url: None,
+            ntfy_url: None,
+            desktop: false,
             timeout_secs: default_notification_timeout_secs(),
         }
     }
 }
 
 impl NotificationsConfig {
-    /// Returns `true` if at least one outbound notification sink URL is configured.
+    /// Returns `true` if at least one notification sink is enabled.
     pub fn has_any_sink(&self) -> bool {
-        self.webhook_url.is_some() || self.slack_webhook_url.is_some()
+        self.webhook_url.is_some()
+            || self.slack_webhook_url.is_some()
+            || self.discord_webhook_url.is_some()
+            || self.ntfy_url.is_some()
+            || self.desktop
     }
 }
 
@@ -947,7 +966,8 @@ fn strip_query_and_fragment(path: &str) -> &str {
 /// - `timeout_secs` in `1..=MAX_NOTIFICATION_TIMEOUT_SECS`
 /// - `webhook_url` and `slack_webhook_url` (when present) are valid `https://` URLs
 ///   (or `http://127.0.0.1` / `http://localhost` / `http://[::1]` for local testing),
-///   contain no userinfo (`@`), and have a non-empty host
+/// - `discord_webhook_url` and `ntfy_url` (when present) require `https://`
+/// - All sink URLs contain no userinfo (`@`) and have a non-empty host
 pub fn validate_notifications_config(cfg: &NotificationsConfig) -> Result<(), PolicyError> {
     if cfg.timeout_secs == 0 || cfg.timeout_secs > MAX_NOTIFICATION_TIMEOUT_SECS {
         return Err(PolicyError::InvalidNotificationTimeout {
@@ -956,16 +976,24 @@ pub fn validate_notifications_config(cfg: &NotificationsConfig) -> Result<(), Po
         });
     }
 
-    if let Some(ref url) = cfg.webhook_url {
-        validate_notification_url("webhook_url", url)?;
-    }
-    if let Some(ref url) = cfg.slack_webhook_url {
-        validate_notification_url("slack_webhook_url", url)?;
+    for (field, url, allow_loopback_http) in [
+        ("webhook_url", &cfg.webhook_url, true),
+        ("slack_webhook_url", &cfg.slack_webhook_url, true),
+        ("discord_webhook_url", &cfg.discord_webhook_url, false),
+        ("ntfy_url", &cfg.ntfy_url, false),
+    ] {
+        if let Some(url) = url {
+            validate_notification_url(field, url, allow_loopback_http)?;
+        }
     }
     Ok(())
 }
 
-fn validate_notification_url(field: &'static str, raw: &str) -> Result<(), PolicyError> {
+fn validate_notification_url(
+    field: &'static str,
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<(), PolicyError> {
     if raw.is_empty()
         || raw.bytes().any(|b| {
             b <= 0x20
@@ -982,19 +1010,19 @@ fn validate_notification_url(field: &'static str, raw: &str) -> Result<(), Polic
         });
     }
 
-    let Some((scheme_raw, rest)) = raw.split_once("://") else {
-        return Err(PolicyError::InvalidNotificationUrl {
-            field,
-            reason: "URL must include an https:// scheme (or http:// for localhost/127.0.0.1)",
-        });
+    let invalid_scheme = || PolicyError::InvalidNotificationUrl {
+        field,
+        reason: if allow_loopback_http {
+            "URL scheme must be https (or http for localhost/127.0.0.1/[::1])"
+        } else {
+            "URL scheme must be https"
+        },
     };
+    let (scheme_raw, rest) = raw.split_once("://").ok_or_else(invalid_scheme)?;
 
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if scheme != "https" && scheme != "http" {
-        return Err(PolicyError::InvalidNotificationUrl {
-            field,
-            reason: "URL scheme must be https (or http for localhost/127.0.0.1)",
-        });
+    let is_http = scheme_raw.eq_ignore_ascii_case("http");
+    if !(scheme_raw.eq_ignore_ascii_case("https") || (allow_loopback_http && is_http)) {
+        return Err(invalid_scheme());
     }
 
     if rest.contains('#') {
@@ -1069,7 +1097,7 @@ fn validate_notification_url(field: &'static str, raw: &str) -> Result<(), Polic
         matches!(host_lower.as_str(), "127.0.0.1" | "localhost")
     };
 
-    if scheme == "http" && !is_loopback {
+    if is_http && !is_loopback {
         return Err(PolicyError::InvalidNotificationUrl {
             field,
             reason: "plain http:// is only allowed for localhost, 127.0.0.1, or [::1]",
@@ -1503,6 +1531,9 @@ mod tests {
             Some("https://hooks.slack.com/services/T000/B000/XXXX")
         );
         assert_eq!(notif.timeout_secs, DEFAULT_NOTIFICATION_TIMEOUT_SECS);
+        assert!(!notif.desktop);
+        assert_eq!(notif.discord_webhook_url, None);
+        assert_eq!(notif.ntfy_url, None);
         assert!(notif.has_any_sink());
 
         let local_toml = r#"
@@ -1525,6 +1556,64 @@ mod tests {
             timeout_secs = 1
         "#;
         PolicyEngine::from_toml(ipv6_local_toml).expect("valid ipv6 loopback http");
+    }
+
+    #[test]
+    fn notifications_config_loads_new_sinks_and_defaults_to_disabled() {
+        let engine = PolicyEngine::from_toml("version = 1").expect("legacy policy");
+        assert!(engine.notifications().is_none());
+
+        let engine =
+            PolicyEngine::from_toml("version = 1\n[notifications]\n").expect("empty table");
+        let config = engine.notifications().expect("notifications present");
+        assert_eq!(*config, NotificationsConfig::default());
+        assert!(!config.has_any_sink());
+
+        for (field, value) in [
+            ("desktop", "true"),
+            (
+                "discord_webhook_url",
+                "\"https://discord.com/api/webhooks/123/token\"",
+            ),
+            ("ntfy_url", "\"https://ntfy.sh/private-topic\""),
+            ("ntfy_url", "\"https://ntfy.example.com/private-topic\""),
+        ] {
+            let toml = format!("version = 1\n[notifications]\n{field} = {value}\n");
+            let engine = PolicyEngine::from_toml(&toml).expect("valid notifications config");
+            assert!(
+                engine
+                    .notifications()
+                    .expect("notifications present")
+                    .has_any_sink()
+            );
+        }
+    }
+
+    #[test]
+    fn discord_and_ntfy_urls_require_https_and_validation_errors_redact_urls() {
+        for field in ["discord_webhook_url", "ntfy_url"] {
+            for bad in [
+                "",
+                "http://hooks.example.com/PRIVATE_CANARY",
+                "http://127.0.0.1:1234/PRIVATE_CANARY",
+                "https://user:PRIVATE_CANARY@hooks.example.com",
+                "https:///PRIVATE_CANARY",
+                "https://hooks.example.com:0/PRIVATE_CANARY",
+                "https://hooks.example.com/hook#PRIVATE_CANARY",
+                "https://hooks.example.com/PRIVATE_CANARY with whitespace",
+            ] {
+                let toml = format!("version = 1\n[notifications]\n{field} = {bad:?}\n");
+                let err = PolicyEngine::from_toml(&toml).expect_err("invalid notification URL");
+                assert!(
+                    matches!(err, PolicyError::InvalidNotificationUrl { field: invalid, .. } if invalid == field)
+                );
+                assert!(!format!("{err:?} {err}").contains("PRIVATE_CANARY"));
+            }
+
+            let toml = format!("version = 1\n[notifications]\n{field} = \"PRIVATE_CANARY\n");
+            let err = PolicyEngine::from_toml(&toml).expect_err("invalid TOML string");
+            assert!(!format!("{err:?} {err}").contains("PRIVATE_CANARY"));
+        }
     }
 
     #[test]
@@ -1623,11 +1712,17 @@ mod tests {
             slack_webhook_url: Some(
                 "https://hooks.slack.com/services/T1/B2/SLACK_SECRET_TOKEN".to_owned(),
             ),
-            timeout_secs: 5,
+            discord_webhook_url: Some(
+                "https://discord.com/api/webhooks/123/DISCORD_TOKEN".to_owned(),
+            ),
+            ntfy_url: Some("https://ntfy.sh/PRIVATE_TOPIC".to_owned()),
+            ..NotificationsConfig::default()
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("TOP_SECRET_PATH"));
         assert!(!dbg.contains("SLACK_SECRET_TOKEN"));
+        assert!(!dbg.contains("DISCORD_TOKEN"));
+        assert!(!dbg.contains("PRIVATE_TOPIC"));
         assert!(dbg.contains("<redacted>"));
     }
 
