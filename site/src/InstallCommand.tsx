@@ -103,8 +103,9 @@ export function useEdgeFade<T extends HTMLElement>(key: string) {
 }
 
 const INSTALL_METHODS = [
-  { id: "curl", name: "Install script", cmd: "curl -fsSL https://runhyperion.dev/install.sh | sh" },
+  { id: "curl", name: "Install script (macOS / Linux)", cmd: "curl -fsSL https://runhyperion.dev/install.sh | sh" },
   { id: "brew", name: "Homebrew", cmd: "brew install aetosdios27/tap/hyperion" },
+  { id: "win", name: "Windows (PowerShell)", cmd: "irm https://runhyperion.dev/install.ps1 | iex" },
 ] as const;
 
 const HERO_TARGETS = [
