@@ -1,57 +1,485 @@
 @import "tailwindcss";
 
+/* Hover styles only for devices that really hover. */
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
+/* Self-hosted Geist (OFL), same files as runhyperion.dev. The dashboard CSP is `default-src 'self'`. */
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* AMOLED black, electric violet for go, crimson for frozen and destructive. Tokens mirror site/src/index.css. */
+:root {
+  --bg: #000000;
+  --surface: #0a0a0c;
+  --raised: #111115;
+  /* Text tiers: T1 fg, T2 soft, T3 muted (AA on bg and surface), T4 quiet (metadata only). */
+  --fg: #fafafa;
+  --soft: #b4b4bc;
+  --muted: #80808a;
+  --quiet: #52525b;
+  /* Decorative only: never for text. */
+  --faint: #3f3f46;
+  --off: #4a4d55;
+  --border: rgb(255 255 255 / 0.08);
+  --border-strong: rgb(255 255 255 / 0.14);
+  --violet: #6a3cff;
+  --violet-hi: #8b66ff;
+  --violet-lit: #9b7eff;
+  --violet-wash: rgb(106 60 255 / 0.08);
+  /* Crimson: a request is frozen and waiting on a human, or the action destroys something. */
+  --red: #ff4d5a;
+  --red-wash: rgb(255 77 90 / 0.07);
+  --red-line: rgb(255 77 90 / 0.45);
+  color-scheme: dark;
+}
+
+@theme {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  /* House style: square, bordered boxes. Only true circles stay round. */
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-2xl: 0;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-fg: var(--fg);
+  --color-soft: var(--soft);
+  --color-muted: var(--muted);
+  --color-quiet: var(--quiet);
+  --color-faint: var(--faint);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-violet: var(--violet);
+  --color-violet-hi: var(--violet-hi);
+  --color-violet-lit: var(--violet-lit);
+  --color-violet-wash: var(--violet-wash);
+  --color-red: var(--red);
+  --color-red-wash: var(--red-wash);
+  --color-red-line: var(--red-line);
+}
+
 @layer base {
-  :root {
-    color-scheme: dark;
-    --hyp-bg: #0b0c0e;
-    --hyp-surface: #121417;
-    --hyp-surface-elevated: #171a1f;
-    --hyp-border: #23262d;
-    --hyp-ink: #eceae4;
-    --hyp-muted: #8b909a;
-    --hyp-subtle: #4a4d55;
-    --hyp-amber: #f59e0b;
-    --hyp-green: #22c55e;
-    --hyp-red: #ef4444;
+  html {
+    -webkit-text-size-adjust: 100%;
+    background: var(--bg);
   }
-
   body {
-    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background-color: #0b0c0e;
-    color: #eceae4;
     margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 400 14px/1.5 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-
-  code, pre, kbd, .font-mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  /* Film grain, so no surface reads as flat plastic. Static, never animated. */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: 0.035;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.4 -0.2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-size: 180px 180px;
+  }
+  ::selection {
+    background: var(--violet);
+    color: var(--fg);
+  }
+  :focus-visible {
+    outline: 1.5px solid var(--violet-hi);
+    outline-offset: 2px;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+  code,
+  kbd,
+  pre {
+    font-family: var(--font-mono);
   }
 }
 
-@keyframes hyp-dot-pulse {
-  0%, 100% {
-    opacity: 1;
+/* The page column, same as the site. */
+@utility wrap {
+  width: 100%;
+  max-width: 1336px;
+  margin-inline: auto;
+  padding-inline: clamp(16px, 3vw, 40px);
+}
+
+/* Mono uppercase eyebrow / telemetry label. */
+@utility eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* A square status marker. */
+@utility tick {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex: none;
+  background: var(--faint);
+}
+
+@utility glass {
+  background: rgb(0 0 0 / 0.86);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+/* Component classes live in the components layer so Tailwind utilities can override them. */
+@layer components {
+  /* ---- Top bar: cockpit telemetry instrument ---- */
+
+  .scan-rail {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 1px;
+    pointer-events: none;
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.07) 20%, rgb(255 255 255 / 0.07) 80%, transparent);
   }
-  50% {
-    opacity: 0.35;
+
+  /* Live connection: a true circle, lit, no motion. */
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    flex: none;
+    border-radius: 9999px;
+    background: var(--violet-lit);
+    box-shadow: 0 0 8px rgb(155 126 255 / 0.8);
+  }
+  .live-dot[data-tone="idle"] {
+    background: var(--quiet);
+    box-shadow: none;
+  }
+
+  /* The header's frozen readout. */
+  .frozen-readout {
+    border: 1px solid var(--red-line);
+    background: var(--red-wash);
+    color: var(--red);
+    box-shadow: 0 0 24px rgb(255 77 90 / 0.18);
+  }
+  .frozen-square {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    background: var(--red);
+    box-shadow: 0 0 8px rgb(255 77 90 / 0.85);
+  }
+
+  /* ---- Reticle corner brackets (HUD), as on runhyperion.dev ---- */
+
+  .hud,
+  .reticle::after {
+    background-repeat: no-repeat;
+    background-image:
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color)),
+      linear-gradient(var(--bracket-color), var(--bracket-color));
+    background-size:
+      var(--bracket-size) var(--bracket-weight),
+      var(--bracket-weight) var(--bracket-size),
+      var(--bracket-size) var(--bracket-weight),
+      var(--bracket-weight) var(--bracket-size),
+      var(--bracket-size) var(--bracket-weight),
+      var(--bracket-weight) var(--bracket-size),
+      var(--bracket-size) var(--bracket-weight),
+      var(--bracket-weight) var(--bracket-size);
+    background-position:
+      0 0, 0 0,
+      100% 0, 100% 0,
+      0 100%, 0 100%,
+      100% 100%, 100% 100%;
+  }
+  .hud {
+    --bracket-color: var(--violet-hi);
+    --bracket-size: 7px;
+    --bracket-weight: 1.5px;
+    position: relative;
+    background-origin: border-box;
+    background-clip: border-box;
+    transition:
+      background-size 200ms var(--ease-out),
+      background-color 150ms var(--ease-out),
+      box-shadow 150ms var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .hud:hover {
+      --bracket-size: 10px;
+    }
+  }
+
+  /* A whole instrument framed by brackets that sit over its hairline. */
+  .reticle {
+    --bracket-color: var(--violet-hi);
+    --bracket-size: 10px;
+    --bracket-weight: 1.5px;
+    position: relative;
+  }
+  .reticle::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  /* ---- Frozen: crimson hairline, crimson brackets, a low luminous bloom ---- */
+
+  .frozen {
+    --bracket-color: var(--red);
+    border: 1px solid var(--red-line);
+    background:
+      radial-gradient(ellipse 90% 60% at 50% 0%, rgb(255 77 90 / 0.07), transparent 70%),
+      var(--surface);
+    box-shadow:
+      0 0 0 1px rgb(255 77 90 / 0.05),
+      0 0 40px rgb(255 77 90 / 0.12);
+  }
+  .frozen-expired {
+    --bracket-color: var(--quiet);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+  }
+
+  /* TTL rail: a 2px hairline that drains. */
+  .ttl-track {
+    height: 2px;
+    width: 100%;
+    background: rgb(255 77 90 / 0.12);
+  }
+  .ttl-fill {
+    height: 100%;
+    background: var(--red);
+    box-shadow: 0 0 10px rgb(255 77 90 / 0.7);
+    transition: width 900ms linear;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ttl-fill {
+      transition: none;
+    }
+  }
+
+  /* ---- Buttons ---- */
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    border-radius: 0;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      color 150ms var(--ease-out),
+      border-color 150ms var(--ease-out),
+      background-color 150ms var(--ease-out),
+      box-shadow 150ms var(--ease-out);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Quiet: hairline, no fill. */
+  .btn-quiet {
+    border: 1px solid var(--border-strong);
+    color: var(--soft);
+    background: transparent;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .btn-quiet:hover:not(:disabled) {
+      color: var(--fg);
+      border-color: rgb(255 255 255 / 0.28);
+      background-color: rgb(255 255 255 / 0.03);
+    }
+  }
+  .btn-quiet[aria-pressed="true"],
+  .btn-quiet[aria-expanded="true"] {
+    color: var(--fg);
+    border-color: rgb(255 255 255 / 0.32);
+    background-color: rgb(255 255 255 / 0.05);
+  }
+
+  /* Violet reticle CTA: the site's install button. */
+  .btn-cta {
+    border: 1px solid rgb(106 60 255 / 0.5);
+    background-color: rgb(106 60 255 / 0.12);
+    color: var(--fg);
+    box-shadow: 0 0 24px rgb(106 60 255 / 0.18);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .btn-cta:hover:not(:disabled) {
+      background-color: rgb(106 60 255 / 0.22);
+      box-shadow: 0 0 32px rgb(106 60 255 / 0.32);
+    }
+  }
+
+  /* Approve: solid lit violet, obsidian ink. The one filled button on the screen. */
+  .btn-approve {
+    border: 1px solid var(--violet-lit);
+    background-color: var(--violet-lit);
+    color: #09090b;
+    box-shadow: 0 0 28px rgb(155 126 255 / 0.22);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .btn-approve:hover:not(:disabled) {
+      background-color: #ad95ff;
+      border-color: #ad95ff;
+      box-shadow: 0 0 36px rgb(155 126 255 / 0.36);
+    }
+  }
+
+  /* Deny: crimson hairline, crimson ink, red bloom. */
+  .btn-deny {
+    border: 1px solid rgb(255 77 90 / 0.6);
+    background-color: rgb(255 77 90 / 0.08);
+    color: var(--red);
+    box-shadow: 0 0 22px rgb(255 77 90 / 0.12);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .btn-deny:hover:not(:disabled) {
+      border-color: var(--red);
+      background-color: rgb(255 77 90 / 0.16);
+      color: #ff6b76;
+      box-shadow: 0 0 32px rgb(255 77 90 / 0.3);
+    }
+  }
+
+  /* Keyboard hint: a square key cap. */
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    min-width: 18px;
+    padding: 0 5px;
+    border: 1px solid currentColor;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    flex: none;
+    opacity: 0.7;
+  }
+
+  /* ---- Inputs ---- */
+
+  .field {
+    width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    transition: border-color 150ms var(--ease-out);
+  }
+  .field::placeholder {
+    color: var(--quiet);
+  }
+  .field:focus {
+    outline: none;
+    border-color: var(--violet-hi);
+  }
+  .field[aria-invalid="true"] {
+    border-color: var(--red);
+  }
+
+  /* ---- Tags ---- */
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-strong);
+    padding: 3px 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--soft);
+  }
+  .tag-ghost {
+    border-color: rgb(139 102 255 / 0.4);
+    background: var(--violet-wash);
+    color: var(--fg);
+  }
+  .tag-red {
+    border-color: var(--red-line);
+    background: var(--red-wash);
+    color: var(--red);
+  }
+  .tag-red-solid {
+    border-color: var(--red);
+    background: var(--red);
+    color: #09090b;
+    font-weight: 600;
+    box-shadow: 0 0 16px rgb(255 77 90 / 0.35);
   }
 }
 
-.hyp-dot-pulse {
-  animation: hyp-dot-pulse 2s ease-in-out infinite;
-}
-
-/* Quiet graphite scrollbars */
+/* Square scrollbars. */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: #0b0c0e;
+  background: var(--bg);
 }
 ::-webkit-scrollbar-thumb {
-  background: #23262d;
-  border-radius: 3px;
+  background: var(--faint);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #363a45;
+  background: var(--off);
 }

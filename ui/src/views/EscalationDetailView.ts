@@ -5,7 +5,7 @@ import {
   sanitizeAgentText,
   sanitizeUntrustedLine,
 } from "../untrusted.ts";
-import { HyperionLogo } from "../components/Logo.ts";
+import { HyperionLogo, HyperionWordmark } from "../components/Logo.ts";
 import { decodeRequestIntent } from "../decode.ts";
 import {
   buildStreamHref,
@@ -55,14 +55,8 @@ export interface EscalationDetailViewProps<M> {
   readonly onEditApprove: M;
 }
 
-function KeyHint<M>(h: Html.H<M>, key: string, inverted = false) {
-  return h.kbd
-    .class(
-      inverted
-        ? "ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded border border-[#0B0C0E]/20 bg-[#0B0C0E]/10 px-1 font-mono text-[10px] font-medium text-[#0B0C0E]/75"
-        : "ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded border border-[#2A2E37] bg-[#0B0C0E]/60 px-1 font-mono text-[10px] font-normal text-[#8B909A]"
-    )
-    .children(key);
+function KeyHint<M>(h: Html.H<M>, key: string) {
+  return h.kbd.class("kbd").children(key);
 }
 
 function HighlightedValue<M>(h: Html.H<M>, value: string) {
@@ -70,59 +64,30 @@ function HighlightedValue<M>(h: Html.H<M>, value: string) {
   return h.span.class("break-all").children(
     segments.map((seg) =>
       seg.isGhost
-        ? h.span
-            .class(
-              "mx-0.5 inline-flex items-center rounded border border-[#2E323B] bg-[#1A1D24] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#ECEAE4]"
-            )
-            .children(seg.text)
+        ? h.span.class("tag tag-ghost mx-0.5 py-px text-[11px]").children(seg.text)
         : seg.text
     )
   );
 }
 
+type Tone = "violet" | "red" | "neutral";
+
 function terminalAccent(status: EscalationStatus): {
-  readonly dotClass: string;
-  readonly textClass: string;
-  readonly borderClass: string;
+  readonly tone: Tone;
   readonly summary: string;
 } {
   switch (status) {
     case "approved":
-      return {
-        dotClass: "bg-[#22C55E]",
-        textClass: "text-[#22C55E]",
-        borderClass: "border-[#22C55E]/25 bg-[#22C55E]/[0.06]",
-        summary: "Request released to the upstream host.",
-      };
+      return { tone: "violet", summary: "Request released to the upstream host." };
     case "edited_and_approved":
-      return {
-        dotClass: "bg-[#22C55E]",
-        textClass: "text-[#22C55E]",
-        borderClass: "border-[#22C55E]/25 bg-[#22C55E]/[0.06]",
-        summary: "Edited request released to the upstream host.",
-      };
+      return { tone: "violet", summary: "Edited request released to the upstream host." };
     case "denied":
-      return {
-        dotClass: "bg-[#EF4444]",
-        textClass: "text-[#EF4444]",
-        borderClass: "border-[#EF4444]/25 bg-[#EF4444]/[0.06]",
-        summary: "Request blocked and rejected.",
-      };
+      return { tone: "red", summary: "Request blocked and rejected." };
     case "timed_out":
-      return {
-        dotClass: "bg-[#EF4444]",
-        textClass: "text-[#EF4444]",
-        borderClass: "border-[#EF4444]/25 bg-[#EF4444]/[0.06]",
-        summary: "TTL expired. Hyperion failed closed and denied this request.",
-      };
+      return { tone: "red", summary: "TTL expired. Hyperion failed closed and denied this request." };
     case "cancelled":
     case "pending":
-      return {
-        dotClass: "bg-[#8B909A]",
-        textClass: "text-[#ECEAE4]",
-        borderClass: "border-[#23262D] bg-[#171A1F]",
-        summary: "Request was cancelled before a decision was recorded.",
-      };
+      return { tone: "neutral", summary: "Request was cancelled before a decision was recorded." };
   }
 }
 
@@ -150,32 +115,28 @@ function ErrorCard<M>(
     hint = "This escalation ID does not exist or has expired from memory.";
   }
 
-  return h.div.class("p-5 sm:p-6 space-y-4").children(
-    h.div.class("space-y-1.5").children(
-      h.div.class("flex items-center gap-2").children(
-        h.span.class("h-2 w-2 rounded-full bg-[#EF4444]"),
-        h.h1.class("text-base font-semibold text-[#ECEAE4]").children(heading)
-      ),
-      h.p.class("font-mono text-xs text-[#EF4444]/90 break-words").children(error.message),
-      h.p.class("text-xs text-[#8B909A] leading-relaxed").children(hint)
+  return h.div.class("space-y-5 p-6 sm:p-7").children(
+    h.div.class("space-y-2.5").children(
+      h.p
+        .class("flex items-center gap-2 font-mono text-[11px] tracking-[0.08em] uppercase text-red")
+        .children(h.span.class("frozen-square"), "error"),
+      h.h1.class("text-[22px] leading-tight font-semibold tracking-[-0.02em] text-fg").children(heading),
+      h.p.class("font-mono text-[12px] break-words text-red").children(error.message),
+      h.p.class("text-[13px] leading-relaxed text-muted").children(hint)
     ),
-    h.div.class("flex flex-wrap items-center gap-2 pt-1").children(
+    h.div.class("flex flex-wrap items-center gap-2").children(
       error.kind === "network"
         ? h.button
             .attr("type", "button")
-            .class(
-              "rounded-lg border border-[#23262D] bg-[#171A1F] px-3.5 py-2 text-xs font-medium text-[#ECEAE4] hover:border-[#363A45] transition cursor-pointer"
-            )
+            .class("btn btn-quiet h-9 px-3.5")
             .on("click", onRetry)
-            .children("Retry")
+            .children("retry")
         : null,
       h.a
         .attr("href", streamHref)
-        .class(
-          "rounded-lg border border-[#23262D] px-3.5 py-2 text-xs text-[#8B909A] hover:text-[#ECEAE4] hover:border-[#363A45] transition"
-        )
+        .class("btn btn-quiet h-9 px-3.5")
         .on("click", () => onNavigate(streamHref), { preventDefault: true })
-        .children("Back to stream")
+        .children("← command stream")
     )
   );
 }
@@ -191,96 +152,86 @@ export function EscalationDetailView<M>(h: Html.H<M>, props: EscalationDetailVie
   const expired = isPending && remainingMs <= 0;
   const paused = isPending && !expired;
 
-  return h.div
-    .class(
-      "min-h-screen bg-[#0B0C0E] text-[#ECEAE4] flex flex-col items-center justify-start sm:justify-center px-3 py-4 sm:px-6 sm:py-8"
-    )
-    .children(
-      h.main
-        .class(
-          "w-full max-w-lg rounded-xl border border-[#23262D] bg-[#121417] overflow-hidden shadow-2xl shadow-black/40"
-        )
-        .children(
-          // Hairline TTL countdown bar (amber while pending, red if expired)
-          isPending
-            ? h.div.class("h-[2px] w-full bg-[#1C1F26]").children(
-                h.div
-                  .class(
-                    expired
-                      ? "h-full bg-[#EF4444] transition-all duration-500"
-                      : "h-full bg-[#F59E0B] transition-all duration-500"
-                  )
-                  .style({ width: `${ttlPct}%` })
-              )
-            : null,
+  const telemetryTop = !detail
+    ? props.loading
+      ? "loading…"
+      : "escalation"
+    : paused
+      ? "frozen · awaiting you"
+      : expired
+        ? "expired · denied"
+        : statusLabel(detail.status).toLowerCase();
 
-          // Minimal Card Top Bar
-          h.header
+  const frameClass = paused
+    ? "reticle frozen"
+    : "reticle frozen-expired";
+
+  return h.div.class("flex min-h-screen flex-col bg-bg text-fg").children(
+    // Top bar: same instrument as the command stream.
+    h.header.class("glass sticky top-0 z-20 border-b border-border").children(
+      h.div.attr("aria-hidden", "true").class("scan-rail"),
+      h.div.class("wrap flex h-16 items-center justify-between gap-4").children(
+        h.div.class("flex min-w-0 items-center gap-5").children(
+          h.div.class("flex items-center gap-2.5").children(
+            HyperionLogo(h, { size: 18, paused }),
+            h.span.class("hidden sm:inline-flex").children(HyperionWordmark(h, 19))
+          ),
+          h.div
+            .attr("role", "status")
             .class(
-              "flex items-center justify-between gap-3 border-b border-[#23262D] px-5 py-3.5"
+              "hidden h-8 min-w-0 flex-col justify-center gap-[5px] border-l border-border pl-4 font-mono text-[10.5px] leading-none tracking-[0.08em] uppercase sm:flex"
             )
             .children(
-              h.div.class("flex items-center gap-2.5 min-w-0").children(
-                HyperionLogo(h, { size: 18, paused }),
-                h.span
-                  .class("text-sm font-medium tracking-tight text-[#ECEAE4]")
-                  .children("hyperion"),
-                props.mock
-                  ? h.span
-                      .class(
-                        "rounded border border-[#23262D] bg-[#171A1F] px-1.5 py-0.5 font-mono text-[10px] text-[#8B909A]"
-                      )
-                      .children("demo")
-                  : null
-              ),
-              detail
-                ? isPending
-                  ? h.div
-                      .class(
-                        expired
-                          ? "font-mono text-xs tabular-nums text-[#EF4444]"
-                          : "font-mono text-xs tabular-nums text-[#F59E0B]"
-                      )
-                      .children(expired ? "Expired" : `${formatRemainingMs(remainingMs)} left`)
-                  : h.span
-                      .class("font-mono text-xs text-[#8B909A]")
-                      .children(statusLabel(detail.status))
-                : h.span.class("font-mono text-[11px] text-[#8B909A] truncate").children(props.id)
-            ),
-
-          // Card Body
-          props.loading && !detail
-            ? h.div
-                .class("px-5 py-10 text-center text-xs text-[#8B909A]")
-                .children("Loading frozen request…")
-            : props.error && !detail
-              ? ErrorCard(h, props.error, props.onRetry, streamHref, props.onNavigate)
-              : detail
-                ? renderCardContent(h, props, detail, expired)
-                : null
+              h.span
+                .class(paused ? "flex items-center gap-1.5 text-red" : "flex items-center gap-1.5 text-soft")
+                .children(
+                  paused
+                    ? h.span.attr("aria-hidden", "true").class("frozen-square h-[6px] w-[6px]")
+                    : h.span.attr("aria-hidden", "true").class("live-dot").attr("data-tone", "idle"),
+                  telemetryTop
+                ),
+              h.span
+                .class("truncate text-muted")
+                .children(props.mock ? `demo · ${props.id}` : props.id)
+            )
         ),
+        h.a
+          .attr("href", streamHref)
+          .class("btn btn-quiet h-9 shrink-0 px-3")
+          .on("click", () => props.onNavigate(streamHref), { preventDefault: true })
+          .children("← command stream")
+      )
+    ),
 
-      // Quiet footer outside the card
-      h.footer
-        .class(
-          "mt-3 flex w-full max-w-lg items-center justify-between px-1 text-[11px] text-[#8B909A]"
-        )
-        .children(
-          h.a
-            .attr("href", streamHref)
-            .class("hover:text-[#ECEAE4] transition")
-            .on("click", () => props.onNavigate(streamHref), { preventDefault: true })
-            .children("← Command stream"),
-          h.span.class("font-mono text-[#4A4D55] truncate max-w-[220px]").children(props.id)
-        )
-    );
+    h.div.class("wrap flex flex-1 justify-center py-8 sm:py-14").children(
+      h.main.class(`w-full max-w-[680px] self-start ${frameClass}`).children(
+        // TTL rail: crimson while frozen.
+        isPending
+          ? h.div.class("ttl-track").children(
+              h.div.class("ttl-fill").style({ width: `${ttlPct}%` })
+            )
+          : null,
+
+        props.loading && !detail
+          ? h.div
+              .class("px-6 py-14 text-center font-mono text-[12px] text-muted")
+              .children("loading frozen request…")
+          : props.error && !detail
+            ? ErrorCard(h, props.error, props.onRetry, streamHref, props.onNavigate)
+            : detail
+              ? renderCardContent(h, props, detail, expired, remainingMs)
+              : null
+      )
+    )
+  );
 }
 
 function renderCardContent<M>(
   h: Html.H<M>,
   props: EscalationDetailViewProps<M>,
   detail: EscalationDetail,
-  expired: boolean
+  expired: boolean,
+  remainingMs: number
 ) {
   const terminal = isTerminalStatus(detail.status);
   const canDecide = !terminal && !expired;
@@ -301,6 +252,7 @@ function renderCardContent<M>(
   const prettyBody = detail.body_preview !== null ? tryPrettyJson(detail.body_preview) : null;
   const headersValidation = props.editMode ? validateHeadersJson(props.editedHeadersText) : null;
   const editValid = headersValidation === null || headersValidation.ok;
+  const destructive = detail.destructive === true;
 
   const hasBody = detail.body_preview !== null && detail.body_preview.length > 0;
   const detailsMeta = [
@@ -308,57 +260,70 @@ function renderCardContent<M>(
     hasBody ? (prettyBody?.isJson ? "JSON body" : "body") : "no body",
   ].join(" · ");
 
-  return h.div.class("divide-y divide-[#23262D]").children(
+  return h.div.class("divide-y divide-border").children(
+    // Status strip: what state this is and how long is left, readable at a glance.
+    canDecide
+      ? h.div.class("flex items-center justify-between gap-4 px-6 py-4 sm:px-7").children(
+          h.p
+            .class("flex items-center gap-2.5 font-mono text-[11px] tracking-[0.08em] uppercase text-red")
+            .children(
+              h.span.attr("aria-hidden", "true").class("frozen-square"),
+              destructive ? "frozen · destructive request" : "frozen · awaiting your decision"
+            ),
+          h.p
+            .attr("aria-label", "Time left before Hyperion denies this request")
+            .class("flex items-baseline gap-1.5 font-mono tabular-nums")
+            .children(
+              h.span
+                .class("text-[22px] leading-none font-medium tracking-[-0.02em] text-red")
+                .children(formatRemainingMs(remainingMs)),
+              h.span.class("text-[11px] tracking-[0.08em] uppercase text-muted").children("left")
+            )
+        )
+      : null,
+
     // Hero + Facts + Primary Actions (or Terminal Confirmation)
-    h.section.class("p-5 space-y-4").children(
-      // Hero
-      h.div.class("space-y-1.5").children(
+    h.section.class("space-y-5 px-6 py-6 sm:px-7").children(
+      h.div.class("space-y-3").children(
         h.h1
-          .class("text-lg sm:text-[21px] font-semibold tracking-tight text-[#ECEAE4] leading-snug")
+          .class("text-[22px] leading-[1.25] font-semibold tracking-[-0.02em] text-fg sm:text-[26px]")
           .children(sanitizeUntrustedLine(intent.headline, MAX_HEADLINE_CHARS)),
         intent.detailLine && isTofu
-          ? h.p.class("text-sm text-[#8B909A] leading-snug break-words").children(intent.detailLine)
+          ? h.p.class("text-[14px] leading-snug break-words text-soft").children(intent.detailLine)
           : null,
         agentDetail !== null
           ? h.p
-              .class("text-sm text-[#8B909A] leading-snug break-words")
+              .class("text-[14px] leading-snug break-words text-soft")
               .children(
                 h.span
                   .class(
-                    "mr-1.5 rounded border border-[#23262D] px-1 py-px font-mono text-[10px] uppercase tracking-wide text-[#8B909A]"
+                    "mr-2 border border-border-strong px-1.5 py-px align-[1px] font-mono text-[10px] tracking-[0.08em] uppercase text-muted"
                   )
                   .children(UNTRUSTED_AGENT_CONTEXT_LABEL),
                 agentDetail
               )
           : null,
-        h.div
-          .class("pt-1 font-mono text-xs text-[#8B909A] break-all")
-          .children(
-            h.span.class("text-[#ECEAE4] font-medium mr-1.5").children(detail.method),
-            `${detail.host}${detail.path}`
-          )
+        h.div.class("flex min-w-0 items-start gap-2.5 pt-1").children(
+          h.span
+            .class(destructive ? "tag tag-red-solid shrink-0" : "tag shrink-0 text-fg")
+            .children(detail.method),
+          h.span
+            .class("min-w-0 pt-[3px] font-mono text-[12.5px] leading-snug break-all text-soft")
+            .children(`${detail.host}${detail.path}`)
+        )
       ),
 
-      // Compact Fact Strip (rule + ghost credentials)
+      // Fact strip (rule + ghost credentials)
       detail.rule_id || detail.ghost_placeholders.length > 0
-        ? h.div.class("flex flex-wrap items-center gap-1.5 pt-0.5").children(
+        ? h.div.class("flex flex-wrap items-center gap-1.5").children(
             detail.rule_id
               ? h.span
                   .attr("title", detail.rule_description ?? detail.rule_id)
-                  .class(
-                    "inline-flex items-center gap-1.5 rounded-md border border-[#23262D] bg-[#171A1F] px-2 py-1 font-mono text-[11px] text-[#8B909A]"
-                  )
-                  .children(
-                    h.span.class("text-[#4A4D55]").children("rule"),
-                    h.span.class("text-[#ECEAE4]").children(detail.rule_id)
-                  )
+                  .class("tag text-fg")
+                  .children(h.span.class("text-quiet").children("rule"), detail.rule_id)
               : null,
             ...detail.ghost_placeholders.map((tok) =>
-              h.span
-                .class(
-                  "inline-flex items-center rounded-md border border-[#23262D] bg-[#171A1F] px-2 py-1 font-mono text-[11px] text-[#ECEAE4]"
-                )
-                .children(tok)
+              h.span.class("tag tag-ghost").children(tok)
             )
           )
         : null,
@@ -366,74 +331,67 @@ function renderCardContent<M>(
       // Submit Error Banner
       props.submitError
         ? h.div
-            .class(
-              "rounded-lg border border-[#EF4444]/30 bg-[#EF4444]/[0.08] px-3.5 py-2.5 space-y-0.5"
-            )
+            .attr("role", "alert")
+            .class("space-y-1 border border-red-line bg-red-wash px-4 py-3")
             .children(
               h.div
-                .class("text-xs font-medium text-[#EF4444]")
+                .class("font-mono text-[11px] tracking-[0.08em] uppercase text-red")
                 .children(
                   props.submitError.status
                     ? `Decision rejected (HTTP ${props.submitError.status})`
                     : "Decision failed"
                 ),
               h.div
-                .class("font-mono text-[11px] text-[#ECEAE4]/85 break-words")
+                .class("font-mono text-[12px] break-words text-soft")
                 .children(props.submitError.message)
             )
         : null,
 
-      // Primary Actions (when pending) OR Terminal Confirmation Card
       canDecide
         ? renderDecisionControls(h, props, headersValidation, editValid)
         : renderTerminalCard(h, detail, expired, props.onCloseWindow)
     ),
 
     // Collapsible Request Details
-    h.section.class("bg-[#101215]").children(
+    h.section.children(
       h.button
         .attr("type", "button")
         .attr("aria-expanded", props.detailsOpen ? "true" : "false")
         .class(
-          "flex w-full items-center justify-between gap-2 px-5 py-3 text-left hover:bg-[#171A1F]/60 transition cursor-pointer"
+          "flex w-full cursor-pointer items-center justify-between gap-2 px-6 py-4 text-left transition-colors hover:bg-white/[0.02] sm:px-7"
         )
         .on("click", props.onToggleDetails)
         .children(
-          h.div.class("flex items-center gap-2 min-w-0").children(
+          h.div.class("flex min-w-0 items-center gap-3").children(
             h.span
-              .class("font-mono text-[11px] text-[#8B909A]")
-              .children(props.detailsOpen ? "▾" : "▸"),
-            h.span.class("text-xs font-medium text-[#ECEAE4]").children("Request details"),
-            h.span.class("font-mono text-[11px] text-[#8B909A]").children(detailsMeta)
+              .attr("aria-hidden", "true")
+              .class("w-3 font-mono text-[11px] text-muted")
+              .children(props.detailsOpen ? "−" : "+"),
+            h.span.class("eyebrow text-soft").children("request details"),
+            h.span.class("font-mono text-[11px] text-muted").children(detailsMeta)
           ),
           detail.body_truncated
-            ? h.span
-                .class("font-mono text-[10px] text-[#F59E0B]")
-                .children("truncated")
+            ? h.span.class("tag py-px text-[10.5px] text-soft").children("truncated")
             : null
         ),
 
       props.detailsOpen
-        ? h.div.class("border-t border-[#23262D] px-5 py-4 space-y-4").children(
+        ? h.div.class("space-y-5 border-t border-border px-6 py-5 sm:px-7").children(
             // Sanitized Headers
             h.div.class("space-y-2").children(
               h.div.class("flex items-center justify-between").children(
-                h.h2.class("text-xs font-medium text-[#8B909A]").children("Sanitized headers"),
-                h.span
-                  .class("font-mono text-[11px] text-[#4A4D55]")
-                  .children(`${headerEntries.length}`)
+                h.h2.class("eyebrow").children("sanitized headers"),
+                h.span.class("font-mono text-[11px] text-quiet").children(`${headerEntries.length}`)
               ),
               headerEntries.length === 0
-                ? h.div.class("font-mono text-xs text-[#4A4D55]").children("No headers captured.")
+                ? h.div.class("font-mono text-[12px] text-quiet").children("No headers captured.")
                 : h.div
-                    .class(
-                      "rounded-lg border border-[#23262D] bg-[#0B0C0E] divide-y divide-[#23262D]/70 font-mono text-[11px]"
-                    )
+                    .class("divide-y divide-border border border-border bg-bg font-mono text-[11.5px]")
                     .children(
                       headerEntries.map(([k, v]) =>
-                        h.div.class("px-3 py-2 space-y-0.5 sm:grid sm:grid-cols-12 sm:gap-2 sm:space-y-0").children(
-                          h.div.class("sm:col-span-4 text-[#8B909A] break-all").children(k),
-                          h.div.class("sm:col-span-8 text-[#ECEAE4]").children(HighlightedValue(h, v))
+                        h.div.class("space-y-0.5 px-3 py-2 sm:grid sm:grid-cols-12 sm:gap-3 sm:space-y-0").children(
+                          h.div.class("break-all text-muted sm:col-span-4").children(k),
+                          h.div.class("text-fg sm:col-span-8").children(HighlightedValue(h, v))
                         )
                       )
                     )
@@ -442,31 +400,27 @@ function renderCardContent<M>(
             // Body Preview
             h.div.class("space-y-2").children(
               h.div.class("flex items-center justify-between gap-2").children(
-                h.h2.class("text-xs font-medium text-[#8B909A]").children("Body preview"),
+                h.h2.class("eyebrow").children("body preview"),
                 prettyBody && prettyBody.isJson
                   ? h.button
                       .attr("type", "button")
-                      .class(
-                        "font-mono text-[11px] text-[#8B909A] hover:text-[#ECEAE4] transition cursor-pointer"
-                      )
+                      .class("cursor-pointer font-mono text-[11px] text-muted transition-colors hover:text-fg")
                       .on("click", props.onToggleRawBody)
-                      .children(props.rawBodyView ? "Pretty" : "Raw")
+                      .children(props.rawBodyView ? "pretty" : "raw")
                   : null
               ),
               detail.body_truncated
                 ? h.div
-                    .class(
-                      "rounded-md border border-[#F59E0B]/25 bg-[#F59E0B]/[0.06] px-3 py-2 text-[11px] text-[#ECEAE4]/85"
-                    )
+                    .class("border border-border-strong px-3 py-2 font-mono text-[11px] text-soft")
                     .children(
                       `Preview truncated at ${MAX_BODY_PREVIEW_BYTES.toLocaleString()} bytes. Submitting an edited body will replace the outbound payload.`
                     )
                 : null,
               !hasBody
-                ? h.div.class("font-mono text-xs text-[#4A4D55]").children("Empty request body.")
+                ? h.div.class("font-mono text-[12px] text-quiet").children("Empty request body.")
                 : h.pre
                     .class(
-                      "max-h-72 overflow-auto rounded-lg border border-[#23262D] bg-[#0B0C0E] p-3 font-mono text-[11px] leading-relaxed text-[#ECEAE4]/90 whitespace-pre-wrap break-words"
+                      "max-h-72 overflow-auto border border-border bg-bg p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-soft"
                     )
                     .children(
                       HighlightedValue(
@@ -488,128 +442,108 @@ function renderDecisionControls<M>(
   editValid: boolean
 ) {
   const destructive = props.detail?.destructive === true;
-  return h.div.class("space-y-3 pt-1").children(
+  return h.div.class("space-y-2.5").children(
     // Primary action row
-    h.div.class("flex flex-wrap items-center gap-2").children(
+    h.div.class("grid grid-cols-2 gap-2.5 sm:grid-cols-[1fr_1fr_auto]").children(
       h.button
         .attr("type", "button")
         .attr("disabled", props.submitting ? "true" : undefined)
-        .class(
-          "flex-1 min-w-[120px] inline-flex items-center justify-center rounded-lg bg-[#ECEAE4] px-4 py-2.5 text-sm font-medium text-[#0B0C0E] hover:bg-white disabled:opacity-50 transition cursor-pointer"
-        )
+        // A destructive request gets no filled "yes": approve and deny carry equal weight.
+        .class(destructive ? "btn btn-cta hud h-12 gap-2 px-3 text-[14px] sm:gap-2.5 sm:px-5" : "btn btn-approve h-12 gap-2 px-3 text-[14px] sm:gap-2.5 sm:px-5")
         .on("click", props.onApprove)
         .children(
-          props.submitting ? "Submitting…" : "Approve",
-          !props.submitting ? KeyHint(h, destructive ? "Shift+A" : "a", true) : null
+          props.submitting ? "submitting…" : "approve",
+          !props.submitting ? KeyHint(h, destructive ? "shift+a" : "a") : null
         ),
       h.button
         .attr("type", "button")
         .attr("disabled", props.submitting ? "true" : undefined)
-        .class(
-          "flex-1 min-w-[104px] inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-[#171A1F] px-4 py-2.5 text-sm font-medium text-[#ECEAE4] hover:border-[#EF4444]/50 hover:text-[#EF4444] disabled:opacity-50 transition cursor-pointer"
-        )
+        .class("btn btn-deny h-12 gap-2 px-3 text-[14px] sm:gap-2.5 sm:px-5")
         .on("click", props.onDeny)
-        .children("Deny", KeyHint(h, "d")),
+        .children("deny", KeyHint(h, "d")),
       h.button
         .attr("type", "button")
         .attr("aria-expanded", props.editMode ? "true" : "false")
-        .class(
-          props.editMode
-            ? "inline-flex items-center justify-center rounded-lg border border-[#F59E0B]/45 bg-[#171A1F] px-3.5 py-2.5 text-sm font-medium text-[#ECEAE4] transition cursor-pointer"
-            : "inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-transparent px-3.5 py-2.5 text-sm font-medium text-[#8B909A] hover:border-[#363A45] hover:text-[#ECEAE4] transition cursor-pointer"
-        )
+        .class("btn btn-quiet col-span-2 h-12 px-5 text-[14px] sm:col-span-1")
         .on("click", props.onToggleEditMode)
-        .children(props.editMode ? "Hide" : "Edit", KeyHint(h, "e"))
+        .children(props.editMode ? "hide" : "edit", KeyHint(h, "e"))
     ),
 
     // Quiet secondary session-scoped approval action
     destructive
-      ? null
-      : h.div.class("flex items-center").children(
-            h.button
-              .attr("type", "button")
-              .attr("disabled", props.submitting ? "true" : undefined)
-              .class(
-                "w-full inline-flex items-center justify-center rounded-lg border border-[#23262D] bg-transparent px-3.5 py-2 text-xs font-medium text-[#8B909A] hover:border-[#363A45] hover:bg-[#171A1F] hover:text-[#ECEAE4] disabled:opacity-50 transition cursor-pointer"
-              )
-              .on("click", props.onApproveSession)
-              .children("Allow for session", KeyHint(h, "s"))
-        ),
+      ? h.p
+          .class("font-mono text-[11px] text-muted")
+          .children("Session approval is disabled for destructive requests. Approving asks you to confirm.")
+      : h.button
+          .attr("type", "button")
+          .attr("disabled", props.submitting ? "true" : undefined)
+          .class("btn btn-quiet h-10 w-full px-4 text-[12.5px]")
+          .on("click", props.onApproveSession)
+          .children("allow for this session", KeyHint(h, "s")),
 
     // Expandable Edit & Reason panel
     props.editMode
-      ? h.div
-          .class("rounded-lg border border-[#23262D] bg-[#0B0C0E] p-3.5 space-y-3")
-          .children(
-            h.div.class("space-y-1").children(
-              h.label
-                .attr("for", "decision-reason")
-                .class("block text-xs text-[#8B909A]")
-                .children("Reason (optional)"),
-              h.input
-                .attr("id", "decision-reason")
-                .attr("type", "text")
-                .attr("placeholder", "e.g. Verified invoice amount")
-                .class(
-                  "w-full rounded-md border border-[#23262D] bg-[#121417] px-3 py-2 text-xs text-[#ECEAE4] placeholder:text-[#4A4D55] focus:border-[#F59E0B]/50 focus:outline-none"
-                )
-                .value(props.reason)
-                .on("input", ({ value }) => props.onReasonChange(value))
-            ),
+      ? h.div.class("mt-2 space-y-4 border border-border-strong bg-bg p-4").children(
+          h.div.class("space-y-1.5").children(
+            h.label
+              .attr("for", "decision-reason")
+              .class("eyebrow block")
+              .children("reason (optional)"),
+            h.input
+              .attr("id", "decision-reason")
+              .attr("type", "text")
+              .attr("placeholder", "e.g. Verified invoice amount")
+              .class("field h-9 bg-surface px-3")
+              .value(props.reason)
+              .on("input", ({ value }) => props.onReasonChange(value))
+          ),
 
-            h.div.class("space-y-1").children(
-              h.div.class("flex items-center justify-between").children(
-                h.label
-                  .attr("for", "edit-headers-json")
-                  .class("text-xs text-[#8B909A]")
-                  .children("Headers (JSON)"),
-                headersValidation && !headersValidation.ok
-                  ? h.span.class("font-mono text-[11px] text-[#EF4444]").children("Invalid JSON")
-                  : h.span.class("font-mono text-[11px] text-[#8B909A]").children("Valid JSON")
-              ),
-              h.textarea
-                .attr("id", "edit-headers-json")
-                .attr("rows", "5")
-                .attr("spellcheck", "false")
-                .class(
-                  headersValidation && !headersValidation.ok
-                    ? "w-full rounded-md border border-[#EF4444]/60 bg-[#121417] p-2.5 font-mono text-[11px] text-[#ECEAE4] focus:outline-none"
-                    : "w-full rounded-md border border-[#23262D] bg-[#121417] p-2.5 font-mono text-[11px] text-[#ECEAE4] focus:border-[#F59E0B]/50 focus:outline-none"
-                )
-                .value(props.editedHeadersText)
-                .on("input", ({ value }) => props.onEditedHeadersChange(value)),
+          h.div.class("space-y-1.5").children(
+            h.div.class("flex items-center justify-between").children(
+              h.label
+                .attr("for", "edit-headers-json")
+                .class("eyebrow")
+                .children("headers (json)"),
               headersValidation && !headersValidation.ok
-                ? h.div.class("font-mono text-[11px] text-[#EF4444]").children(headersValidation.error)
-                : null
+                ? h.span.class("font-mono text-[11px] text-red").children("invalid json")
+                : h.span.class("font-mono text-[11px] text-muted").children("valid json")
             ),
+            h.textarea
+              .attr("id", "edit-headers-json")
+              .attr("rows", "5")
+              .attr("spellcheck", "false")
+              .attr("aria-invalid", headersValidation && !headersValidation.ok ? "true" : "false")
+              .class("field bg-surface p-3 text-[11.5px]")
+              .value(props.editedHeadersText)
+              .on("input", ({ value }) => props.onEditedHeadersChange(value)),
+            headersValidation && !headersValidation.ok
+              ? h.div.class("font-mono text-[11px] text-red").children(headersValidation.error)
+              : null
+          ),
 
-            h.div.class("space-y-1").children(
-              h.label
-                .attr("for", "edit-body-text")
-                .class("block text-xs text-[#8B909A]")
-                .children("Body"),
-              h.textarea
-                .attr("id", "edit-body-text")
-                .attr("rows", "6")
-                .attr("spellcheck", "false")
-                .class(
-                  "w-full rounded-md border border-[#23262D] bg-[#121417] p-2.5 font-mono text-[11px] text-[#ECEAE4] focus:border-[#F59E0B]/50 focus:outline-none"
-                )
-                .value(props.editedBodyText)
-                .on("input", ({ value }) => props.onEditedBodyChange(value))
-            ),
+          h.div.class("space-y-1.5").children(
+            h.label
+              .attr("for", "edit-body-text")
+              .class("eyebrow block")
+              .children("body"),
+            h.textarea
+              .attr("id", "edit-body-text")
+              .attr("rows", "6")
+              .attr("spellcheck", "false")
+              .class("field bg-surface p-3 text-[11.5px]")
+              .value(props.editedBodyText)
+              .on("input", ({ value }) => props.onEditedBodyChange(value))
+          ),
 
-            h.div.class("flex items-center justify-end gap-2 pt-1").children(
-              h.button
-                .attr("type", "button")
-                .attr("disabled", props.submitting || !editValid ? "true" : undefined)
-                .class(
-                  "rounded-lg bg-[#ECEAE4] px-3.5 py-2 text-xs font-medium text-[#0B0C0E] hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
-                )
-                .on("click", props.onEditApprove)
-                .children(props.submitting ? "Applying…" : "Apply edits & approve")
-            )
+          h.div.class("flex items-center justify-end gap-2").children(
+            h.button
+              .attr("type", "button")
+              .attr("disabled", props.submitting || !editValid ? "true" : undefined)
+              .class("btn btn-approve h-10 px-4")
+              .on("click", props.onEditApprove)
+              .children(props.submitting ? "applying…" : "apply edits & approve")
           )
+        )
       : null
   );
 }
@@ -623,36 +557,40 @@ function renderTerminalCard<M>(
   const effectiveStatus: EscalationStatus =
     expired && detail.status === "pending" ? "timed_out" : detail.status;
   const accent = terminalAccent(effectiveStatus);
+  const frame =
+    accent.tone === "violet"
+      ? "border-violet/50 bg-violet-wash"
+      : accent.tone === "red"
+        ? "border-red-line bg-red-wash"
+        : "border-border-strong bg-bg";
+  const ink =
+    accent.tone === "violet" ? "text-violet-lit" : accent.tone === "red" ? "text-red" : "text-soft";
+  const marker =
+    accent.tone === "violet" ? "tick bg-violet-lit" : accent.tone === "red" ? "frozen-square" : "tick";
 
   return h.div
-    .class(`rounded-lg border p-4 space-y-3 ${accent.borderClass}`)
+    .attr("role", "status")
+    .class(`space-y-3 border p-5 ${frame}`)
     .children(
       h.div.class("flex items-center justify-between gap-2").children(
-        h.div.class("flex items-center gap-2").children(
-          h.span.class(`h-2 w-2 rounded-full ${accent.dotClass}`),
-          h.span.class(`text-sm font-semibold ${accent.textClass}`).children(statusLabel(effectiveStatus))
-        ),
+        h.div
+          .class(`flex items-center gap-2.5 font-mono text-[12px] font-medium tracking-[0.08em] uppercase ${ink}`)
+          .children(h.span.class(marker), statusLabel(effectiveStatus)),
         detail.decided_at_ms
-          ? h.span
-              .class("font-mono text-[11px] text-[#8B909A]")
-              .children(formatDateTime(detail.decided_at_ms))
+          ? h.span.class("font-mono text-[11px] text-muted").children(formatDateTime(detail.decided_at_ms))
           : null
       ),
-      h.p.class("text-xs text-[#ECEAE4]/85 leading-relaxed").children(accent.summary),
+      h.p.class("text-[14px] leading-relaxed text-fg").children(accent.summary),
       detail.decision_reason
-        ? h.p
-            .class("font-mono text-[11px] text-[#8B909A]")
-            .children(`Reason: ${detail.decision_reason}`)
+        ? h.p.class("font-mono text-[12px] text-muted").children(`Reason: ${detail.decision_reason}`)
         : null,
       h.div.class("flex items-center justify-between gap-2 pt-1").children(
         h.button
           .attr("type", "button")
-          .class(
-            "inline-flex items-center rounded-md border border-[#23262D] bg-[#121417] px-3 py-1.5 text-xs font-medium text-[#ECEAE4] hover:border-[#363A45] transition cursor-pointer"
-          )
+          .class("btn btn-quiet h-9 px-3.5")
           .on("click", onCloseWindow)
-          .children("Close window", KeyHint(h, "Esc")),
-        h.span.class("text-[11px] text-[#8B909A]").children("You can close this tab")
+          .children("close window", KeyHint(h, "Esc")),
+        h.span.class("text-[12px] text-muted").children("You can close this tab")
       )
     );
 }
