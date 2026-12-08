@@ -5,5 +5,5 @@ export const SECURITY_URL = `${REPO_URL}/blob/main/SECURITY.md`;
 /** The on-site security page (built separately). */
 export const SECURITY_PAGE = "/security";
 export const RED_TEAM_PR = `${REPO_URL}/pull/64`;
-export const RELEASE_URL = `${REPO_URL}/releases/tag/v0.3.2`;
-export const VERSION = "v0.3.2";
+export const RELEASE_URL = `${REPO_URL}/releases/tag/v0.4.0`;
+export const VERSION = "v0.4.0";

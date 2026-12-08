@@ -14,7 +14,7 @@ hyp claude
 
 The agent sees `GH_TOKEN=HYP_GHOST_GITHUB_TOKEN`. When it calls `api.github.com`, Hyperion swaps the real token in on the wire, pinned to that host, and scrubs it back out of every response. When it sends `DELETE /repos/acme/prod`, Hyperion holds that exact request, unsent, until you press approve or deny.
 
-**Current release: [v0.3.2](https://github.com/aetosdios27/hyperion/releases/tag/v0.3.2)** · [Docs](https://docs.runhyperion.dev) · Linux, macOS, Windows · Apache-2.0
+**Current release: [v0.4.0](https://github.com/aetosdios27/hyperion/releases/tag/v0.4.0)** · [Docs](https://docs.runhyperion.dev) · Linux, macOS, Windows · Apache-2.0
 
 ---
 
@@ -80,7 +80,7 @@ hyp doctor --deep          # live loopback probe: CA trust, swap + scrub, SSE fl
 
 ---
 
-## What ships in v0.3.2
+## What ships in v0.4.0
 
 ### Ghost Credentials proxy
 
@@ -241,7 +241,7 @@ methods = ["DELETE"]
 - **Supply chain.** `cargo-deny` gates advisories, licenses, bans and sources on every PR. Release archives for all five targets (`x86_64`/`aarch64` Linux, `x86_64`/`aarch64` macOS, `x86_64` Windows) and `SHA256SUMS.txt` carry SLSA build provenance:
 
   ```bash
-  gh attestation verify hyperion-v0.3.2-<target>.tar.gz --repo aetosdios27/hyperion
+  gh attestation verify hyperion-v0.4.0-<target>.tar.gz --repo aetosdios27/hyperion
   ```
 
 Found a hole? See [`SECURITY.md`](./SECURITY.md). Please report privately.

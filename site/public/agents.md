@@ -2,7 +2,7 @@
 
 Your agent calls real APIs holding **fake keys**. The real ones go on the wire outside the agent. Repo deletes, `DROP TABLE`, anything your policy names **freezes mid-flight** until you approve it.
 
-Hyperion is one Rust binary that runs on your machine. It works with Claude Code, `gh`, `curl` and `psql`, unmodified. Current release: **v0.3.2**. Docs: https://docs.runhyperion.dev.
+Hyperion is one Rust binary that runs on your machine. It works with Claude Code, `gh`, `curl` and `psql`, unmodified. Current release: **v0.4.0**. Docs: https://docs.runhyperion.dev.
 
 ## Install
 
