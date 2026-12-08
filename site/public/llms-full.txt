@@ -76,7 +76,7 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 | `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway (`--tailscale`, `--allow-cidr`, `--notify-desktop`) |
 | `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |
 | `hyp policy status\|trust\|lock` | Pin a repo-local `hyperion.toml` by SHA-256 (anti-tamper) |
-| `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code) |
+| `hyp mcp [install\|detect\|show]` | Notify-only stdio MCP server and client config installer (Claude Code, Codex, OpenCode, Cursor, VS Code, T3 Code, Antigravity `agy`) |
 | `hyp shell hook\|completion\|init` | Shell hook (`zsh`/`bash`/`fish`), completions, and `~/.hyperion` initialization |
 | `hyp status\|audit\|doctor\|update\|uninstall` | Inspection (`--json`), SQLite audit trail, `--deep`/`--fix` diagnostics, verified upgrades, clean removal |
 
