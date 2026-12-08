@@ -44,6 +44,11 @@ irm https://runhyperion.dev/install.ps1 | iex
 ```
 
 ```bash
+# Docker (multi-arch linux/amd64 + linux/arm64)
+docker pull ghcr.io/aetosdios27/hyperion:latest
+```
+
+```bash
 # Agent Skill (Claude Code, Codex, Cursor, OpenCode)
 npx skills add aetosdios27/hyperion
 ```
@@ -127,6 +132,7 @@ Related guards, usable with or without `--strict`:
 ### Leases, containers, operations
 
 ```bash
+hyp --notify-desktop claude                                # native OS alert on freeze (Linux/macOS)
 hyp --scope github:read <agent>                            # every request must fit the scope
 hyp lease mint --subject ci-bot --scope stripe:read --ttl 1h
 hyp lease mint --subject llm-agent --scope custom:api.openai.com:POST:/v1 --max-spend 5.00 --max-tokens 100000

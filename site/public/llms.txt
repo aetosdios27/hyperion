@@ -19,6 +19,12 @@ curl -fsSL https://runhyperion.dev/install.sh | sh
 # Windows (PowerShell)
 irm https://runhyperion.dev/install.ps1 | iex
 
+# Docker (multi-arch linux/amd64 + linux/arm64)
+docker pull ghcr.io/aetosdios27/hyperion:latest
+
+# Agent Skill (Claude Code, Codex, Cursor, OpenCode)
+npx skills add aetosdios27/hyperion
+
 hyp claude                 # run Claude Code behind the local proxy
 hyp --strict claude        # shorthand: hyp -S claude (kernel-enforced sandbox)
 hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
@@ -30,9 +36,9 @@ On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secret
 
 1. **Ghost Credentials:** host-pinned swap in headers and URIs over HTTP/1.1, HTTP/2, HTTPS and WebSocket upgrades; HTTP Basic auth (`curl -u`) decoded and swapped; responses and WebSocket server messages scrubbed for raw, percent, Base64 (incl. phase-shifted Basic), hex, JSON-escaped and reversed forms. TOFU host pinning for custom secrets. LLM request bodies never get substitution.
 2. **Protocol guards:** per-run Ghost Postgres and Ghost Redis loopback proxies (destructive SQL and commands freeze), AWS SigV4 broker (`--aws`), ssh-agent sign gate (`--ssh-agent`), git force-push guard, SNI-checked TLS with opt-in splicing.
-3. **Freeze-and-Escalate:** the exact request is held unsent. Approve, deny, edit (HTTP) or allow for session from an inline terminal drawer (with typed `yes`+Enter destructive gate and 150ms paste guard), tmux popup, floating terminal, embedded dashboard, `--tunnel` card, or Slack / HMAC webhooks. Links are signed and single-use. `hyp mcp` is notify-only and cannot approve.
+3. **Freeze-and-Escalate:** the exact request is held unsent. Approve, deny, edit (HTTP) or allow for session from an inline terminal drawer (with typed `yes`+Enter destructive gate and 150ms paste guard), tmux popup, floating terminal, embedded AMOLED dashboard, `--tunnel` card, native desktop notifications (`--notify-desktop`), or Slack / Discord / `ntfy.sh` / HMAC webhooks. Links are signed and single-use. `hyp mcp` is notify-only and cannot approve.
 4. **`--strict`:** Linux (6.7+, Landlock ABI 4+) private user/network/PID/mount namespaces + Landlock + seccomp; macOS deny-by-default Seatbelt (`sandbox-exec`) that also makes `.git/config` and hooks read-only. Windows fails closed (use WSL 2).
-5. **Deploy & teams:** `hyp --push <cmd>` single-request wire swap for deploy CLIs; TTY-gated `hyp secret export`; `hyp env share` / `hyp env import` signed, encrypted, expiring secret bundles; capability leases (`--scope`); `hyp docker run`; `hyp gateway`.
+5. **Deploy, gateways & budgets:** `hyp --push <cmd>` single-request wire swap for deploy CLIs; TTY-gated `hyp secret export`; `hyp env share` / `hyp env import` signed, encrypted, expiring secret bundles; scoped capability leases (`--scope`) with live token & USD spend limits (`--max-spend`, `--max-tokens`, HTTP 402/429 fail-closed, persisted in SQLite); `hyp docker run`; `hyp gateway --tailscale` and `--allow-cidr <CIDR>` for Tailscale/WireGuard remote agents.
 6. **Operations:** `hyp status`, `hyp doctor --deep|--fix`, `hyp audit`, `hyp update`, `hyp uninstall [--keep-vault]`, `hyp policy trust|lock`, `hyp mcp install`, `hyp shell hook|completion|init`.
 
 ## Known limits

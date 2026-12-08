@@ -35,6 +35,14 @@ splice_unmatched_tls = false
 hosts = ["api.example.com"]
 allow_body = false                  # opt-in only if API requires credentials in request body
 
+[notifications]
+desktop = true                      # native OS alert on freeze (Linux notify-send / macOS osascript)
+slack_webhook_url = "https://hooks.slack.com/services/..."
+discord_webhook_url = "https://discord.com/api/webhooks/..."
+ntfy_url = "https://ntfy.sh/my-hyperion-topic"
+# webhook_url = "https://ops.example.com/hyperion"  # HMAC-SHA256 signed (set via `hyp secret add --webhook`)
+timeout_secs = 5
+
 [[rules]]
 id = "freeze-stripe-charges"
 description = "Require human approval for Stripe charges"
