@@ -5,7 +5,7 @@ description: "Install Hyperion in 10 seconds and run your first protected agent 
 
 ## 1. Install
 
-<Tabs items={['macOS / Linux', 'Homebrew', 'Windows (PowerShell)', 'Cargo (from source)']}>
+<Tabs items={['macOS / Linux', 'Homebrew', 'Windows (PowerShell)', 'Agent Skill', 'Cargo (from source)']}>
 <Tab value="macOS / Linux">
 
 ```bash
@@ -26,6 +26,14 @@ brew install aetosdios27/tap/hyperion
 ```powershell
 irm https://runhyperion.dev/install.ps1 | iex
 ```
+
+</Tab>
+<Tab value="Agent Skill">
+
+```bash
+npx skills add aetosdios27/hyperion
+```
+Installs [`skills/hyperion/SKILL.md`](https://github.com/aetosdios27/hyperion/blob/main/skills/hyperion/SKILL.md) for Claude Code, Codex, Cursor, and OpenCode so agents know how to use `hyp`, Ghost placeholders, `--strict`, spend-capped leases, and Tailscale gateways without asking for raw secrets.
 
 </Tab>
 <Tab value="Cargo (from source)">

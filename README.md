@@ -43,6 +43,11 @@ brew install aetosdios27/tap/hyperion
 irm https://runhyperion.dev/install.ps1 | iex
 ```
 
+```bash
+# Agent Skill (Claude Code, Codex, Cursor, OpenCode)
+npx skills add aetosdios27/hyperion
+```
+
 <details>
 <summary>From source (Rust 1.88+)</summary>
 
