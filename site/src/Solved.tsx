@@ -55,7 +55,6 @@ export function Solved() {
     <Section
       id="solved"
       label="the obvious question"
-      rule={false}
       layout="stack"
       title={
         <>
