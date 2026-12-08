@@ -247,7 +247,7 @@ async fn escalation_notifier_delivers_signed_webhook_and_slack_block_kit() {
     let config = NotificationsConfig {
         webhook_url: Some(format!("{base_mock_url}/webhook")),
         slack_webhook_url: Some(format!("{base_mock_url}/slack")),
-        timeout_secs: 5,
+        ..NotificationsConfig::default()
     };
 
     let notifier = EscalationNotifier::from_config(
@@ -423,6 +423,7 @@ async fn hanging_and_failing_webhooks_timeout_cleanly_without_blocking_coordinat
         webhook_url: Some(format!("{base_mock_url}/hang")),
         slack_webhook_url: Some(format!("{base_mock_url}/fail")),
         timeout_secs: 1,
+        ..NotificationsConfig::default()
     };
 
     let notifier =
@@ -482,8 +483,7 @@ async fn burst_beyond_concurrency_limit_queues_and_delivers_every_escalation() {
 
     let config = NotificationsConfig {
         webhook_url: Some(format!("{base_mock_url}/slow")),
-        slack_webhook_url: None,
-        timeout_secs: 5,
+        ..NotificationsConfig::default()
     };
     let notifier = EscalationNotifier::from_config(config, None, test_secret())
         .expect("create notifier")
@@ -551,6 +551,7 @@ async fn stuck_sink_never_delays_the_other_sink() {
             webhook_url: Some(format!("{base}{webhook_path}")),
             slack_webhook_url: Some(format!("{base}{slack_path}")),
             timeout_secs: 10,
+            ..NotificationsConfig::default()
         };
         let notifier = EscalationNotifier::from_config(config, None, test_secret())
             .expect("create notifier")
@@ -601,8 +602,8 @@ async fn expired_escalation_is_not_sent() {
     let coordinator = new_coordinator();
     let config = NotificationsConfig {
         webhook_url: Some(format!("{base}/hang-first")),
-        slack_webhook_url: None,
         timeout_secs: 3,
+        ..NotificationsConfig::default()
     };
     let notifier = EscalationNotifier::from_config(config, None, test_secret())
         .expect("create notifier")

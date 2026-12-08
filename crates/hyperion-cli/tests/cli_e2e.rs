@@ -2045,6 +2045,100 @@ fn e2e_run_malformed_auto_dotenv_warns_while_explicit_env_file_fails_hard() {
 // Capability Leases: `hyperion lease mint|list|revoke` and `hyperion run --lease-scope`.
 // ---------------------------------------------------------------------------------------
 
+#[test]
+fn lease_budget_mint_list_and_inspect_show_remaining_usage() {
+    let home = tempdir().expect("home");
+    let minted = cli_cmd(home.path())
+        .args([
+            "lease",
+            "mint",
+            "--subject",
+            "agent",
+            "--scope",
+            "custom:api.openai.com:POST:/v1",
+            "--max-spend",
+            "5.00",
+            "--max-tokens",
+            "100",
+            "--json",
+        ])
+        .output()
+        .expect("mint");
+    assert!(
+        minted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let minted: serde_json::Value = serde_json::from_slice(&minted.stdout).expect("mint JSON");
+    let id = minted["id"].as_str().expect("lease ID");
+    let token = minted["token"].as_str().expect("raw token");
+    assert_eq!(minted["budget"]["remaining_usd_micros"], 5_000_000);
+    assert_eq!(minted["budget"]["remaining_tokens"], 100);
+
+    {
+        let ledger = AuditLedger::open(home.path().join("audit.db")).expect("ledger");
+        let usage = hyperion_core::extract_llm_usage(
+            "api.openai.com",
+            "application/json",
+            br#"{"model":"gpt-4o","usage":{"input_tokens":4,"output_tokens":2}}"#,
+        )
+        .expect("usage");
+        ledger
+            .record_lease_usage(&[id.to_owned()], &usage)
+            .expect("record");
+    }
+    let leases = lease_list_json(home.path(), false);
+    let budget = &leases[0]["budget"];
+    assert_eq!(budget["max_spend_usd_micros"], 5_000_000);
+    assert_eq!(budget["max_total_tokens"], 100);
+    assert_eq!(budget["spent_usd_micros"], 30);
+    assert_eq!(budget["spent_tokens"], 6);
+    assert_eq!(budget["remaining_usd_micros"], 4_999_970);
+    assert_eq!(budget["remaining_tokens"], 94);
+
+    let inspected = cli_cmd(home.path())
+        .args(["lease", "inspect", id, "--json"])
+        .output()
+        .expect("inspect");
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let inspected: serde_json::Value =
+        serde_json::from_slice(&inspected.stdout).expect("inspect JSON");
+    assert_eq!(inspected, leases[0]);
+    let listed = cli_cmd(home.path())
+        .args(["lease", "list"])
+        .output()
+        .expect("list");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains("$0.000030 spent, $4.999970 left"));
+    assert!(listed.contains("6 tokens used, 94 left"));
+    assert!(!listed.contains(token) && !inspected.to_string().contains(token));
+
+    for (flag, invalid) in [
+        ("--max-spend", "NaN"),
+        ("--max-spend", "-1"),
+        ("--max-tokens", "18446744073709551616"),
+    ] {
+        let result = cli_cmd(home.path())
+            .args([
+                "lease",
+                "mint",
+                "--subject",
+                "agent",
+                "--scope",
+                "github:read",
+                flag,
+                invalid,
+            ])
+            .output()
+            .expect("invalid mint");
+        assert!(!result.status.success());
+    }
+}
+
 fn lease_list_json(home: &std::path::Path, all: bool) -> Vec<serde_json::Value> {
     let mut args = vec!["lease", "list", "--json"];
     if all {

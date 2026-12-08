@@ -11,7 +11,7 @@ use hyperion_core::protocol::{DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR};
 use hyperion_proxy::CidrNet;
 
 use crate::adapter::HarnessKind;
-use crate::lease_cmd::{parse_lease_ttl, parse_scope_arg};
+use crate::lease_cmd::{parse_lease_ttl, parse_scope_arg, parse_spend_usd};
 use crate::popup::ApprovalSurface;
 
 /// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
@@ -565,6 +565,10 @@ pub struct UpArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
+
     /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
     #[arg(
         long = "surface",
@@ -637,6 +641,10 @@ pub struct GatewayArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
+
     /// Approval prompt surface (auto, terminal, tmux, floating, browser, none).
     #[arg(
         long = "surface",
@@ -670,6 +678,7 @@ impl From<UpArgs> for GatewayArgs {
             relay_addr: args.relay_addr,
             public_url: args.public_url,
             tunnel: args.tunnel,
+            notify_desktop: args.notify_desktop,
             surface: args.surface,
             no_popup: args.no_popup,
         }
@@ -852,6 +861,10 @@ pub struct RunArgs {
     #[arg(long = "tunnel", conflicts_with = "public_url")]
     pub tunnel: bool,
 
+    /// Show native desktop notifications for frozen requests.
+    #[arg(long)]
+    pub notify_desktop: bool,
+
     /// Wrap the target command with `sandbox-agent`.
     #[arg(long, hide = true)]
     pub sandbox_agent: bool,
@@ -948,6 +961,9 @@ pub enum LeaseCommand {
     #[command(visible_alias = "ls")]
     List(LeaseListArgs),
 
+    /// Show one lease, including its budget and remaining allowance.
+    Inspect(LeaseInspectArgs),
+
     /// Revoke a lease; the proxy denies it from the next request on.
     Revoke(LeaseRevokeArgs),
 
@@ -1004,6 +1020,14 @@ pub struct LeaseMintArgs {
     #[arg(long, alias = "lease-ttl", value_name = "DURATION", default_value = "30m", value_parser = parse_lease_ttl)]
     pub ttl: Duration,
 
+    /// Dollar budget for supported LLM APIs, with up to six decimal places.
+    #[arg(long = "max-spend", value_name = "USD", value_parser = parse_spend_usd)]
+    pub max_spend_usd_micros: Option<u64>,
+
+    /// Total input and output token budget for supported LLM APIs.
+    #[arg(long = "max-tokens", value_name = "N")]
+    pub max_total_tokens: Option<u64>,
+
     /// Print the lease (including its one-time token) as JSON.
     #[arg(long)]
     pub json: bool,
@@ -1016,6 +1040,17 @@ pub struct LeaseListArgs {
     pub all: bool,
 
     /// Output leases as JSON (never includes tokens or token hashes).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseInspectArgs {
+    /// Lease ID to inspect (e.g. lease_3f9a...).
+    #[arg(value_name = "LEASE_ID")]
+    pub lease_id: String,
+
+    /// Output lease details as JSON (never includes the token or hash).
     #[arg(long)]
     pub json: bool,
 }

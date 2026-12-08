@@ -43,6 +43,11 @@ brew install aetosdios27/tap/hyperion
 irm https://runhyperion.dev/install.ps1 | iex
 ```
 
+```bash
+# Agent Skill (Claude Code, Codex, Cursor, OpenCode)
+npx skills add aetosdios27/hyperion
+```
+
 <details>
 <summary>From source (Rust 1.88+)</summary>
 
@@ -124,6 +129,8 @@ Related guards, usable with or without `--strict`:
 ```bash
 hyp --scope github:read <agent>                            # every request must fit the scope
 hyp lease mint --subject ci-bot --scope stripe:read --ttl 1h
+hyp lease mint --subject llm-agent --scope custom:api.openai.com:POST:/v1 --max-spend 5.00 --max-tokens 100000
+hyp lease inspect <lease_id>                              # show usage and remaining budget
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 hyp gateway                                                # long-lived split-plane egress gateway
 hyp secret ls                                              # list stored vault keys (never values)
@@ -135,6 +142,8 @@ hyp doctor --fix                                           # repair permissions,
 hyp update                                                 # install the latest verified release (Linux/macOS)
 hyp uninstall --dry-run                                    # see exactly what would be removed
 ```
+
+Lease budgets use token usage reported by the Anthropic Messages, OpenAI Chat Completions and Responses, and Gemini APIs. The proxy stores token counts and estimated USD charges in SQLite. Once either limit is reached, later requests using the lease receive HTTP 402 for dollars or 429 for tokens. In-flight requests can finish and exceed the remaining allowance. Responses without usage data or outside the inspection limits can go unmetered. Dollar charges use built-in token rates and may differ from provider invoices.
 
 `hyp uninstall` removes the local CA, vault, OS keyring entries, data directory, the `hyp hook` lines in `.zshrc`/`.bashrc`/`config.fish`, and the installed binaries. `--keep-vault` keeps your secrets and scopes, `--keep-binary` keeps `hyp`, `--yes` skips the prompt.
 
@@ -236,12 +245,6 @@ methods = ["DELETE"]
   ```
 
 Found a hole? See [`SECURITY.md`](./SECURITY.md). Please report privately.
-
----
-
-## Not shipped yet
-
-- Live token and dollar spend limits per lease.
 
 ---
 

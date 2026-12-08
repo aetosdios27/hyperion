@@ -17,6 +17,7 @@ pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 pub mod redis_proxy;
+mod spend;
 pub mod ssh_agent;
 
 pub use aws_broker::{
@@ -49,7 +50,8 @@ pub use lease::{
 pub use notify::{
     EVENT_ESCALATION_CREATED, EscalationNotifier, EscalationWebhookPayload,
     MAX_CONCURRENT_NOTIFICATIONS, NOTIFIER_USER_AGENT, SIGNATURE_HEADER, TIMESTAMP_HEADER,
-    build_slack_payload, build_webhook_payload, compute_webhook_signature, redact_url_for_log,
+    build_discord_payload, build_slack_payload, build_webhook_payload, compute_webhook_signature,
+    redact_url_for_log,
 };
 pub use pg_proxy::{PgProxyConfig, PgProxyHandle, start_pg_proxy};
 pub use proxy::{
