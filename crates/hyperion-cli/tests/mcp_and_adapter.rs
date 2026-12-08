@@ -452,7 +452,7 @@ fn detect_harnesses_uses_env_vars_and_config_dirs() {
     );
 
     let detections = detect_harnesses_with(Some(home.path()), cwd.path(), &env);
-    assert_eq!(detections.len(), 6);
+    assert_eq!(detections.len(), HarnessKind::ALL.len());
 
     let by_kind = |k: HarnessKind| {
         detections
@@ -467,12 +467,13 @@ fn detect_harnesses_uses_env_vars_and_config_dirs() {
     assert!(!by_kind(HarnessKind::Cursor).detected);
     assert!(by_kind(HarnessKind::VsCode).detected);
     assert!(by_kind(HarnessKind::T3).detected);
+    assert!(!by_kind(HarnessKind::Antigravity).detected);
     assert!(by_kind(HarnessKind::T3).notes.contains("tmux"));
     assert!(by_kind(HarnessKind::T3).notes.contains("Hyprland"));
 }
 
 #[test]
-fn render_adapter_config_covers_all_six_harnesses() {
+fn render_adapter_config_covers_all_harnesses() {
     let bin = "/usr/local/bin/hyperion";
     let url = "http://127.0.0.1:8788";
 
@@ -505,7 +506,12 @@ fn render_adapter_config_covers_all_six_harnesses() {
         !claude_hooks.contains("Elicitation"),
         "no elicitation hook: approvals are out-of-band"
     );
-    for kind in [HarnessKind::T3, HarnessKind::Cursor, HarnessKind::Claude] {
+    for kind in [
+        HarnessKind::T3,
+        HarnessKind::Cursor,
+        HarnessKind::Claude,
+        HarnessKind::Antigravity,
+    ] {
         let snippet = render_adapter_config(kind, bin, url);
         assert!(snippet.notes.contains("out-of-band"), "{kind:?}");
         assert!(!snippet.notes.contains("elicitation"), "{kind:?}");
