@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import Scritto from "@scritto/react";
-import { useCopy } from "./InstallCommand";
+import { useCopy, useEdgeFade } from "./InstallCommand";
 import { RELEASE_URL, REPO_URL, SECURITY_PAGE, VERSION } from "./links";
 
 const METHODS = [
@@ -27,39 +27,6 @@ const METHODS = [
 ] as const;
 
 type MethodId = (typeof METHODS)[number]["id"];
-
-/** Fades a horizontally scrolling line at whichever edge still hides text. */
-function useEdgeFade<T extends HTMLElement>(key: string) {
-  const ref = useRef<T>(null);
-  const [edges, setEdges] = useState({ start: false, end: false });
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.scrollLeft = 0;
-    const update = () => {
-      const max = el.scrollWidth - el.clientWidth;
-      setEdges({ start: el.scrollLeft > 1, end: max - el.scrollLeft > 1 });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    el.addEventListener("scroll", update, { passive: true });
-    return () => {
-      ro.disconnect();
-      el.removeEventListener("scroll", update);
-    };
-  }, [key]);
-
-  const fade = 40;
-  const mask =
-    edges.start || edges.end
-      ? `linear-gradient(to right, ${edges.start ? `transparent, #000 ${fade}px` : "#000"}, ${
-          edges.end ? `#000 calc(100% - ${fade}px), transparent` : "#000"
-        })`
-      : undefined;
-  return { ref, style: mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined };
-}
 
 function CommandBar({ command }: { command: string }) {
   const { copied, copy, ref } = useCopy(command);
