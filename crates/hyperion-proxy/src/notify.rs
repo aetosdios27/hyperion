@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::header::{CONTENT_TYPE, USER_AGENT};
-use http::{Method, Request};
+use http::{HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use hudsucker::hyper_util::client::legacy::Client;
 use hudsucker::hyper_util::client::legacy::connect::HttpConnector;
@@ -17,6 +19,8 @@ use hyperion_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use tokio::process::Command;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -27,7 +31,7 @@ use crate::escalate::{EscalationCoordinator, current_time_ms};
 type HmacSha256 = Hmac<Sha256>;
 type NotifierHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// Maximum number of concurrent outbound notification HTTP requests in flight per sink.
+/// Maximum number of concurrent notification deliveries in flight per sink.
 pub const MAX_CONCURRENT_NOTIFICATIONS: usize = 8;
 
 /// `User-Agent` header sent on all outbound notification requests.
@@ -45,6 +49,10 @@ pub const EVENT_ESCALATION_CREATED: &str = "escalation.created";
 const MAX_FIELD_CHARS: usize = 2_048;
 const SLACK_SECTION_FIELD_MAX_CHARS: usize = 2_000;
 const MAX_RESPONSE_DRAIN_BYTES: usize = 4_096;
+const FREEZE_TITLE: &str = "Hyperion: Request Frozen";
+const DESKTOP_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const DESKTOP_CONTEXT_MAX_CHARS: usize = 200;
 
 /// Secret-free JSON payload sent to generic webhook sinks on `EscalationCreated`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,18 +111,12 @@ pub fn build_webhook_payload(
         _ => None,
     };
 
-    let sanitized_path = escalation
-        .path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(&escalation.path);
-
     EscalationWebhookPayload {
         event: EVENT_ESCALATION_CREATED.to_owned(),
         escalation_id: escalation.id.clone(),
         method: truncate_chars(&escalation.method, 64),
         host: truncate_chars(&escalation.host, 512),
-        path: truncate_chars(sanitized_path, MAX_FIELD_CHARS),
+        path: truncate_chars(notification_path(&escalation.path), MAX_FIELD_CHARS),
         rule_id: escalation
             .rule_id
             .as_deref()
@@ -283,6 +285,188 @@ fn slack_code_field(label: &str, value: &str) -> String {
     format!("{prefix}{escaped}`")
 }
 
+/// Builds a Discord webhook embed with scrubbed request metadata and an optional review link.
+pub fn build_discord_payload(payload: &EscalationWebhookPayload) -> serde_json::Value {
+    let mut embed = serde_json::json!({
+        "title": FREEZE_TITLE,
+        "color": 0xff4d5a,
+        "fields": [
+            discord_field("Method", &payload.method, 64),
+            discord_field("Host", &payload.host, 500),
+            discord_field("Path", notification_path(&payload.path), 500),
+            discord_field("Rule", &notification_rule(payload), 500),
+            discord_field("Ghost placeholders", &notification_placeholders(payload), 500)
+        ],
+        "footer": { "text": hyperion_core::UNTRUSTED_AGENT_CONTEXT_LABEL }
+    });
+    if let Some(url) = &payload.approval_url {
+        // Discord makes the embed title clickable when the embed has a URL.
+        embed["url"] = serde_json::json!(url);
+    }
+    serde_json::json!({
+        "embeds": [embed],
+        "allowed_mentions": { "parse": [] }
+    })
+}
+
+fn discord_field(name: &str, value: &str, max_chars: usize) -> serde_json::Value {
+    // Keep Markdown and links inside one inline code span. With at most 500 Unicode
+    // scalars and two delimiters, even astral text fits Discord's 1024-unit field limit.
+    let value = hyperion_core::sanitize_untrusted_line(value, max_chars)
+        .replace('`', "′")
+        .replace('\\', "＼");
+    let value = if value.is_empty() {
+        "—".to_owned()
+    } else {
+        format!("`{value}`")
+    };
+    serde_json::json!({"name": name, "value": value})
+}
+
+fn notification_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn notification_rule(payload: &EscalationWebhookPayload) -> String {
+    let rule = [
+        payload.rule_id.as_deref(),
+        payload.rule_description.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|part| hyperion_core::sanitize_untrusted_line(part, 240))
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" — ");
+    if rule.is_empty() {
+        "unmatched".to_owned()
+    } else {
+        rule
+    }
+}
+
+fn notification_placeholders(payload: &EscalationWebhookPayload) -> String {
+    const MAX_PLACEHOLDERS: usize = 6;
+    if payload.ghost_placeholders.is_empty() {
+        return "none".to_owned();
+    }
+    let mut placeholders = payload
+        .ghost_placeholders
+        .iter()
+        .take(MAX_PLACEHOLDERS)
+        .map(|name| hyperion_core::sanitize_untrusted_line(name, 74))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if payload.ghost_placeholders.len() > MAX_PLACEHOLDERS {
+        placeholders.push_str(", …");
+    }
+    placeholders
+}
+
+fn build_ntfy_request(
+    builder: http::request::Builder,
+    payload: &EscalationWebhookPayload,
+) -> Result<Request<Full<Bytes>>, http::Error> {
+    let mut builder = builder
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("Title", FREEZE_TITLE)
+        .header("Priority", "high")
+        .header("Tags", "rotating_light,lock");
+    if let Some(url) = &payload.approval_url {
+        let mut click = HeaderValue::from_str(url)?;
+        click.set_sensitive(true);
+        builder = builder.header("Click", click);
+    }
+
+    let method = hyperion_core::sanitize_untrusted_line(&payload.method, 32);
+    let host = hyperion_core::sanitize_untrusted_line(&payload.host, 128);
+    let path = hyperion_core::sanitize_untrusted_line(notification_path(&payload.path), 256);
+    let rule = hyperion_core::sanitize_untrusted_line(&notification_rule(payload), 128);
+    let placeholders = notification_placeholders(payload);
+    let body = format!(
+        "Request ({}): {method} {host}{path}\nRule: {rule}\nGhost placeholders: {placeholders}",
+        hyperion_core::UNTRUSTED_AGENT_CONTEXT_LABEL
+    );
+    builder.body(Full::new(Bytes::from(body)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn desktop_summary(payload: &EscalationWebhookPayload) -> String {
+    let context = format!(
+        "{} {}{}",
+        payload.method,
+        payload.host,
+        notification_path(&payload.path)
+    );
+    let context = hyperion_core::sanitize_untrusted_line(&context, DESKTOP_CONTEXT_MAX_CHARS);
+    format!(
+        "Request ({}): {context}. Review in Hyperion.",
+        hyperion_core::UNTRUSTED_AGENT_CONTEXT_LABEL
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_command(payload: &EscalationWebhookPayload) -> Command {
+    // Freedesktop notification bodies support markup. Render request metadata as text.
+    let body = desktop_summary(payload)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut cmd = Command::new("notify-send");
+    cmd.args([
+        "--app-name=Hyperion",
+        "--urgency=critical",
+        "--",
+        FREEZE_TITLE,
+        &body,
+    ]);
+    cmd
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn desktop_applescript(body: &str) -> String {
+    // Escape literal delimiters after removing line breaks, controls and terminal escapes.
+    let body = hyperion_core::sanitize_untrusted_line(body, 300)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("display notification \"{body}\" with title \"{FREEZE_TITLE}\"")
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_command(payload: &EscalationWebhookPayload) -> Command {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e")
+        .arg(desktop_applescript(&desktop_summary(payload)));
+    cmd
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn deliver_desktop(payload: &EscalationWebhookPayload, timeout: Duration) {
+    let child = desktop_command(payload)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(err) => {
+            debug!(error_kind = ?err.kind(), "desktop notification command unavailable");
+            return;
+        }
+    };
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(_) => debug!("desktop notification command failed"),
+        Err(_) => debug!("desktop notification command timed out"),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+async fn deliver_desktop(_payload: &EscalationWebhookPayload, _timeout: Duration) {
+    debug!("desktop notifications are unavailable on this platform");
+}
+
 /// Computes `sha256=<lowercase_hex>` HMAC-SHA256 signature over `"<timestamp_secs>.<body>"`.
 pub fn compute_webhook_signature(secret: &[u8], timestamp_secs: u64, body: &[u8]) -> String {
     let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
@@ -325,28 +509,38 @@ pub fn redact_url_for_log(raw_url: &str) -> String {
 
 /// Asynchronous outbound notification dispatcher for Freeze-and-Escalate events.
 ///
-/// Subscribes to [`EscalationCoordinator::subscribe`] and dispatches signed generic webhooks
-/// and/or Slack Block Kit messages with strict per-request timeouts. Each sink has its own
+/// Subscribes to [`EscalationCoordinator::subscribe`] and dispatches webhook or native desktop
+/// notifications with strict delivery timeouts. Each sink has its own
 /// delivery permits and queue, so a slow or stuck sink never delays the other. A queued
 /// notification is dropped once its escalation expires or is no longer pending. Failures are
 /// logged (with URL paths redacted) and never stall or crash the proxy.
 pub struct EscalationNotifier {
     sinks: Vec<Sink>,
     public_base_url: Option<String>,
+    local_base_url: Option<String>,
     client: NotifierHttpClient,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SinkKind {
-    Webhook,
-    Slack,
+    Webhook {
+        url: Uri,
+        signing_secret: Arc<SecretValue>,
+    },
+    Slack(Uri),
+    Discord(Uri),
+    Ntfy(Uri),
+    Desktop,
 }
 
 impl SinkKind {
-    const fn as_str(self) -> &'static str {
+    const fn as_str(&self) -> &'static str {
         match self {
-            Self::Webhook => "webhook",
-            Self::Slack => "slack",
+            Self::Webhook { .. } => "webhook",
+            Self::Slack(_) => "slack",
+            Self::Discord(_) => "discord",
+            Self::Ntfy(_) => "ntfy",
+            Self::Desktop => "desktop",
         }
     }
 }
@@ -355,9 +549,6 @@ impl SinkKind {
 #[derive(Clone)]
 struct Sink {
     kind: SinkKind,
-    url: String,
-    /// HMAC key for the generic webhook; Slack incoming webhooks are not signed.
-    signing_secret: Option<Arc<SecretValue>>,
     timeout: Duration,
     /// Deliveries allowed in flight at once.
     delivery_permits: Arc<Semaphore>,
@@ -380,24 +571,18 @@ impl EscalationNotifier {
         hyperion_core::validate_notifications_config(&config)
             .map_err(|err| ProxyError::ProxyServer(err.to_string()))?;
 
-        if let Some(ref url) = config.webhook_url
-            && url.parse::<http::Uri>().is_err()
-        {
-            return Err(ProxyError::ProxyServer(
-                "invalid notifications.webhook_url: failed to parse URI".to_owned(),
-            ));
-        }
-        if let Some(ref url) = config.slack_webhook_url
-            && url.parse::<http::Uri>().is_err()
-        {
-            return Err(ProxyError::ProxyServer(
-                "invalid notifications.slack_webhook_url: failed to parse URI".to_owned(),
-            ));
-        }
+        let parse_uri = |field, url: &str| {
+            url.parse::<Uri>().map_err(|_| {
+                ProxyError::ProxyServer(format!(
+                    "invalid notifications.{field}: failed to parse URI"
+                ))
+            })
+        };
 
         let timeout = Duration::from_secs(config.timeout_secs);
-        let mut sinks = Vec::with_capacity(2);
+        let mut sinks = Vec::with_capacity(5);
         if let Some(url) = config.webhook_url {
+            let url = parse_uri("webhook_url", &url)?;
             let Some(secret) = signing_secret.filter(|secret| !secret.is_empty()) else {
                 return Err(ProxyError::ProxyServer(
                     "notifications.webhook_url requires a webhook signing secret; run `hyp notify set-secret`"
@@ -405,14 +590,32 @@ impl EscalationNotifier {
                 ));
             };
             sinks.push(Sink::new(
-                SinkKind::Webhook,
-                url,
-                Some(Arc::new(secret)),
+                SinkKind::Webhook {
+                    url,
+                    signing_secret: Arc::new(secret),
+                },
                 timeout,
             ));
         }
-        if let Some(url) = config.slack_webhook_url {
-            sinks.push(Sink::new(SinkKind::Slack, url, None, timeout));
+        for (field, url, kind) in [
+            (
+                "slack_webhook_url",
+                config.slack_webhook_url,
+                SinkKind::Slack as fn(Uri) -> SinkKind,
+            ),
+            (
+                "discord_webhook_url",
+                config.discord_webhook_url,
+                SinkKind::Discord,
+            ),
+            ("ntfy_url", config.ntfy_url, SinkKind::Ntfy),
+        ] {
+            if let Some(url) = url {
+                sinks.push(Sink::new(kind(parse_uri(field, &url)?), timeout));
+            }
+        }
+        if config.desktop {
+            sinks.push(Sink::new(SinkKind::Desktop, timeout.min(DESKTOP_TIMEOUT)));
         }
 
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -427,6 +630,7 @@ impl EscalationNotifier {
         Ok(Self {
             sinks,
             public_base_url,
+            local_base_url: None,
             client,
         })
     }
@@ -437,7 +641,13 @@ impl EscalationNotifier {
         self
     }
 
-    /// Overrides each sink's concurrent outbound notification requests (clamped to `>= 1`).
+    /// Sets the loopback approval link fallback used by Slack and signed generic webhooks.
+    pub fn with_local_base_url(mut self, local_base_url: Option<String>) -> Self {
+        self.local_base_url = local_base_url;
+        self
+    }
+
+    /// Overrides each sink's concurrent deliveries (clamped to `>= 1`).
     pub fn with_max_concurrent(mut self, max_concurrent: usize) -> Self {
         for sink in &mut self.sinks {
             sink.delivery_permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
@@ -490,24 +700,12 @@ impl EscalationNotifier {
         coordinator: &Arc<EscalationCoordinator>,
         tasks: &mut JoinSet<()>,
     ) {
-        let payload = build_webhook_payload(escalation, self.public_base_url.as_deref());
+        let payload = Arc::new(build_webhook_payload(
+            escalation,
+            self.public_base_url.as_deref(),
+        ));
+        let mut local_payload = None;
         for sink in &self.sinks {
-            let body = match sink.kind {
-                SinkKind::Webhook => serde_json::to_vec(&payload),
-                SinkKind::Slack => serde_json::to_vec(&build_slack_payload(&payload)),
-            };
-            let body = match body {
-                Ok(body) => Bytes::from(body),
-                Err(err) => {
-                    warn!(
-                        sink = sink.kind.as_str(),
-                        escalation_id = %payload.escalation_id,
-                        error = %err,
-                        "failed to serialize escalation notification payload"
-                    );
-                    continue;
-                }
-            };
             let Ok(queue_slot) = Arc::clone(&sink.queue_slots).try_acquire_owned() else {
                 warn!(
                     sink = sink.kind.as_str(),
@@ -516,12 +714,21 @@ impl EscalationNotifier {
                 );
                 continue;
             };
+            let payload =
+                if self.public_base_url.is_none()
+                    && matches!(sink.kind, SinkKind::Webhook { .. } | SinkKind::Slack(_))
+                    && let Some(base) = self.local_base_url.as_deref()
+                {
+                    Arc::clone(local_payload.get_or_insert_with(|| {
+                        Arc::new(build_webhook_payload(escalation, Some(base)))
+                    }))
+                } else {
+                    Arc::clone(&payload)
+                };
             tasks.spawn(sink.clone().deliver(
                 self.client.clone(),
                 Arc::clone(coordinator),
-                payload.escalation_id.clone(),
-                payload.expires_at_ms,
-                body,
+                payload,
                 queue_slot,
             ));
         }
@@ -529,34 +736,27 @@ impl EscalationNotifier {
 }
 
 impl Sink {
-    fn new(
-        kind: SinkKind,
-        url: String,
-        signing_secret: Option<Arc<SecretValue>>,
-        timeout: Duration,
-    ) -> Self {
+    fn new(kind: SinkKind, timeout: Duration) -> Self {
         Self {
             kind,
-            url,
-            signing_secret,
             timeout,
             delivery_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_NOTIFICATIONS)),
             queue_slots: Arc::new(Semaphore::new(MAX_PENDING_ESCALATIONS)),
         }
     }
 
-    /// Waits for a delivery permit (never past the escalation's expiry), then posts `body`
+    /// Waits for a delivery permit (never past the escalation's expiry), then notifies
     /// unless the escalation has expired or is no longer pending.
     async fn deliver(
         self,
         client: NotifierHttpClient,
         coordinator: Arc<EscalationCoordinator>,
-        escalation_id: String,
-        expires_at_ms: u64,
-        body: Bytes,
+        payload: Arc<EscalationWebhookPayload>,
         _queue_slot: OwnedSemaphorePermit,
     ) {
         let sink_kind = self.kind.as_str();
+        let escalation_id = &payload.escalation_id;
+        let expires_at_ms = payload.expires_at_ms;
         let until_expiry = Duration::from_millis(expires_at_ms.saturating_sub(current_time_ms()));
         let permit = tokio::select! {
             permit = Arc::clone(&self.delivery_permits).acquire_owned() => permit.ok(),
@@ -564,7 +764,7 @@ impl Sink {
         };
         if permit.is_none()
             || current_time_ms() >= expires_at_ms
-            || !coordinator.is_pending(&escalation_id)
+            || !coordinator.is_pending(escalation_id)
         {
             debug!(
                 sink = sink_kind,
@@ -573,30 +773,46 @@ impl Sink {
             );
             return;
         }
-        let target = redact_url_for_log(&self.url);
-
-        let mut req_builder = Request::builder()
-            .method(Method::POST)
-            .uri(&self.url)
-            .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, NOTIFIER_USER_AGENT);
-
-        if let Some(ref secret) = self.signing_secret {
-            let ts = current_unix_secs();
-            let sig = compute_webhook_signature(secret.expose().as_bytes(), ts, &body);
-            req_builder = req_builder
-                .header(TIMESTAMP_HEADER, ts.to_string())
-                .header(SIGNATURE_HEADER, sig);
+        match &self.kind {
+            SinkKind::Desktop => deliver_desktop(&payload, self.timeout).await,
+            SinkKind::Webhook { url, .. }
+            | SinkKind::Slack(url)
+            | SinkKind::Discord(url)
+            | SinkKind::Ntfy(url) => self.deliver_http(client, url, &payload).await,
         }
+    }
 
-        let req = match req_builder.body(Full::new(body)) {
-            Ok(req) => req,
-            Err(err) => {
+    async fn deliver_http(
+        &self,
+        client: NotifierHttpClient,
+        url: &Uri,
+        payload: &EscalationWebhookPayload,
+    ) {
+        let sink_kind = self.kind.as_str();
+        let escalation_id = &payload.escalation_id;
+        let target = redact_url_for_log(&url.to_string());
+        let builder = Request::builder()
+            .method(Method::POST)
+            .uri(url.clone())
+            .header(USER_AGENT, NOTIFIER_USER_AGENT);
+        let request = match &self.kind {
+            SinkKind::Webhook { signing_secret, .. } => {
+                build_json_request(builder, payload, Some(signing_secret))
+            }
+            SinkKind::Slack(_) => build_json_request(builder, &build_slack_payload(payload), None),
+            SinkKind::Discord(_) => {
+                build_json_request(builder, &build_discord_payload(payload), None)
+            }
+            SinkKind::Ntfy(_) => build_ntfy_request(builder, payload).ok(),
+            SinkKind::Desktop => None,
+        };
+        let req = match request {
+            Some(req) => req,
+            None => {
                 warn!(
                     sink = sink_kind,
                     target = %target,
                     escalation_id = %escalation_id,
-                    error = %err,
                     "failed to build outbound notification request"
                 );
                 return;
@@ -643,12 +859,11 @@ impl Sink {
                     "outbound escalation notification returned non-success status"
                 );
             }
-            Ok(Err(err)) => {
+            Ok(Err(_)) => {
                 warn!(
                     sink = sink_kind,
                     target = %target,
                     escalation_id = %escalation_id,
-                    error = %err,
                     "outbound escalation notification request failed"
                 );
             }
@@ -663,6 +878,25 @@ impl Sink {
             }
         }
     }
+}
+
+fn build_json_request(
+    mut builder: http::request::Builder,
+    payload: &impl Serialize,
+    signing_secret: Option<&SecretValue>,
+) -> Option<Request<Full<Bytes>>> {
+    let body = serde_json::to_vec(payload).ok()?;
+    if let Some(secret) = signing_secret {
+        let ts = current_unix_secs();
+        let sig = compute_webhook_signature(secret.expose().as_bytes(), ts, &body);
+        builder = builder
+            .header(TIMESTAMP_HEADER, ts.to_string())
+            .header(SIGNATURE_HEADER, sig);
+    }
+    builder
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .ok()
 }
 
 fn current_unix_secs() -> u64 {
@@ -775,6 +1009,14 @@ mod tests {
         assert_eq!(
             redact_url_for_log("https://user:pass@hooks.example.com/secret"),
             "https://hooks.example.com"
+        );
+        assert_eq!(
+            redact_url_for_log("https://discord.com/api/webhooks/123/PRIVATE_TOKEN"),
+            "https://discord.com"
+        );
+        assert_eq!(
+            redact_url_for_log("https://ntfy.example.com:8443/PRIVATE_TOPIC?auth=PRIVATE_TOKEN"),
+            "https://ntfy.example.com:8443"
         );
         assert_eq!(redact_url_for_log("not-a-url"), "<redacted-url>");
     }
@@ -909,19 +1151,249 @@ mod tests {
     }
 
     #[test]
+    fn discord_has_one_embed_with_request_fields_and_optional_review_link() {
+        let mut escalation = sample_escalation();
+        escalation
+            .path
+            .push_str("?api_key=PRIVATE_QUERY#PRIVATE_FRAGMENT");
+        let payload = build_webhook_payload(&escalation, Some("https://relay.example.com"));
+        let discord = build_discord_payload(&payload);
+        assert_eq!(
+            discord,
+            serde_json::json!({
+                "embeds": [{
+                    "title": "Hyperion: Request Frozen",
+                    "color": 0xff4d5a,
+                    "url": "https://relay.example.com/escalate/esc_abc123?token=tok.secret",
+                    "fields": [
+                        {"name": "Method", "value": "`POST`"},
+                        {"name": "Host", "value": "`api.stripe.com`"},
+                        {"name": "Path", "value": "`/v1/charges`"},
+                        {"name": "Rule", "value": "`freeze-stripe-charges — Require approval for Stripe charges`"},
+                        {"name": "Ghost placeholders", "value": "`HYP_GHOST_STRIPE_SECRET_KEY`"}
+                    ],
+                    "footer": {"text": "untrusted agent context"}
+                }],
+                "allowed_mentions": {"parse": []}
+            })
+        );
+
+        let discord = build_discord_payload(&build_webhook_payload(&escalation, None));
+        assert!(discord["embeds"][0].get("url").is_none());
+        assert!(!discord.to_string().contains("tok.secret"));
+    }
+
+    #[test]
+    fn discord_sanitizes_text_and_bounds_utf16_field_lengths() {
+        let mut payload = build_webhook_payload(&sample_escalation(), None);
+        payload.method = "\u{1b}[31mPOST\r\n@everyone\u{202e}\u{200b}".to_owned();
+        payload.host = "\u{1b}]0;HIDDEN\u{07}api.example.com`\\".to_owned();
+        payload.path = format!("/{}?token=PRIVATE_QUERY", "🧪".repeat(1100));
+        payload.rule_description = Some("`\\\n".repeat(1000));
+        payload.ghost_placeholders = (0..100)
+            .map(|n| format!("HYP_GHOST_{n:03}_{}", "a".repeat(80)))
+            .collect();
+        let discord = build_discord_payload(&payload);
+        let fields = discord["embeds"][0]["fields"].as_array().expect("fields");
+        assert_eq!(fields[0]["value"], "`POST @everyone`");
+        assert_eq!(fields[1]["value"], "`api.example.com′＼`");
+        let path = fields[2]["value"].as_str().expect("path");
+        assert!(path.starts_with("`/🧪"));
+        assert!(path.ends_with("…`"));
+        assert!(
+            fields[4]["value"]
+                .as_str()
+                .expect("placeholders")
+                .ends_with(", …`")
+        );
+        for field in fields {
+            let value = field["value"].as_str().expect("value");
+            assert!(value.encode_utf16().count() <= 1024);
+            assert_eq!(value.matches('`').count(), 2);
+            assert!(!value.contains(['\\', '\r', '\n', '\u{1b}', '\u{202e}', '\u{200b}']));
+        }
+        assert!(!discord.to_string().contains("PRIVATE_QUERY"));
+        assert!(!discord.to_string().contains("HIDDEN"));
+    }
+
+    #[tokio::test]
+    async fn ntfy_posts_plain_text_and_only_sets_click_for_a_review_link() {
+        let mut escalation = sample_escalation();
+        escalation.path = "/v1/charges\r\n\u{1b}[2J#PRIVATE_FRAGMENT?PRIVATE_QUERY".to_owned();
+        for base in [None, Some("https://relay.example.com")] {
+            let payload = build_webhook_payload(&escalation, base);
+            let request = build_ntfy_request(
+                Request::post("https://ntfy.example.com/topic")
+                    .header(USER_AGENT, NOTIFIER_USER_AGENT),
+                &payload,
+            )
+            .expect("valid ntfy request");
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.uri(), "https://ntfy.example.com/topic");
+            let headers = request.headers();
+            assert_eq!(headers[CONTENT_TYPE], "text/plain; charset=utf-8");
+            assert_eq!(headers["title"], "Hyperion: Request Frozen");
+            assert_eq!(headers["priority"], "high");
+            assert_eq!(headers["tags"], "rotating_light,lock");
+            assert!(!headers.contains_key(SIGNATURE_HEADER));
+            if base.is_some() {
+                assert_eq!(
+                    headers["click"],
+                    "https://relay.example.com/escalate/esc_abc123?token=tok.secret"
+                );
+                assert!(headers["click"].is_sensitive());
+                assert!(!format!("{headers:?}").contains("tok.secret"));
+            } else {
+                assert!(!headers.contains_key("click"));
+            }
+            let body = request
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            assert_eq!(
+                body,
+                "Request (untrusted agent context): POST api.stripe.com/v1/charges\nRule: freeze-stripe-charges — Require approval for Stripe charges\nGhost placeholders: HYP_GHOST_STRIPE_SECRET_KEY"
+            );
+        }
+
+        let mut payload = build_webhook_payload(&escalation, None);
+        payload.approval_url = Some("https://relay.example.com/\r\nInjected: header".to_owned());
+        assert!(build_ntfy_request(Request::post("https://ntfy.sh/topic"), &payload).is_err());
+
+        payload.approval_url = None;
+        payload.method = "🧪".repeat(400);
+        payload.host = payload.method.clone();
+        payload.path = payload.method.clone();
+        payload.rule_id = Some(payload.method.clone());
+        payload.ghost_placeholders = vec![payload.method.clone(); 100];
+        let request = build_ntfy_request(Request::post("https://ntfy.sh/topic"), &payload)
+            .expect("bounded ntfy request");
+        let body = request
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(body.len() <= 4096);
+        assert!(std::str::from_utf8(&body).expect("UTF-8").contains('…'));
+    }
+
+    #[test]
+    fn desktop_applescript_confines_quotes_and_backslashes_to_one_literal() {
+        let script =
+            desktop_applescript("\\\"\r\ndo shell script \"id\"\u{2028}--\u{1b}[31m\u{202e}\0");
+        assert_eq!(
+            script,
+            r#"display notification "\\\" do shell script \"id\" --" with title "Hyperion: Request Frozen""#
+        );
+
+        let bounded = desktop_applescript(&"\\\"".repeat(600));
+        let argument = bounded
+            .strip_prefix("display notification \"")
+            .expect("prefix")
+            .strip_suffix("\" with title \"Hyperion: Request Frozen\"")
+            .expect("suffix");
+        assert!(argument.chars().count() <= 600);
+        assert!(argument.ends_with('…'));
+    }
+
+    #[test]
+    fn desktop_summary_is_bounded_and_omits_query_and_approval_tokens() {
+        let mut escalation = sample_escalation();
+        escalation.path = format!("/{}?PRIVATE_QUERY#PRIVATE_FRAGMENT", "🧪".repeat(1024));
+        let mut payload = build_webhook_payload(&escalation, Some("https://relay.example.com"));
+        payload.method = "\u{1b}[31mPOST\r\n".to_owned();
+        let summary = desktop_summary(&payload);
+        assert!(summary.starts_with("Request (untrusted agent context): POST api.stripe.com/"));
+        let context = summary
+            .strip_prefix("Request (untrusted agent context): ")
+            .expect("prefix")
+            .strip_suffix(". Review in Hyperion.")
+            .expect("suffix");
+        assert_eq!(context.chars().count(), DESKTOP_CONTEXT_MAX_CHARS);
+        assert!(context.ends_with('…'));
+        assert!(!summary.contains(['\n', '\r', '\u{1b}']));
+        for secret in [
+            "PRIVATE_QUERY",
+            "PRIVATE_FRAGMENT",
+            "tok.secret",
+            "relay.example.com",
+        ] {
+            assert!(!summary.contains(secret));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_notification_escapes_markup_and_passes_arguments_directly() {
+        let mut payload = build_webhook_payload(&sample_escalation(), None);
+        payload.path = "/<b>request&</b>".to_owned();
+        let command = desktop_command(&payload);
+        assert_eq!(command.as_std().get_program(), "notify-send");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--app-name=Hyperion",
+                "--urgency=critical",
+                "--",
+                FREEZE_TITLE,
+                "Request (untrusted agent context): POST api.stripe.com/&lt;b&gt;request&amp;&lt;/b&gt;. Review in Hyperion."
+            ]
+        );
+    }
+
+    #[test]
+    fn new_sinks_use_independent_bounded_delivery_and_require_no_signing_secret() {
+        let config = NotificationsConfig {
+            discord_webhook_url: Some("https://discord.com/api/webhooks/123/token".to_owned()),
+            ntfy_url: Some("https://ntfy.sh/topic".to_owned()),
+            desktop: true,
+            timeout_secs: 10,
+            ..NotificationsConfig::default()
+        };
+        let notifier = EscalationNotifier::from_config(config, None, None).expect("valid sinks");
+        let [discord, ntfy, desktop] = notifier.sinks.as_slice() else {
+            panic!("expected three sinks");
+        };
+        assert!(matches!(discord.kind, SinkKind::Discord(_)));
+        assert!(matches!(ntfy.kind, SinkKind::Ntfy(_)));
+        assert!(matches!(desktop.kind, SinkKind::Desktop));
+        assert_eq!(discord.timeout, Duration::from_secs(10));
+        assert_eq!(ntfy.timeout, Duration::from_secs(10));
+        assert_eq!(desktop.timeout, DESKTOP_TIMEOUT);
+        let _discord_permits = discord
+            .delivery_permits
+            .try_acquire_many(MAX_CONCURRENT_NOTIFICATIONS as u32)
+            .expect("delivery permits");
+        assert_eq!(discord.delivery_permits.available_permits(), 0);
+        for sink in [ntfy, desktop] {
+            assert_eq!(
+                sink.delivery_permits.available_permits(),
+                MAX_CONCURRENT_NOTIFICATIONS
+            );
+            assert_eq!(
+                sink.queue_slots.available_permits(),
+                MAX_PENDING_ESCALATIONS
+            );
+        }
+    }
+
+    #[test]
     fn from_config_validates_urls_and_timeout_even_when_constructed_directly() {
         let secret = || Some(SecretValue::new("whsec_unit"));
         let bad_http = NotificationsConfig {
             webhook_url: Some("http://hooks.example.com/plain".to_owned()),
-            slack_webhook_url: None,
-            timeout_secs: 5,
+            ..NotificationsConfig::default()
         };
         assert!(EscalationNotifier::from_config(bad_http, None, secret()).is_err());
 
         let bad_timeout = NotificationsConfig {
             webhook_url: Some("https://hooks.example.com/ok".to_owned()),
-            slack_webhook_url: None,
             timeout_secs: 0,
+            ..NotificationsConfig::default()
         };
         assert!(EscalationNotifier::from_config(bad_timeout, None, secret()).is_err());
     }
@@ -931,7 +1403,7 @@ mod tests {
         let webhook = NotificationsConfig {
             webhook_url: Some("https://hooks.example.com/ok".to_owned()),
             slack_webhook_url: Some("https://hooks.slack.com/services/T0/B0/X".to_owned()),
-            timeout_secs: 5,
+            ..NotificationsConfig::default()
         };
         for missing in [None, Some(SecretValue::new(""))] {
             let Err(err) = EscalationNotifier::from_config(webhook.clone(), None, missing) else {
@@ -946,9 +1418,8 @@ mod tests {
 
         // Slack incoming webhooks are not signed, so Slack alone needs no secret.
         let slack_only = NotificationsConfig {
-            webhook_url: None,
             slack_webhook_url: Some("https://hooks.slack.com/services/T0/B0/X".to_owned()),
-            timeout_secs: 5,
+            ..NotificationsConfig::default()
         };
         assert!(EscalationNotifier::from_config(slack_only, None, None).is_ok());
     }

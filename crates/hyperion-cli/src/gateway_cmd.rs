@@ -110,6 +110,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
+        notify_desktop: args.notify_desktop,
         surface,
         vault: loaded_env.vault,
         session_lease_id: None,

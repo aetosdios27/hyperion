@@ -257,6 +257,7 @@ pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 relay_addr: None,
                 public_url: None,
                 tunnel: false,
+                notify_desktop: false,
                 sandbox_agent: false,
                 no_pty: false,
                 ssh_agent: false,
@@ -1106,6 +1107,7 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) relay_addr: Option<SocketAddr>,
     pub(crate) public_url: Option<&'a str>,
     pub(crate) tunnel: bool,
+    pub(crate) notify_desktop: bool,
     pub(crate) surface: ResolvedSurface,
     pub(crate) vault: Arc<dyn SecretVault>,
     /// Capability Lease every proxied request must satisfy (`hyp run --scope`).
@@ -1411,21 +1413,19 @@ pub(crate) async fn start_daemon_with_options(
     let policy = loaded_policy.engine;
     // v0.4 force-push guard: pin `git` to an absolute path before any child can run.
     let _ = hyperion_proxy::git_guard::pin_git_binary();
-    let notifications_cfg = policy
-        .notifications()
-        .filter(|cfg| cfg.has_any_sink())
-        .cloned();
-    let notify_signing_secret = match notifications_cfg {
-        Some(ref cfg) if cfg.webhook_url.is_some() => {
-            Some(load_notify_signing_secret(params.vault.as_ref())?)
-        }
-        _ => None,
+    let mut notifications_cfg = policy.notifications().cloned().unwrap_or_default();
+    notifications_cfg.desktop |= params.notify_desktop;
+    let notify_signing_secret = if notifications_cfg.webhook_url.is_some() {
+        Some(load_notify_signing_secret(params.vault.as_ref())?)
+    } else {
+        None
     };
     // Validate and initialize the outbound notifier (including http::Uri parsing and TLS setup)
     // BEFORE binding listeners or starting servers so a malformed URL fails closed instead of
     // silently disabling notifications.
     let notifier = notifications_cfg
-        .map(|cfg| EscalationNotifier::from_config(cfg, None, notify_signing_secret))
+        .has_any_sink()
+        .then(|| EscalationNotifier::from_config(notifications_cfg, None, notify_signing_secret))
         .transpose()
         .context("failed to initialize escalation notifier")?;
     // `load_or_generate` reads the CA under `ca.lock`, so a concurrent rotation can never hand
@@ -1621,19 +1621,25 @@ pub(crate) async fn start_daemon_with_options(
     };
 
     let control_url = format!("http://{bound_control_addr}");
-    let base_url = if let Some(ref tunnel) = tunnel {
-        tunnel.public_url().trim_end_matches('/').to_owned()
-    } else if let Some(url) = params.public_url {
-        url.trim_end_matches('/').to_owned()
-    } else {
-        control_url.clone()
-    };
+    let public_base_url = tunnel
+        .as_ref()
+        .map(|tunnel| tunnel.public_url())
+        .or(params.public_url)
+        .map(|url| url.trim_end_matches('/').to_owned());
+    let base_url = public_base_url
+        .clone()
+        .unwrap_or_else(|| control_url.clone());
     let notifier_task = notifier.map(|notifier| {
-        tokio::spawn(notifier.with_public_base_url(Some(base_url.clone())).run(
-            Arc::clone(&coordinator),
-            coordinator.subscribe(),
-            shutdown_tx.subscribe(),
-        ))
+        tokio::spawn(
+            notifier
+                .with_public_base_url(public_base_url)
+                .with_local_base_url(Some(control_url.clone()))
+                .run(
+                    Arc::clone(&coordinator),
+                    coordinator.subscribe(),
+                    shutdown_tx.subscribe(),
+                ),
+        )
     });
 
     let feed = term::Feed::spawn_with_surface(
@@ -1814,6 +1820,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
         relay_addr: args.relay_addr,
         public_url: args.public_url.as_deref(),
         tunnel: args.tunnel,
+        notify_desktop: args.notify_desktop,
         surface,
         vault: loaded_env.vault,
         session_lease_id: None,
@@ -2046,6 +2053,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             relay_addr: args.relay_addr,
             public_url: args.public_url.as_deref(),
             tunnel: args.tunnel,
+            notify_desktop: args.notify_desktop,
             surface,
             vault,
             session_lease_id: session_lease.as_ref().map(SessionLease::id),

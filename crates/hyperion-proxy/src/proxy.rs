@@ -2505,7 +2505,7 @@ impl HyperionDaemon {
     }
 
     /// Configures the public base URL used to construct approval links in outbound
-    /// escalation notifications (defaults to `http://<control_addr>` when unset).
+    /// escalation notifications. Slack and signed webhooks fall back to the control address.
     pub fn with_public_base_url(mut self, public_base_url: impl Into<String>) -> Self {
         self.public_base_url = Some(public_base_url.into());
         self
@@ -2550,21 +2550,22 @@ impl HyperionDaemon {
         // start rather than send unsigned notifications.
         let notifier = match self.shared.policy.notifications() {
             Some(cfg) if cfg.has_any_sink() => {
-                let base_url = self.public_base_url.clone().or_else(|| {
-                    control_listener
-                        .local_addr()
-                        .ok()
-                        .map(|addr| format!("http://{addr}"))
-                });
+                let local_base_url = control_listener
+                    .local_addr()
+                    .ok()
+                    .map(|addr| format!("http://{addr}"));
                 let signing_secret = cfg
                     .webhook_url
                     .as_ref()
                     .and_then(|_| self.shared.vault.get(NOTIFY_SIGNING_SECRET_KEY).ok());
-                Some(EscalationNotifier::from_config(
-                    cfg.clone(),
-                    base_url,
-                    signing_secret,
-                )?)
+                Some(
+                    EscalationNotifier::from_config(
+                        cfg.clone(),
+                        self.public_base_url,
+                        signing_secret,
+                    )?
+                    .with_local_base_url(local_base_url),
+                )
             }
             _ => None,
         };

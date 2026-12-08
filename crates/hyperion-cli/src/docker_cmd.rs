@@ -340,6 +340,7 @@ pub async fn cmd_docker_run(
             relay_addr: args.relay_addr,
             public_url: args.public_url.as_deref(),
             tunnel: args.tunnel,
+            notify_desktop: false,
             surface,
             vault,
             session_lease_id: Some(session_lease.id()),

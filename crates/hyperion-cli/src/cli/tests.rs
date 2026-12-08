@@ -14,6 +14,21 @@ fn run(args: &[&str]) -> RunArgs {
 }
 
 #[test]
+fn desktop_notifications_are_opt_in_for_run_and_gateway() {
+    assert!(run(&["run", "--notify-desktop", "--", "claude"]).notify_desktop);
+    assert!(run(&["--notify-desktop", "claude"]).notify_desktop);
+    assert!(!run(&["run", "--", "claude", "--notify-desktop"]).notify_desktop);
+    assert!(
+        matches!(parse(&["gateway", "--notify-desktop"]).command, Command::Gateway(args) if args.notify_desktop)
+    );
+    assert!(matches!(parse(&["gateway"]).command, Command::Gateway(args) if !args.notify_desktop));
+    let Command::Up(args) = parse(&["up", "--gateway", "--notify-desktop"]).command else {
+        panic!("expected up command");
+    };
+    assert!(GatewayArgs::from(args).notify_desktop);
+}
+
+#[test]
 fn shorthand_accepts_run_flags_before_the_child() {
     let args = run(&["--strict", "claude"]);
     assert!(args.strict);
