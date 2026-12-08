@@ -122,7 +122,7 @@ export function SandboxWall() {
                             key={`p${i}-${run}-${mode}`}
                             d={full.d}
                             len={full.len}
-                            color={strict ? "rgb(255 255 255 / 0.55)" : AMBER}
+                            color={strict ? RED : AMBER}
                             duration={strict ? 0.75 : 0.95}
                             delay={i * 0.12}
                             dash={16}
