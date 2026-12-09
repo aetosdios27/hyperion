@@ -307,7 +307,11 @@ fn hyp_hook_generates_scripts_for_zsh_bash_and_fish() {
         );
         assert!(
             script.contains("HYP_GHOST_"),
-            "{shell} hook script must detect HYP_GHOST_ in .env"
+            "{shell} hook script must detect ghost placeholders"
+        );
+        assert!(
+            script.contains(".env.local"),
+            "{shell} hook script must consider .env.local"
         );
         for shim in ["claude", "codex", "gh", "curl"] {
             assert!(
@@ -315,5 +319,68 @@ fn hyp_hook_generates_scripts_for_zsh_bash_and_fish() {
                 "{shell} hook script must define shim for `{shim}`"
             );
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hyp_hook_wraps_shims_with_only_a_ghosted_env_local() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempdir().expect("tempdir for home");
+    let cwd = tempdir().expect("tempdir for cwd");
+    let bin = tempdir().expect("tempdir for fake binaries");
+    for (name, body) in [("hyp", "echo \"WRAPPED:$*\""), ("gh", "echo \"DIRECT:$*\"")] {
+        let executable = bin.path().join(name);
+        fs::write(&executable, format!("#!/bin/sh\n{body}\n")).expect("write fake binary");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("make fake binary executable");
+    }
+    let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("build test PATH");
+    fs::write(cwd.path().join(".env.local"), "API_KEY=HYP_GHOST_OPENAI\n")
+        .expect("write ghosted .env.local");
+
+    for (shell, flags) in [
+        ("zsh", &["-f"][..]),
+        ("bash", &["--noprofile", "--norc"][..]),
+        ("fish", &["--no-config"][..]),
+    ] {
+        let hook = cli_cmd(home.path(), cwd.path())
+            .args(["hook", shell])
+            .output()
+            .expect("generate shell hook");
+        assert!(hook.status.success(), "failed to generate {shell} hook");
+        let script = String::from_utf8(hook.stdout).expect("UTF-8 shell hook");
+        let output = match Command::new(shell)
+            .args(flags)
+            .arg("-c")
+            .arg(format!("{script}\ngh pr list"))
+            .current_dir(cwd.path())
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .env_remove("BASH_ENV")
+            .env_remove("HYPERION_ACTIVE")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && shell != "bash" => {
+                eprintln!("skipping {shell} hook execution: shell unavailable");
+                continue;
+            }
+            Err(err) => panic!("failed to run {shell}: {err}"),
+        };
+        assert!(
+            output.status.success(),
+            "{shell} hook failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "WRAPPED:run -- gh pr list",
+            "{shell} hook must wrap gh when only .env.local exists"
+        );
     }
 }

@@ -17,7 +17,11 @@ const ZSH_HOOK_SCRIPT: &str = r#"# Hyperion zero-friction shell hook for Zsh
 _HYPERION_DIR_GHOSTED=0
 
 _hyperion_dir_has_ghost_env() {
-  [ -f .env ] && command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' .env 2>/dev/null
+  local _env_file=.env
+  if [ ! -f "$_env_file" ]; then
+    _env_file=.env.local
+  fi
+  [ -f "$_env_file" ] && command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' "$_env_file" 2>/dev/null
 }
 
 _hyperion_check_dir() {
@@ -64,7 +68,11 @@ _HYPERION_DIR_GHOSTED=0
 _HYPERION_LAST_PWD=""
 
 _hyperion_dir_has_ghost_env() {
-  [ -f .env ] && command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' .env 2>/dev/null
+  local _env_file=.env
+  if [ ! -f "$_env_file" ]; then
+    _env_file=.env.local
+  fi
+  [ -f "$_env_file" ] && command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' "$_env_file" 2>/dev/null
 }
 
 _hyperion_check_dir() {
@@ -125,7 +133,11 @@ const FISH_HOOK_SCRIPT: &str = r#"# Hyperion zero-friction shell hook for Fish
 set -g _HYPERION_DIR_GHOSTED 0
 
 function _hyperion_dir_has_ghost_env
-    test -f .env; and command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' .env 2>/dev/null
+    set -l _env_file .env
+    if not test -f "$_env_file"
+        set _env_file .env.local
+    end
+    test -f "$_env_file"; and command grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' "$_env_file" 2>/dev/null
 end
 
 function _hyperion_check_dir --on-variable PWD
@@ -200,8 +212,7 @@ mod tests {
     use super::*;
 
     const EXPECTED_SHIMS: &[&str] = &["claude", "codex", "opencode", "aider", "gh", "curl"];
-    const EXPECTED_GHOST_ENV_GREP: &str =
-        "grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' .env";
+    const EXPECTED_GHOST_ENV_GREP: &str = r#"grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=.*HYP_GHOST_' "$_env_file""#;
 
     #[test]
     fn all_shells_contain_required_guards_and_shims() {
@@ -217,7 +228,11 @@ mod tests {
             );
             assert!(
                 script.contains(EXPECTED_GHOST_ENV_GREP),
-                "{shell:?} script missing strict .env assignment regex"
+                "{shell:?} script missing strict dotenv assignment regex"
+            );
+            assert!(
+                script.contains(".env.local"),
+                "{shell:?} script missing .env.local fallback"
             );
             assert!(
                 script.contains("hyp run --"),
@@ -318,8 +333,10 @@ HYPERION_ACTIVE=1 gh pr list
 # 3. Comment-only .env edit takes effect immediately (no wrap)
 printf '# HYP_GHOST_OPENAI\n# export API_KEY=HYP_GHOST_OPENAI\n' > .env
 gh pr list
-# 4. In-place edit adding export assignment takes effect immediately (wraps)
-printf '  export API_KEY=HYP_GHOST_OPENAI\n' > .env
+# 4. A ghosted .env.local only takes effect after .env is removed
+printf '  export API_KEY=HYP_GHOST_OPENAI\n' > .env.local
+gh pr list
+rm .env
 gh pr list
 "#,
             bin = bin_dir.display(),
@@ -345,6 +362,7 @@ gh pr list
             vec![
                 "PC=_hyperion_prompt_hook;existing_hook",
                 "WRAPPED:run -- gh pr list",
+                "DIRECT:pr list",
                 "DIRECT:pr list",
                 "DIRECT:pr list",
                 "WRAPPED:run -- gh pr list",
