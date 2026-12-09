@@ -20,7 +20,7 @@ use anyhow::{Result, bail};
 use clap::CommandFactory;
 use hyperion_core::{
     AuditLedger, DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR, GHOST_PLACEHOLDER_PREFIX, LedgerError,
-    NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, parse_config_toml, parse_dotenv,
+    NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, parse_config_toml,
 };
 use hyperion_proxy::{CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
 use serde::Serialize;
@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::cli::{Cli, CompletionArgs, DoctorArgs, HookArgs, StatusArgs, VersionArgs};
-use crate::env_cmd::{Classification, classify};
+use crate::env_cmd::{DotenvLineStatus, inspect_dotenv_lines};
 use crate::hook_cmd::{HookShell, render_hook_script};
 use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::storage::{
@@ -1263,44 +1263,45 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
         if let Some((dotenv_name, dotenv_path)) = dotenv_candidate {
             let dotenv_label = format!("./{dotenv_name}");
             match read_bounded_zeroizing_string(&dotenv_path, MAX_DOTENV_READ_BYTES) {
-                Ok(raw) => match parse_dotenv(&raw) {
+                Ok(raw) => match inspect_dotenv_lines(&raw) {
                     Ok(entries) => {
-                        let exposed = entries
-                            .iter()
-                            .filter(|(key, val)| {
-                                let v = val.expose();
-                                !v.is_empty()
-                                    && !v.starts_with(GHOST_PLACEHOLDER_PREFIX)
-                                    && matches!(classify(key, v), Classification::Secret(_))
-                            })
-                            .count();
-                        let missing_ghosts: Vec<String> =
-                            if let Some(ref vault_keys) = vault_keys_set {
-                                entries
-                                    .iter()
-                                    .filter_map(|(_, val)| {
-                                        let v = val.expose().trim();
-                                        if v.starts_with(GHOST_PLACEHOLDER_PREFIX)
-                                            && !vault_keys.contains(v)
-                                        {
-                                            Some(v.to_owned())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
+                        let mut exposed_keys = Vec::new();
+                        let mut missing_ghosts = Vec::new();
+                        for entry in entries {
+                            match entry {
+                                DotenvLineStatus::Plaintext {
+                                    key,
+                                    classification,
+                                } if classification.is_secret() => {
+                                    exposed_keys.push(key);
+                                }
+                                DotenvLineStatus::Ghosted { placeholder, .. }
+                                    if vault_keys_set
+                                        .as_ref()
+                                        .is_some_and(|keys| !keys.contains(&placeholder)) =>
+                                {
+                                    missing_ghosts.push(placeholder);
+                                }
+                                _ => {}
+                            }
+                        }
 
+                        let exposed = exposed_keys.len();
                         if exposed > 0 {
+                            let preview = exposed_keys
+                                .iter()
+                                .take(3)
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let message = format!(
+                                "{dotenv_label} contains {exposed} plaintext secret{} not yet ghosted ({preview})",
+                                if exposed == 1 { "" } else { "s" }
+                            );
                             checks.push(DoctorCheck {
                                 id: "dotenv".to_owned(),
                                 status: CheckStatus::Warn,
-                                message: format!(
-                                    "{dotenv_label} contains {exposed} plaintext secret{} not yet ghosted",
-                                    if exposed == 1 { "" } else { "s" }
-                                ),
+                                message,
                                 remediation: Some("hyp env ghost".to_owned()),
                             });
                         } else if !missing_ghosts.is_empty() {

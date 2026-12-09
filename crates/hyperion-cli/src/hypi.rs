@@ -19,10 +19,10 @@ use anstyle::{Color, RgbColor, Style};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use hyperion_core::{GHOST_PLACEHOLDER_PREFIX, parse_dotenv};
+use hyperion_core::GHOST_PLACEHOLDER_PREFIX;
 use zeroize::Zeroizing;
 
-use crate::env_cmd::{Classification, classify};
+use crate::env_cmd::{DotenvLineStatus, inspect_dotenv_lines};
 use crate::storage::{
     DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME, open_vault_readonly, resolve_data_dir,
 };
@@ -573,7 +573,7 @@ pub fn inspect_folder_state(cwd: &Path, data_dir: &Path) -> FolderState {
             vault_secret_count: vault_keys.len(),
         };
     };
-    let Ok(entries) = parse_dotenv(&raw) else {
+    let Ok(entries) = inspect_dotenv_lines(&raw) else {
         return FolderState::NoDotenv {
             vault_secret_count: vault_keys.len(),
         };
@@ -583,19 +583,22 @@ pub fn inspect_folder_state(cwd: &Path, data_dir: &Path) -> FolderState {
     let mut missing_keys = Vec::new();
     let mut present_count = 0usize;
 
-    for (key, val) in &entries {
-        let v = val.expose().trim();
-        if v.is_empty() {
-            continue;
-        }
-        if v.starts_with(GHOST_PLACEHOLDER_PREFIX) {
-            if vault_keys.contains(v) {
-                present_count += 1;
-            } else {
-                missing_keys.push(term::ghost_name(v).to_owned());
+    for entry in entries {
+        match entry {
+            DotenvLineStatus::Ghosted { placeholder, .. } => {
+                if vault_keys.contains(&placeholder) {
+                    present_count += 1;
+                } else {
+                    missing_keys.push(term::ghost_name(&placeholder).to_owned());
+                }
             }
-        } else if matches!(classify(key, v), Classification::Secret(_)) {
-            exposed_keys.push(key.clone());
+            DotenvLineStatus::Plaintext {
+                key,
+                classification,
+            } if classification.is_secret() => {
+                exposed_keys.push(key);
+            }
+            DotenvLineStatus::Plaintext { .. } => {}
         }
     }
 
@@ -944,6 +947,64 @@ mod tests {
             }
             other => panic!("expected MissingVaultKeys, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn detects_postgres_and_redis_uri_placeholders() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            concat!(
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL@127.0.0.1:5432/db\n",
+                "REDIS_URL=redis://:HYP_GHOST_REDIS_URL@127.0.0.1:6379/0\n",
+            ),
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(
+                state,
+                FolderState::MissingVaultKeys { .. } | FolderState::Protected { .. }
+            ),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn reports_plaintext_duplicate_even_when_last_assignment_is_ghosted() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            "API_KEY=real_secret\nAPI_KEY=HYP_GHOST_API_KEY\n",
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(&state, FolderState::ExposedSecrets { exposed_keys, .. } if exposed_keys == &["API_KEY"]),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn reports_only_env_key_for_malformed_placeholders() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            concat!(
+                "FOO=HYP_GHOST_FOO secret_tail\n",
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL%20secret_tail@127.0.0.1:5432/db\n",
+            ),
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(&state, FolderState::ExposedSecrets { exposed_keys, .. } if exposed_keys == &["FOO", "DATABASE_URL"]),
+            "{state:?}"
+        );
+        assert!(!format!("{state:?}").contains("secret_tail"));
     }
 
     #[test]

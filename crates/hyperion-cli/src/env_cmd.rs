@@ -5,9 +5,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    DEFAULT_PG_PROXY_PORT, EnvFileError, SecretValue, SecretVault, VaultError,
-    build_ghost_postgres_dsn, env_key_to_ghost_placeholder, extract_ghost_pg_placeholder,
-    is_ghost_postgres_dsn, is_valid_placeholder, parse_postgres_dsn,
+    DEFAULT_PG_PROXY_PORT, EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretValue, SecretVault,
+    VaultError, build_ghost_postgres_dsn, env_key_to_ghost_placeholder, is_valid_placeholder,
+    parse_postgres_dsn, parse_redis_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -50,6 +50,8 @@ impl Classification {
 /// Why an assignment was classified as a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretSignal {
+    /// A value beginning with the ghost prefix that fails placeholder validation.
+    MalformedPlaceholder,
     /// The value starts with a known credential format (`sk_live_`, `ghp_`, `AKIA`, a PEM header).
     ValueFormat,
     /// The value is a URL with an embedded password (`scheme://user:pass@host`).
@@ -63,6 +65,7 @@ pub enum SecretSignal {
 impl SecretSignal {
     pub fn label(self) -> &'static str {
         match self {
+            Self::MalformedPlaceholder => "malformed ghost placeholder",
             Self::ValueFormat => "known credential format",
             Self::UrlCredentials => "URL with password",
             Self::HighEntropy => "random-looking value",
@@ -231,6 +234,9 @@ const RULES: &[(Matcher, Classification)] = &[
 
 /// Classifies one plaintext `key=value` assignment with the smart default [`RULES`].
 pub fn classify(key: &str, value: &str) -> Classification {
+    if value.trim_start().starts_with(GHOST_PLACEHOLDER_PREFIX) && !is_valid_placeholder(value) {
+        return Classification::Secret(SecretSignal::MalformedPlaceholder);
+    }
     let upper_key = key.to_ascii_uppercase();
     RULES
         .iter()
@@ -749,6 +755,18 @@ fn reject_symlink(path: &Path, command: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
+/// Extracts only validated placeholders, including passwords embedded in supported DSNs.
+pub(crate) fn dotenv_ghost_placeholder(value: &str) -> Option<String> {
+    if is_valid_placeholder(value) {
+        return Some(value.to_owned());
+    }
+    if let Some(dsn) = parse_postgres_dsn(value) {
+        return is_valid_placeholder(&dsn.password).then(|| dsn.password.to_string());
+    }
+    let password = parse_redis_dsn(value)?.password?;
+    is_valid_placeholder(&password).then(|| password.to_string())
+}
+
 /// Shared classification for a ghosted `.env` entry (`KEY=HYP_GHOST_...`) used by both
 /// `plan_unghost_dotenv` and `inspect_dotenv_status`.
 ///
@@ -1171,18 +1189,10 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
          }| {
             present_keys.insert(key);
 
-            if is_valid_placeholder(value.expose()) {
+            if let Some(placeholder) = dotenv_ghost_placeholder(value.expose()) {
                 actions.push(GhostLineAction::AlreadyGhosted {
                     key: key.to_owned(),
-                    placeholder: value.expose().to_owned(),
-                });
-                return Ok(None);
-            }
-
-            if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
-                actions.push(GhostLineAction::AlreadyGhosted {
-                    key: key.to_owned(),
-                    placeholder: pg_placeholder,
+                    placeholder,
                 });
                 return Ok(None);
             }
@@ -1210,9 +1220,7 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
             } else {
                 secrets_to_store.push((placeholder.clone(), value.clone()));
             }
-            let rewritten_val = if let Some(pg_dsn) = parse_postgres_dsn(value.expose())
-                && !is_ghost_postgres_dsn(value.expose())
-            {
+            let rewritten_val = if let Some(pg_dsn) = parse_postgres_dsn(value.expose()) {
                 build_ghost_postgres_dsn(&placeholder, DEFAULT_PG_PROXY_PORT, &pg_dsn.database)
             } else {
                 placeholder.clone()
@@ -1261,11 +1269,7 @@ pub fn plan_unghost_dotenv(
             UnghostSelection::Keys { keys, .. } => Some(keys.contains(key)),
         };
 
-        let placeholder = if is_valid_placeholder(value.expose()) {
-            value.expose().to_owned()
-        } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
-            pg_placeholder
-        } else {
+        let Some(placeholder) = dotenv_ghost_placeholder(value.expose()) else {
             if named == Some(true) {
                 actions.push(UnghostLineAction::AlreadyPlaintext {
                     key: key.to_owned(),
@@ -1408,61 +1412,81 @@ fn ensure_named_keys_present(
     .into())
 }
 
-/// Inspects every non-empty assignment line in a `.env` file against `vault`.
-///
-/// Reports every line (including overridden duplicate assignments) so plaintext secrets earlier
-/// in the file are never hidden by a later ghosted line. Reads each ghosted value from the vault
-/// to flag ghosted config (`GhostedConfig`); values are never returned or printed.
-pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<Vec<EnvKeyStatus>> {
-    let mut statuses: Vec<EnvKeyStatus> = Vec::new();
+/// The classification of one physical assignment, without any vault access or raw values.
+pub(crate) enum DotenvLineStatus {
+    Ghosted {
+        key: String,
+        placeholder: String,
+    },
+    Plaintext {
+        key: String,
+        classification: Classification,
+    },
+}
 
+/// Inspects every non-empty assignment, including earlier assignments to duplicate keys.
+pub(crate) fn inspect_dotenv_lines(content: &str) -> Result<Vec<DotenvLineStatus>> {
+    let mut statuses = Vec::new();
     rewrite_assignments(content, |Assignment { key, value, .. }| {
-        let ghost_placeholder = if is_valid_placeholder(value.expose()) {
-            Some(value.expose().to_owned())
+        let key = key.to_owned();
+        let value = value.expose();
+        let status = if let Some(placeholder) = dotenv_ghost_placeholder(value) {
+            DotenvLineStatus::Ghosted { key, placeholder }
         } else {
-            extract_ghost_pg_placeholder(value.expose())
-        };
-        let status = if let Some(placeholder) = ghost_placeholder {
-            match vault.get(&placeholder) {
-                Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose()) {
-                    Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
-                        key: key.to_owned(),
-                        placeholder,
-                        signal,
-                    },
-                    Classification::Secret(_) => EnvKeyStatus::GhostedReady {
-                        key: key.to_owned(),
-                        placeholder,
-                    },
-                },
-                Err(VaultError::NotFound { .. } | VaultError::Expired { .. }) => {
-                    EnvKeyStatus::GhostedMissing {
-                        key: key.to_owned(),
-                        placeholder,
-                    }
-                }
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed to read {placeholder} from the vault"));
-                }
-            }
-        } else {
-            match classify(key, value.expose()) {
-                Classification::Secret(signal) => EnvKeyStatus::PlaintextExposed {
-                    key: key.to_owned(),
-                    signal,
-                },
-                Classification::Config(signal) => EnvKeyStatus::Config {
-                    key: key.to_owned(),
-                    signal,
-                },
+            let classification = classify(&key, value);
+            DotenvLineStatus::Plaintext {
+                key,
+                classification,
             }
         };
         statuses.push(status);
         Ok(None)
     })?;
-
     Ok(statuses)
+}
+
+/// Inspects every non-empty assignment line in a `.env` file against `vault`.
+///
+/// Reads each referenced vault value to flag ghosted config. The results contain key names,
+/// validated placeholders and classification signals.
+pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<Vec<EnvKeyStatus>> {
+    inspect_dotenv_lines(content)?
+        .into_iter()
+        .map(|line| {
+            let status = match line {
+                DotenvLineStatus::Ghosted { key, placeholder } => match vault.get(&placeholder) {
+                    Ok(real) => match classify_ghosted_entry(&key, &placeholder, real.expose()) {
+                        Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
+                            key,
+                            placeholder,
+                            signal,
+                        },
+                        Classification::Secret(_) => {
+                            EnvKeyStatus::GhostedReady { key, placeholder }
+                        }
+                    },
+                    Err(VaultError::NotFound { .. } | VaultError::Expired { .. }) => {
+                        EnvKeyStatus::GhostedMissing { key, placeholder }
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("failed to read {placeholder} from the vault")
+                        });
+                    }
+                },
+                DotenvLineStatus::Plaintext {
+                    key,
+                    classification,
+                } => match classification {
+                    Classification::Secret(signal) => {
+                        EnvKeyStatus::PlaintextExposed { key, signal }
+                    }
+                    Classification::Config(signal) => EnvKeyStatus::Config { key, signal },
+                },
+            };
+            Ok(status)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------

@@ -873,6 +873,68 @@ fn doctor_checks_env_local_when_dotenv_is_absent() {
 }
 
 #[test]
+fn doctor_inspects_each_dotenv_assignment_without_disclosing_values() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir(&work).expect("work dir");
+    let init = cli_cmd(&home).arg("init").output().expect("init");
+    assert!(init.status.success(), "{init:?}");
+
+    for (dotenv, expected) in [
+        (
+            concat!(
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL@127.0.0.1:5432/db\n",
+                "NEON_URL=postgres://app:HYP_GHOST_NEON_URL@db.example.test/db\n",
+                "REDIS_URL=redis://:HYP_GHOST_REDIS_URL@127.0.0.1:6379/0\n",
+            ),
+            "missing from the vault (DATABASE_URL, NEON_URL, REDIS_URL)",
+        ),
+        (
+            "API_KEY=real_secret\nAPI_KEY=HYP_GHOST_API_KEY\n",
+            "1 plaintext secret not yet ghosted (API_KEY)",
+        ),
+        (
+            concat!(
+                "FOO=HYP_GHOST_FOO secret_tail\n",
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL%20secret_tail@127.0.0.1:5432/db\n",
+            ),
+            "2 plaintext secrets not yet ghosted (FOO, DATABASE_URL)",
+        ),
+    ] {
+        fs::write(work.join(".env"), dotenv).expect("write .env");
+        for args in [&["doctor", "--json"][..], &["doctor"][..]] {
+            let out = cli_cmd(&home)
+                .args(args)
+                .current_dir(&work)
+                .output()
+                .expect("run doctor");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if args.contains(&"--json") {
+                let json: Value = serde_json::from_str(&stdout).expect("doctor JSON");
+                let dotenv_check = json["checks"]
+                    .as_array()
+                    .expect("checks")
+                    .iter()
+                    .find(|check| check["id"] == "dotenv")
+                    .expect("dotenv check");
+                assert_eq!(dotenv_check["status"], "warn", "{dotenv_check}");
+                assert!(
+                    dotenv_check["message"].as_str().unwrap().contains(expected),
+                    "{dotenv_check}"
+                );
+            }
+            assert!(stdout.contains(expected), "{stdout}");
+            for output in [&stdout, &stderr] {
+                assert!(!output.contains("secret_tail"), "{output}");
+                assert!(!output.contains("real_secret"), "{output}");
+            }
+        }
+    }
+}
+
+#[test]
 fn help_long_differs_from_compact_intro_and_covers_help_subcommand() {
     let tmp = tempdir().expect("tempdir");
 

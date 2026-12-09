@@ -8,13 +8,13 @@ use hyperion_core::{
     CompositeVault, DefaultsConfig, EncryptedFileVault, ExpiryCheckingVault, FallbackVault,
     GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine,
     PolicyPreset, SecretExpiryStore, SecretValue, SecretVault, env_key_to_ghost_placeholder,
-    extract_ghost_pg_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv,
+    is_valid_placeholder, parse_config_toml, parse_dotenv,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
-use crate::env_cmd::classify;
+use crate::env_cmd::{classify, dotenv_ghost_placeholder};
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
@@ -735,10 +735,8 @@ fn stage_env_files(
                 // Never allow `.env` to override Hyperion's proxy, NO_PROXY, or CA trust vars.
                 continue;
             }
-            let entry = if is_valid_placeholder(secret.expose()) {
-                StagedEntry::Ghost(secret.expose().to_owned())
-            } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(secret.expose()) {
-                StagedEntry::Ghost(pg_placeholder)
+            let entry = if let Some(placeholder) = dotenv_ghost_placeholder(secret.expose()) {
+                StagedEntry::Ghost(placeholder)
             } else if classify(&env_key, secret.expose()).is_positive_config() {
                 // Only pass values through as plaintext config when we have positive evidence
                 // (known non-secret setting or safe public prefix without credential signals).
