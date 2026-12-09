@@ -1,4 +1,5 @@
-//! **Hypi** — Hyperion's trademark purple pause-cube (`⏸`) interactive butler.
+//! **Hypi** — Hyperion's trademark purple circular-faced interactive butler, modelled on the
+//! Halo 3: ODST Superintendent's ring and big expressive eyes.
 //!
 //! Shown only when bare `hyp` is run in an interactive terminal (`stdin` + `stdout` are TTYs).
 //! Pipes, CI, scripts, `hyp -h`, and `hyp --help` always stay 100% static and non-interactive.
@@ -32,6 +33,9 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const BLINK_INTERVAL: Duration = Duration::from_millis(2800);
 const BLINK_DURATION: Duration = Duration::from_millis(140);
 const POLL_STEP: Duration = Duration::from_millis(50);
+/// Lines printed between the header's last row and the `[Y/n]` prompt in the exposed-secrets
+/// flow: blank, two explanation lines, blank.
+const ALERT_LINES_AFTER_HEADER: u16 = 4;
 
 /// Hyperion's signature `--violet-hi` (`#8b6bff`) so Hypi stays trademark purple even on
 /// monochrome terminal palettes (`anstream` strips ANSI automatically on non-TTY / `NO_COLOR`).
@@ -48,36 +52,177 @@ const HYPI_RED: Style = Style::new()
     .fg_color(Some(Color::Rgb(RgbColor(248, 113, 113))))
     .bold();
 
-/// Mood of Hypi's 2-row Halo-Superintendent-style eyes (5 inner cells wide).
+// ---------------------------------------------------------------------------------------------
+// Face art — Halo 3: ODST "Superintendent" (Virgil) circular face, drawn in Braille.
+//
+// The face is a 7-row x 14-column Braille grid. A Braille cell is 2x4 dots and a terminal cell is
+// ~1:2 (w:h), so every dot is square: 14 cols x 2 dots = 28 dots wide, 7 rows x 4 dots = 28 dots
+// tall. The ring is therefore a true circle, not an ellipse.
+//
+// The outer ring never changes; only the "eye band" (rows 2..=4, interior columns 1..=12) does.
+// Eye-band cells never share a Braille cell with ring dots, so each can be coloured independently
+// and blink repaints touch only the interior of those 3 rows.
+// ---------------------------------------------------------------------------------------------
+
+/// Face height in terminal rows.
+const FACE_ROWS: usize = 7;
+/// Face width in terminal columns (every glyph is a width-1 Braille cell or a plain space).
+#[cfg(test)]
+const FACE_WIDTH: usize = 14;
+/// Leading spaces before the face on every header line.
+const FACE_INDENT: usize = 2;
+/// First face row (0-based) that contains eye pixels.
+const EYE_BAND_START: usize = 2;
+/// Number of face rows that contain eye pixels.
+const EYE_BAND_ROWS: usize = 3;
+/// Interior columns of the eye band (between the two ring-edge cells).
+#[cfg(test)]
+const EYE_BAND_WIDTH: usize = FACE_WIDTH - 2;
+/// Face row (0-based) that carries the `hypi · hyperion vX` title; summary and detail follow.
+const TITLE_ROW: usize = 2;
+
+/// Static ring rows above the eye band.
+const RING_TOP: [&str; EYE_BAND_START] = ["  ⢀⡴⠒⠋⠉⠉⠙⠒⢦⡀  ", "⢀⡴⠁        ⠈⢦⡀"];
+/// Left/right ring-edge cells of each eye-band row.
+const RING_EDGES: [(&str, &str); EYE_BAND_ROWS] = [("⡼", "⢧"), ("⡇", "⢸"), ("⢳", "⡞")];
+/// Static ring rows below the eye band.
+const RING_BOTTOM: [&str; FACE_ROWS - EYE_BAND_START - EYE_BAND_ROWS] =
+    ["⠈⠳⡀        ⢀⠞⠁", "  ⠈⠳⠤⣄⣀⣀⣠⠤⠞⠁  "];
+
+/// One of the six faces on the Superintendent sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HypiExpression {
+    /// Two big round eyes.
+    Idle,
+    /// Two flat lines.
+    Blink,
+    /// Inward-slanted worried eyes (inner ends raised).
+    Worried,
+    /// Left eye round, right eye half-lidded.
+    Curious,
+    /// Inward-angled intense eyes (inner ends lowered).
+    Fierce,
+    /// Two relaxed half-lidded eyes.
+    Chill,
+}
+
+impl HypiExpression {
+    /// Every expression, in sheet order.
+    pub const ALL: [Self; 6] = [
+        Self::Idle,
+        Self::Blink,
+        Self::Worried,
+        Self::Curious,
+        Self::Fierce,
+        Self::Chill,
+    ];
+
+    /// Eye pixels for the 3 eye-band rows, each exactly [`EYE_BAND_WIDTH`] columns.
+    const fn eye_band(self) -> [&'static str; EYE_BAND_ROWS] {
+        match self {
+            Self::Idle => [" ⣠⣤⣤⡀  ⢀⣤⣤⣄ ", " ⣿⣿⣿⣿  ⣿⣿⣿⣿ ", " ⠙⠛⠛⠁  ⠈⠛⠛⠋ "],
+            Self::Blink => ["            ", " ⠤⠤⠤⠤  ⠤⠤⠤⠤ ", "            "],
+            Self::Worried => ["            ", " ⣀⣤⣶⣿  ⣿⣶⣤⣀ ", " ⠙⠛⠛⠁  ⠈⠛⠛⠋ "],
+            Self::Curious => [" ⣠⣤⣤⡀       ", " ⣿⣿⣿⣿  ⣤⣤⣤⣤ ", " ⠙⠛⠛⠁  ⠈⠛⠛⠋ "],
+            Self::Fierce => ["            ", " ⣿⣶⣄⡀  ⢀⣠⣶⣿ ", " ⠙⠛⠛⠁  ⠈⠛⠛⠋ "],
+            Self::Chill => ["            ", " ⣤⣤⣤⣤  ⣤⣤⣤⣤ ", " ⠙⠛⠛⠁  ⠈⠛⠛⠋ "],
+        }
+    }
+
+    /// The whole face as plain (uncoloured) rows; used for layout checks and previews.
+    pub fn plain_rows(self) -> [String; FACE_ROWS] {
+        let band = self.eye_band();
+        std::array::from_fn(|row| match row {
+            r if r < EYE_BAND_START => RING_TOP[r].to_owned(),
+            r if r < EYE_BAND_START + EYE_BAND_ROWS => {
+                let i = r - EYE_BAND_START;
+                format!("{}{}{}", RING_EDGES[i].0, band[i], RING_EDGES[i].1)
+            }
+            r => RING_BOTTOM[r - EYE_BAND_START - EYE_BAND_ROWS].to_owned(),
+        })
+    }
+
+    /// The whole face with a violet ring and `eye_style` eyes.
+    fn painted_rows(self, eye_style: Style) -> [String; FACE_ROWS] {
+        let band = self.eye_band();
+        std::array::from_fn(|row| match row {
+            r if r < EYE_BAND_START => paint(HYPI_PURPLE, RING_TOP[r]),
+            r if r < EYE_BAND_START + EYE_BAND_ROWS => {
+                let i = r - EYE_BAND_START;
+                format!(
+                    "{}{}{}",
+                    paint(HYPI_PURPLE, RING_EDGES[i].0),
+                    paint(eye_style, band[i]),
+                    paint(HYPI_PURPLE, RING_EDGES[i].1)
+                )
+            }
+            r => paint(HYPI_PURPLE, RING_BOTTOM[r - EYE_BAND_START - EYE_BAND_ROWS]),
+        })
+    }
+}
+
+/// An expression plus the colour its eyes are painted in.
+#[derive(Debug, Clone, Copy)]
+struct HypiEyes {
+    expression: HypiExpression,
+    style: Style,
+}
+
+/// Mood of Hypi's face; each maps to one expression on the Superintendent sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HypiMood {
-    /// Watchful pause-cube (`█ █` / `█ █`).
+    /// Watchful and neutral (violet round eyes).
     Idle,
-    /// Exposed secrets detected (amber `█ █` / `█ █`).
+    /// Exposed secrets detected (amber worried eyes).
     Alert,
-    /// Protected / action succeeded (green `◠ ◠` happy arches).
+    /// Something is missing — vault keys or a `.env` (violet, one eye half-lidded).
+    Curious,
+    /// Protected / action succeeded (emerald relaxed half-lidded eyes).
     Happy,
-    /// Error (`✕ ✕`).
+    /// Error / denied (red fierce eyes; locked in, never blinks).
     Oops,
 }
 
 impl HypiMood {
-    fn open_eyes(self) -> (String, String) {
+    fn open_expression(self) -> HypiExpression {
         match self {
-            Self::Idle => (paint(HYPI_PURPLE, " █ █ "), paint(HYPI_PURPLE, " █ █ ")),
-            Self::Alert => (paint(HYPI_AMBER, " █ █ "), paint(HYPI_AMBER, " █ █ ")),
-            Self::Happy => (paint(HYPI_GREEN, " ◠ ◠ "), "     ".to_owned()),
-            Self::Oops => (paint(HYPI_RED, " ✕ ✕ "), "     ".to_owned()),
+            Self::Idle => HypiExpression::Idle,
+            Self::Alert => HypiExpression::Worried,
+            Self::Curious => HypiExpression::Curious,
+            Self::Happy => HypiExpression::Chill,
+            Self::Oops => HypiExpression::Fierce,
         }
     }
 
-    fn blink_eyes(self) -> (String, String) {
+    fn eye_style(self) -> Style {
         match self {
-            Self::Idle => ("     ".to_owned(), paint(HYPI_PURPLE, " ▀ ▀ ")),
-            Self::Alert => ("     ".to_owned(), paint(HYPI_AMBER, " ▀ ▀ ")),
-            Self::Happy => (paint(HYPI_GREEN, " ◠ ◠ "), "     ".to_owned()),
-            Self::Oops => (paint(HYPI_RED, " ✕ ✕ "), "     ".to_owned()),
+            Self::Idle | Self::Curious => HYPI_PURPLE,
+            Self::Alert => HYPI_AMBER,
+            Self::Happy => HYPI_GREEN,
+            Self::Oops => HYPI_RED,
         }
+    }
+
+    fn open_eyes(self) -> HypiEyes {
+        HypiEyes {
+            expression: self.open_expression(),
+            style: self.eye_style(),
+        }
+    }
+
+    fn blink_eyes(self) -> HypiEyes {
+        let expression = match self {
+            Self::Oops => HypiExpression::Fierce,
+            _ => HypiExpression::Blink,
+        };
+        HypiEyes {
+            expression,
+            style: self.eye_style(),
+        }
+    }
+
+    fn face_rows(self) -> [String; FACE_ROWS] {
+        self.open_expression().painted_rows(self.eye_style())
     }
 }
 
@@ -137,22 +282,28 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!();
 
-            // From the prompt line, Hypi's upper eye row is 7 lines above:
-            //   line -7: │ █ █ │  hypi · hyperion v0.4.0
-            //   line -6: │ █ █ │  Found N exposed secrets...
-            //   line -5: ╰─────╯  KEY1, KEY2...
-            //   line -4: (blank)
-            //   line -3: I can move...
-            //   line -2: HYP_GHOST_* placeholders...
-            //   line -1: (blank)
-            //   line  0: prompt line
+            // Lines printed after the header and before the prompt line (see below).
+            // From the prompt line, Hypi's top face row is `FACE_ROWS + ALERT_LINES_AFTER_HEADER`
+            // lines up:
+            //   line -11: face row 0 (ring top)
+            //   ...        face rows 1..=6 (title on row 2, summary row 3, detail row 4)
+            //   line  -5: face row 6 (ring bottom)
+            //   line  -4: (blank)
+            //   line  -3: I can move...
+            //   line  -2: HYP_GHOST_* placeholders...
+            //   line  -1: (blank)
+            //   line   0: prompt line
             let prompt = format!(
                 "  {} Hide secrets in {} now? {} ",
                 paint(HYPI_PURPLE, "?"),
                 paint(BOLD, &file_label),
                 paint(DIM, "[Y/n]")
             );
-            let confirmed = prompt_yes_no_animated(&prompt, 7, HypiMood::Alert)?;
+            let confirmed = prompt_yes_no_animated(
+                &prompt,
+                hypi_face_rows_up(ALERT_LINES_AFTER_HEADER),
+                HypiMood::Alert,
+            )?;
             anstream::println!();
 
             if confirmed {
@@ -203,7 +354,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                 .unwrap_or("API_KEY");
 
             print_hypi_header(
-                HypiMood::Idle,
+                HypiMood::Curious,
                 &format!(
                     "{} needs {count} {noun} not in your local vault yet",
                     file.display()
@@ -331,7 +482,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             } else {
                 "No .env file in this folder yet.".to_owned()
             };
-            print_hypi_header(HypiMood::Idle, &subtitle, None);
+            print_hypi_header(HypiMood::Curious, &subtitle, None);
             anstream::println!();
             anstream::println!("  How to start:");
             anstream::println!(
@@ -358,33 +509,43 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Prints the 4-line purple Superintendent-style Hypi side-by-side with version, summary,
-/// and optional dim detail line.
+/// Builds the [`FACE_ROWS`] header lines: the circular face side-by-side with the title,
+/// summary, and optional dim detail line.
+fn hypi_header_lines(
+    mood: HypiMood,
+    summary: &str,
+    detail: Option<&str>,
+    version: &str,
+) -> Vec<String> {
+    let indent = " ".repeat(FACE_INDENT);
+    mood.face_rows()
+        .into_iter()
+        .enumerate()
+        .map(|(row, face)| {
+            let text = match row.checked_sub(TITLE_ROW) {
+                Some(0) => Some(format!(
+                    "{} {}",
+                    paint(BOLD, "hypi"),
+                    paint(DIM, format!("· hyperion v{version}"))
+                )),
+                Some(1) => Some(paint(BOLD, summary)),
+                Some(2) => detail.map(|d| paint(DIM, d)),
+                _ => None,
+            };
+            match text {
+                Some(text) => format!("{indent}{face}  {text}"),
+                None => format!("{indent}{face}"),
+            }
+        })
+        .collect()
+}
+
+/// Prints the 7-row circular Superintendent-style Hypi side-by-side with version, summary,
+/// and optional dim detail line (preceded by one blank line).
 fn print_hypi_header(mood: HypiMood, summary: &str, detail: Option<&str>) {
-    let version = env!("CARGO_PKG_VERSION");
-    let border = |s: &str| paint(HYPI_PURPLE, s);
-    let (top_eyes, bot_eyes) = mood.open_eyes();
     anstream::println!();
-    anstream::println!("  {}", border("╭─────╮"));
-    anstream::println!(
-        "  {}{}{}  {} {}",
-        border("│"),
-        top_eyes,
-        border("│"),
-        paint(BOLD, "hypi"),
-        paint(DIM, format!("· hyperion v{version}"))
-    );
-    anstream::println!(
-        "  {}{}{}  {}",
-        border("│"),
-        bot_eyes,
-        border("│"),
-        paint(BOLD, summary)
-    );
-    if let Some(detail) = detail {
-        anstream::println!("  {}  {}", border("╰─────╯"), paint(DIM, detail));
-    } else {
-        anstream::println!("  {}", border("╰─────╯"));
+    for line in hypi_header_lines(mood, summary, detail, env!("CARGO_PKG_VERSION")) {
+        anstream::println!("{line}");
     }
 }
 
@@ -605,25 +766,63 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Repaints ONLY Hypi's 2 eye rows starting `rows_up` lines above the current cursor using
-/// DEC Mode 2026 Synchronized Output for flicker-free updates.
-fn repaint_hypi_eyes(rows_up: u16, (top_eyes, bot_eyes): &(String, String)) {
-    let mut out = io::stdout();
-    let bot_rows_up = rows_up.saturating_sub(1);
+fn rows_u16(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// Lines from the prompt line up to face row 0, given `lines_after_header` printed after the
+/// header's last face row.
+fn hypi_face_rows_up(lines_after_header: u16) -> u16 {
+    rows_u16(FACE_ROWS).saturating_add(lines_after_header)
+}
+
+/// Builds the DEC Mode 2026 synchronized repaint of the 3 eye-band rows.
+///
+/// `rows_up` is the distance (in lines) from the cursor to face row 0, so face row `r` is
+/// `rows_up - r` lines above the cursor. Returns `None` when the face is not that far above
+/// the cursor (nothing safe to repaint).
+fn hypi_repaint_sequence(rows_up: u16, eyes: HypiEyes) -> Option<String> {
+    if rows_up < rows_u16(FACE_ROWS) {
+        return None;
+    }
+    let band = eyes.expression.eye_band();
+    // Column of the first interior cell: indent + 1 ring-edge cell.
+    let col = FACE_INDENT + 1;
     // \x1b[?2026h = begin synchronized update
-    // \x1b7       = DECSC save cursor
-    // \x1b[{n}A   = move up n lines to upper eye row
-    // \r\x1b[3C   = column 4 (after "  │")
-    // \x1b8       = DECRC restore cursor
+    // \x1b7       = DECSC save cursor            (per row)
+    // \x1b[{n}A   = move up n lines to face row  (per row)
+    // \r\x1b[{c}C = column `c` (first interior cell, after indent + ring edge)
+    // \x1b8       = DECRC restore cursor         (per row, so the cursor never drifts)
     // \x1b[?2026l = end synchronized update
-    let _ = write!(
-        out,
-        "\x1b[?2026h\x1b7\x1b[{rows_up}A\r\x1b[3C{top_eyes}\x1b8\x1b7\x1b[{bot_rows_up}A\r\x1b[3C{bot_eyes}\x1b8\x1b[?2026l"
-    );
+    let mut seq = String::from("\x1b[?2026h");
+    for (i, row) in band.iter().enumerate() {
+        let up = rows_up - rows_u16(EYE_BAND_START + i);
+        let cells = paint(eyes.style, row);
+        seq.push_str(&format!("\x1b7\x1b[{up}A\r\x1b[{col}C{cells}\x1b8"));
+    }
+    seq.push_str("\x1b[?2026l");
+    Some(seq)
+}
+
+/// Repaints ONLY Hypi's 3 eye-band rows (interior cells, never the ring) starting `rows_up`
+/// lines above the current cursor using DEC Mode 2026 Synchronized Output.
+fn repaint_hypi_eyes(rows_up: u16, eyes: HypiEyes) {
+    // If the face has scrolled out of the visible screen the cursor-up would clamp to row 0 and
+    // overwrite the wrong line, so skip the repaint entirely.
+    let fits = terminal::size().is_ok_and(|(_, rows)| rows > rows_up);
+    if !fits {
+        return;
+    }
+    let Some(seq) = hypi_repaint_sequence(rows_up, eyes) else {
+        return;
+    };
+    let mut out = io::stdout();
+    let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
 }
 
-/// Prompts `[Y/n]` while gently blinking Hypi's eyes in place.
+/// Prompts `[Y/n]` while gently blinking Hypi's eyes in place. `eye_rows_up` is the distance in
+/// lines from the prompt line up to Hypi's top face row (see [`hypi_face_rows_up`]).
 fn prompt_yes_no_animated(prompt: &str, eye_rows_up: u16, mood: HypiMood) -> Result<bool> {
     anstream::print!("{prompt}");
     let _ = io::stdout().flush();
@@ -660,7 +859,7 @@ fn prompt_yes_no_animated(prompt: &str, eye_rows_up: u16, mood: HypiMood) -> Res
             match (code, modifiers) {
                 (KeyCode::Enter, _)
                 | (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                    repaint_hypi_eyes(eye_rows_up, &HypiMood::Happy.open_eyes());
+                    repaint_hypi_eyes(eye_rows_up, HypiMood::Happy.open_eyes());
                     anstream::println!("y");
                     return Ok(true);
                 }
@@ -668,7 +867,7 @@ fn prompt_yes_no_animated(prompt: &str, eye_rows_up: u16, mood: HypiMood) -> Res
                 | (KeyCode::Esc, _)
                 | (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL) => {
                     if blinking {
-                        repaint_hypi_eyes(eye_rows_up, &mood.open_eyes());
+                        repaint_hypi_eyes(eye_rows_up, mood.open_eyes());
                     }
                     anstream::println!("n");
                     return Ok(false);
@@ -679,11 +878,11 @@ fn prompt_yes_no_animated(prompt: &str, eye_rows_up: u16, mood: HypiMood) -> Res
 
         let elapsed = last_toggle.elapsed();
         if !blinking && elapsed >= BLINK_INTERVAL {
-            repaint_hypi_eyes(eye_rows_up, &mood.blink_eyes());
+            repaint_hypi_eyes(eye_rows_up, mood.blink_eyes());
             blinking = true;
             last_toggle = Instant::now();
         } else if blinking && elapsed >= BLINK_DURATION {
-            repaint_hypi_eyes(eye_rows_up, &mood.open_eyes());
+            repaint_hypi_eyes(eye_rows_up, mood.open_eyes());
             blinking = false;
             last_toggle = Instant::now();
         }
@@ -778,5 +977,145 @@ mod tests {
             detect_project_run_command(&empty_dir, "hyp"),
             "hyp <your command>"
         );
+    }
+
+    fn strip(s: &str) -> String {
+        anstream::adapter::strip_str(s).to_string()
+    }
+
+    #[test]
+    fn every_expression_has_identical_row_count_and_visual_width() {
+        use unicode_width::UnicodeWidthStr;
+        for expr in HypiExpression::ALL {
+            let rows = expr.plain_rows();
+            assert_eq!(rows.len(), FACE_ROWS, "{expr:?} row count");
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    UnicodeWidthStr::width(row.as_str()),
+                    FACE_WIDTH,
+                    "{expr:?} row {i} visual width"
+                );
+                assert_eq!(row.chars().count(), FACE_WIDTH, "{expr:?} row {i} cells");
+            }
+            for band in expr.eye_band() {
+                assert_eq!(band.chars().count(), EYE_BAND_WIDTH, "{expr:?} band width");
+            }
+        }
+    }
+
+    #[test]
+    fn ring_is_identical_across_expressions_outside_the_eye_band() {
+        let reference = HypiExpression::Idle.plain_rows();
+        for expr in HypiExpression::ALL {
+            let rows = expr.plain_rows();
+            for r in 0..FACE_ROWS {
+                let in_band = (EYE_BAND_START..EYE_BAND_START + EYE_BAND_ROWS).contains(&r);
+                if in_band {
+                    let edges = |s: &str| {
+                        let cs: Vec<char> = s.chars().collect();
+                        (cs[0], cs[cs.len() - 1])
+                    };
+                    assert_eq!(edges(&rows[r]), edges(&reference[r]), "{expr:?} row {r}");
+                } else {
+                    assert_eq!(rows[r], reference[r], "{expr:?} row {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_mood_header_has_face_rows_lines_with_text_beside_the_face() {
+        for mood in [
+            HypiMood::Idle,
+            HypiMood::Alert,
+            HypiMood::Curious,
+            HypiMood::Happy,
+            HypiMood::Oops,
+        ] {
+            let lines = hypi_header_lines(mood, "summary here", Some("KEY_A, KEY_B"), "9.9.9");
+            assert_eq!(lines.len(), FACE_ROWS);
+            let plain: Vec<String> = lines.iter().map(|l| strip(l)).collect();
+            assert!(plain[TITLE_ROW].contains("hypi · hyperion v9.9.9"));
+            assert!(plain[TITLE_ROW + 1].contains("summary here"));
+            assert!(plain[TITLE_ROW + 2].contains("KEY_A, KEY_B"));
+            for (i, line) in plain.iter().enumerate() {
+                let face: String = line.chars().skip(FACE_INDENT).take(FACE_WIDTH).collect();
+                assert_eq!(
+                    face,
+                    mood.open_expression().plain_rows()[i],
+                    "{mood:?} row {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repaint_row_offsets_hit_exactly_the_eye_band_rows_of_the_printed_header() {
+        // Simulate the exposed-secrets screen: header lines, then the lines before the prompt.
+        let mood = HypiMood::Alert;
+        let mut screen: Vec<String> = hypi_header_lines(mood, "found", None, "0.0.0")
+            .iter()
+            .map(|l| strip(l))
+            .collect();
+        for _ in 0..ALERT_LINES_AFTER_HEADER {
+            screen.push(String::new());
+        }
+        let prompt_line = screen.len(); // cursor lives on this line
+        let rows_up = hypi_face_rows_up(ALERT_LINES_AFTER_HEADER);
+        assert_eq!(
+            usize::from(rows_up),
+            prompt_line,
+            "face row 0 is line 0 of screen"
+        );
+
+        let eyes = mood.blink_eyes();
+        let seq = hypi_repaint_sequence(rows_up, eyes).expect("sequence");
+        let plain_seq = seq.clone();
+        assert!(plain_seq.starts_with("\x1b[?2026h") && plain_seq.ends_with("\x1b[?2026l"));
+        assert_eq!(plain_seq.matches("\x1b7").count(), EYE_BAND_ROWS);
+        assert_eq!(
+            plain_seq.matches("\x1b8").count(),
+            EYE_BAND_ROWS,
+            "balanced save/restore"
+        );
+
+        // Each `\x1b[{n}A` must land on face rows EYE_BAND_START.. in order, and the cells
+        // written at column FACE_INDENT + 1 must sit between the ring-edge cells.
+        let ups: Vec<usize> = seq
+            .split("\x1b[")
+            .filter_map(|chunk| {
+                let (num, rest) = chunk.split_once('A')?;
+                rest.starts_with("\r").then(|| num.parse().ok())?
+            })
+            .collect();
+        assert_eq!(ups.len(), EYE_BAND_ROWS);
+        for (i, up) in ups.iter().enumerate() {
+            let target = prompt_line - up;
+            assert_eq!(target, EYE_BAND_START + i, "band row {i} lands on face row");
+            let chars: Vec<char> = screen[target].chars().collect();
+            let before: String = chars[..FACE_INDENT + 1].iter().collect();
+            assert_eq!(before.trim_start(), RING_EDGES[i].0, "left ring edge");
+            assert_eq!(
+                chars[FACE_INDENT + FACE_WIDTH - 1].to_string(),
+                RING_EDGES[i].1
+            );
+        }
+        assert!(hypi_repaint_sequence(rows_u16(FACE_ROWS) - 1, eyes).is_none());
+    }
+
+    #[test]
+    fn blink_keeps_fierce_locked_in_and_other_moods_blink() {
+        assert_eq!(
+            HypiMood::Oops.blink_eyes().expression,
+            HypiExpression::Fierce
+        );
+        for mood in [
+            HypiMood::Idle,
+            HypiMood::Alert,
+            HypiMood::Curious,
+            HypiMood::Happy,
+        ] {
+            assert_eq!(mood.blink_eyes().expression, HypiExpression::Blink);
+        }
     }
 }
