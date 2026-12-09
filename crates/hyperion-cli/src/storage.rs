@@ -667,7 +667,7 @@ pub fn load_env_file_vault_with_auto(
                         bindings: Vec::new(),
                         config_env: Vec::new(),
                         auto_loaded_dotenv: None,
-                        auto_dotenv_warning: Some(reason),
+                        auto_dotenv_warning: Some(format!("./{} ({reason})", auto_path.display())),
                     });
                 }
             }
