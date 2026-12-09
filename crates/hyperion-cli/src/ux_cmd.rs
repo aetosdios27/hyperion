@@ -93,21 +93,21 @@ pub fn print_root_help(argv0: Option<&str>) {
 
     anstream::println!("{}", paint(BOLD, "QUICK START"));
     anstream::println!(
-        "  {}        Run an agent behind Hyperion",
-        paint(GHOST, format!("{bin} claude"))
+        "  {}  Run any agent or CLI behind Hyperion (codex, claude, opencode, curl…)",
+        paint(GHOST, format!("{:<16}", format!("{bin} <agent>")))
     );
     anstream::println!(
-        "  {}   Run with the strict sandbox",
-        paint(GHOST, format!("{bin} -S claude"))
+        "  {}  Run with the strict kernel sandbox",
+        paint(GHOST, format!("{:<16}", format!("{bin} -S <agent>")))
     );
     anstream::println!(
-        "  {}        Verify your setup",
-        paint(GHOST, format!("{bin} doctor"))
+        "  {}  Verify your setup",
+        paint(GHOST, format!("{:<16}", format!("{bin} doctor")))
     );
     anstream::println!();
 
     let cli = Cli::command();
-    print_group(&cli, "RUN", &["run", "up", "docker"]);
+    print_group(&cli, "RUN", &["run", "up", "gateway", "docker"]);
     print_group(&cli, "SECRETS & LEASES", &["env", "secret", "lease"]);
     print_group(&cli, "APPROVALS & INTEGRATIONS", &["audit", "mcp"]);
     print_group(&cli, "SETUP & DIAGNOSTICS", &["doctor", "shell", "system"]);

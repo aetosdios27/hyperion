@@ -101,6 +101,7 @@ enum Matcher {
     ValueLooksRandom,
     KeyExact(&'static [&'static str]),
     KeyPrefix(&'static [&'static str]),
+    KeySuffix(&'static [&'static str]),
     KeyContains(&'static [&'static str]),
 }
 
@@ -117,6 +118,7 @@ impl Matcher {
             Self::ValueLooksRandom => looks_random(value),
             Self::KeyExact(keys) => keys.contains(&upper_key),
             Self::KeyPrefix(prefixes) => prefixes.iter().any(|p| upper_key.starts_with(p)),
+            Self::KeySuffix(suffixes) => suffixes.iter().any(|s| upper_key.ends_with(s)),
             Self::KeyContains(needles) => needles.iter().any(|n| upper_key.contains(n)),
         }
     }
@@ -168,6 +170,13 @@ const RULES: &[(Matcher, Classification)] = &[
         Classification::Secret(SecretSignal::UrlCredentials),
     ),
     (
+        // Public OAuth client identifiers (e.g. `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID`) are sent
+        // to browsers in redirect URLs and often look high-entropy; keep them plaintext unless
+        // they carry an explicit secret prefix (checked above) or are forced with `--only`.
+        Matcher::KeySuffix(&["_CLIENT_ID"]),
+        Classification::Config(ConfigSignal::KnownSetting),
+    ),
+    (
         Matcher::ValueLooksRandom,
         Classification::Secret(SecretSignal::HighEntropy),
     ),
@@ -180,12 +189,17 @@ const RULES: &[(Matcher, Classification)] = &[
     ),
     (
         // `_KEY` also covers `_API_KEY`, `_PRIVATE_KEY`, `_ACCESS_KEY` and `_SIGNING_KEY`;
-        // `_PASS` covers `_PASSWORD`; `_CREDENTIAL` covers `_CREDENTIALS`.
+        // `PASSWORD` / `PASSWD` / `PGPASS` / `MYSQL_PWD` cover underscore-free DB password vars
+        // such as libpq's `PGPASSWORD` (emitted by `vercel env pull` / Neon).
         Matcher::KeyContains(&[
             "_KEY",
             "_SECRET",
             "_TOKEN",
             "_PASS",
+            "PASSWORD",
+            "PASSWD",
+            "PGPASS",
+            "MYSQL_PWD",
             "_AUTH",
             "_CREDENTIAL",
             "_DSN",
@@ -681,11 +695,32 @@ impl EnvKeyStatus {
 // ---------------------------------------------------------------------------------------
 
 /// Dispatches `hyperion env <subcommand>`.
+/// When the caller relied on the default `.env` path and `.env` does not exist in the current
+/// directory, fall back to `.env.local` (standard for Next.js / `vercel env pull`) if present.
+fn resolve_default_dotenv_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path == Path::new(".env") && !path.exists() {
+        let env_local = std::path::PathBuf::from(".env.local");
+        if env_local.exists() {
+            return env_local;
+        }
+    }
+    path
+}
+
 pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
     match args.command {
-        EnvCommand::Ghost(ghost_args) => cmd_env_ghost(data_dir, ghost_args),
-        EnvCommand::Unghost(unghost_args) => cmd_env_unghost(data_dir, unghost_args),
-        EnvCommand::Status(status_args) => cmd_env_status(data_dir, status_args),
+        EnvCommand::Ghost(mut ghost_args) => {
+            ghost_args.path = resolve_default_dotenv_path(ghost_args.path);
+            cmd_env_ghost(data_dir, ghost_args)
+        }
+        EnvCommand::Unghost(mut unghost_args) => {
+            unghost_args.path = resolve_default_dotenv_path(unghost_args.path);
+            cmd_env_unghost(data_dir, unghost_args)
+        }
+        EnvCommand::Status(mut status_args) => {
+            status_args.path = resolve_default_dotenv_path(status_args.path);
+            cmd_env_status(data_dir, status_args)
+        }
         EnvCommand::Hydrate(hydrate_args) => {
             crate::hydrate_cmd::run_env_hydrate(data_dir, hydrate_args).await
         }
@@ -2319,6 +2354,9 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
             "SECRET",
             "TOKEN",
             "PASSWORD",
+            "PGPASSWORD",
+            "PGPASS",
+            "MYSQL_PWD",
             "API_KEY",
             "AUTH",
             "PRIVATE_KEY",
@@ -2330,6 +2368,16 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
                 "{key}"
             );
         }
+        // Public OAuth client IDs stay plaintext config even when high-entropy, while client
+        // secrets remain classified as secrets.
+        assert_eq!(
+            classify(
+                "GOOGLE_CLIENT_ID",
+                "123456789012-a1b2c3d4e5f6g7h8i9j0.apps.googleusercontent.com"
+            ),
+            Classification::Config(ConfigSignal::KnownSetting)
+        );
+        assert!(classify("GOOGLE_CLIENT_SECRET", "GOCSPX-randomSecretValue123456").is_secret());
     }
 
     #[test]
