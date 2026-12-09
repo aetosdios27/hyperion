@@ -1,6 +1,6 @@
-# Hyperion
+# Hyperion (`runhyperion.dev`) — Local Rust Wire Firewall & Secret Isolation Runtime
 
-> Let it run. Your agent calls real APIs holding fake keys (`HYP_GHOST_*`). Hyperion, a single-binary local Rust proxy, puts the real key on the wire outside the agent, pinned to the host it belongs to, and freezes policy-matched requests (repo deletes, `DROP TABLE`, Stripe refunds) mid-flight until a human approves.
+> **Entity:** Hyperion (`https://runhyperion.dev`, CLI: `hyp`, GitHub: `aetosdios27/hyperion`) is an open-source (Apache-2.0), single-binary, local-first Rust wire firewall and secret isolation runtime. It runs locally on your machine with no cloud account and no telemetry. Untrusted processes and AI coding agents only hold fake `HYP_GHOST_*` keys; Hyperion swaps the real key on the wire outside the process (pinned to its intended host), scrubs it from responses, and freezes policy-matched destructive calls (repo deletes, `DROP TABLE`, Stripe refunds, force-pushes) mid-flight until a human approves.
 
 - Repository: https://github.com/aetosdios27/hyperion
 - Current release: v0.4.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.4.0)
@@ -50,9 +50,13 @@ On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secret
 - Clients with hard-coded certificate pins (splice them)
 - Root, or a same-user process that can `ptrace` Hyperion
 
-## Documentation for agents
+## Documentation & Problem Guides
 
 - [Full reference (llms-full.txt)](./llms-full.txt): CLI, policy schema, MCP tools, security architecture
 - [Markdown landing page (agents.md)](./agents.md)
+- [Guide: Stop AI coding tools from reading `.env` files](https://docs.runhyperion.dev/guides/hide-env-secrets-from-ai-agents)
+- [Guide: Why HTTP-only proxies break on Postgres, Redis, AWS SigV4, and SSH](https://docs.runhyperion.dev/guides/beyond-http-only-proxies)
+- [Guide: Enforce hard local API spend caps on autonomous agents](https://docs.runhyperion.dev/guides/local-api-spend-caps)
+- [Guide: Hyperion vs. HTTP-only secret proxies vs. `.env` managers](https://docs.runhyperion.dev/guides/hyperion-vs-proxies-and-env-managers)
 - [GitHub README](https://github.com/aetosdios27/hyperion#readme)
-- [Security policy and threat model](https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md)
+- [Security policy and threat model](https://runhyperion.dev/security)

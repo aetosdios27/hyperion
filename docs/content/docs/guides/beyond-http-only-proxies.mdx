@@ -1,0 +1,36 @@
+---
+title: Why HTTP-only credential proxies break on Postgres, Redis, AWS SigV4, and SSH
+description: HTTP egress proxies only cover REST APIs—forcing teams to mount raw database passwords, AWS keys, and SSH sockets. Here is how Hyperion's protocol guards close that gap locally.
+---
+
+**Direct answer:** Standard HTTP/HTTPS credential proxies cannot authenticate non-HTTP wire protocols (`psql`, `redis-cli`, `ssh`, `git push`) or re-compute cryptographic request signatures like AWS SigV4 without breaking the signature. **Hyperion (`runhyperion.dev`, CLI: `hyp`)** pairs its local HTTP/HTTPS/WebSocket proxy with per-run loopback protocol guards for Postgres, Redis, AWS SigV4, and `ssh-agent` so real credentials stay outside the child process across every common developer workflow.
+
+## Where HTTP-only secret proxies fail
+
+| Protocol / Tool | Why HTTP-only proxies fail | How Hyperion handles it |
+| :--- | :--- | :--- |
+| **PostgreSQL (`psql`, Prisma, Drizzle)** | Speaks the binary Postgres wire protocol over TCP—never touches `HTTP_PROXY`. | Spawns a per-run loopback Ghost Postgres proxy. The child receives a session-scoped DSN (never the real password), and destructive SQL (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`) freezes mid-flight for human approval. |
+| **Redis (`redis-cli`, `ioredis`)** | Speaks RESP over TCP—ignores HTTP proxy env vars. | Spawns a per-run loopback Ghost Redis proxy that authenticates upstream with the real password and freezes destructive commands (`FLUSHALL`, `FLUSHDB`, `CONFIG`). |
+| **AWS CLI / SDKs (`aws`, `boto3`)** | Signs every request with HMAC-SHA256 (SigV4) over the payload and headers; swapping a placeholder in a header invalidates the signature. | `hyp --aws <cmd>` gives the child ghost AWS credentials and re-signs outbound AWS requests on the wire with the real vault credentials. |
+| **SSH & Git (`ssh`, `git push`)** | Authenticates via `SSH_AUTH_SOCK` public-key signatures over raw TCP, not HTTP headers. | `hyp --ssh-agent <cmd>` provides a per-run `ssh-agent` socket that gates signatures by destination host, plus a git guard that freezes force-pushes to protected branches. |
+| **WebSockets & HTTP Basic Auth** | Basic auth Base64-encodes `user:pass`, breaking naive string replacement; WebSockets bypass request-only middleware. | Decodes and swaps HTTP Basic auth (`curl -u`), swaps headers on WebSocket upgrades, and scrubs secrets from both HTTP and WebSocket frames. |
+
+## Running non-HTTP tools with zero raw credentials
+
+```bash
+# Postgres: destructive SQL freezes for approval
+hyp psql "$DATABASE_URL"
+
+# AWS: ghost credentials in the child, real SigV4 signing on the wire
+hyp --aws aws s3 ls
+
+# SSH: per-run host-gated ssh-agent socket
+hyp --ssh-agent git push origin main
+```
+
+## Known limits
+
+Hyperion is explicit about what it does not cover:
+- Custom cryptographic request-signing schemes other than AWS SigV4.
+- Arbitrary raw TCP/UDP protocols beyond HTTP/S, WebSockets, Postgres, Redis, and `ssh-agent`.
+- Clients with hard-coded TLS certificate pins (opt-in SNI splicing is available for pinned hosts).

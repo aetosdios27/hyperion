@@ -1,0 +1,9 @@
+{
+  "title": "Guides",
+  "pages": [
+    "hide-env-secrets-from-ai-agents",
+    "beyond-http-only-proxies",
+    "local-api-spend-caps",
+    "hyperion-vs-proxies-and-env-managers"
+  ]
+}
