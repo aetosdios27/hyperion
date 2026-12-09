@@ -71,9 +71,17 @@ pub fn display_bin_name(argv0: Option<&str>) -> &'static str {
     }
 }
 
-/// Prints the grouped, Tailscale-style root command overview when invoked with no args
-/// or top-level `-h` / `--help`.
+/// Prints the compact grouped root overview when invoked with no args or `-h`.
 pub fn print_root_help(argv0: Option<&str>) {
+    print_root_help_inner(argv0, false);
+}
+
+/// Prints the full reference guide when invoked with `--help` or `help`.
+pub fn print_root_help_long(argv0: Option<&str>) {
+    print_root_help_inner(argv0, true);
+}
+
+fn print_root_help_inner(argv0: Option<&str>, long: bool) {
     let bin = display_bin_name(argv0);
     let version = env!("CARGO_PKG_VERSION");
 
@@ -86,6 +94,29 @@ pub fn print_root_help(argv0: Option<&str>) {
         )
     );
     anstream::println!();
+
+    if long {
+        anstream::println!("{}", paint(BOLD, "HOW IT WORKS"));
+        anstream::println!(
+            "  1. {bin} env ghost      Move real secrets from .env/.env.local into your local vault,"
+        );
+        anstream::println!(
+            "                        leaving safe HYP_GHOST_* placeholders on disk."
+        );
+        anstream::println!(
+            "  2. {bin} <command>      Run any app, script, or shell behind the local proxy; real"
+        );
+        anstream::println!(
+            "                        secrets are swapped in memory and scrubbed from responses."
+        );
+        anstream::println!(
+            "  3. Approve writes     Policy-matched dangerous requests freeze mid-flight until"
+        );
+        anstream::println!(
+            "                        you approve or deny them from your terminal or browser."
+        );
+        anstream::println!();
+    }
 
     anstream::println!("{}", paint(BOLD, "USAGE"));
     anstream::println!("  {bin} [flags] <subcommand> [command flags]");
@@ -109,27 +140,92 @@ pub fn print_root_help(argv0: Option<&str>) {
         "-v, --verbose",
         "Show proxy and policy details"
     );
-    anstream::println!("  {:<18} {}", "-h, --help", "Show help");
+    anstream::println!("  {:<18} {}", "-h, --help", "Show compact or full help");
     anstream::println!("  {:<18} {}", "-V, --version", "Print version");
     anstream::println!();
+
     anstream::println!("{}", paint(BOLD, "EXAMPLES"));
-    anstream::println!(
-        "  {:<22} {}",
-        format!("{bin} env ghost"),
-        "Replace secrets in .env with HYP_GHOST_* placeholders"
-    );
-    anstream::println!(
-        "  {:<22} {}",
-        format!("{bin} npm run dev"),
-        "Run your app with real secrets injected in memory"
-    );
-    anstream::println!(
-        "  {:<22} {}",
-        format!("{bin} -S bash"),
-        "Start a sandboxed shell behind the proxy"
-    );
-    anstream::println!();
-    anstream::println!("Run \"{bin} <subcommand> --help\" for more information.");
+    if long {
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} env ghost"),
+            "Replace secrets in .env/.env.local with HYP_GHOST_* placeholders"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} npm run dev"),
+            "Run your dev server with real secrets injected in memory"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} -S bash"),
+            "Start a kernel-sandboxed shell (Landlock / Seatbelt)"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} --scope github:read gh pr list"),
+            "Restrict a command to a scoped, ephemeral lease"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} audit --limit 20"),
+            "Inspect recent proxied requests and decisions"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} mcp detect"),
+            "Find installed clients and configure notify-only MCP"
+        );
+        anstream::println!();
+        anstream::println!("{}", paint(BOLD, "ENVIRONMENT"));
+        anstream::println!(
+            "  {:<24} {}",
+            "HYPERION_HOME",
+            "Override data directory (default ~/.hyperion)"
+        );
+        anstream::println!(
+            "  {:<24} {}",
+            "HYPERION_SURFACE",
+            "Approval surface: auto, terminal, tmux, floating, browser, none"
+        );
+        anstream::println!(
+            "  {:<24} {}",
+            "HYPERION_NO_POPUP",
+            "Set to 1 to disable automatic approval popups"
+        );
+        anstream::println!(
+            "  {:<24} {}",
+            "HYPERION_NO_ENV_FILE",
+            "Set to 1 to disable auto-loading ./.env or ./.env.local"
+        );
+        anstream::println!(
+            "  {:<24} {}",
+            "HYPERION_NO_KEYRING",
+            "Set to 1 to use the encrypted file vault without OS keyring"
+        );
+        anstream::println!();
+        anstream::println!("Run \"{bin} <subcommand> --help\" for command-specific flags.");
+    } else {
+        anstream::println!(
+            "  {:<22} {}",
+            format!("{bin} env ghost"),
+            "Replace secrets in .env with HYP_GHOST_* placeholders"
+        );
+        anstream::println!(
+            "  {:<22} {}",
+            format!("{bin} npm run dev"),
+            "Run your app with real secrets injected in memory"
+        );
+        anstream::println!(
+            "  {:<22} {}",
+            format!("{bin} -S bash"),
+            "Start a sandboxed shell behind the proxy"
+        );
+        anstream::println!();
+        anstream::println!(
+            "Run \"{bin} --help\" for workflows & env vars, or \"{bin} <subcommand> --help\"."
+        );
+    }
 }
 
 fn print_group(cli: &clap::Command, title: &str, names: &[&str]) {

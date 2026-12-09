@@ -871,3 +871,133 @@ fn doctor_checks_env_local_when_dotenv_is_absent() {
         "expected exposed secret count in {msg}"
     );
 }
+
+#[test]
+fn help_long_differs_from_compact_intro_and_covers_help_subcommand() {
+    let tmp = tempdir().expect("tempdir");
+
+    let compact = cli_cmd(tmp.path()).output().expect("run hyp");
+    let short_h = cli_cmd(tmp.path()).arg("-h").output().expect("run hyp -h");
+    let long_help = cli_cmd(tmp.path())
+        .arg("--help")
+        .output()
+        .expect("run hyp --help");
+    let help_sub = cli_cmd(tmp.path())
+        .arg("help")
+        .output()
+        .expect("run hyp help");
+
+    let compact_out = String::from_utf8_lossy(&compact.stdout);
+    let short_out = String::from_utf8_lossy(&short_h.stdout);
+    let long_out = String::from_utf8_lossy(&long_help.stdout);
+    let sub_out = String::from_utf8_lossy(&help_sub.stdout);
+
+    assert_eq!(compact_out, short_out);
+    assert_eq!(long_out, sub_out);
+    assert_ne!(
+        compact_out, long_out,
+        "--help must provide deeper reference than bare hyp"
+    );
+    assert!(!compact_out.contains("HOW IT WORKS"));
+    assert!(long_out.contains("HOW IT WORKS"));
+    assert!(long_out.contains("ENVIRONMENT"));
+    assert!(long_out.contains("HYPERION_SURFACE"));
+}
+
+#[test]
+fn missing_subcommand_and_args_print_friendly_hints_without_leaking_hidden_commands() {
+    let tmp = tempdir().expect("tempdir");
+
+    let verbose_only = cli_cmd(tmp.path()).arg("-v").output().expect("run hyp -v");
+    assert_eq!(verbose_only.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&verbose_only.stderr);
+    assert!(stderr.contains("missing subcommand"), "{stderr}");
+    for hidden in ["notify", "adapter", "prompt", "uninstall"] {
+        assert!(
+            !stderr.contains(hidden),
+            "must not leak hidden subcommand '{hidden}':\n{stderr}"
+        );
+    }
+
+    for (args, expected) in [
+        (&["shell", "init"][..], "bash, zsh, fish"),
+        (&["mcp", "install"][..], "antigravity"),
+        (
+            &["lease", "mint"][..],
+            "--subject ci-bot --scope github:read",
+        ),
+        (&["docker", "run"][..], "docker run --scope github:read"),
+    ] {
+        let out = cli_cmd(tmp.path()).args(args).output().expect("run hyp");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expected),
+            "expected '{expected}' for {args:?}, got:\n{err}"
+        );
+    }
+}
+
+#[test]
+fn missing_program_detects_package_json_and_makefile_scripts() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+
+    let js_dir = tmp.path().join("js-app");
+    fs::create_dir_all(&js_dir).expect("js dir");
+    fs::write(
+        js_dir.join("package.json"),
+        r#"{"name":"demo","scripts":{"dev":"next dev"}}"#,
+    )
+    .expect("package.json");
+    fs::write(js_dir.join("bun.lock"), "").expect("bun.lock");
+
+    let out = cli_cmd(&home)
+        .args(["run", "dev"])
+        .current_dir(&js_dir)
+        .output()
+        .expect("run hyp run dev");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("hyp bun run dev"),
+        "expected bun script hint, got:\n{stderr}"
+    );
+
+    let make_dir = tmp.path().join("make-app");
+    fs::create_dir_all(&make_dir).expect("make dir");
+    fs::write(make_dir.join("Makefile"), "serve-app:\n\techo hi\n").expect("Makefile");
+
+    let out = cli_cmd(&home)
+        .args(["run", "serve-app"])
+        .current_dir(&make_dir)
+        .output()
+        .expect("run hyp run serve-app");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("hyp make serve-app"),
+        "expected Makefile target hint, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn env_status_suggests_existing_dotenv_variant_when_default_missing() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).expect("work dir");
+    fs::write(work.join(".env.development"), "PORT=3000\n").expect("write .env.development");
+
+    let out = cli_cmd(&home)
+        .args(["env", "status"])
+        .current_dir(&work)
+        .output()
+        .expect("run env status");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("hyp env status .env.development"),
+        "expected .env.development hint, got:\n{stderr}"
+    );
+}
