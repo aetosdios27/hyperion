@@ -1,6 +1,6 @@
 # Hyperion: Complete Reference for AI Agents (`llms-full.txt`)
 
-> Single-binary, local-first Rust proxy for AI agents. Agents hold `HYP_GHOST_*` placeholders; Hyperion puts the real key on the wire, pinned to its host, scrubs it from responses, and freezes policy-matched requests in flight until a human approves (Freeze-and-Escalate).
+> Single-binary, local-first Rust proxy for AI agents. Agents hold `HYP_GHOST_*` placeholders; Hyperion puts the real key on the wire, pinned to its host, scrubs credentials injected into a request from its corresponding response, and freezes policy-matched requests in flight until a human approves (Freeze-and-Escalate).
 
 - Repository: https://github.com/aetosdios27/hyperion
 - Current release: v0.4.0 (https://github.com/aetosdios27/hyperion/releases/tag/v0.4.0)
@@ -34,7 +34,7 @@ docker pull ghcr.io/aetosdios27/hyperion:latest
 npx skills add aetosdios27/hyperion
 ```
 
-From source (Rust 1.88+): `cargo install --path crates/hyperion-cli` installs `hyperion` and `hyp`.
+From source (Rust 1.89+): `cargo install --path crates/hyperion-cli` installs `hyperion` and `hyp`.
 
 ---
 
@@ -71,7 +71,7 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 | :--- | :--- |
 | `hyp [FLAGS] <CMD>...` | Run a command inside an ephemeral proxy session (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`, `--notify-desktop`) |
 | `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`, `--notify-desktop`) |
-| `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
+| `hyp secret set <NAME>`, `hyp secret ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `hyp secret set --webhook` for the HMAC webhook secret, TTY-gated `export` |
 | `hyp env ghost\|unghost\|status` | Replace secrets in `.env`/`.env.local` with `HYP_GHOST_*`; restore config; inspect vault status |
 | `hyp env share @<user> [--ttl 24h] [--keys K]` | Encrypt repo secrets for a teammate's GitHub SSH key (or `.pub` file) into an expiring `.hyp-lease` file |
 | `hyp env import <file.hyp-lease>` | Decrypt and import shared secrets straight into your local vault (or `--from-doppler` / `--from-1password`) |
@@ -84,6 +84,8 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 | `hyp status\|audit\|doctor\|update\|uninstall` | Inspection (`--json`), SQLite audit trail, `--deep`/`--fix` diagnostics, verified upgrades, clean removal |
 
 Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `hyp adapter`, `hyp notify`, `hyp lease share`, `hyp env hydrate`) remain supported for backwards compatibility.
+
+The `.hyp-lease` TTL controls how long Hyperion accepts imports and can use the imported credentials. The underlying provider credential stays valid until the provider expires or revokes it.
 
 ### Key top-level / `run` flags
 

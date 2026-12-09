@@ -11,7 +11,7 @@ description: "Install Hyperion in 10 seconds and run your first protected agent 
 ```bash
 curl -fsSL https://runhyperion.dev/install.sh | sh
 ```
-Verifies SHA-256 checksums and SLSA provenance automatically. Installs both `hyperion` and `hyp`.
+The installer verifies SHA-256 checksums and uses `gh attestation` to verify SLSA provenance when available. Set `HYPERION_REQUIRE_PROVENANCE=1` to require provenance verification. It installs both `hyperion` and `hyp`.
 
 </Tab>
 <Tab value="Homebrew">
@@ -55,8 +55,10 @@ Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTR
 hyp env ghost                    # replace secrets in .env with committable HYP_GHOST_* placeholders
 hyp <cmd>                        # run any command behind the local proxy
 hyp -S <cmd>                     # --strict: kernel-enforced Linux/macOS sandbox
-hyp --scope github:read gh pr list
+hyp --scope github:read gh api repos/OWNER/REPO/pulls
 ```
+
+Replace `OWNER/REPO` with your repository. The `github:read` scope permits GET, HEAD, and OPTIONS. The pull request example uses a REST GET because `gh pr list` sends a GraphQL POST.
 
 On first run, Hyperion:
 1. Initializes `~/.hyperion` (local CA, encrypted vault, starter `hyperion.toml`, SQLite WAL audit ledger).

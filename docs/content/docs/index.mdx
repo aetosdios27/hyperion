@@ -23,7 +23,7 @@ Hyperion solves **both halves on the same wire**:
 
 <Cards>
   <Card title="Ghost Credentials" icon={<KeyRound />} href="/concepts/ghost-credentials">
-    The agent only ever holds `HYP_GHOST_*` placeholders. Real secrets are swapped in memory at the proxy boundary, pinned to their host, and scrubbed from every response.
+    The agent only ever holds `HYP_GHOST_*` placeholders. Real secrets are swapped in memory at the proxy boundary and pinned to their host. Hyperion scrubs credentials injected into a request from its corresponding response to prevent reflection.
   </Card>
   <Card title="Freeze-and-Escalate" icon={<Hand />} href="/concepts/freeze-and-escalate">
     Policy-matched HTTP requests and SQL statements pause mid-flight before a byte leaves your machine. Approve, deny, or edit the exact payload from your terminal.

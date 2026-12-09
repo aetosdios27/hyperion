@@ -13,7 +13,7 @@ Works unmodified with `gh`, `curl`, `psql`, AI coding tools, and any other CLI o
 ## Install
 
 ```bash
-# macOS / Linux (SHA-256 + SLSA verified)
+# macOS / Linux
 curl -fsSL https://runhyperion.dev/install.sh | sh
 
 # Homebrew
@@ -28,6 +28,8 @@ docker pull ghcr.io/aetosdios27/hyperion:latest
 # Agent Skill (Claude Code, Codex, Cursor, OpenCode)
 npx skills add aetosdios27/hyperion
 ```
+
+The installer verifies SHA-256 checksums and uses `gh attestation` to verify SLSA provenance when available. Set `HYPERION_REQUIRE_PROVENANCE=1` to require provenance verification.
 
 ## Quickstart
 
@@ -45,7 +47,7 @@ hyp lease mint --subject bot --scope custom:api.anthropic.com:POST:/v1 --max-spe
 
 ## What it does
 
-- **[Ghost Credentials](https://docs.runhyperion.dev/concepts/ghost-credentials):** Agents only ever see `HYP_GHOST_*` placeholders. Real secrets are substituted in memory on the wire (HTTP/1.1, HTTP/2, HTTPS, WebSocket, Basic auth, AWS SigV4) and scrubbed from every response.
+- **[Ghost Credentials](https://docs.runhyperion.dev/concepts/ghost-credentials):** Agents only ever see `HYP_GHOST_*` placeholders. Real secrets are substituted in memory on the wire (HTTP/1.1, HTTP/2, HTTPS, WebSocket, Basic auth, AWS SigV4). Hyperion scrubs credentials injected into a request from its corresponding response to prevent reflection.
 - **[Freeze-and-Escalate](https://docs.runhyperion.dev/concepts/freeze-and-escalate):** Policy-matched calls pause mid-flight, unsent. Approve, deny, or edit from your terminal, tmux, the embedded dashboard (`Ctrl+]`), desktop notifications (`--notify-desktop`), or Slack / Discord / `ntfy.sh` / HMAC webhooks.
 - **[Protocol Guards](https://docs.runhyperion.dev/concepts/protocol-guards):** Ghost PostgreSQL (`DROP`/`TRUNCATE`/`DELETE`), Ghost Redis (`FLUSHALL`/`CONFIG`/`EVAL`), AWS SigV4 broker (`--aws`), SSH-agent sign gate (`--ssh-agent`), and Git force-push guard.
 - **[`--strict` Sandbox](https://docs.runhyperion.dev/concepts/strict-sandbox):** Kernel-enforced confinement on Linux 6.7+ (Landlock + user/net/PID/mount namespaces + seccomp) and macOS (deny-by-default Seatbelt). Fails closed on Windows (use WSL 2).
