@@ -121,6 +121,8 @@ fuzz_target!(|input: Input| match input {
             .map(|(i, r)| PolicyRule {
                 id: format!("rule-{i}"),
                 description: None,
+                label: None,
+                destructive: false,
                 action: action(r.action),
                 hosts: r
                     .hosts
