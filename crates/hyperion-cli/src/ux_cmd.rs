@@ -104,10 +104,13 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
             "                        leaving safe HYP_GHOST_* placeholders on disk."
         );
         anstream::println!(
-            "  2. {bin} <command>      Run any app, script, or shell behind the local proxy; real"
+            "  2. {bin} <command>      Run any app, script, or shell through Hyperion — because your"
         );
         anstream::println!(
-            "                        secrets are swapped in memory and scrubbed from responses."
+            "                        .env now has placeholders, plain commands won't have the real"
+        );
+        anstream::println!(
+            "                        keys unless you prefix `{bin}` (or install `hyp shell init`)."
         );
         anstream::println!(
             "  3. Approve writes     Policy-matched dangerous requests freeze mid-flight until"
@@ -168,8 +171,18 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
         );
         anstream::println!(
             "  {:<38} {}",
+            format!("{bin} env share @alice"),
+            "Encrypt and share this repo's secrets with a teammate (24h)"
+        );
+        anstream::println!(
+            "  {:<38} {}",
+            format!("{bin} env import team.hyp-lease"),
+            "Import a teammate's shared secrets straight into your vault"
+        );
+        anstream::println!(
+            "  {:<38} {}",
             format!("{bin} audit --limit 20"),
-            "Inspect recent proxied requests and decisions"
+            "See recent requests and approval decisions"
         );
         anstream::println!(
             "  {:<38} {}",
