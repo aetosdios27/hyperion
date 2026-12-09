@@ -1,17 +1,18 @@
 ---
 title: "Introduction"
-description: "Local-first zero-trust credential proxy and mid-flight approval gate for AI agents. One Rust binary."
+description: "Keep real secrets off disk and out of untrusted processes. One Rust binary."
 ---
 
 import { KeyRound, Hand, ShieldHalf, Lock } from 'lucide-react';
 
 **Let it run.** Give your agent fake keys (`HYP_GHOST_*`). Hyperion swaps in the real ones outside the agent — pinned to their intended host — scrubs them from every response, and freezes `DELETE`, `DROP TABLE`, or any risky call mid-flight until you approve it.
 
-Hyperion is one static Rust binary (`#![forbid(unsafe_code)]`, Apache-2.0, zero cloud account, zero telemetry) that works with **Claude Code**, **Codex**, **OpenCode**, **`gh`**, **`curl`**, **`psql`**, and your own scripts without modifying a line of code.
+Hyperion is one static Rust binary (`#![forbid(unsafe_code)]`, Apache-2.0, zero cloud account, zero telemetry) that works with **`gh`**, **`curl`**, **`psql`**, AI coding tools, and your own scripts without modifying a line of code.
 
 ```bash
-hyp <agent>         # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
-hyp -S <agent>      # --strict: kernel-enforced Landlock / Seatbelt sandbox
+hyp env ghost       # replace secrets in .env with HYP_GHOST_* placeholders
+hyp <cmd>           # run any command behind the local proxy
+hyp -S <cmd>        # --strict: kernel-enforced Landlock / Seatbelt sandbox
 ```
 
 ## Why Hyperion?

@@ -439,7 +439,6 @@ fn hidden_commands_and_flags_stay_callable() {
         "prompt",
         "notify",
         "adapter",
-        "gateway",
         "hook",
         "completion",
         "version",

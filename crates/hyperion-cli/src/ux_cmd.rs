@@ -81,51 +81,37 @@ pub fn print_root_help(argv0: Option<&str>) {
         paint(BOLD, format!("hyperion v{version}")),
         paint(
             DIM,
-            "Zero-trust credentials, policy, and approvals for AI agents."
+            "Keep real secrets off disk and out of untrusted processes."
         )
     );
     anstream::println!();
 
     anstream::println!("{}", paint(BOLD, "USAGE"));
     anstream::println!("  {bin} [flags] <subcommand> [command flags]");
-    anstream::println!("  {bin} [run flags] <agent-cmd> [args...]");
-    anstream::println!();
-
-    anstream::println!("{}", paint(BOLD, "QUICK START"));
-    anstream::println!(
-        "  {}  Run any agent or CLI behind Hyperion (codex, claude, opencode, curl…)",
-        paint(GHOST, format!("{:<16}", format!("{bin} <agent>")))
-    );
-    anstream::println!(
-        "  {}  Run with the strict kernel sandbox",
-        paint(GHOST, format!("{:<16}", format!("{bin} -S <agent>")))
-    );
-    anstream::println!(
-        "  {}  Verify your setup",
-        paint(GHOST, format!("{:<16}", format!("{bin} doctor")))
-    );
+    anstream::println!("  {bin} [run flags] <command> [args...]");
     anstream::println!();
 
     let cli = Cli::command();
     print_group(&cli, "RUN", &["run", "up", "gateway", "docker"]);
-    print_group(&cli, "SECRETS & LEASES", &["env", "secret", "lease"]);
-    print_group(&cli, "APPROVALS & INTEGRATIONS", &["audit", "mcp"]);
-    print_group(&cli, "SETUP & DIAGNOSTICS", &["doctor", "shell", "system"]);
+    print_group(&cli, "SECRETS", &["env", "secret", "lease"]);
+    print_group(&cli, "OBSERVE", &["audit", "mcp", "doctor"]);
+    print_group(&cli, "SYSTEM", &["shell", "system"]);
 
     anstream::println!("{}", paint(BOLD, "FLAGS"));
     anstream::println!(
         "  {:<18} {}",
         "--dir <PATH>",
-        "Hyperion data directory (env: HYPERION_HOME, default ~/.hyperion)"
+        "Data directory (env: HYPERION_HOME, default ~/.hyperion)"
     );
     anstream::println!(
         "  {:<18} {}",
-        "-h, --help",
-        format!("Show help (use \"{bin} <subcommand> --help\" for subcommand flags)")
+        "-v, --verbose",
+        "Show proxy and policy details"
     );
+    anstream::println!("  {:<18} {}", "-h, --help", "Show help");
     anstream::println!("  {:<18} {}", "-V, --version", "Print version");
     anstream::println!();
-    anstream::println!("Run {bin} run --help for flags such as --strict, --scope, and --ttl.");
+    anstream::println!("Run \"{bin} <subcommand> --help\" for more information.");
 }
 
 fn print_group(cli: &clap::Command, title: &str, names: &[&str]) {

@@ -41,8 +41,9 @@ From source (Rust 1.88+): `cargo install --path crates/hyperion-cli` installs `h
 ## 2. Quickstart
 
 ```bash
-hyp <agent>                   # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
-hyp --strict <agent>          # shorthand: hyp -S <agent> (kernel-enforced sandbox)
+hyp env ghost                 # replace secrets in .env with HYP_GHOST_* placeholders
+hyp <cmd>                     # run any command behind the local proxy
+hyp --strict <cmd>            # shorthand: hyp -S <cmd> (kernel-enforced sandbox)
 hyp --push fly deploy         # single-request high-risk wire swap for deploy CLIs
 ```
 
