@@ -4,7 +4,7 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Parser;
@@ -37,7 +37,7 @@ fn cli_parsing_env_subcommands() {
         CliCommand::Env(e)
             if matches!(
                 e.command,
-                EnvCommand::Ghost(ref a) if a.path == Path::new(".env") && !a.dry_run
+                EnvCommand::Ghost(ref a) if a.path.is_none() && !a.dry_run
             )
     ));
 
@@ -48,7 +48,7 @@ fn cli_parsing_env_subcommands() {
         CliCommand::Env(e)
             if matches!(
                 e.command,
-                EnvCommand::Ghost(ref a) if a.path == Path::new(".env.local") && a.dry_run
+                EnvCommand::Ghost(ref a) if a.path.as_deref() == Some(Path::new(".env.local")) && a.dry_run
             )
     ));
 
@@ -127,17 +127,13 @@ fn cli_parsing_env_subcommands() {
         );
     }
 
-    let unghost = |argv: &[&str]| -> Result<(Vec<String>, bool, bool, bool, String), clap::Error> {
+    let unghost = |argv: &[&str]| {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
             CliCommand::Env(e) => match e.command {
-                EnvCommand::Unghost(a) => Ok((
-                    a.keys,
-                    a.config,
-                    a.allow_secret,
-                    a.dry_run,
-                    a.path.display().to_string(),
-                )),
+                EnvCommand::Unghost(a) => {
+                    Ok::<_, clap::Error>((a.keys, a.config, a.allow_secret, a.dry_run, a.path))
+                }
                 other => panic!("expected env unghost, got {other:?}"),
             },
             other => panic!("expected env command, got {other:?}"),
@@ -145,7 +141,7 @@ fn cli_parsing_env_subcommands() {
     };
     assert_eq!(
         unghost(&["hyperion", "env", "unghost", "--config"]).expect("--config"),
-        (vec![], true, false, false, ".env".to_owned())
+        (vec![], true, false, false, None)
     );
     assert_eq!(
         unghost(&[
@@ -165,7 +161,7 @@ fn cli_parsing_env_subcommands() {
             false,
             true,
             true,
-            ".env.local".to_owned()
+            Some(PathBuf::from(".env.local"))
         )
     );
     assert_eq!(
@@ -175,7 +171,7 @@ fn cli_parsing_env_subcommands() {
             false,
             false,
             false,
-            "a.env".to_owned()
+            Some(PathBuf::from("a.env"))
         )
     );
     for (argv, kind) in [
@@ -207,7 +203,7 @@ fn cli_parsing_env_subcommands() {
         CliCommand::Env(e)
             if matches!(
                 e.command,
-                EnvCommand::Status(ref a) if a.path == Path::new(".env")
+                EnvCommand::Status(ref a) if a.path.is_none()
             )
     ));
 
@@ -218,9 +214,61 @@ fn cli_parsing_env_subcommands() {
         CliCommand::Env(e)
             if matches!(
                 e.command,
-                EnvCommand::Status(ref a) if a.path == Path::new(".env.prod")
+                EnvCommand::Status(ref a) if a.path.as_deref() == Some(Path::new(".env.prod"))
             )
     ));
+}
+
+#[test]
+fn env_local_fallback_requires_an_omitted_path() {
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+    let env_local = project_dir.path().join(".env.local");
+    let original = "OPENAI_API_KEY=sk-test-ghost-fallback-regression\n";
+    fs::write(&env_local, original).expect("write .env.local");
+
+    let run = |args: &[&str]| {
+        cli_cmd(home_dir.path(), project_dir.path())
+            .arg("env")
+            .args(args)
+            .output()
+            .expect("run env command")
+    };
+
+    for args in [
+        &["ghost", ".env"][..],
+        &["status", ".env"][..],
+        &["unghost", "--config", ".env"][..],
+        &["unghost", "--config", "--file", ".env"][..],
+    ] {
+        let out = run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.ends_with("env file not found: .env")),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(&env_local).unwrap(), original);
+    }
+
+    for args in [
+        &["status"][..],
+        &["ghost"][..],
+        &["unghost", "--config"][..],
+    ] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&env_local).unwrap(),
+        "OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY\n"
+    );
 }
 
 #[test]

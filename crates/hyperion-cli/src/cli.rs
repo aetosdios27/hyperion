@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{
@@ -350,9 +350,9 @@ pub enum EnvCommand {
 
 #[derive(Debug, Args)]
 pub struct EnvGhostArgs {
-    /// Path to the .env file to convert (defaults to .env).
-    #[arg(default_value = ".env", value_name = "PATH")]
-    pub path: PathBuf,
+    /// Path to convert (defaults to .env, then .env.local).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
 
     /// Preview planned transformations without modifying disk or vault.
     #[arg(long)]
@@ -389,7 +389,7 @@ pub struct EnvUnghostArgs {
     pub config: bool,
     pub allow_secret: bool,
     pub dry_run: bool,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -413,7 +413,7 @@ struct EnvUnghostInput {
     #[arg(long)]
     dry_run: bool,
 
-    /// Path to the .env file to rewrite (defaults to .env).
+    /// Path to rewrite (defaults to .env, then .env.local).
     #[arg(short, long, value_name = "PATH")]
     file: Option<PathBuf>,
 }
@@ -443,7 +443,7 @@ impl FromArgMatches for EnvUnghostArgs {
             config: self.config,
             allow_secret: self.allow_secret,
             dry_run: self.dry_run,
-            file: (self.path != Path::new(".env")).then(|| self.path.clone()),
+            file: self.path.clone(),
         };
         if matches.contains_id("positional") {
             input.file = None;
@@ -501,16 +501,16 @@ impl TryFrom<EnvUnghostInput> for EnvUnghostArgs {
             config: input.config,
             allow_secret: input.allow_secret,
             dry_run: input.dry_run,
-            path: path.unwrap_or_else(|| PathBuf::from(".env")),
+            path,
         })
     }
 }
 
 #[derive(Debug, Args)]
 pub struct EnvStatusArgs {
-    /// Path to the .env file to inspect (defaults to .env).
-    #[arg(default_value = ".env", value_name = "PATH")]
-    pub path: PathBuf,
+    /// Path to inspect (defaults to .env, then .env.local).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

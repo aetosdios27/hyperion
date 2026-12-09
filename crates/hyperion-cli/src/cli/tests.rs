@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 
 fn parse(args: &[&str]) -> Cli {
@@ -430,7 +432,7 @@ fn unghost_distinguishes_paths_from_legacy_keys() {
         assert!(matches!(
             parse(&full).command,
             Command::Env(EnvArgs { command: EnvCommand::Unghost(args) })
-                if args.keys == keys && args.path == Path::new(path) && args.config == config
+                if args.keys == keys && args.path.as_deref() == Some(Path::new(path)) && args.config == config
         ));
     }
     for (argv, expected) in [
