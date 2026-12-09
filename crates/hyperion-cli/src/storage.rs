@@ -65,6 +65,9 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         return Ok(dir);
     }
+    if let Some(dir) = std::env::var_os("HYPERION_HOME").filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let home = dirs::home_dir()
         .context("could not determine home directory; pass --dir or set HYPERION_HOME")?;
     Ok(home.join(".hyperion"))
@@ -997,6 +1000,46 @@ fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_data_dir_honors_hyperion_home_and_explicit_path() {
+        check_resolve_data_dir(
+            "configured-hyperion-home",
+            Path::new("configured-hyperion-home"),
+        );
+    }
+
+    #[test]
+    fn resolve_data_dir_uses_default_for_empty_hyperion_home() {
+        let default = dirs::home_dir().expect("home directory").join(".hyperion");
+        check_resolve_data_dir("", &default);
+    }
+
+    fn check_resolve_data_dir(hyperion_home: &str, expected: &Path) {
+        // Set the environment in a child so it cannot race with other unit tests.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "storage::tests::resolve_data_dir_child"])
+            .env("HYPERION_HOME", hyperion_home)
+            .env("HYP_TEST_EXPECTED_DATA_DIR", expected)
+            .output()
+            .expect("run data directory test");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn resolve_data_dir_child() {
+        let Some(expected) = std::env::var_os("HYP_TEST_EXPECTED_DATA_DIR") else {
+            return;
+        };
+        let explicit = PathBuf::from("explicit-hyperion-home");
+        assert_eq!(resolve_data_dir(Some(explicit.clone())).unwrap(), explicit);
+        assert_eq!(resolve_data_dir(None).unwrap(), PathBuf::from(expected));
+    }
 
     #[test]
     fn bundle_hydration_is_excluded_while_a_daemon_is_live() {
