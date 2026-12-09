@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
 use crate::reveal::{confirm_reveal, controlling_terminal};
-use crate::storage::open_vault;
+use crate::storage::{open_vault, read_dotenv_file};
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
 
 // ---------------------------------------------------------------------------------------
@@ -1112,11 +1112,13 @@ fn missing_env_file_hint(subcmd: &str, fallback: &str) -> String {
 
 fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt;
         match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
             .open(path)
         {
             Ok(f) => f,
@@ -1138,7 +1140,7 @@ fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
         }
     };
     #[cfg(not(unix))]
-    let mut file = match fs::File::open(path) {
+    let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(Hint::new(format!("env file not found: {}", path.display()), hint).into());
@@ -1147,10 +1149,7 @@ fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
             return Err(err).with_context(|| format!("failed to open {}", path.display()));
         }
     };
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut file, &mut content)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(Zeroizing::new(content))
+    read_dotenv_file(file, path)
 }
 
 /// Builds a [`GhostPlan`] for `filter` without side effects.
@@ -2275,6 +2274,33 @@ mod tests {
     use hyperion_core::InMemoryVault;
 
     use super::*;
+
+    #[test]
+    fn read_env_file_enforces_four_mib_limit() {
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(LIMIT).unwrap();
+        assert_eq!(
+            read_env_file(file.path(), "test hint").unwrap().len() as u64,
+            LIMIT
+        );
+
+        file.as_file().set_len(LIMIT + 1).unwrap();
+        let error = read_env_file(file.path(), "test hint").unwrap_err();
+        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_env_file_rejects_fifo_without_a_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(".env");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let error = read_env_file(&fifo, "test hint").unwrap_err();
+        assert!(error.to_string().contains("must be a regular file"));
+    }
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|k| (*k).to_owned()).collect()

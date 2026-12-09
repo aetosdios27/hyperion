@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -269,8 +269,6 @@ pub fn is_daemon_lock_held(dir: &Path, port: u16) -> bool {
 
 /// Reads `<dir>/control-<port>.token` (bounded to 256 bytes, trimmed, zeroized).
 pub fn read_control_token(dir: &Path, port: u16) -> Result<Option<Zeroizing<String>>> {
-    use std::io::Read as _;
-
     let path = control_token_path(dir, port);
     let file = match fs::File::open(&path) {
         Ok(f) => f,
@@ -706,6 +704,28 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
     ) || upper.starts_with("HYPERION_")
 }
 
+pub(crate) fn read_dotenv_file(file: fs::File, path: &Path) -> Result<Zeroizing<String>> {
+    const MAX_DOTENV_BYTES: usize = 4 * 1024 * 1024;
+
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect dotenv file {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("dotenv file {} must be a regular file", path.display());
+    }
+
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_DOTENV_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read dotenv file {}", path.display()))?;
+    if raw.len() > MAX_DOTENV_BYTES {
+        bail!("dotenv file {} exceeds the 4 MiB limit", path.display());
+    }
+    let content = std::str::from_utf8(&raw)
+        .with_context(|| format!("dotenv file {} is not valid UTF-8", path.display()))?;
+    Ok(Zeroizing::new(content.to_owned()))
+}
+
 fn stage_env_files(
     env_files: &[PathBuf],
 ) -> Result<(InMemoryVault, GhostEnvBindings, ConfigEnvVars)> {
@@ -723,10 +743,18 @@ fn stage_env_files(
         std::collections::HashMap::new();
 
     for path in env_files {
-        let raw = Zeroizing::new(
-            fs::read_to_string(path)
-                .with_context(|| format!("failed to read --env-file {}", path.display()))?,
-        );
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Opening a FIFO without this flag can block before we can check its type.
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("failed to read --env-file {}", path.display()))?;
+        let raw = read_dotenv_file(file, path)?;
         let parsed = parse_dotenv(&raw)
             .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
 
@@ -1000,6 +1028,32 @@ fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_env_files_rejects_oversized_dotenv() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(4 * 1024 * 1024 + 1).unwrap();
+        let error = stage_env_files(&[file.path().to_path_buf()])
+            .map(drop)
+            .expect_err("staging must reject an oversized dotenv file");
+        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_env_files_rejects_non_regular_dotenv_paths() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(".env");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        for path in [dir.path().to_path_buf(), fifo] {
+            let error = stage_env_files(&[path])
+                .map(drop)
+                .expect_err("staging must reject a non-regular dotenv file");
+            assert!(error.to_string().contains("must be a regular file"));
+        }
+    }
 
     #[test]
     fn resolve_data_dir_honors_hyperion_home_and_explicit_path() {
