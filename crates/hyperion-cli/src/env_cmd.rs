@@ -712,7 +712,25 @@ pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
     match args.command {
         EnvCommand::Ghost(mut ghost_args) => {
             ghost_args.path = resolve_default_dotenv_path(ghost_args.path);
-            cmd_env_ghost(data_dir, ghost_args)
+            let path = ghost_args.path.clone();
+            if cmd_env_ghost(data_dir, ghost_args)? {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+                let argv0 = std::env::args_os().next();
+                let bin =
+                    crate::ux_cmd::display_bin_name(argv0.as_deref().and_then(|s| s.to_str()));
+                let project_cmd = crate::hypi::detect_project_run_command(&cwd, bin);
+                let shell = crate::hypi::detect_user_shell();
+                anstream::println!(
+                    "{}",
+                    crate::hypi::ghost_next_hint(
+                        &path.display().to_string(),
+                        bin,
+                        &project_cmd,
+                        shell
+                    )
+                );
+            }
+            Ok(())
         }
         EnvCommand::Unghost(mut unghost_args) => {
             unghost_args.path = resolve_default_dotenv_path(unghost_args.path);
@@ -875,8 +893,8 @@ fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ghosts `path` using smart defaults (invoked by both `hyp env ghost` and the Hypi butler).
-pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Result<()> {
+/// Ghosts `path` using smart defaults for Hypi. Returns whether any keys were ghosted.
+pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Result<bool> {
     cmd_env_ghost(
         data_dir,
         EnvGhostArgs {
@@ -889,7 +907,7 @@ pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Re
     )
 }
 
-fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
+fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<bool> {
     // Reject symlinks before touching the vault or rewriting, so we never replace a symlink
     // with a regular file while leaving its target plaintext on disk.
     reject_symlink(
@@ -913,7 +931,7 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
         })?;
         let counts = GhostCounts::tally(&plan.actions);
         print_ghost_report(&args.path, &plan.actions, counts, true);
-        return Ok(());
+        return Ok(false);
     }
 
     // Hold the exclusive cross-process vault + keyring lock AND per-dotenv-file lock across
@@ -976,7 +994,7 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     }
 
     print_ghost_report(&args.path, &plan.actions, counts, false);
-    Ok(())
+    Ok(counts.ghosted > 0)
 }
 
 fn check_unghost_allow_secret_allowed(
@@ -1803,25 +1821,6 @@ fn print_ghost_report(
             paint(
                 DIM,
                 "non-secret keys stay plaintext · force one with --only KEY, or every key with --all"
-            )
-        );
-    }
-    if !dry_run && ghosted > 0 {
-        anstream::println!(
-            "  {}",
-            paint(
-                DIM,
-                format!(
-                    "note: {} now has HYP_GHOST_* placeholders — plain commands won't have the real keys.",
-                    path.display()
-                )
-            )
-        );
-        anstream::println!(
-            "  {}",
-            paint(
-                DIM,
-                "next: prefix commands with `hyp` (e.g. `hyp npm run dev`), or run `hyp shell init zsh` to auto-route"
             )
         );
     }

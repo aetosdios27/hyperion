@@ -228,6 +228,13 @@ fn env_ghost_full_e2e_idempotent_and_run_integration() {
     let home_dir = tempdir().expect("create temp home");
     let project_dir = tempdir().expect("create temp project");
 
+    fs::write(
+        project_dir.path().join("package.json"),
+        r#"{"scripts":{"dev":"vite"}}"#,
+    )
+    .expect("write package.json");
+    fs::write(project_dir.path().join("bun.lock"), "").expect("write bun.lock");
+
     let stripe_secret = "sk_live_ultra_secret_stripe_value_999";
     let github_secret = "ghp_ultra_secret_github_token_888";
 
@@ -273,6 +280,7 @@ GITHUB_TOKEN=\"{github_secret}\" # ci token
 
     // 2. `hyperion env ghost` converts plaintext secrets, auto-initializes HYPERION_HOME, and preserves formatting.
     let ghost_first = cli_cmd(home_dir.path(), project_dir.path())
+        .env("SHELL", "/bin/bash")
         .args(["env", "ghost"])
         .output()
         .expect("run env ghost");
@@ -282,6 +290,15 @@ GITHUB_TOKEN=\"{github_secret}\" # ci token
         String::from_utf8_lossy(&ghost_first.stderr)
     );
     let first_stdout = String::from_utf8_lossy(&ghost_first.stdout);
+    for hint in [
+        "on the wire",
+        "hyperion bun run dev",
+        "hyperion shell init bash",
+    ] {
+        assert_eq!(first_stdout.matches(hint).count(), 1, "{first_stdout}");
+    }
+    assert!(!first_stdout.contains("npm run dev"));
+    assert!(!first_stdout.contains("shell init zsh"));
     let first_stderr = String::from_utf8_lossy(&ghost_first.stderr);
     assert!(!first_stdout.contains(stripe_secret));
     assert!(!first_stderr.contains(stripe_secret));

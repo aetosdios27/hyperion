@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use hyperion_core::{GHOST_PLACEHOLDER_PREFIX, parse_dotenv};
+use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use crate::env_cmd::{Classification, classify};
@@ -33,9 +34,6 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const BLINK_INTERVAL: Duration = Duration::from_millis(2800);
 const BLINK_DURATION: Duration = Duration::from_millis(140);
 const POLL_STEP: Duration = Duration::from_millis(50);
-/// Lines printed between the header's last row and the `[Y/n]` prompt in the exposed-secrets
-/// flow: blank, two explanation lines, blank.
-const ALERT_LINES_AFTER_HEADER: u16 = 4;
 
 /// Hyperion's signature `--violet-hi` (`#8b6bff`) so Hypi stays trademark purple even on
 /// monochrome terminal palettes (`anstream` strips ANSI automatically on non-TTY / `NO_COLOR`).
@@ -267,68 +265,39 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             let preview = format_key_preview(&exposed_keys, 3);
             let file_label = file.display().to_string();
 
-            print_hypi_header(
-                HypiMood::Alert,
+            let mood = HypiMood::Alert;
+            let mut lines = hypi_header_lines(
+                mood,
                 &format!("Found {count} exposed {noun} in {file_label}"),
                 Some(&preview),
+                env!("CARGO_PKG_VERSION"),
             );
-            anstream::println!();
-            anstream::println!(
+            lines.extend([
+                String::new(),
                 "  I can move those real keys into your encrypted local vault and leave safe"
-            );
-            anstream::println!(
-                "  {} placeholders on disk — so git and AI tools never see them.",
-                paint(GHOST, "HYP_GHOST_*")
-            );
-            anstream::println!();
-
-            // Lines printed after the header and before the prompt line (see below).
-            // From the prompt line, Hypi's top face row is `FACE_ROWS + ALERT_LINES_AFTER_HEADER`
-            // lines up:
-            //   line -11: face row 0 (ring top)
-            //   ...        face rows 1..=6 (title on row 2, summary row 3, detail row 4)
-            //   line  -5: face row 6 (ring bottom)
-            //   line  -4: (blank)
-            //   line  -3: I can move...
-            //   line  -2: HYP_GHOST_* placeholders...
-            //   line  -1: (blank)
-            //   line   0: prompt line
+                    .to_owned(),
+                format!(
+                    "  {} placeholders on disk — so git and AI tools never see them.",
+                    paint(GHOST, "HYP_GHOST_*")
+                ),
+                String::new(),
+            ]);
             let prompt = format!(
                 "  {} Hide secrets in {} now? {} ",
                 paint(HYPI_PURPLE, "?"),
                 paint(BOLD, &file_label),
                 paint(DIM, "[Y/n]")
             );
-            let confirmed = prompt_yes_no_animated(
-                &prompt,
-                hypi_face_rows_up(ALERT_LINES_AFTER_HEADER),
-                HypiMood::Alert,
-            )?;
+            let confirmed = prompt_yes_no_animated(&lines, &prompt, mood)?;
             anstream::println!();
 
             if confirmed {
-                crate::env_cmd::ghost_dotenv_path(&data_dir, file)?;
-                anstream::println!(
-                    "  {} {} now holds {} placeholders — plain commands won't have the real keys.",
-                    paint(WARN_BOLD, "!"),
-                    paint(BOLD, &file_label),
-                    paint(GHOST, "HYP_GHOST_*")
-                );
-                anstream::println!(
-                    "    Prefix commands with {} so your app gets real keys in memory:",
-                    paint(BOLD, bin)
-                );
-                anstream::println!(
-                    "      {:<28} {}",
-                    paint(BOLD, &project_cmd),
-                    paint(DIM, "Start your app (real keys stay off disk)")
-                );
-                anstream::println!(
-                    "      {:<28} {}",
-                    paint(BOLD, format!("{bin} shell init {shell_name}")),
-                    paint(DIM, "Auto-route plain commands in protected folders")
-                );
-                anstream::println!();
+                if crate::env_cmd::ghost_dotenv_path(&data_dir, file)? {
+                    anstream::println!(
+                        "{}",
+                        ghost_next_hint(&file_label, bin, &project_cmd, shell_name)
+                    );
+                }
             } else {
                 anstream::println!(
                     "  {} No changes made. Run {} whenever you're ready,",
@@ -405,7 +374,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!();
             anstream::println!(
-                "  {} {} holds {} placeholders — prefix commands with {} so your app gets real keys:",
+                "  {} {} holds {} placeholders — prefix commands with {} so Hyperion swaps real keys on the wire:",
                 paint(DIM, "·"),
                 paint(BOLD, file.display()),
                 paint(GHOST, "HYP_GHOST_*"),
@@ -415,7 +384,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             anstream::println!(
                 "    {:<28} {}",
                 paint(BOLD, &project_cmd),
-                paint(DIM, "Start your app (real keys stay off disk)")
+                paint(DIM, "Start your app (Hyperion swaps real keys on the wire)")
             );
             anstream::println!(
                 "    {:<28} {}",
@@ -710,7 +679,7 @@ pub fn detect_project_run_command(cwd: &Path, bin: &str) -> String {
     format!("{bin} <your command>")
 }
 
-fn detect_user_shell() -> &'static str {
+pub(crate) fn detect_user_shell() -> &'static str {
     let raw = std::env::var("SHELL").unwrap_or_default();
     let name = Path::new(&raw)
         .file_name()
@@ -721,6 +690,25 @@ fn detect_user_shell() -> &'static str {
         "fish" => "fish",
         _ => "zsh",
     }
+}
+
+pub(crate) fn ghost_next_hint(
+    file_label: &str,
+    bin: &str,
+    project_cmd: &str,
+    shell: &str,
+) -> String {
+    format!(
+        "  {} {} now holds {} placeholders.\n    Prefix commands with {} so Hyperion swaps real keys on the wire.\n      {:<28} {}\n      {:<28} {}\n",
+        paint(WARN_BOLD, "!"),
+        paint(BOLD, file_label),
+        paint(GHOST, "HYP_GHOST_*"),
+        paint(BOLD, bin),
+        paint(BOLD, project_cmd),
+        paint(DIM, "Start your app"),
+        paint(BOLD, format!("{bin} shell init {shell}")),
+        paint(DIM, "Auto-route plain commands in protected folders")
+    )
 }
 
 fn format_key_preview(keys: &[String], max_shown: usize) -> String {
@@ -770,12 +758,6 @@ fn rows_u16(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-/// Lines from the prompt line up to face row 0, given `lines_after_header` printed after the
-/// header's last face row.
-fn hypi_face_rows_up(lines_after_header: u16) -> u16 {
-    rows_u16(FACE_ROWS).saturating_add(lines_after_header)
-}
-
 /// Builds the DEC Mode 2026 synchronized repaint of the 3 eye-band rows.
 ///
 /// `rows_up` is the distance (in lines) from the cursor to face row 0, so face row `r` is
@@ -807,12 +789,6 @@ fn hypi_repaint_sequence(rows_up: u16, eyes: HypiEyes) -> Option<String> {
 /// Repaints ONLY Hypi's 3 eye-band rows (interior cells, never the ring) starting `rows_up`
 /// lines above the current cursor using DEC Mode 2026 Synchronized Output.
 fn repaint_hypi_eyes(rows_up: u16, eyes: HypiEyes) {
-    // If the face has scrolled out of the visible screen the cursor-up would clamp to row 0 and
-    // overwrite the wrong line, so skip the repaint entirely.
-    let fits = terminal::size().is_ok_and(|(_, rows)| rows > rows_up);
-    if !fits {
-        return;
-    }
     let Some(seq) = hypi_repaint_sequence(rows_up, eyes) else {
         return;
     };
@@ -821,78 +797,137 @@ fn repaint_hypi_eyes(rows_up: u16, eyes: HypiEyes) {
     let _ = out.flush();
 }
 
-/// Prompts `[Y/n]` while gently blinking Hypi's eyes in place. `eye_rows_up` is the distance in
-/// lines from the prompt line up to Hypi's top face row (see [`hypi_face_rows_up`]).
-fn prompt_yes_no_animated(prompt: &str, eye_rows_up: u16, mood: HypiMood) -> Result<bool> {
+fn read_yes_no(mut input: impl BufRead) -> io::Result<bool> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    let answer = line.trim();
+    Ok(answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+/// Prompts `[Y/n]`, blinking only while the printed face stays in a known position.
+fn prompt_yes_no_animated(lines: &[String], prompt: &str, mood: HypiMood) -> Result<bool> {
+    let eye_rows_up = rows_u16(lines.len());
+    let dimensions = terminal::size().ok().filter(|&(cols, rows)| {
+        rows > eye_rows_up
+            && lines
+                .iter()
+                .map(String::as_str)
+                .chain([prompt])
+                .all(|line| {
+                    let plain = anstream::adapter::strip_str(line).to_string();
+                    !line.chars().any(|c| c != '\x1b' && c.is_control())
+                        && plain.width_cjk() < usize::from(cols)
+                })
+    });
+
+    anstream::println!();
+    for line in lines {
+        anstream::println!("{line}");
+    }
     anstream::print!("{prompt}");
     let _ = io::stdout().flush();
 
     if !should_animate() {
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        let trimmed = line.trim().to_ascii_lowercase();
-        return Ok(trimmed.is_empty() || trimmed == "y" || trimmed == "yes");
+        return Ok(read_yes_no(io::stdin().lock())?);
     }
 
-    let _raw_guard = match RawModeGuard::enter() {
-        Ok(g) => g,
-        Err(_) => {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            let trimmed = line.trim().to_ascii_lowercase();
-            return Ok(trimmed.is_empty() || trimmed == "y" || trimmed == "yes");
-        }
+    let Ok(raw_guard) = RawModeGuard::enter() else {
+        return Ok(read_yes_no(io::stdin().lock())?);
     };
 
+    let mut can_repaint = dimensions.is_some();
     let mut blinking = false;
     let mut last_toggle = Instant::now();
 
-    loop {
-        if event::poll(POLL_STEP)?
-            && let Event::Key(KeyEvent {
-                code,
-                modifiers,
-                kind: KeyEventKind::Press,
-                ..
-            }) = event::read()?
+    let confirmed = loop {
+        let input = if event::poll(POLL_STEP)? {
+            Some(event::read()?)
+        } else {
+            None
+        };
+        if can_repaint {
+            can_repaint =
+                !matches!(input, Some(Event::Resize(..))) && terminal::size().ok() == dimensions;
+        }
+
+        if let Some(Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            ..
+        })) = input
         {
             match (code, modifiers) {
                 (KeyCode::Enter, _)
                 | (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                    repaint_hypi_eyes(eye_rows_up, HypiMood::Happy.open_eyes());
-                    anstream::println!("y");
-                    return Ok(true);
+                    if can_repaint {
+                        repaint_hypi_eyes(eye_rows_up, HypiMood::Happy.open_eyes());
+                    }
+                    break true;
                 }
                 (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
                 | (KeyCode::Esc, _)
                 | (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL) => {
-                    if blinking {
+                    if can_repaint && blinking {
                         repaint_hypi_eyes(eye_rows_up, mood.open_eyes());
                     }
-                    anstream::println!("n");
-                    return Ok(false);
+                    break false;
                 }
                 _ => {}
             }
         }
 
-        let elapsed = last_toggle.elapsed();
-        if !blinking && elapsed >= BLINK_INTERVAL {
-            repaint_hypi_eyes(eye_rows_up, mood.blink_eyes());
-            blinking = true;
-            last_toggle = Instant::now();
-        } else if blinking && elapsed >= BLINK_DURATION {
-            repaint_hypi_eyes(eye_rows_up, mood.open_eyes());
-            blinking = false;
-            last_toggle = Instant::now();
+        if can_repaint {
+            let interval = if blinking {
+                BLINK_DURATION
+            } else {
+                BLINK_INTERVAL
+            };
+            if last_toggle.elapsed() >= interval {
+                blinking = !blinking;
+                let eyes = if blinking {
+                    mood.blink_eyes()
+                } else {
+                    mood.open_eyes()
+                };
+                repaint_hypi_eyes(eye_rows_up, eyes);
+                last_toggle = Instant::now();
+            }
         }
-    }
+    };
+
+    drop(raw_guard);
+    anstream::println!("{}", if confirmed { 'y' } else { 'n' });
+    Ok(confirmed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn eof_cancels_but_a_blank_line_confirms() {
+        assert!(!read_yes_no(&b""[..]).expect("read EOF"));
+        assert!(read_yes_no(&b"\n"[..]).expect("read blank line"));
+        assert!(read_yes_no(&b"Yes\n"[..]).expect("read yes"));
+        assert!(!read_yes_no(&b"no\n"[..]).expect("read no"));
+    }
+
+    #[test]
+    fn ghost_footer_lists_each_next_command_once() {
+        let footer = strip(&ghost_next_hint(".env", "hyp", "hyp bun run dev", "bash"));
+        for hint in [
+            "now holds",
+            "on the wire",
+            "hyp bun run dev",
+            "hyp shell init bash",
+        ] {
+            assert_eq!(footer.matches(hint).count(), 1, "{footer}");
+        }
+    }
 
     #[test]
     fn detects_exposed_secrets_in_env_local() {
@@ -1057,16 +1092,11 @@ mod tests {
             .iter()
             .map(|l| strip(l))
             .collect();
-        for _ in 0..ALERT_LINES_AFTER_HEADER {
+        for _ in 0..4 {
             screen.push(String::new());
         }
         let prompt_line = screen.len(); // cursor lives on this line
-        let rows_up = hypi_face_rows_up(ALERT_LINES_AFTER_HEADER);
-        assert_eq!(
-            usize::from(rows_up),
-            prompt_line,
-            "face row 0 is line 0 of screen"
-        );
+        let rows_up = rows_u16(prompt_line);
 
         let eyes = mood.blink_eyes();
         let seq = hypi_repaint_sequence(rows_up, eyes).expect("sequence");
