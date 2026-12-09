@@ -696,6 +696,56 @@ async fn proxy_forces_accept_encoding_identity_and_blocks_compressed_responses()
 }
 
 #[tokio::test]
+async fn proxy_requires_https_for_ghost_substitution_outside_loopback() {
+    let policy = r#"
+        version = 1
+        [secrets.STRIPE]
+        hosts = ["api.stripe.com", "127.0.0.1", "localhost", "[::1]"]
+        allow_body = true
+    "#;
+    let shared = make_shared(policy, &[("HYP_GHOST_STRIPE", "stripe-test-secret")]);
+
+    for (origin, expected) in [
+        ("http://api.stripe.com", "HYP_GHOST_STRIPE"),
+        ("http://api.stripe.com:443", "HYP_GHOST_STRIPE"),
+        ("https://api.stripe.com", "stripe-test-secret"),
+        ("http://127.0.0.1:1234", "stripe-test-secret"),
+        ("http://localhost:1234", "stripe-test-secret"),
+        ("http://[::1]:1234", "stripe-test-secret"),
+    ] {
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&shared));
+        let req = Request::post(format!("{origin}/v1/test?key=HYP_GHOST_STRIPE"))
+            .header(header::AUTHORIZATION, "Bearer HYP_GHOST_STRIPE")
+            .body(Body::from("key=HYP_GHOST_STRIPE"))
+            .expect("request");
+        let outbound = match handler.process_request(req).await {
+            RequestOrResponse::Request(req) => req,
+            RequestOrResponse::Response(resp) => {
+                panic!(
+                    "expected forwarded request for {origin}, got {}",
+                    resp.status()
+                );
+            }
+        };
+        assert_eq!(
+            outbound.headers()[header::AUTHORIZATION],
+            format!("Bearer {expected}")
+        );
+        assert_eq!(
+            outbound.uri().query(),
+            Some(format!("key={expected}").as_str())
+        );
+        let body = outbound
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(body, format!("key={expected}").as_bytes());
+    }
+}
+
+#[tokio::test]
 async fn proxy_streaming_sse_redactor_scrubs_across_chunk_boundaries_incrementally() {
     let secret = "sk_stripe_live/sec+ret=99";
     let shared = make_shared("version = 1", &[("HYP_GHOST_STRIPE", secret)]);

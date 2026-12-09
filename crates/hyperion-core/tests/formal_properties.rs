@@ -245,6 +245,7 @@ proptest! {
         let res = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &[],
                 body.as_bytes(),
                 64 * 1024,
