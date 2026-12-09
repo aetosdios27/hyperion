@@ -14,6 +14,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anstyle::{Color, RgbColor, Style};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
@@ -24,7 +25,7 @@ use crate::env_cmd::{Classification, classify};
 use crate::storage::{
     DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME, open_vault_readonly, resolve_data_dir,
 };
-use crate::term::{self, ACCENT, BOLD, DIM, ERR_BOLD, GHOST, OK, WARN_BOLD, paint};
+use crate::term::{self, BOLD, DIM, GHOST, WARN_BOLD, paint};
 
 const MAX_DOTENV_SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
@@ -32,35 +33,50 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(2800);
 const BLINK_DURATION: Duration = Duration::from_millis(140);
 const POLL_STEP: Duration = Duration::from_millis(50);
 
-/// Mood of Hypi's 3-cell-wide kaomoji eyes.
+/// Hyperion's signature `--violet-hi` (`#8b6bff`) so Hypi stays trademark purple even on
+/// monochrome terminal palettes (`anstream` strips ANSI automatically on non-TTY / `NO_COLOR`).
+const HYPI_PURPLE: Style = Style::new()
+    .fg_color(Some(Color::Rgb(RgbColor(139, 107, 255))))
+    .bold();
+const HYPI_AMBER: Style = Style::new()
+    .fg_color(Some(Color::Rgb(RgbColor(245, 158, 11))))
+    .bold();
+const HYPI_GREEN: Style = Style::new()
+    .fg_color(Some(Color::Rgb(RgbColor(52, 211, 153))))
+    .bold();
+const HYPI_RED: Style = Style::new()
+    .fg_color(Some(Color::Rgb(RgbColor(248, 113, 113))))
+    .bold();
+
+/// Mood of Hypi's 2-row Halo-Superintendent-style eyes (5 inner cells wide).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HypiMood {
-    /// Watchful pause-cube (`┃ ┃`).
+    /// Watchful pause-cube (`█ █` / `█ █`).
     Idle,
-    /// Exposed secrets detected (`• •`).
+    /// Exposed secrets detected (amber `█ █` / `█ █`).
     Alert,
-    /// Protected / action succeeded (`^ ^`).
+    /// Protected / action succeeded (green `◠ ◠` happy arches).
     Happy,
-    /// Error (`× ×`).
+    /// Error (`✕ ✕`).
     Oops,
 }
 
 impl HypiMood {
-    fn open_eyes(self) -> String {
+    fn open_eyes(self) -> (String, String) {
         match self {
-            Self::Idle => paint(ACCENT, "┃ ┃"),
-            Self::Alert => paint(WARN_BOLD, "• •"),
-            Self::Happy => paint(OK.bold(), "^ ^"),
-            Self::Oops => paint(ERR_BOLD, "× ×"),
+            Self::Idle => (paint(HYPI_PURPLE, " █ █ "), paint(HYPI_PURPLE, " █ █ ")),
+            Self::Alert => (paint(HYPI_AMBER, " █ █ "), paint(HYPI_AMBER, " █ █ ")),
+            Self::Happy => (paint(HYPI_GREEN, " ◠ ◠ "), "     ".to_owned()),
+            Self::Oops => (paint(HYPI_RED, " ✕ ✕ "), "     ".to_owned()),
         }
     }
 
-    fn blink_eyes(self) -> String {
+    fn blink_eyes(self) -> (String, String) {
         match self {
-            Self::Idle => paint(ACCENT, "━ ━"),
-            Self::Alert => paint(WARN_BOLD, "━ ━"),
-            Self::Happy => paint(OK.bold(), "^ ^"),
-            Self::Oops => paint(ERR_BOLD, "× ×"),
+            Self::Idle => ("     ".to_owned(), paint(HYPI_PURPLE, " ▀ ▀ ")),
+            Self::Alert => ("     ".to_owned(), paint(HYPI_AMBER, " ▀ ▀ ")),
+            Self::Happy => (paint(HYPI_GREEN, " ◠ ◠ "), "     ".to_owned()),
+            Self::Oops => (paint(HYPI_RED, " ✕ ✕ "), "     ".to_owned()),
         }
     }
 }
@@ -109,8 +125,8 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             print_hypi_header(
                 HypiMood::Alert,
                 &format!("Found {count} exposed {noun} in {file_label}"),
+                Some(&preview),
             );
-            anstream::println!("         {}", paint(DIM, preview));
             anstream::println!();
             anstream::println!(
                 "  I can move those real keys into your encrypted local vault and leave safe"
@@ -121,17 +137,18 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!();
 
-            // From the prompt line, Hypi's eye row is 6 lines above:
-            //   line -6: │• •│  hypi · v0.4.0
-            //   line -5: └───┘  Found N exposed secrets...
-            //   line -4:          KEY1, KEY2...
-            //   line -3: (blank)
-            //   line -2: I can move...
-            //   line -1: HYP_GHOST_* placeholders...
-            //   line  0: (blank) -> prompt written on next line = 7 lines below eye row
+            // From the prompt line, Hypi's upper eye row is 7 lines above:
+            //   line -7: │ █ █ │  hypi · hyperion v0.4.0
+            //   line -6: │ █ █ │  Found N exposed secrets...
+            //   line -5: ╰─────╯  KEY1, KEY2...
+            //   line -4: (blank)
+            //   line -3: I can move...
+            //   line -2: HYP_GHOST_* placeholders...
+            //   line -1: (blank)
+            //   line  0: prompt line
             let prompt = format!(
                 "  {} Hide secrets in {} now? {} ",
-                paint(ACCENT, "?"),
+                paint(HYPI_PURPLE, "?"),
                 paint(BOLD, &file_label),
                 paint(DIM, "[Y/n]")
             );
@@ -191,8 +208,8 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                     "{} needs {count} {noun} not in your local vault yet",
                     file.display()
                 ),
+                Some(&preview),
             );
-            anstream::println!("         {}", paint(DIM, preview));
             anstream::println!();
             anstream::println!("  Add a key yourself:");
             anstream::println!(
@@ -233,6 +250,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                     "{} is protected ({secret_count} {noun} safely in your vault)",
                     file.display()
                 ),
+                None,
             );
             anstream::println!();
             anstream::println!(
@@ -277,6 +295,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                     "{} has no exposed secrets (only plain config)",
                     file.display()
                 ),
+                None,
             );
             anstream::println!();
             anstream::println!(
@@ -312,7 +331,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             } else {
                 "No .env file in this folder yet.".to_owned()
             };
-            print_hypi_header(HypiMood::Idle, &subtitle);
+            print_hypi_header(HypiMood::Idle, &subtitle, None);
             anstream::println!();
             anstream::println!("  How to start:");
             anstream::println!(
@@ -339,21 +358,34 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Prints the 3-line purple pause-cube Hypi side-by-side with the version and summary line.
-fn print_hypi_header(mood: HypiMood, summary: &str) {
+/// Prints the 4-line purple Superintendent-style Hypi side-by-side with version, summary,
+/// and optional dim detail line.
+fn print_hypi_header(mood: HypiMood, summary: &str, detail: Option<&str>) {
     let version = env!("CARGO_PKG_VERSION");
-    let border = |s: &str| paint(ACCENT, s);
+    let border = |s: &str| paint(HYPI_PURPLE, s);
+    let (top_eyes, bot_eyes) = mood.open_eyes();
     anstream::println!();
-    anstream::println!("  {}", border("┌───┐"));
+    anstream::println!("  {}", border("╭─────╮"));
     anstream::println!(
         "  {}{}{}  {} {}",
         border("│"),
-        mood.open_eyes(),
+        top_eyes,
         border("│"),
         paint(BOLD, "hypi"),
         paint(DIM, format!("· hyperion v{version}"))
     );
-    anstream::println!("  {}  {}", border("└───┘"), paint(BOLD, summary));
+    anstream::println!(
+        "  {}{}{}  {}",
+        border("│"),
+        bot_eyes,
+        border("│"),
+        paint(BOLD, summary)
+    );
+    if let Some(detail) = detail {
+        anstream::println!("  {}  {}", border("╰─────╯"), paint(DIM, detail));
+    } else {
+        anstream::println!("  {}", border("╰─────╯"));
+    }
 }
 
 /// Inspects `cwd` and the local vault strictly read-only to decide which Hypi state applies.
@@ -573,19 +605,20 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Repaints ONLY Hypi's 3 eye cells `rows_up` lines above the current cursor using
+/// Repaints ONLY Hypi's 2 eye rows starting `rows_up` lines above the current cursor using
 /// DEC Mode 2026 Synchronized Output for flicker-free updates.
-fn repaint_hypi_eyes(rows_up: u16, eyes: &str) {
+fn repaint_hypi_eyes(rows_up: u16, (top_eyes, bot_eyes): &(String, String)) {
     let mut out = io::stdout();
+    let bot_rows_up = rows_up.saturating_sub(1);
     // \x1b[?2026h = begin synchronized update
     // \x1b7       = DECSC save cursor
-    // \x1b[{n}A   = move up n lines to eye row
+    // \x1b[{n}A   = move up n lines to upper eye row
     // \r\x1b[3C   = column 4 (after "  │")
     // \x1b8       = DECRC restore cursor
     // \x1b[?2026l = end synchronized update
     let _ = write!(
         out,
-        "\x1b[?2026h\x1b7\x1b[{rows_up}A\r\x1b[3C{eyes}\x1b8\x1b[?2026l"
+        "\x1b[?2026h\x1b7\x1b[{rows_up}A\r\x1b[3C{top_eyes}\x1b8\x1b7\x1b[{bot_rows_up}A\r\x1b[3C{bot_eyes}\x1b8\x1b[?2026l"
     );
     let _ = out.flush();
 }
