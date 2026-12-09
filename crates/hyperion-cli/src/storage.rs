@@ -28,6 +28,7 @@ pub const KEYRING_SERVICE_NAME: &str = "hyperion";
 pub const DISABLE_KEYRING_ENV: &str = "HYPERION_NO_KEYRING";
 pub const NO_ENV_FILE_ENV: &str = "HYPERION_NO_ENV_FILE";
 pub const DEFAULT_DOTENV_FILENAME: &str = ".env";
+pub const LOCAL_DOTENV_FILENAME: &str = ".env.local";
 
 pub const STARTER_CONFIG_TOML: &str = r#"# Hyperion Policy Configuration
 version = 1
@@ -578,15 +579,15 @@ pub type GhostEnvBindings = Vec<(String, String)>;
 /// these to the child as-is so config keeps working.
 pub type ConfigEnvVars = Vec<(String, SecretValue)>;
 
-/// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env`).
+/// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env` / `./.env.local`).
 pub struct LoadedEnvVault {
     pub vault: std::sync::Arc<dyn SecretVault>,
     pub bindings: GhostEnvBindings,
     /// Non-secret config values to pass through to a child process as plaintext.
     pub config_env: ConfigEnvVars,
-    /// `true` when values were auto-loaded from `./.env` without an explicit `--env-file`.
-    pub auto_loaded_dotenv: bool,
-    /// Non-fatal single-line warning when an auto-detected `./.env` could not be loaded.
+    /// Path of the auto-loaded dotenv file (`./.env` or `./.env.local`) when loaded without `--env-file`.
+    pub auto_loaded_dotenv: Option<PathBuf>,
+    /// Non-fatal single-line warning when an auto-detected dotenv file could not be loaded.
     pub auto_dotenv_warning: Option<String>,
 }
 
@@ -614,9 +615,10 @@ pub fn load_env_file_vault(
 }
 
 /// Like [`load_env_file_vault`], but when `env_files` is empty and `no_env_file` is `false`,
-/// auto-detects a readable regular `./.env` file in the current working directory.
+/// auto-detects a readable regular `./.env` file in the current working directory (falling back
+/// to `./.env.local` for Next.js / Vite / Vercel repos when `./.env` is absent).
 ///
-/// Explicit `--env-file` errors fail hard; auto-detected `./.env` read/parse errors produce
+/// Explicit `--env-file` errors fail hard; auto-detected dotenv read/parse errors produce
 /// a non-fatal warning in [`LoadedEnvVault::auto_dotenv_warning`] and fall back to `base_vault`.
 pub fn load_env_file_vault_with_auto(
     env_files: &[PathBuf],
@@ -629,14 +631,17 @@ pub fn load_env_file_vault_with_auto(
             vault,
             bindings,
             config_env,
-            auto_loaded_dotenv: false,
+            auto_loaded_dotenv: None,
             auto_dotenv_warning: None,
         });
     }
 
     if !no_env_file {
-        let auto_path = PathBuf::from(DEFAULT_DOTENV_FILENAME);
-        if auto_path.is_file() {
+        let candidate = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+        if let Some(auto_path) = candidate {
             match stage_env_files(std::slice::from_ref(&auto_path)) {
                 Ok((ephemeral, bindings, config_env)) => {
                     if !bindings.is_empty() || !config_env.is_empty() {
@@ -645,7 +650,7 @@ pub fn load_env_file_vault_with_auto(
                             vault: std::sync::Arc::new(composite),
                             bindings,
                             config_env,
-                            auto_loaded_dotenv: true,
+                            auto_loaded_dotenv: Some(auto_path),
                             auto_dotenv_warning: None,
                         });
                     }
@@ -658,7 +663,7 @@ pub fn load_env_file_vault_with_auto(
                         vault: std::sync::Arc::from(base_vault),
                         bindings: Vec::new(),
                         config_env: Vec::new(),
-                        auto_loaded_dotenv: false,
+                        auto_loaded_dotenv: None,
                         auto_dotenv_warning: Some(reason),
                     });
                 }
@@ -670,7 +675,7 @@ pub fn load_env_file_vault_with_auto(
         vault: std::sync::Arc::from(base_vault),
         bindings: Vec::new(),
         config_env: Vec::new(),
-        auto_loaded_dotenv: false,
+        auto_loaded_dotenv: None,
         auto_dotenv_warning: None,
     })
 }

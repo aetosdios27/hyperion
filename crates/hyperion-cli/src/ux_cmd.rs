@@ -33,7 +33,8 @@ use crate::hook_cmd::{HookShell, render_hook_script};
 use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, DEFAULT_DOTENV_FILENAME, DISABLE_KEYRING_ENV,
-    VAULT_FILE_FILENAME, VAULT_KEY_FILENAME, list_control_token_paths, open_vault_readonly,
+    LOCAL_DOTENV_FILENAME, VAULT_FILE_FILENAME, VAULT_KEY_FILENAME, list_control_token_paths,
+    open_vault_readonly,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, ERR_BOLD, GHOST, OK, WARN, WARN_BOLD, paint};
 
@@ -110,6 +111,23 @@ pub fn print_root_help(argv0: Option<&str>) {
     );
     anstream::println!("  {:<18} {}", "-h, --help", "Show help");
     anstream::println!("  {:<18} {}", "-V, --version", "Print version");
+    anstream::println!();
+    anstream::println!("{}", paint(BOLD, "EXAMPLES"));
+    anstream::println!(
+        "  {:<22} {}",
+        format!("{bin} env ghost"),
+        "Replace secrets in .env with HYP_GHOST_* placeholders"
+    );
+    anstream::println!(
+        "  {:<22} {}",
+        format!("{bin} npm run dev"),
+        "Run your app with real secrets injected in memory"
+    );
+    anstream::println!(
+        "  {:<22} {}",
+        format!("{bin} -S bash"),
+        "Start a sandboxed shell behind the proxy"
+    );
     anstream::println!();
     anstream::println!("Run \"{bin} <subcommand> --help\" for more information.");
 }
@@ -1129,10 +1147,14 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     // 6. Conflicting caller proxy/TLS env vars & git config http.proxy
     checks.push(check_proxy_and_tls_env());
 
-    // 7. Optional ./.env exposure AND Ghost-vs-vault drift check in cwd
+    // 7. Optional ./.env (or ./.env.local) exposure AND Ghost-vs-vault drift check in cwd
     if let Some(dir) = cwd {
-        let dotenv_path = dir.join(DEFAULT_DOTENV_FILENAME);
-        if dotenv_path.is_file() {
+        let dotenv_candidate = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
+            .into_iter()
+            .map(|name| (name, dir.join(name)))
+            .find(|(_, path)| path.is_file());
+        if let Some((dotenv_name, dotenv_path)) = dotenv_candidate {
+            let dotenv_label = format!("./{dotenv_name}");
             match read_bounded_zeroizing_string(&dotenv_path, MAX_DOTENV_READ_BYTES) {
                 Ok(raw) => match parse_dotenv(&raw) {
                     Ok(entries) => {
@@ -1169,7 +1191,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                                 id: "dotenv".to_owned(),
                                 status: CheckStatus::Warn,
                                 message: format!(
-                                    "./.env contains {exposed} plaintext secret{} not yet ghosted",
+                                    "{dotenv_label} contains {exposed} plaintext secret{} not yet ghosted",
                                     if exposed == 1 { "" } else { "s" }
                                 ),
                                 remediation: Some("hyp env ghost".to_owned()),
@@ -1180,7 +1202,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                                 id: "dotenv".to_owned(),
                                 status: CheckStatus::Warn,
                                 message: format!(
-                                    "./.env references {} HYP_GHOST_* key{} missing from the vault ({})",
+                                    "{dotenv_label} references {} HYP_GHOST_* key{} missing from the vault ({})",
                                     missing_ghosts.len(),
                                     if missing_ghosts.len() == 1 { "" } else { "s" },
                                     missing_ghosts
@@ -1196,8 +1218,9 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                             checks.push(DoctorCheck {
                                 id: "dotenv".to_owned(),
                                 status: CheckStatus::Ok,
-                                message: "./.env has no exposed secrets or missing vault keys"
-                                    .to_owned(),
+                                message: format!(
+                                    "{dotenv_label} has no exposed secrets or missing vault keys"
+                                ),
                                 remediation: None,
                             });
                         }
@@ -1206,7 +1229,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                         checks.push(DoctorCheck {
                             id: "dotenv".to_owned(),
                             status: CheckStatus::Warn,
-                            message: format!("could not parse ./.env: {err}"),
+                            message: format!("could not parse {dotenv_label}: {err}"),
                             remediation: None,
                         });
                     }
@@ -1215,7 +1238,7 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                     checks.push(DoctorCheck {
                         id: "dotenv".to_owned(),
                         status: CheckStatus::Warn,
-                        message: format!("could not read ./.env: {err}"),
+                        message: format!("could not read {dotenv_label}: {err}"),
                         remediation: None,
                     });
                 }

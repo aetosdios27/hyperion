@@ -150,7 +150,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
             ],
             &loaded_env.bindings,
             &[],
-            loaded_env.auto_loaded_dotenv,
+            loaded_env.auto_loaded_dotenv.as_deref(),
             None,
         );
 

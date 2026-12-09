@@ -63,8 +63,32 @@ pub fn run_main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let bin_name = ux_cmd::display_bin_name(raw_args.first().and_then(|s| s.to_str()));
     let cli = match cli::Cli::try_parse_invocation(raw_args) {
         Ok(cli) => cli,
+        Err(err)
+            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument
+                && err.to_string().contains("<CMD>...") =>
+        {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing command to run")
+            );
+            anstream::eprintln!(
+                "    {}  {bin_name} [run flags] <command> [args...]",
+                term::paint(term::DIM, "usage")
+            );
+            anstream::eprintln!(
+                "    {}  {bin_name} npm run dev  ·  {bin_name} bun dev  ·  {bin_name} -S bash",
+                term::paint(term::DIM, "examples")
+            );
+            anstream::eprintln!(
+                "    {}  run `{bin_name} run --help` for all options",
+                term::paint(term::DIM, "hint")
+            );
+            return ExitCode::from(2);
+        }
         Err(err) => err.exit(),
     };
     #[cfg(target_os = "macos")]

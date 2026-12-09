@@ -411,7 +411,7 @@ pub async fn cmd_docker_run(
             ],
             &secret_env_bindings,
             &config_env,
-            auto_env_loaded,
+            auto_env_loaded.as_deref(),
             Some(&session_lease),
         );
         if let Some(public_url) = &args.public_url {

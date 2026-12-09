@@ -978,7 +978,7 @@ impl RunningDaemon {
         title: &str,
         ghosts: &[(String, String)],
         config_env: &[(String, SecretValue)],
-        auto_env_loaded: bool,
+        auto_env_loaded: Option<&Path>,
         lease: Option<&SessionLease>,
     ) {
         let proxy = format!("http://{}", self.proxy_addr);
@@ -1000,7 +1000,7 @@ impl RunningDaemon {
         address_rows: &[(&str, String)],
         ghosts: &[(String, String)],
         config_env: &[(String, SecretValue)],
-        auto_env_loaded: bool,
+        auto_env_loaded: Option<&Path>,
         lease: Option<&SessionLease>,
     ) {
         anstream::eprintln!();
@@ -1052,7 +1052,10 @@ impl RunningDaemon {
                 preview_names.push(paint(DIM, format!("+{} more", ghosts.len() - MAX_PREVIEW)));
             }
             let count = format!("{} loaded", ghosts.len());
-            let origin = if auto_env_loaded { " (auto .env)" } else { "" };
+            let origin = match auto_env_loaded {
+                Some(path) => format!(" (auto {})", path.display()),
+                None => String::new(),
+            };
             anstream::eprintln!(
                 "{}",
                 term::kv(
@@ -1845,7 +1848,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
             ),
             &loaded_env.bindings,
             &[],
-            loaded_env.auto_loaded_dotenv,
+            loaded_env.auto_loaded_dotenv.as_deref(),
             None,
         );
         if let Some(public_url) = &args.public_url {
@@ -1925,9 +1928,13 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
     if args.cmd.is_empty() {
         return Err(Hint::new(
             "no command given to `hyp run`",
-            "hyp run -s ENV_VAR=SECRET_NAME -- <agent command>",
+            "pass any command to run behind Hyperion (e.g. `hyp npm run dev` or `hyp -S bash`)",
         )
         .into());
+    }
+
+    if !args.sandbox_agent {
+        validate_run_program_exists(&args.cmd[0])?;
     }
 
     // v0.4 --strict: refuse up front (before any listener starts) where it cannot be enforced.
@@ -2081,7 +2088,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             title,
             &secret_env_bindings,
             &config_env,
-            auto_env_loaded,
+            auto_env_loaded.as_deref(),
             session_lease.as_ref(),
         );
         anstream::eprintln!(
@@ -2174,7 +2181,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
     } else {
         &[]
     };
-    let env_files = loaded_env_files(&args.env_files, auto_env_loaded);
+    let env_files = loaded_env_files(&args.env_files, auto_env_loaded.as_deref());
     if args.strict && ssh_auth_sock.is_some() {
         // The per-run agent socket lives outside the sandbox's network namespace and Unix
         // sockets are filtered inside it, so the combination cannot work: refuse clearly.
@@ -2461,13 +2468,171 @@ impl StrictRun {
     }
 }
 
-/// The env files loaded for this run (explicit `--env-file`s, or the auto-loaded `./.env`).
-fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: bool) -> Vec<PathBuf> {
+/// The env files loaded for this run (explicit `--env-file`s, plus any auto-loaded dotenv).
+fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: Option<&Path>) -> Vec<PathBuf> {
     let mut files = explicit.to_vec();
-    if auto_loaded_dotenv {
-        files.push(PathBuf::from(crate::storage::DEFAULT_DOTENV_FILENAME));
+    if let Some(auto_path) = auto_loaded_dotenv {
+        files.push(auto_path.to_path_buf());
     }
     files
+}
+
+/// Verifies that the target executable exists before starting the MITM proxy, so typos and
+/// guessed subcommands (like `hyp ghost` or `hyp logs`) fail immediately with a helpful hint
+/// instead of booting a proxy and printing `No such file or directory (os error 2)`.
+fn validate_run_program_exists(program: &str) -> Result<()> {
+    if program.is_empty() {
+        return Err(Hint::new(
+            "empty command given to `hyp run`",
+            "pass any command to run behind Hyperion (e.g. `hyp npm run dev` or `hyp -S bash`)",
+        )
+        .into());
+    }
+
+    let has_separator = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+    let found = if has_separator {
+        Path::new(program).exists()
+    } else {
+        program_in_path(program)
+    };
+
+    if found {
+        return Ok(());
+    }
+
+    Err(missing_program_hint(program).into())
+}
+
+fn program_in_path(program: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+
+    #[cfg(windows)]
+    let extensions: Vec<String> = if Path::new(program).extension().is_some() {
+        vec![String::new()]
+    } else {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned())
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| ext.to_owned())
+            .collect()
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+        #[cfg(windows)]
+        {
+            for ext in &extensions {
+                let candidate = dir.join(format!("{program}{ext}"));
+                if candidate.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn missing_program_hint(program: &str) -> Hint {
+    if let Some(suggestion) = suggest_subcommand_for_missing_program(program) {
+        Hint::new(
+            format!("command '{program}' not found"),
+            format!("did you mean `{suggestion}`? (run `hyp --help` for all commands)"),
+        )
+    } else {
+        Hint::new(
+            format!("command '{program}' not found in PATH"),
+            "pass any installed command (e.g. `hyp npm run dev` or `hyp bash`), or run `hyp --help`",
+        )
+    }
+}
+
+fn suggest_subcommand_for_missing_program(program: &str) -> Option<String> {
+    let lower = program.to_ascii_lowercase();
+    let alias = match lower.as_str() {
+        "ghost" => Some("hyp env ghost"),
+        "unghost" => Some("hyp env unghost"),
+        "import" => Some("hyp env import"),
+        "share" => Some("hyp env share"),
+        "logs" | "log" | "history" => Some("hyp audit"),
+        "secrets" | "vault" => Some("hyp secret"),
+        "leases" => Some("hyp lease"),
+        "hooks" => Some("hyp shell hook"),
+        "completions" => Some("hyp shell completion"),
+        "detect" => Some("hyp mcp detect"),
+        "install" => Some("hyp mcp install"),
+        "serve" => Some("hyp up"),
+        "config" => Some("hyp system policy"),
+        "help" => Some("hyp --help"),
+        _ => None,
+    };
+    if let Some(target) = alias {
+        return Some(target.to_owned());
+    }
+
+    if lower.len() < 2 {
+        return None;
+    }
+
+    const KNOWN_SUBCOMMANDS: &[&str] = &[
+        "run",
+        "up",
+        "gateway",
+        "docker",
+        "env",
+        "secret",
+        "lease",
+        "audit",
+        "mcp",
+        "doctor",
+        "shell",
+        "system",
+        "status",
+        "init",
+        "policy",
+        "update",
+        "uninstall",
+        "version",
+    ];
+    let max_dist = if lower.len() <= 3 { 1 } else { 2 };
+    KNOWN_SUBCOMMANDS
+        .iter()
+        .filter_map(|&cand| {
+            let dist = levenshtein_distance(&lower, cand);
+            (dist > 0 && dist <= max_dist).then_some((dist, cand))
+        })
+        .min_by_key(|(dist, _)| *dist)
+        .map(|(_, cand)| format!("hyp {cand}"))
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 /// A failure to start the `--strict` sandbox is a setup failure (exit 125), never a plain
@@ -2818,6 +2983,15 @@ pub(crate) async fn wait_for_shutdown_signal() {
 async fn cmd_mcp(data_dir: &Path, args: McpArgs) -> Result<()> {
     let control_url = args.control_url;
     match args.command {
+        None if io::stdin().is_terminal() => {
+            use clap::CommandFactory;
+            let mut root = Cli::command();
+            if let Some(mcp_cmd) = root.find_subcommand_mut("mcp") {
+                mcp_cmd.print_help()?;
+                println!();
+            }
+            Ok(())
+        }
         Some(McpCommand::Serve) | None => {
             run_stdio_mcp_server(control_url, data_dir.to_path_buf()).await
         }
@@ -3229,10 +3403,36 @@ mod tests {
     #[test]
     fn strict_hides_explicit_and_auto_loaded_env_files() {
         let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
-        assert_eq!(super::loaded_env_files(&explicit, false), explicit);
-        let auto = super::loaded_env_files(&[], true);
+        assert_eq!(super::loaded_env_files(&explicit, None), explicit);
+        let auto = super::loaded_env_files(&[], Some(std::path::Path::new(".env")));
         assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
-        assert!(super::loaded_env_files(&[], false).is_empty());
+        let auto_local = super::loaded_env_files(&[], Some(std::path::Path::new(".env.local")));
+        assert_eq!(auto_local, vec![std::path::PathBuf::from(".env.local")]);
+        assert!(super::loaded_env_files(&[], None).is_empty());
+    }
+
+    #[test]
+    fn missing_program_suggestions_catch_aliases_and_typos() {
+        assert_eq!(
+            super::suggest_subcommand_for_missing_program("ghost").as_deref(),
+            Some("hyp env ghost")
+        );
+        assert_eq!(
+            super::suggest_subcommand_for_missing_program("unghost").as_deref(),
+            Some("hyp env unghost")
+        );
+        assert_eq!(
+            super::suggest_subcommand_for_missing_program("logs").as_deref(),
+            Some("hyp audit")
+        );
+        assert_eq!(
+            super::suggest_subcommand_for_missing_program("doctr").as_deref(),
+            Some("hyp doctor")
+        );
+        assert_eq!(
+            super::suggest_subcommand_for_missing_program("nonexistent-binary-xyz"),
+            None
+        );
     }
 
     #[test]

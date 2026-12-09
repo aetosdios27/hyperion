@@ -37,7 +37,7 @@ fn no_arg_and_help_render_grouped_overview() {
             .expect("run hyperion");
         assert!(out.status.success(), "args {args:?} should exit 0");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for section in ["USAGE", "RUN", "SECRETS", "OBSERVE", "SYSTEM"] {
+        for section in ["USAGE", "RUN", "SECRETS", "OBSERVE", "SYSTEM", "EXAMPLES"] {
             assert!(
                 stdout.contains(section),
                 "expected section/command '{section}' in output:\n{stdout}"
@@ -784,5 +784,90 @@ fn doctor_reports_wrong_type_ca_paths_without_suggesting_init() {
     assert!(
         !text.contains("\"remediation\":\"hyp init\""),
         "init would fail on a directory: {json}"
+    );
+}
+
+#[test]
+fn run_missing_command_prints_friendly_examples() {
+    let tmp = tempdir().expect("tempdir");
+
+    for args in [&["run"][..], &["-S"][..]] {
+        let out = cli_cmd(tmp.path())
+            .args(args)
+            .output()
+            .expect("run hyperion");
+        assert_eq!(out.status.code(), Some(2), "args {args:?} should exit 2");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("missing command to run"),
+            "expected friendly error for {args:?}, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("npm run dev"),
+            "expected concrete example for {args:?}, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("<CMD>..."),
+            "should not leak raw clap <CMD>... placeholder:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn missing_program_fails_fast_with_subcommand_suggestions() {
+    let tmp = tempdir().expect("tempdir");
+
+    for (arg, expected_suggestion) in [
+        ("ghost", "hyp env ghost"),
+        ("logs", "hyp audit"),
+        ("doctr", "hyp doctor"),
+    ] {
+        let out = cli_cmd(tmp.path()).arg(arg).output().expect("run hyperion");
+        assert!(!out.status.success(), "{arg} should fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_suggestion),
+            "expected suggestion '{expected_suggestion}' for '{arg}', got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("default preset"),
+            "must not start proxy before checking command existence:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn doctor_checks_env_local_when_dotenv_is_absent() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).expect("work dir");
+    fs::write(
+        work.join(".env.local"),
+        "PGPASSWORD=super_secret_neon_password_123456\n",
+    )
+    .expect("write .env.local");
+
+    let out = cli_cmd(&home)
+        .args(["doctor", "--json"])
+        .current_dir(&work)
+        .output()
+        .expect("run doctor");
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let dotenv_check = json["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "dotenv")
+        .expect("dotenv check present for .env.local");
+    assert_eq!(dotenv_check["status"].as_str(), Some("warn"), "{json}");
+    let msg = dotenv_check["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("./.env.local"),
+        "expected ./.env.local in {msg}"
+    );
+    assert!(
+        msg.contains("1 plaintext secret"),
+        "expected exposed secret count in {msg}"
     );
 }
