@@ -536,7 +536,7 @@ pub struct UpArgs {
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 
-    /// Disable automatically loading ./.env from the current working directory.
+    /// Disable automatically loading ./.env (or ./.env.local) from the current working directory.
     #[arg(
         long = "no-env-file",
         env = "HYPERION_NO_ENV_FILE",
@@ -604,7 +604,7 @@ pub struct GatewayArgs {
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 
-    /// Disable automatically loading ./.env from the current working directory.
+    /// Disable automatically loading ./.env (or ./.env.local) from the current working directory.
     #[arg(
         long = "no-env-file",
         env = "HYPERION_NO_ENV_FILE",
@@ -745,7 +745,7 @@ pub struct DockerRunArgs {
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 
-    /// Disable automatically loading ./.env from the current working directory.
+    /// Disable automatically loading ./.env (or ./.env.local) from the current working directory.
     #[arg(
         long = "no-env-file",
         env = "HYPERION_NO_ENV_FILE",
@@ -806,6 +806,12 @@ pub struct DockerRunArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = "\
+Examples:
+  hyp npm run dev          Run your app with real secrets injected in memory
+  hyp bun dev              Shorthand: you can omit \"run\" before any command
+  hyp -S bash              Start a kernel-sandboxed shell behind the proxy
+  hyp curl https://api.github.com/user")]
 pub struct RunArgs {
     /// Require approval for each request that sends a Ghost Credential to an unpinned host.
     #[arg(long)]
@@ -828,7 +834,7 @@ pub struct RunArgs {
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 
-    /// Disable automatically loading ./.env from the current working directory.
+    /// Disable automatically loading ./.env (or ./.env.local) from the current working directory.
     #[arg(
         long = "no-env-file",
         env = "HYPERION_NO_ENV_FILE",

@@ -2588,8 +2588,8 @@ fn e2e_run_lease_scope_binds_session_lease_and_revokes_after_child_exits() {
     assert_eq!(all[0]["id"], lease_id.as_str());
     assert_eq!(all[0]["status"], "revoked");
 
-    // A child that cannot even be spawned still leaves no active lease behind.
-    let failed = cli_cmd(&home)
+    // A missing binary fails fast before minting any session lease.
+    let missing = cli_cmd(&home)
         .args([
             "run",
             "--lease-scope",
@@ -2599,7 +2599,24 @@ fn e2e_run_lease_scope_binds_session_lease_and_revokes_after_child_exits() {
         ])
         .output()
         .expect("run with missing binary");
+    assert!(!missing.status.success());
+    assert!(lease_list_json(&home, false).is_empty());
+    assert_eq!(lease_list_json(&home, true).len(), 1);
+
+    // An existing non-executable path (directory) passes pre-flight, mints a session lease,
+    // and still revokes it when spawn fails.
+    let failed = cli_cmd(&home)
+        .args([
+            "run",
+            "--lease-scope",
+            "github:read",
+            "--",
+            home.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run with unspawnable directory");
     assert!(!failed.status.success());
+    assert!(lease_list_json(&home, false).is_empty());
     let all = lease_list_json(&home, true);
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(

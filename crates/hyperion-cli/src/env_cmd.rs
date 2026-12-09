@@ -1746,6 +1746,15 @@ fn print_ghost_report(
             )
         );
     }
+    if !dry_run && ghosted > 0 {
+        anstream::println!(
+            "  {}",
+            paint(
+                DIM,
+                "next: run your command behind Hyperion (e.g. hyp npm run dev) to inject real secrets in memory"
+            )
+        );
+    }
     anstream::println!();
 }
 
