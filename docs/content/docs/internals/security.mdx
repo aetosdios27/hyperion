@@ -29,7 +29,7 @@ Every failure mode defaults to **deny**:
 
 ## 3. Threat Model & Trust Boundaries
 
-| Threat | Default (`hyp claude`) | Strict (`hyp -S claude`) / Docker |
+| Threat | Default (`hyp <agent>`) | Strict (`hyp -S <agent>`) / Docker |
 | :--- | :--- | :--- |
 | Prompt injection triggers destructive API/SQL write | **Stopped** (policy + freeze) | **Stopped** |
 | Agent echoes key into context, logs, or git commit | **Stopped** (placeholders + scrub) | **Stopped** |

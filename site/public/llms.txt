@@ -25,8 +25,8 @@ docker pull ghcr.io/aetosdios27/hyperion:latest
 # Agent Skill (Claude Code, Codex, Cursor, OpenCode)
 npx skills add aetosdios27/hyperion
 
-hyp claude                 # run Claude Code behind the local proxy
-hyp --strict claude        # shorthand: hyp -S claude (kernel-enforced sandbox)
+hyp <agent>                # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
+hyp --strict <agent>       # shorthand: hyp -S <agent> (kernel-enforced sandbox)
 hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
 ```
 

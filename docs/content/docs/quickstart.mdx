@@ -52,9 +52,8 @@ Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTR
 ## 2. Run your agent
 
 ```bash
-hyp claude                       # loads ./.env ephemerally, leaves disk untouched
-hyp -S claude                    # --strict: kernel-enforced Linux/macOS sandbox
-hyp codex                        # works with Codex, OpenCode, Cursor, gh, curl, psql
+hyp <agent>                      # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
+hyp -S <agent>                   # --strict: kernel-enforced Linux/macOS sandbox
 hyp --scope github:read gh pr list
 ```
 

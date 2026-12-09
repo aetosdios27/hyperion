@@ -32,8 +32,8 @@ npx skills add aetosdios27/hyperion
 ## Quickstart
 
 ```bash
-hyp claude                              # loads ./.env ephemerally, leaves disk untouched
-hyp -S claude                           # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
+hyp <agent>                             # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
+hyp -S <agent>                          # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
 hyp gateway --tailscale                 # keep vault on your laptop, run agents on a remote VPS
 hyp lease mint --subject bot --scope custom:api.anthropic.com:POST:/v1 --max-spend 5.00
 ```

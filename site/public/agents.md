@@ -26,8 +26,8 @@ npx skills add aetosdios27/hyperion
 ## Run
 
 ```bash
-hyp claude                    # no .env changes
-hyp --strict claude           # shorthand: hyp -S claude (agent can't read the vault or route around the proxy)
+hyp <agent>                   # e.g. hyp codex, hyp opencode, hyp claude, hyp psql (no .env changes)
+hyp --strict <agent>          # shorthand: hyp -S <agent> (agent can't read the vault or route around the proxy)
 hyp --push fly deploy         # single-request high-risk wire swap for deploy CLIs
 hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```

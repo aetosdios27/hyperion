@@ -10,8 +10,8 @@ import { KeyRound, Hand, ShieldHalf, Lock } from 'lucide-react';
 Hyperion is one static Rust binary (`#![forbid(unsafe_code)]`, Apache-2.0, zero cloud account, zero telemetry) that works with **Claude Code**, **Codex**, **OpenCode**, **`gh`**, **`curl`**, **`psql`**, and your own scripts without modifying a line of code.
 
 ```bash
-hyp claude          # run with your existing ./.env, untouched
-hyp -S claude       # --strict: kernel-enforced Landlock / Seatbelt sandbox
+hyp <agent>         # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
+hyp -S <agent>      # --strict: kernel-enforced Landlock / Seatbelt sandbox
 ```
 
 ## Why Hyperion?
