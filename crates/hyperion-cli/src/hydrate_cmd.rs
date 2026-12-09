@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -71,7 +71,7 @@ pub struct LeaseShareArgs {
     #[arg(value_name = "RECIPIENT", conflicts_with = "to")]
     pub recipient: Option<String>,
 
-    /// Vault secret names to include (comma-separated or repeated). Defaults to all HYP_GHOST_* keys in ./.env or ./.env.local.
+    /// Vault secret names to include (comma-separated or repeated). Required when stdin is not a terminal. Otherwise, confirm the keys discovered in ./.env or ./.env.local.
     #[arg(long = "keys", value_delimiter = ',')]
     pub keys: Vec<String>,
 
@@ -171,8 +171,6 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         })?;
     let recipient = normalize_share_recipient(raw_recipient);
 
-    let vault = open_vault(dir)?;
-
     let mut normalized_keys = Vec::new();
     let mut seen_placeholders = BTreeSet::new();
     if args.keys.is_empty() {
@@ -205,6 +203,16 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
             }
         }
     }
+    if args.keys.is_empty() {
+        let stdin = io::stdin();
+        confirm_discovered_share_keys(
+            &recipient,
+            &normalized_keys,
+            stdin.is_terminal(),
+            stdin.lock(),
+            io::stderr().lock(),
+        )?;
+    }
     if normalized_keys.is_empty() {
         bail!(
             "no secrets to share — ghost your .env first (`hyp env ghost`) or pass `--keys KEY1,KEY2`"
@@ -222,6 +230,7 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         &names,
     )?;
 
+    let vault = open_vault(dir)?;
     let now_ms = current_unix_ms()?;
     let ttl_ms = i64::try_from(args.ttl.as_millis())
         .map_err(|_| anyhow!("lease TTL is out of supported range"))?;
@@ -326,6 +335,46 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         paint(BOLD, format!("hyp env import {}", args.out.display()))
     );
 
+    Ok(())
+}
+
+fn confirm_discovered_share_keys(
+    recipient: &str,
+    keys: &[(String, String)],
+    stdin_is_terminal: bool,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<()> {
+    let key_names: Vec<&str> = keys
+        .iter()
+        .map(|(_, placeholder)| placeholder.as_str())
+        .collect();
+    let key_list = key_names.join(", ");
+    if !stdin_is_terminal {
+        let discovered = if keys.is_empty() { "(none)" } else { &key_list };
+        bail!(
+            "auto-discovered vault keys: {discovered}; pass --keys KEY1,KEY2 explicitly when stdin is not a terminal"
+        );
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+
+    writeln!(output, "Auto-discovered vault keys: {key_list}")?;
+    write!(
+        output,
+        "Share {} secret(s) with {}? [y/N] ",
+        keys.len(),
+        recipient.escape_debug(),
+    )?;
+    output.flush()?;
+
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    let answer = answer.trim();
+    if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+        bail!("sharing cancelled");
+    }
     Ok(())
 }
 
@@ -1161,6 +1210,53 @@ fn write_restricted_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_refuses_discovered_keys_with_non_interactive_stdin() {
+        let keys = [
+            ("API_URL".into(), "HYP_GHOST_API_KEY".into()),
+            ("DB_URL".into(), "HYP_GHOST_DATABASE_PASSWORD".into()),
+        ];
+        let mut output = Vec::new();
+        let err =
+            confirm_discovered_share_keys("github:alice", &keys, false, &b"yes\n"[..], &mut output)
+                .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auto-discovered vault keys: HYP_GHOST_API_KEY, HYP_GHOST_DATABASE_PASSWORD; pass --keys KEY1,KEY2 explicitly when stdin is not a terminal"
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn share_requires_explicit_keys_without_a_terminal_even_if_none_are_found() {
+        let err = confirm_discovered_share_keys("github:alice", &[], false, &b""[..], io::sink())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auto-discovered vault keys: (none); pass --keys KEY1,KEY2 explicitly when stdin is not a terminal"
+        );
+    }
+
+    #[test]
+    fn share_requires_an_affirmative_terminal_response_for_discovered_keys() {
+        let keys = [("DB_URL".into(), "HYP_GHOST_DATABASE_PASSWORD".into())];
+        for answer in ["", "\n", "n\n", "yes\n"] {
+            let mut output = Vec::new();
+            let result = confirm_discovered_share_keys(
+                "github:alice",
+                &keys,
+                true,
+                answer.as_bytes(),
+                &mut output,
+            );
+            assert_eq!(result.is_ok(), answer == "yes\n");
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                "Auto-discovered vault keys: HYP_GHOST_DATABASE_PASSWORD\nShare 1 secret(s) with github:alice? [y/N] "
+            );
+        }
+    }
 
     #[test]
     fn share_preserves_existing_output_by_default() {
