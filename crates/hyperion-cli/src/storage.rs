@@ -1042,11 +1042,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stage_env_files_rejects_non_regular_dotenv_paths() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
-
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join(".env");
-        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
         for path in [dir.path().to_path_buf(), fifo] {
             let error = stage_env_files(&[path])
                 .map(drop)
