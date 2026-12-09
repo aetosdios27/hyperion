@@ -20,6 +20,7 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::ledger::sanitize_audit_path;
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
@@ -893,7 +894,7 @@ impl HyperionProxyHandler {
         let (audit_path, audit_host) = {
             let scrubber = self.shared.load_approval_scrubber().await;
             (
-                scrub_preview_text(scrubber.as_ref(), &path),
+                scrub_preview_text(scrubber.as_ref(), &sanitize_audit_path(&path)),
                 scrub_audit_host(scrubber.as_ref(), &host),
             )
         };
