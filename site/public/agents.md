@@ -26,11 +26,13 @@ npx skills add aetosdios27/hyperion
 ## Run
 
 ```bash
-hyp env ghost                 # replace secrets in .env with HYP_GHOST_* placeholders
-hyp <cmd>                     # run any command behind the local proxy (no .env changes)
+hyp env ghost                 # replace secrets in .env/.env.local with HYP_GHOST_* placeholders
+hyp <cmd>                     # run any command behind the local proxy (real keys stay off disk)
 hyp --strict <cmd>            # shorthand: hyp -S <cmd> (child can't read the vault or route around the proxy)
+hyp env share @alice          # encrypt and share this repo's secrets via @alice's GitHub SSH key (24h)
+hyp env import team.hyp-lease # import a teammate's shared secrets straight into your vault
 hyp --push fly deploy         # single-request high-risk wire swap for deploy CLIs
-hyp docker run --lease-scope github:read -- --rm alpine curl -s https://api.github.com/user
+hyp docker run --scope github:read -- --rm alpine curl -s https://api.github.com/user
 ```
 
 ## Hiding the key is half the job

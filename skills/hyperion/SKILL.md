@@ -41,22 +41,27 @@ hyp doctor --deep
 
 ## Common Commands
 
-### Run an Agent or CLI Behind Hyperion
+### Hide `.env` Secrets & Run Any Command Behind Hyperion
 
 ```bash
-hyp claude                           # loads ./.env ephemerally as HYP_GHOST_*
-hyp codex                            # works with Codex, OpenCode, Cursor, gh, curl, psql
-hyp -S claude                        # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
-hyp --notify-desktop claude          # fire native OS desktop alert when a request freezes
+hyp env ghost                        # move real secrets from .env/.env.local to vault, leave HYP_GHOST_* on disk
+hyp npm run dev                      # run your app with real secrets injected in memory (plain commands won't have real keys once ghosted)
+hyp -S bash                          # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
+hyp --notify-desktop <cmd>           # fire native OS desktop alert when a request freezes
 hyp --scope github:read gh pr list   # restrict session to a single capability scope
+hyp shell init zsh                   # optional: auto-route plain commands in ghosted directories
 ```
 
-### Manage Ghost Secrets & `.env` Files
+### Manage Ghost Secrets & Share With Teammates
 
 ```bash
-hyp secret set HYP_GHOST_STRIPE --host api.stripe.com
+hyp secret set STRIPE_API_KEY        # store a secret securely in your local vault
 hyp secret ls                        # lists placeholder names only, never values
-hyp env init                         # replace plaintext secrets in .env with HYP_GHOST_*
+hyp env status                       # inspect which .env/.env.local keys are hidden, missing, or exposed
+hyp env share @alice                 # encrypt all ghosted repo secrets for @alice's GitHub SSH key (24h TTL)
+hyp env share @alice --ttl 4h --keys DATABASE_URL  # customize TTL or specific keys
+hyp env import hyperion-lease.hyp-lease            # teammate imports shared secrets straight into their vault
+hyp env import --from-doppler        # or pull missing secrets from Doppler / --from-1password
 ```
 
 ### Scoped Leases & Live Spend Limits

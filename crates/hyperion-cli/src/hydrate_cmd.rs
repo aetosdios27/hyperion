@@ -57,51 +57,73 @@ const MAX_PROVIDER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 type HttpsClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
-/// Arguments for `hyperion lease share`.
+/// Arguments for `hyp env share` (and legacy `hyp lease share`).
 #[derive(Debug, Clone, Args)]
+#[command(after_help = "\
+Examples:
+  hyp env share @alice                         Share all ghosted keys from .env/.env.local for 24h
+  hyp env share @alice --ttl 4h                Share for 4 hours
+  hyp env share @alice --keys DATABASE_URL     Share only specific keys
+  hyp env share ./alice.pub --keys API_KEY     Encrypt directly to a local SSH public key")]
 pub struct LeaseShareArgs {
-    /// Vault secret names to include (comma-separated or repeated; accepts `STRIPE_API_KEY` or `HYP_GHOST_STRIPE_API_KEY`).
-    #[arg(long = "keys", value_delimiter = ',', required = true)]
+    /// Recipient: `@github-user`, `github:<user>`, or path to an OpenSSH `.pub` file.
+    #[arg(value_name = "RECIPIENT", conflicts_with = "to")]
+    pub recipient: Option<String>,
+
+    /// Vault secret names to include (comma-separated or repeated). Defaults to all HYP_GHOST_* keys in ./.env or ./.env.local.
+    #[arg(long = "keys", value_delimiter = ',')]
     pub keys: Vec<String>,
 
-    /// Recipient target: `github:<username>` or path to an OpenSSH `.pub` file.
-    #[arg(long)]
-    pub to: String,
+    /// Recipient target (flag form): `github:<username>`, `@<username>`, or path to an OpenSSH `.pub` file.
+    #[arg(long, conflicts_with = "recipient")]
+    pub to: Option<String>,
 
-    /// Lease lifetime (e.g. `30m`, `4h`, `24h`, `7d`).
-    #[arg(long, value_parser = parse_lease_ttl)]
+    /// Lease lifetime, e.g. `30m`, `4h`, `24h`, `7d` (default `24h`).
+    #[arg(long, default_value = "24h", value_parser = parse_lease_ttl)]
     pub ttl: Duration,
 
-    /// Output path for the encrypted `.hyp-lease` bundle.
+    /// Output path for the encrypted `.hyp-lease` file.
     #[arg(long, default_value = "hyperion-lease.hyp-lease")]
     pub out: PathBuf,
 
-    /// Your ssh-ed25519 private key, used to sign the bundle (defaults to `~/.ssh/id_ed25519`).
+    /// Your ssh-ed25519 private key, used to sign the file (defaults to `~/.ssh/id_ed25519`).
     #[arg(long)]
     pub identity: Option<PathBuf>,
 }
 
-/// Arguments for `hyperion env hydrate`.
+/// Arguments for `hyp env import` (and legacy `hyp env hydrate`).
 #[derive(Debug, Clone, Args)]
+#[command(after_help = "\
+Examples:
+  hyp env import hyperion-lease.hyp-lease      Import secrets shared by a teammate
+  hyp env import --from-doppler                Pull missing secrets from Doppler
+  hyp env import --from-1password              Pull missing secrets from 1Password")]
 pub struct EnvHydrateArgs {
-    /// Path to the `.env` file containing `HYP_GHOST_*` placeholders.
-    #[arg(long, default_value = ".env")]
-    pub file: PathBuf,
+    /// Path to an encrypted `.hyp-lease` file shared by a teammate.
+    #[arg(
+        value_name = "FILE",
+        conflicts_with_all = ["from_bundle", "from_doppler", "from_1password"]
+    )]
+    pub bundle: Option<PathBuf>,
 
-    /// Hydrate from an encrypted `.hyp-lease` bundle.
-    #[arg(long, conflicts_with_all = ["from_doppler", "from_1password"])]
+    /// Path to the `.env` file containing `HYP_GHOST_*` placeholders (defaults to `.env`, or `.env.local` if present).
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+
+    /// Import from an encrypted `.hyp-lease` file (flag form of the positional FILE argument).
+    #[arg(long, conflicts_with_all = ["bundle", "from_doppler", "from_1password"])]
     pub from_bundle: Option<PathBuf>,
 
-    /// Path to the SSH private key used with `--from-bundle` (defaults to `~/.ssh/id_ed25519`, then `~/.ssh/id_rsa`).
+    /// Path to the SSH private key used to decrypt the file (defaults to `~/.ssh/id_ed25519`, then `~/.ssh/id_rsa`).
     #[arg(long)]
     pub identity: Option<PathBuf>,
 
-    /// Require the bundle to be signed by this key (`SHA256:...`, as `ssh-keygen -l` prints it).
-    #[arg(long, value_name = "FINGERPRINT", requires = "from_bundle")]
+    /// Require the file to be signed by this key (`SHA256:...`, as `ssh-keygen -l` prints it).
+    #[arg(long, value_name = "FINGERPRINT")]
     pub signer: Option<String>,
 
-    /// Hydrate directly from Doppler CLI (`doppler secrets download --no-file --format json`).
-    #[arg(long, conflicts_with_all = ["from_bundle", "from_1password"])]
+    /// Pull missing secrets from Doppler CLI (`doppler secrets download --no-file --format json`).
+    #[arg(long, conflicts_with_all = ["bundle", "from_bundle", "from_1password"])]
     pub from_doppler: bool,
 
     /// Doppler project name (optional, used with `--from-doppler`).
@@ -112,8 +134,8 @@ pub struct EnvHydrateArgs {
     #[arg(long)]
     pub config: Option<String>,
 
-    /// Hydrate directly from 1Password CLI (`op`).
-    #[arg(long, conflicts_with_all = ["from_bundle", "from_doppler"])]
+    /// Pull missing secrets from 1Password CLI (`op`).
+    #[arg(long, conflicts_with_all = ["bundle", "from_bundle", "from_doppler"])]
     pub from_1password: bool,
 
     /// 1Password vault name (optional, used with `--from-1password`).
@@ -125,22 +147,57 @@ pub struct EnvHydrateArgs {
 /// into a TTL-bounded `.hyp-lease` bundle addressed to the recipient's SSH public key(s), and
 /// writes the ciphertext to `args.out`.
 pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
+    let raw_recipient = args
+        .recipient
+        .as_deref()
+        .or(args.to.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "missing recipient — pass a GitHub handle or SSH .pub file (e.g. `hyp env share @alice`)"
+            )
+        })?;
+    let recipient = normalize_share_recipient(raw_recipient);
+
     let vault = open_vault(dir)?;
 
     let mut normalized_keys = Vec::new();
     let mut seen_placeholders = BTreeSet::new();
-    for raw in &args.keys {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+    if args.keys.is_empty() {
+        let dotenv_path = resolve_default_dotenv_file(None);
+        if dotenv_path.is_file() {
+            let content = read_text_file_bounded(&dotenv_path, MAX_DOTENV_BYTES)?;
+            let parsed = parse_dotenv(&content)
+                .with_context(|| format!("failed to parse '{}'", dotenv_path.display()))?;
+            for (placeholder, env_keys) in extract_ghost_placeholders_from_dotenv(&parsed) {
+                if seen_placeholders.insert(placeholder.clone()) {
+                    let env_key = env_keys.into_iter().next().unwrap_or_else(|| {
+                        placeholder
+                            .strip_prefix(GHOST_PLACEHOLDER_PREFIX)
+                            .unwrap_or(&placeholder)
+                            .to_owned()
+                    });
+                    normalized_keys.push((env_key, placeholder));
+                }
+            }
         }
-        let (env_key, placeholder) = normalize_secret_name(trimmed)?;
-        if seen_placeholders.insert(placeholder.clone()) {
-            normalized_keys.push((env_key, placeholder));
+    } else {
+        for raw in &args.keys {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (env_key, placeholder) = normalize_secret_name(trimmed)?;
+            if seen_placeholders.insert(placeholder.clone()) {
+                normalized_keys.push((env_key, placeholder));
+            }
         }
     }
     if normalized_keys.is_empty() {
-        bail!("at least one valid secret key must be provided via --keys");
+        bail!(
+            "no secrets to share — ghost your .env first (`hyp env ghost`) or pass `--keys KEY1,KEY2`"
+        );
     }
 
     let now_ms = current_unix_ms()?;
@@ -196,7 +253,7 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
     }
     drop(vault_lock);
 
-    let recipient_pubkeys = resolve_recipient_pubkeys(&args.to).await?;
+    let recipient_pubkeys = resolve_recipient_pubkeys(&recipient).await?;
 
     let issuer = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -224,7 +281,7 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         paint(OK, "ok"),
         paint(BOLD, args.out.display())
     );
-    println!("  {} {}", paint(DIM, "recipient:"), paint(BOLD, &args.to));
+    println!("  {} {}", paint(DIM, "recipient:"), paint(BOLD, &recipient));
     println!(
         "  {} {} ({} SSH key(s))",
         paint(DIM, "keys:     "),
@@ -241,8 +298,46 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
         paint(DIM, "signed by:"),
         paint(BOLD, signer.fingerprint())
     );
+    println!(
+        "  {} {}",
+        paint(DIM, "teammate: "),
+        paint(BOLD, format!("hyp env import {}", args.out.display()))
+    );
 
     Ok(())
+}
+
+/// Normalizes shorthand recipient targets:
+/// - `@alice` or bare `alice` → `github:alice`
+/// - `github:alice` → `github:alice`
+/// - paths containing `/`, `\`, ending in `.pub`, or existing on disk → kept as file path
+fn normalize_share_recipient(raw: &str) -> String {
+    if raw.starts_with("github:") {
+        return raw.to_owned();
+    }
+    if let Some(handle) = raw.strip_prefix('@') {
+        return format!("github:{handle}");
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.ends_with(".pub") || Path::new(raw).is_file()
+    {
+        return raw.to_owned();
+    }
+    format!("github:{raw}")
+}
+
+fn resolve_default_dotenv_file(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    let default_env = PathBuf::from(crate::storage::DEFAULT_DOTENV_FILENAME);
+    if default_env.is_file() {
+        return default_env;
+    }
+    let local_env = PathBuf::from(crate::storage::LOCAL_DOTENV_FILENAME);
+    if local_env.is_file() {
+        return local_env;
+    }
+    default_env
 }
 
 /// The ssh-ed25519 key that signs bundles: `--identity`, else `~/.ssh/id_ed25519`.
@@ -290,15 +385,28 @@ fn cap_lease_expiry_ms(
 /// missing from the local vault or expired in `secret-expiries.json`, and hydrates them directly
 /// into the Hyperion vault without ever writing plaintext back to `.env`.
 pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
-    if args.from_bundle.is_none() && !args.from_doppler && !args.from_1password {
+    let default_bundle = PathBuf::from("hyperion-lease.hyp-lease");
+    let bundle_path = args.bundle.or(args.from_bundle).or_else(|| {
+        (!args.from_doppler && !args.from_1password && default_bundle.is_file())
+            .then_some(default_bundle)
+    });
+
+    if args.signer.is_some() && bundle_path.is_none() {
         bail!(
-            "specify a hydration source: --from-bundle <path>, --from-doppler, or --from-1password"
+            "--signer requires a .hyp-lease file (e.g. `hyp env import team.hyp-lease --signer SHA256:...`)"
         );
     }
 
-    let dotenv_content = read_text_file_bounded(&args.file, MAX_DOTENV_BYTES)?;
+    if bundle_path.is_none() && !args.from_doppler && !args.from_1password {
+        bail!(
+            "specify a source: `hyp env import <file.hyp-lease>`, `--from-doppler`, or `--from-1password`"
+        );
+    }
+
+    let dotenv_file = resolve_default_dotenv_file(args.file.as_deref());
+    let dotenv_content = read_text_file_bounded(&dotenv_file, MAX_DOTENV_BYTES)?;
     let parsed_entries = parse_dotenv(&dotenv_content)
-        .with_context(|| format!("failed to parse '{}'", args.file.display()))?;
+        .with_context(|| format!("failed to parse '{}'", dotenv_file.display()))?;
 
     let placeholder_map = extract_ghost_placeholders_from_dotenv(&parsed_entries);
     if placeholder_map.is_empty() {
@@ -306,7 +414,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
             "{} No {} placeholders found in {}",
             paint(WARN, "warn"),
             paint(GHOST, "HYP_GHOST_*"),
-            args.file.display()
+            dotenv_file.display()
         );
         return Ok(());
     }
@@ -316,7 +424,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     // leased secrets with host scopes, so no daemon (holding an older policy snapshot) may run.
     // Provider fetches (Doppler, 1Password) run without the vault lock; they take it afterwards
     // and re-check each placeholder before writing.
-    let (_no_daemons, _bundle_vault_lock) = match args.from_bundle {
+    let (_no_daemons, _bundle_vault_lock) = match bundle_path {
         Some(_) => (
             Some(acquire_daemon_exclusion_lock(dir)?),
             Some(acquire_vault_lock(dir)?),
@@ -345,7 +453,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     }
 
     if needed.is_empty() {
-        print_hydrate_summary(&args.file, &[], &already_present, &[]);
+        print_hydrate_summary(&dotenv_file, &[], &already_present, &[]);
         return Ok(());
     }
 
@@ -353,7 +461,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     let mut still_missing = Vec::new();
 
     let scope_store = LeaseScopeStore::new(dir.join(LEASE_SCOPES_FILENAME));
-    if let Some(bundle_path) = &args.from_bundle {
+    if let Some(bundle_path) = &bundle_path {
         let envelope = read_bytes_bounded(bundle_path, MAX_SIGNED_LEASE_BUNDLE_BYTES)?;
         let identity_path = resolve_identity_path(args.identity.as_deref())?;
         let identity = read_ssh_identity_file(&identity_path)?;
@@ -454,7 +562,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
         }
     }
 
-    print_hydrate_summary(&args.file, &hydrated, &already_present, &still_missing);
+    print_hydrate_summary(&dotenv_file, &hydrated, &already_present, &still_missing);
     Ok(())
 }
 

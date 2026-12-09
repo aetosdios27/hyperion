@@ -874,6 +874,20 @@ fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ghosts `path` using smart defaults (invoked by both `hyp env ghost` and the Hypi butler).
+pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Result<()> {
+    cmd_env_ghost(
+        data_dir,
+        EnvGhostArgs {
+            path,
+            dry_run: false,
+            all: false,
+            only: Vec::new(),
+            skip: Vec::new(),
+        },
+    )
+}
+
 fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     // Reject symlinks before touching the vault or rewriting, so we never replace a symlink
     // with a regular file while leaving its target plaintext on disk.
@@ -1784,7 +1798,17 @@ fn print_ghost_report(
             "  {}",
             paint(
                 DIM,
-                "next: run your command behind Hyperion (e.g. hyp npm run dev) to inject real secrets in memory"
+                format!(
+                    "note: {} now has HYP_GHOST_* placeholders — plain commands won't have the real keys.",
+                    path.display()
+                )
+            )
+        );
+        anstream::println!(
+            "  {}",
+            paint(
+                DIM,
+                "next: prefix commands with `hyp` (e.g. `hyp npm run dev`), or run `hyp shell init zsh` to auto-route"
             )
         );
     }

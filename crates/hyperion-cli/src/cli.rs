@@ -87,35 +87,35 @@ pub enum Command {
     #[command(hide = true)]
     Init(InitArgs),
 
-    /// Manage secrets in the local vault.
+    /// Save, list, or delete secrets in your vault.
     Secret(SecretArgs),
 
-    /// Ghost, unghost, or inspect .env files.
+    /// Hide, restore, share, or inspect secrets in .env files.
     Env(EnvArgs),
 
     /// Manage the vault-held secret that signs escalation webhooks.
     #[command(hide = true)]
     Notify(NotifyArgs),
 
-    /// Start the proxy and approval dashboard.
+    /// Start the background proxy and approval UI.
     Up(UpArgs),
 
-    /// Run a command behind the local proxy.
+    /// Run any command with real secrets injected.
     Run(RunArgs),
 
-    /// Inspect the local SQLite request log.
+    /// See every request made through Hyperion.
     Audit(AuditArgs),
 
-    /// Mint, inspect, and revoke scoped leases.
+    /// Create temporary, limited-access tokens.
     Lease(LeaseArgs),
 
-    /// Serve a lease-authenticated remote egress gateway.
+    /// Share your local proxy with remote machines.
     Gateway(GatewayArgs),
 
-    /// Run a container behind an ephemeral gateway.
+    /// Run a Docker container without host secrets.
     Docker(DockerArgs),
 
-    /// Serve notify-only MCP or configure clients.
+    /// Connect Hyperion to AI editors and tools.
     Mcp(McpArgs),
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
@@ -130,7 +130,7 @@ pub enum Command {
     #[command(hide = true)]
     Status(StatusArgs),
 
-    /// Check CA, vault, proxy, and sandbox health.
+    /// Check that Hyperion is set up and healthy.
     Doctor(DoctorArgs),
 
     /// Print Hyperion version and build target metadata.
@@ -157,13 +157,13 @@ pub enum Command {
     #[command(hide = true)]
     Policy(PolicyArgs),
 
-    /// Install shell hooks and tab completions.
+    /// Add shell auto-routing and tab completion.
     Shell {
         #[command(subcommand)]
         command: ShellCommand,
     },
 
-    /// Initialize, update, or uninstall Hyperion.
+    /// Set up, update, or uninstall Hyperion.
     System {
         #[command(subcommand)]
         command: SystemCommand,
