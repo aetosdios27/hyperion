@@ -72,7 +72,9 @@ The request freezes. Press `a` to approve: the real value goes on the wire and t
 | `hyp [FLAGS] <CMD>...` | Run a command inside an ephemeral proxy session (`-S`/`--strict`, `--scope`, `--push`, `--aws`, `--ssh-agent`, `--notify-desktop`) |
 | `hyp up [OPTIONS]` | Long-running proxy + control plane (default `127.0.0.1:8788`, `--notify-desktop`) |
 | `hyp secret add\|ls\|rm\|export` | Manage vault secrets (`HYP_GHOST_<NAME>`), `--webhook` for HMAC webhook secret, TTY-gated `export` |
-| `hyp env ghost\|unghost\|status\|share\|import` | Committable ghost `.env`; restore config; inspect; share/import signed SSH bundles, Doppler or 1Password |
+| `hyp env ghost\|unghost\|status` | Replace secrets in `.env`/`.env.local` with `HYP_GHOST_*`; restore config; inspect vault status |
+| `hyp env share @<user> [--ttl 24h] [--keys K]` | Encrypt repo secrets for a teammate's GitHub SSH key (or `.pub` file) into an expiring `.hyp-lease` file |
+| `hyp env import <file.hyp-lease>` | Decrypt and import shared secrets straight into your local vault (or `--from-doppler` / `--from-1password`) |
 | `hyp lease mint\|list\|inspect\|revoke` | Scoped capability leases with live `--max-spend` / `--max-tokens` limits (HTTP 402/429 fail-closed) |
 | `hyp gateway [OPTIONS]` | Split-plane, lease-authenticated egress gateway (`--tailscale`, `--allow-cidr`, `--notify-desktop`) |
 | `hyp docker run --lease-scope ... -- <ARGS>` | Zero-secret Docker container behind an ephemeral gateway |

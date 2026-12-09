@@ -10,6 +10,7 @@ pub mod env_cmd;
 pub mod gateway_cmd;
 pub mod hook_cmd;
 pub mod hydrate_cmd;
+pub mod hypi;
 pub mod lease_cmd;
 pub mod mcp;
 pub mod policy_cmd;
@@ -57,7 +58,21 @@ pub fn run_main() -> std::process::ExitCode {
         return code;
     }
     let bin_name = ux_cmd::display_bin_name(raw_args.first().and_then(|s| s.to_str()));
-    if raw_args.len() <= 1 || (raw_args.len() == 2 && raw_args[1].to_str() == Some("-h")) {
+    if raw_args.len() <= 1 {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return match hypi::run_interactive_butler(raw_args.first().and_then(|s| s.to_str())) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    term::print_error(&err);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        ux_cmd::print_root_help(raw_args.first().and_then(|s| s.to_str()));
+        return ExitCode::SUCCESS;
+    }
+    if raw_args.len() == 2 && raw_args[1].to_str() == Some("-h") {
         ux_cmd::print_root_help(raw_args.first().and_then(|s| s.to_str()));
         return ExitCode::SUCCESS;
     }

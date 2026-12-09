@@ -197,15 +197,40 @@ fn env_share_and_import_keep_legacy_routes() {
             other => panic!("expected share, got {other:?}"),
         };
         assert_eq!(args.keys, ["PORT", "API_KEY"]);
-        assert_eq!(args.to, "recipient.pub");
+        assert_eq!(args.to.as_deref(), Some("recipient.pub"));
         assert_eq!(args.ttl, Duration::from_secs(3600));
+    }
+
+    // Ergonomic shorthand: `hyp env share @alice` defaults TTL to 24h and keys to cwd .env.
+    match parse(&["env", "share", "@alice"]).command {
+        Command::Env(EnvArgs {
+            command: EnvCommand::Share(args),
+        }) => {
+            assert_eq!(args.recipient.as_deref(), Some("@alice"));
+            assert!(args.to.is_none());
+            assert!(args.keys.is_empty());
+            assert_eq!(args.ttl, Duration::from_secs(24 * 3600));
+        }
+        other => panic!("expected env share shorthand, got {other:?}"),
+    }
+
+    // Ergonomic shorthand: `hyp env import team.hyp-lease` without `--from-bundle`.
+    match parse(&["env", "import", "team.hyp-lease"]).command {
+        Command::Env(EnvArgs {
+            command: EnvCommand::Hydrate(args),
+        }) => {
+            assert_eq!(args.bundle.as_deref(), Some(Path::new("team.hyp-lease")));
+            assert!(args.from_bundle.is_none());
+            assert!(args.file.is_none());
+        }
+        other => panic!("expected env import shorthand, got {other:?}"),
     }
 
     for verb in ["import", "hydrate"] {
         assert!(matches!(
             parse(&["env", verb, "--file", ".env.sample", "--from-doppler"]).command,
             Command::Env(EnvArgs { command: EnvCommand::Hydrate(args) })
-                if args.from_doppler && args.file == Path::new(".env.sample")
+                if args.from_doppler && args.file.as_deref() == Some(Path::new(".env.sample"))
         ));
     }
 }
