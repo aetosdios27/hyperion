@@ -814,60 +814,92 @@ Examples:
   hyp curl https://api.github.com/user")]
 pub struct RunArgs {
     /// Require approval for each request that sends a Ghost Credential to an unpinned host.
-    #[arg(long)]
+    #[arg(long, help_heading = "Policy & Approvals")]
     pub push: bool,
 
     /// Path to hyperion.toml policy configuration.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help_heading = "Policy & Approvals")]
     pub config: Option<PathBuf>,
 
     /// Built-in dangerous-write policy preset(s) to merge (default, stripe, github, cloud, messaging, demo).
-    #[arg(long = "preset", value_name = "NAME")]
+    #[arg(
+        long = "preset",
+        value_name = "NAME",
+        help_heading = "Policy & Approvals"
+    )]
     pub presets: Vec<String>,
 
     /// Disable automatically applying the built-in `default` preset when no custom rules or --preset are given.
-    #[arg(long = "no-default-preset")]
+    #[arg(long = "no-default-preset", help_heading = "Policy & Approvals")]
     pub no_default_preset: bool,
 
     /// Load .env file(s) ephemerally: secrets become HYP_GHOST_* placeholders (never written
     /// to disk) and non-secret config such as PORT passes to the command as plaintext.
-    #[arg(long = "env-file", value_name = "PATH")]
+    #[arg(
+        long = "env-file",
+        value_name = "PATH",
+        help_heading = "Secrets & Credentials"
+    )]
     pub env_files: Vec<PathBuf>,
 
     /// Disable automatically loading ./.env (or ./.env.local) from the current working directory.
     #[arg(
         long = "no-env-file",
         env = "HYPERION_NO_ENV_FILE",
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help_heading = "Secrets & Credentials"
     )]
     pub no_env_file: bool,
 
     /// Inject a Ghost Credential placeholder as an environment variable (ENV_VAR=SECRET_NAME).
-    #[arg(short = 's', long = "secret", value_name = "ENV_VAR=SECRET_NAME")]
+    #[arg(
+        short = 's',
+        long = "secret",
+        value_name = "ENV_VAR=SECRET_NAME",
+        help_heading = "Secrets & Credentials"
+    )]
     pub secrets: Vec<String>,
 
     /// Address to bind the ephemeral MITM proxy listener.
-    #[arg(long = "listen", alias = "proxy-addr", default_value = "127.0.0.1:0")]
+    #[arg(
+        long = "listen",
+        alias = "proxy-addr",
+        default_value = "127.0.0.1:0",
+        help_heading = "Networking & Relay"
+    )]
     pub proxy_addr: SocketAddr,
 
     /// Address to bind the ephemeral control-plane server.
-    #[arg(long, default_value = "127.0.0.1:0")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:0",
+        help_heading = "Networking & Relay"
+    )]
     pub control_addr: SocketAddr,
 
     /// Optional address to bind an isolated public escalation relay server.
-    #[arg(long)]
+    #[arg(long, help_heading = "Networking & Relay")]
     pub relay_addr: Option<SocketAddr>,
 
     /// Public base URL used when printing escalation capability links.
-    #[arg(long, value_name = "URL", conflicts_with = "tunnel")]
+    #[arg(
+        long,
+        value_name = "URL",
+        conflicts_with = "tunnel",
+        help_heading = "Networking & Relay"
+    )]
     pub public_url: Option<String>,
 
     /// Expose the isolated escalation relay via a quick Cloudflare Tunnel (`cloudflared`).
-    #[arg(long = "tunnel", conflicts_with = "public_url")]
+    #[arg(
+        long = "tunnel",
+        conflicts_with = "public_url",
+        help_heading = "Networking & Relay"
+    )]
     pub tunnel: bool,
 
     /// Show native desktop notifications for frozen requests.
-    #[arg(long)]
+    #[arg(long, help_heading = "Policy & Approvals")]
     pub notify_desktop: bool,
 
     /// Wrap the target command with `sandbox-agent`.
@@ -875,18 +907,24 @@ pub struct RunArgs {
     pub sandbox_agent: bool,
 
     /// Disable wrapping the child command in a PTY (skips the in-terminal overlay).
-    #[arg(long = "no-pty")]
+    #[arg(long = "no-pty", help_heading = "Policy & Approvals")]
     pub no_pty: bool,
 
     /// Enable the AWS credential broker for this run (v0.4): the child gets ghost AWS
     /// credentials and Hyperion re-signs requests with the real ones from the vault
     /// (`[aws] credentials`, default HYP_GHOST_AWS). Same as `[aws] enabled = true`.
-    #[arg(long = "aws")]
+    #[arg(long = "aws", help_heading = "Secrets & Credentials")]
     pub aws: bool,
 
     /// Bind an ephemeral Capability Lease to this session: every outbound request must fit
     /// one of these scopes (repeatable). The lease is revoked when the command exits.
-    #[arg(long = "scope", alias = "lease-scope", value_name = "SCOPE", value_parser = parse_scope_arg)]
+    #[arg(
+        long = "scope",
+        alias = "lease-scope",
+        value_name = "SCOPE",
+        value_parser = parse_scope_arg,
+        help_heading = "Sandbox & Isolation"
+    )]
     pub lease_scopes: Vec<CapabilityScope>,
 
     /// Lifetime of the session lease, e.g. 15m, 1h, 24h (default 8h, max 7d). The lease is
@@ -896,7 +934,8 @@ pub struct RunArgs {
         alias = "lease-ttl",
         value_name = "DURATION",
         value_parser = parse_lease_ttl,
-        requires = "lease_scopes"
+        requires = "lease_scopes",
+        help_heading = "Sandbox & Isolation"
     )]
     pub lease_ttl: Option<Duration>,
 
@@ -905,7 +944,8 @@ pub struct RunArgs {
         long = "surface",
         env = "HYPERION_SURFACE",
         value_enum,
-        default_value_t = ApprovalSurface::Auto
+        default_value_t = ApprovalSurface::Auto,
+        help_heading = "Policy & Approvals"
     )]
     pub surface: ApprovalSurface,
 
@@ -913,22 +953,27 @@ pub struct RunArgs {
     #[arg(
         long = "no-popup",
         env = "HYPERION_NO_POPUP",
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help_heading = "Policy & Approvals"
     )]
     pub no_popup: bool,
 
     /// Give the command a per-run ssh-agent socket that gates signatures by destination host
     /// (also enabled by `[ssh_agent] enabled = true`). Fails closed without SSH_AUTH_SOCK.
-    #[arg(long = "ssh-agent")]
+    #[arg(long = "ssh-agent", help_heading = "Secrets & Credentials")]
     pub ssh_agent: bool,
     /// Kernel-enforced sandbox (Linux Landlock ABI 4+ or macOS Seatbelt): the command may only open TCP
     /// connections to this run's Hyperion listeners and cannot read the Hyperion data dir or
     /// write the policy. Refuses to start where it cannot be enforced.
-    #[arg(short = 'S', long)]
+    #[arg(short = 'S', long, help_heading = "Sandbox & Isolation")]
     pub strict: bool,
 
     /// Run without a kernel sandbox or the legacy sandbox-agent wrapper.
-    #[arg(long, conflicts_with_all = ["strict", "sandbox_agent"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["strict", "sandbox_agent"],
+        help_heading = "Sandbox & Isolation"
+    )]
     pub no_sandbox: bool,
 
     /// Command and arguments to execute.

@@ -2543,15 +2543,97 @@ fn program_in_path(program: &str) -> bool {
 
 fn missing_program_hint(program: &str) -> Hint {
     if let Some(suggestion) = suggest_subcommand_for_missing_program(program) {
-        Hint::new(
+        return Hint::new(
             format!("command '{program}' not found"),
             format!("did you mean `{suggestion}`? (run `hyp --help` for all commands)"),
-        )
-    } else {
-        Hint::new(
+        );
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(project_hint) = suggest_project_script_for_missing_program(&cwd, program)
+    {
+        return Hint::new(
             format!("command '{program}' not found in PATH"),
-            "pass any installed command (e.g. `hyp npm run dev` or `hyp bash`), or run `hyp --help`",
-        )
+            project_hint,
+        );
+    }
+
+    Hint::new(
+        format!("command '{program}' not found in PATH"),
+        "pass any installed command (e.g. `hyp npm run dev` or `hyp bash`), or run `hyp --help`",
+    )
+}
+
+/// Checks `./package.json` `"scripts"` and `./Makefile` targets so `hyp run dev` inside a JS
+/// or Make project suggests the exact runnable command (`hyp bun run dev`, `hyp npm run dev`,
+/// or `hyp make dev`) instead of a generic PATH error.
+fn suggest_project_script_for_missing_program(cwd: &Path, program: &str) -> Option<String> {
+    const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+
+    if program.is_empty()
+        || program.contains('/')
+        || program.contains('\\')
+        || program.contains(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let pkg_path = cwd.join("package.json");
+    if let Ok(meta) = fs::metadata(&pkg_path)
+        && meta.is_file()
+        && meta.len() <= MAX_MANIFEST_BYTES
+        && let Ok(raw) = fs::read_to_string(&pkg_path)
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+        && json
+            .get("scripts")
+            .and_then(|s| s.as_object())
+            .is_some_and(|scripts| scripts.contains_key(program))
+    {
+        let runner = detect_js_package_manager(cwd);
+        let cmd = match runner {
+            "yarn" => format!("hyp yarn {program}"),
+            other => format!("hyp {other} run {program}"),
+        };
+        return Some(format!(
+            "'{program}' is a script in ./package.json — try `{cmd}`"
+        ));
+    }
+
+    for makefile_name in ["Makefile", "makefile", "GNUmakefile"] {
+        let mk_path = cwd.join(makefile_name);
+        if let Ok(meta) = fs::metadata(&mk_path)
+            && meta.is_file()
+            && meta.len() <= MAX_MANIFEST_BYTES
+            && let Ok(raw) = fs::read_to_string(&mk_path)
+        {
+            let target_prefix = format!("{program}:");
+            let has_target = raw.lines().any(|line| {
+                if let Some(rest) = line.strip_prefix(&target_prefix) {
+                    !rest.starts_with('=')
+                } else {
+                    false
+                }
+            });
+            if has_target {
+                return Some(format!(
+                    "'{program}' is a target in ./{makefile_name} — try `hyp make {program}`"
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn detect_js_package_manager(cwd: &Path) -> &'static str {
+    if cwd.join("bun.lock").is_file() || cwd.join("bun.lockb").is_file() {
+        "bun"
+    } else if cwd.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if cwd.join("yarn.lock").is_file() {
+        "yarn"
+    } else {
+        "npm"
     }
 }
 

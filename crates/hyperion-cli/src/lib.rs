@@ -56,40 +56,24 @@ pub fn run_main() -> std::process::ExitCode {
     {
         return code;
     }
-    if raw_args.len() <= 1
-        || (raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-h" | "--help")))
-    {
+    let bin_name = ux_cmd::display_bin_name(raw_args.first().and_then(|s| s.to_str()));
+    if raw_args.len() <= 1 || (raw_args.len() == 2 && raw_args[1].to_str() == Some("-h")) {
         ux_cmd::print_root_help(raw_args.first().and_then(|s| s.to_str()));
         return ExitCode::SUCCESS;
     }
+    if raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("--help" | "help")) {
+        ux_cmd::print_root_help_long(raw_args.first().and_then(|s| s.to_str()));
+        return ExitCode::SUCCESS;
+    }
 
-    let bin_name = ux_cmd::display_bin_name(raw_args.first().and_then(|s| s.to_str()));
     let cli = match cli::Cli::try_parse_invocation(raw_args) {
         Ok(cli) => cli,
-        Err(err)
-            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument
-                && err.to_string().contains("<CMD>...") =>
-        {
-            anstream::eprintln!(
-                "  {} {}",
-                term::paint(term::ERR, "✗"),
-                term::paint(term::BOLD, "missing command to run")
-            );
-            anstream::eprintln!(
-                "    {}  {bin_name} [run flags] <command> [args...]",
-                term::paint(term::DIM, "usage")
-            );
-            anstream::eprintln!(
-                "    {}  {bin_name} npm run dev  ·  {bin_name} bun dev  ·  {bin_name} -S bash",
-                term::paint(term::DIM, "examples")
-            );
-            anstream::eprintln!(
-                "    {}  run `{bin_name} run --help` for all options",
-                term::paint(term::DIM, "hint")
-            );
-            return ExitCode::from(2);
+        Err(err) => {
+            if let Some(code) = try_print_friendly_parse_error(&err, bin_name) {
+                return code;
+            }
+            err.exit();
         }
-        Err(err) => err.exit(),
     };
     #[cfg(target_os = "macos")]
     if matches!(&cli.command, cli::Command::Run(args) if args.strict)
@@ -118,5 +102,116 @@ pub fn run_main() -> std::process::ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+fn try_print_friendly_parse_error(err: &clap::Error, bin: &str) -> Option<std::process::ExitCode> {
+    use clap::error::ErrorKind;
+    use std::process::ExitCode;
+
+    let rendered = err.to_string();
+    match err.kind() {
+        ErrorKind::MissingSubcommand
+            if rendered.contains("requires a subcommand but one was not provided") =>
+        {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing subcommand or command to run")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} env ghost  ·  {bin} npm run dev  ·  {bin} doctor",
+                term::paint(term::DIM, "examples")
+            );
+            anstream::eprintln!(
+                "    {}  run `{bin} --help` for all commands",
+                term::paint(term::DIM, "hint")
+            );
+            Some(ExitCode::from(2))
+        }
+        ErrorKind::MissingRequiredArgument if rendered.contains("<CMD>...") => {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing command to run")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} [run flags] <command> [args...]",
+                term::paint(term::DIM, "usage")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} npm run dev  ·  {bin} bun dev  ·  {bin} -S bash",
+                term::paint(term::DIM, "examples")
+            );
+            anstream::eprintln!(
+                "    {}  run `{bin} run --help` for all options",
+                term::paint(term::DIM, "hint")
+            );
+            Some(ExitCode::from(2))
+        }
+        ErrorKind::MissingRequiredArgument if rendered.contains("<SHELL>") => {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing target shell")
+            );
+            anstream::eprintln!("    {}  bash, zsh, fish", term::paint(term::DIM, "shells"));
+            anstream::eprintln!(
+                "    {}  eval \"$({bin} shell init zsh)\"",
+                term::paint(term::DIM, "example")
+            );
+            Some(ExitCode::from(2))
+        }
+        ErrorKind::MissingRequiredArgument if rendered.contains("<HARNESS>") => {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing client name")
+            );
+            anstream::eprintln!(
+                "    {}  claude, codex, opencode, cursor, vscode, t3code, antigravity",
+                term::paint(term::DIM, "clients")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} mcp detect  ·  {bin} mcp install cursor --apply",
+                term::paint(term::DIM, "examples")
+            );
+            Some(ExitCode::from(2))
+        }
+        ErrorKind::MissingRequiredArgument
+            if rendered.contains("--subject <NAME>") && rendered.contains("--scope <SCOPE>") =>
+        {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing required flags: --subject and --scope")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} lease mint --subject ci-bot --scope github:read --ttl 1h",
+                term::paint(term::DIM, "example")
+            );
+            anstream::eprintln!(
+                "    {}  run `{bin} lease mint --help` for all scope and budget options",
+                term::paint(term::DIM, "hint")
+            );
+            Some(ExitCode::from(2))
+        }
+        ErrorKind::MissingRequiredArgument if rendered.contains("<DOCKER_ARGS>") => {
+            anstream::eprintln!(
+                "  {} {}",
+                term::paint(term::ERR, "✗"),
+                term::paint(term::BOLD, "missing --scope and container arguments")
+            );
+            anstream::eprintln!(
+                "    {}  {bin} docker run --scope github:read -- --rm alpine curl https://api.github.com/user",
+                term::paint(term::DIM, "example")
+            );
+            anstream::eprintln!(
+                "    {}  run `{bin} docker run --help` for all options",
+                term::paint(term::DIM, "hint")
+            );
+            Some(ExitCode::from(2))
+        }
+        _ => None,
     }
 }

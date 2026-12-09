@@ -786,7 +786,10 @@ fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(Hint::new(
                 format!("env file not found: {}", path.display()),
-                "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
+                missing_env_file_hint(
+                    "ghost",
+                    "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
+                ),
             )
             .into());
         }
@@ -1040,7 +1043,10 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
 fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
     let raw = read_env_file(
         &args.path,
-        "pass a path (e.g. `hyp env status .env.local`) or run from a directory with a .env file",
+        &missing_env_file_hint(
+            "status",
+            "pass a path (e.g. `hyp env status .env.local`) or run from a directory with a .env file",
+        ),
     )?;
     let vault = crate::storage::open_vault_readonly(data_dir)?;
     let entries = inspect_dotenv_status(&raw, vault.as_ref())
@@ -1048,6 +1054,33 @@ fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
 
     print_status_table(&args.path, &entries);
     Ok(())
+}
+
+/// Scans the current directory (bounded) for `.env.*` files so missing-file errors can
+/// point the user straight at `.env.development` / `.env.staging` instead of a generic hint.
+fn missing_env_file_hint(subcmd: &str, fallback: &str) -> String {
+    let Ok(entries) = fs::read_dir(".") else {
+        return fallback.to_owned();
+    };
+    let mut candidates: Vec<String> = entries
+        .take(256)
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            name.starts_with(".env.")
+                && !matches!(
+                    name.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template"
+                )
+        })
+        .collect();
+    candidates.sort();
+    if let Some(first) = candidates.first() {
+        format!("found {first} in this directory — try `hyp env {subcmd} {first}`")
+    } else {
+        fallback.to_owned()
+    }
 }
 
 fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
