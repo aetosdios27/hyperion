@@ -37,18 +37,14 @@ fn no_arg_and_help_render_grouped_overview() {
             .expect("run hyperion");
         assert!(out.status.success(), "args {args:?} should exit 0");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for section in [
-            "USAGE",
-            "QUICK START",
-            "RUN",
-            "SECRETS & LEASES",
-            "APPROVALS & INTEGRATIONS",
-            "SETUP & DIAGNOSTICS",
-        ] {
+        for section in ["USAGE", "RUN", "SECRETS", "OBSERVE", "SYSTEM"] {
             assert!(
                 stdout.contains(section),
                 "expected section/command '{section}' in output:\n{stdout}"
             );
+        }
+        for banned in ["QUICK START", "<agent>", "claude", "Zero-trust"] {
+            assert!(!stdout.contains(banned), "unexpected '{banned}':\n{stdout}");
         }
         let command_names: Vec<_> = stdout
             .split_once("\nRUN\n")
@@ -64,8 +60,8 @@ fn no_arg_and_help_render_grouped_overview() {
         assert_eq!(
             command_names,
             [
-                "run", "up", "docker", "env", "secret", "lease", "audit", "mcp", "doctor", "shell",
-                "system"
+                "run", "up", "gateway", "docker", "env", "secret", "lease", "audit", "mcp",
+                "doctor", "shell", "system"
             ]
         );
     }

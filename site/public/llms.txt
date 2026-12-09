@@ -25,12 +25,13 @@ docker pull ghcr.io/aetosdios27/hyperion:latest
 # Agent Skill (Claude Code, Codex, Cursor, OpenCode)
 npx skills add aetosdios27/hyperion
 
-hyp <agent>                # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
-hyp --strict <agent>       # shorthand: hyp -S <agent> (kernel-enforced sandbox)
+hyp env ghost              # replace secrets in .env with HYP_GHOST_* placeholders
+hyp <cmd>                  # run any command behind the local proxy
+hyp --strict <cmd>         # shorthand: hyp -S <cmd> (kernel-enforced sandbox)
 hyp --push fly deploy      # single-request high-risk wire swap for deploy CLIs
 ```
 
-On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secrets become `HYP_GHOST_*` placeholders; config like `PORT` passes through; the file is not modified), applies the `default` policy preset, and runs the agent behind the local proxy.
+On first run `hyp` initializes `~/.hyperion`, loads `./.env` ephemerally (secrets become `HYP_GHOST_*` placeholders; config like `PORT` passes through; the file is not modified), applies the `default` policy preset, and runs the command behind the local proxy.
 
 ## What ships in v0.4.0
 
