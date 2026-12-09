@@ -14,7 +14,7 @@ use crate::adapter::HarnessKind;
 use crate::lease_cmd::{parse_lease_ttl, parse_scope_arg, parse_spend_usd};
 use crate::popup::ApprovalSurface;
 
-/// Hyperion — MITM policy proxy, Ghost Credentials, and Freeze-and-Escalate for AI agents.
+/// Keep real secrets off disk and out of untrusted processes.
 #[derive(Debug, Parser)]
 #[command(name = "hyperion", version, about)]
 pub struct Cli {
@@ -87,10 +87,10 @@ pub enum Command {
     #[command(hide = true)]
     Init(InitArgs),
 
-    /// Manage Ghost Credential secrets in the encrypted vault.
+    /// Manage secrets in the local vault.
     Secret(SecretArgs),
 
-    /// Convert .env files into committable Ghost .env files and inspect their vault status.
+    /// Ghost, unghost, or inspect .env files.
     Env(EnvArgs),
 
     /// Manage the vault-held secret that signs escalation webhooks.
@@ -100,23 +100,22 @@ pub enum Command {
     /// Start the proxy and approval dashboard.
     Up(UpArgs),
 
-    /// Run a command inside an ephemeral Hyperion proxy session with Ghost Credentials.
+    /// Run a command behind the local proxy.
     Run(RunArgs),
 
-    /// Inspect recorded audit events from the SQLite WAL ledger.
+    /// Inspect the local SQLite request log.
     Audit(AuditArgs),
 
-    /// Mint, list, and revoke Capability Leases that narrow what an agent may call.
+    /// Mint, inspect, and revoke scoped leases.
     Lease(LeaseArgs),
 
-    /// Run a split-plane, lease-authenticated egress gateway for containers and sandboxes.
-    #[command(hide = true)]
+    /// Serve a lease-authenticated remote egress gateway.
     Gateway(GatewayArgs),
 
-    /// Run a Docker container behind an ephemeral, lease-authenticated Hyperion egress gateway.
+    /// Run a container behind an ephemeral gateway.
     Docker(DockerArgs),
 
-    /// Serve MCP or configure AI harness integrations.
+    /// Serve notify-only MCP or configure clients.
     Mcp(McpArgs),
 
     /// Detect AI harnesses/ADEs and generate or install Hyperion MCP adapter configs.
@@ -131,7 +130,7 @@ pub enum Command {
     #[command(hide = true)]
     Status(StatusArgs),
 
-    /// Diagnose Hyperion setup, permissions, and integrations with actionable fix hints.
+    /// Check CA, vault, proxy, and sandbox health.
     Doctor(DoctorArgs),
 
     /// Print Hyperion version and build target metadata.
@@ -158,19 +157,19 @@ pub enum Command {
     #[command(hide = true)]
     Policy(PolicyArgs),
 
-    /// Generate shell hooks and completions.
+    /// Install shell hooks and tab completions.
     Shell {
         #[command(subcommand)]
         command: ShellCommand,
     },
 
-    /// Set up Hyperion, inspect its state, and manage the installation.
+    /// Initialize, update, or uninstall Hyperion.
     System {
         #[command(subcommand)]
         command: SystemCommand,
     },
 
-    /// Shorthand for `hyp run -- <CMD>...` (e.g. `hyp codex`, `hyp opencode`, `hyp python agent.py`).
+    /// Shorthand for `hyp run -- <CMD>...`.
     #[command(external_subcommand)]
     External(Vec<String>),
 }

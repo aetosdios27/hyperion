@@ -8,7 +8,7 @@
 
 **Let it run.** Your agent calls real APIs holding fake keys (`HYP_GHOST_*`). Hyperion — a single local Rust binary — swaps the real secrets onto the wire outside the agent, pinned to their host, and freezes destructive calls (`DELETE`, `DROP TABLE`, `FLUSHALL`, force-pushes) mid-flight until you approve or deny.
 
-Works unmodified with Claude Code, Codex, OpenCode, `gh`, `curl`, `psql`, and any CLI or script. No cloud account, no OAuth app, no `.env` rewrite.
+Works unmodified with `gh`, `curl`, `psql`, AI coding tools, and any other CLI or script. No cloud account, no OAuth app, no `.env` rewrite.
 
 ## Install
 
@@ -32,8 +32,9 @@ npx skills add aetosdios27/hyperion
 ## Quickstart
 
 ```bash
-hyp <agent>                             # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
-hyp -S <agent>                          # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
+hyp env ghost                           # replace secrets in .env with committable HYP_GHOST_* placeholders
+hyp <cmd>                               # run any command behind the local proxy (e.g. hyp psql, hyp gh pr list)
+hyp -S <cmd>                            # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
 hyp gateway --tailscale                 # keep vault on your laptop, run agents on a remote VPS
 hyp lease mint --subject bot --scope custom:api.anthropic.com:POST:/v1 --max-spend 5.00
 ```

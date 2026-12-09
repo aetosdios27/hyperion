@@ -49,11 +49,12 @@ git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo in
 Hyperion passes its local CA to wrapped children via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. Never install `~/.hyperion/ca.pem` into your OS trust store or macOS Keychain.
 </Callout>
 
-## 2. Run your agent
+## 2. Ghost your `.env`, then run
 
 ```bash
-hyp <agent>                      # e.g. hyp codex, hyp opencode, hyp claude, hyp psql
-hyp -S <agent>                   # --strict: kernel-enforced Linux/macOS sandbox
+hyp env ghost                    # replace secrets in .env with committable HYP_GHOST_* placeholders
+hyp <cmd>                        # run any command behind the local proxy
+hyp -S <cmd>                     # --strict: kernel-enforced Linux/macOS sandbox
 hyp --scope github:read gh pr list
 ```
 
