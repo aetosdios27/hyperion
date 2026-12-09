@@ -60,7 +60,7 @@ export function Header({ page = "home" }: { page?: "home" | "security" }) {
 
   return (
     <header
-      className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ease-out ${
+      className={`sticky top-0 z-50 border-b transition-[background-color,border-color,backdrop-filter,box-shadow] duration-200 ease-out ${
         scrolled ? "glass border-border" : "border-transparent"
       }`}
     >
