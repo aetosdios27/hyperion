@@ -414,8 +414,8 @@ pub fn acquire_vault_lock(_dir: &Path) -> Result<VaultLock> {
     bail!("atomic cross-process vault locking is only supported on Unix platforms");
 }
 
-/// Opens the configured secret vault (`FallbackVault`: OS keyring with `EncryptedFileVault`
-/// fallback under `<dir>/vault.enc` keyed by `<dir>/vault.key`).
+/// Opens the encrypted vault at `<dir>/vault.enc` using `<dir>/vault.key`.
+/// Ordinary writes also update the OS keyring when available.
 ///
 /// When `HYPERION_NO_KEYRING` is set (for isolated tests or headless environments), uses the
 /// encrypted local file vault directly without touching the host OS keyring.
