@@ -422,14 +422,11 @@ pub async fn cmd_docker_run(
             );
         }
 
-        let mut preview_cmd = Vec::with_capacity(args.docker_args.len() + 2);
-        preview_cmd.push(args.docker_bin.clone());
-        preview_cmd.push("run".to_owned());
-        preview_cmd.extend(args.docker_args.iter().cloned());
+        let child_args = std::iter::once("run").chain(args.docker_args.iter().map(String::as_str));
         anstream::eprintln!(
             "  {} {}",
             paint(ACCENT, "▸"),
-            paint(BOLD, display_command(&preview_cmd, false))
+            paint(BOLD, display_command(&args.docker_bin, child_args))
         );
         anstream::eprintln!("{}", term::rule());
     } else {

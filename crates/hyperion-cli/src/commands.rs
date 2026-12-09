@@ -2108,10 +2108,18 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             auto_env_loaded.as_deref(),
             session_lease.as_ref(),
         );
+        let (program, child_args) = if args.sandbox_agent {
+            ("sandbox-agent", args.cmd.as_slice())
+        } else {
+            (args.cmd[0].as_str(), &args.cmd[1..])
+        };
         anstream::eprintln!(
             "  {} {}",
             paint(ACCENT, "▸"),
-            paint(BOLD, display_command(&args.cmd, args.sandbox_agent))
+            paint(
+                BOLD,
+                display_command(program, child_args.iter().map(String::as_str))
+            )
         );
         anstream::eprintln!("{}", term::rule());
     } else {
@@ -3112,24 +3120,17 @@ fn rewrite_argv_pg_dsns<'a>(
     }
 }
 
-/// Shell-ish rendering of the wrapped command for the banner.
-pub(crate) fn display_command(cmd: &[String], sandbox_agent: bool) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(cmd.len() + 1);
-    if sandbox_agent {
-        parts.push("sandbox-agent".to_owned());
-    }
-    for arg in cmd {
-        if arg.is_empty()
-            || arg
-                .chars()
-                .any(|c| c.is_whitespace() || "'\"$`".contains(c))
-        {
-            parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
-        } else {
-            parts.push(arg.clone());
-        }
-    }
-    truncate_cell(&parts.join(" ").replace('\n', " "), 72)
+/// Keep child argument values, which may contain credentials, out of startup banners.
+pub(crate) fn display_command<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> String {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("command");
+    let count = args.count();
+    let unit = if count == 1 { "arg" } else { "args" };
+    let summary = format!(" ({count} {unit})");
+    let name = truncate_cell(&name.escape_debug().to_string(), 72 - summary.len());
+    format!("{name}{summary}")
 }
 
 fn truncate_cell(s: &str, max_chars: usize) -> String {
@@ -3466,6 +3467,28 @@ mod tests {
         let all = args.join(" ");
         for secret in ["real-s3cret", "also-s3cret", "real_user", "db.internal"] {
             assert!(!all.contains(secret), "{all}");
+        }
+    }
+
+    #[test]
+    fn display_command_omits_child_argument_values() {
+        for (program, args, expected) in [
+            (
+                "curl",
+                &["-u", "user:supersecret", "https://api.example.com"][..],
+                "curl (3 args)",
+            ),
+            (
+                "curl",
+                &["-H", "Authorization: Bearer sk_live_12345678901234567890"],
+                "curl (2 args)",
+            ),
+            ("psql", &["postgres://u:pw@host/db"], "psql (1 arg)"),
+        ] {
+            assert_eq!(
+                super::display_command(program, args.iter().copied()),
+                expected
+            );
         }
     }
 
