@@ -179,7 +179,7 @@ function CommandLine({ id, label, cmd, copy }: { id: string; label: string; cmd:
         type="button"
         onClick={copy.copy}
         aria-label={copy.copied ? "Copied" : `Copy ${cmd}`}
-        className={`group grid w-12 shrink-0 cursor-pointer place-items-center border-l border-border transition-colors duration-150 ${
+        className={`group grid w-11 shrink-0 cursor-pointer place-items-center border-l border-border transition-colors duration-150 sm:w-12 ${
           copy.copied ? "bg-violet/22 text-violet-hi" : "text-soft hover:bg-violet/14 hover:text-fg"
         }`}
       >
@@ -249,7 +249,7 @@ export function HeroCommands() {
                 aria-label={m.name}
                 tabIndex={on ? 0 : -1}
                 onClick={() => setMethodIndex(i)}
-                className={`${tab} w-14 font-mono text-[12px] ${on ? "text-fg" : idle}`}
+                className={`${tab} w-11 font-mono text-[12px] sm:w-12 ${on ? "text-fg" : idle}`}
               >
                 {on && <ActiveCell id="hero-method" />}
                 <span className="relative">{m.id}</span>
@@ -300,7 +300,7 @@ export function HeroCommands() {
                     aria-label={t.name}
                     tabIndex={on ? 0 : -1}
                     onClick={() => setTargetIndex(i)}
-                    className={`${tab} w-10 sm:w-11 ${on ? "text-fg" : idle}`}
+                    className={`${tab} w-11 sm:w-12 ${on ? "text-fg" : idle}`}
                   >
                     {on && <ActiveCell id="hero-target" />}
                     <span className="relative">
