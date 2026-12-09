@@ -113,7 +113,7 @@ const HERO_TARGETS = [
   { id: "codex", name: "Codex", cmd: "hyp codex", Glyph: OpenAIGlyph },
   { id: "opencode", name: "OpenCode", cmd: "hyp opencode", Glyph: OpenCodeGlyph },
   { id: "curl", name: "curl", cmd: "hyp curl api.stripe.com/v1/charges", Glyph: CurlGlyph },
-  { id: "psql", name: "psql", cmd: "hyp psql $DATABASE_URL", Glyph: PostgresGlyph },
+  { id: "psql", name: "psql", cmd: `hyp sh -c 'exec psql "$DATABASE_URL"'`, Glyph: PostgresGlyph },
 ] as const;
 
 /** Arrow / Home / End move through a tablist and take focus with them. */

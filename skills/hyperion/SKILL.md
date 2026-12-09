@@ -7,14 +7,14 @@ description: Use Hyperion (`hyp` / `hyperion`) to run AI coding agents and CLIs 
 
 Hyperion is a single-binary, local-first zero-trust proxy between AI coding agents and the network.
 
-- **Ghost Credentials:** Agents only ever hold `HYP_GHOST_*` placeholders in memory and environment variables. Hyperion swaps in the real secret on the wire — pinned strictly to its intended host — and scrubs real values out of every response.
+- **Ghost Credentials:** Agents only ever hold `HYP_GHOST_*` placeholders in memory and environment variables. Hyperion swaps in the real secret on the wire — pinned strictly to its intended host — and scrubs credentials injected into a request from its corresponding response to prevent reflection.
 - **Freeze-and-Escalate:** Policy-matched HTTP requests, PostgreSQL statements (`DROP`, `TRUNCATE`, `DELETE`), Redis commands (`FLUSHALL`, `FLUSHDB`), and Git pushes freeze mid-flight until a human approves, denies, or edits the exact payload.
 - **Fail-Closed:** If policy evaluation fails, a lease expires, a spend cap is exceeded, or an escalation times out, Hyperion denies the request.
 
 ## Install
 
 ```bash
-# macOS / Linux (SHA-256 + SLSA verified)
+# macOS / Linux
 curl -fsSL https://runhyperion.dev/install.sh | sh
 
 # Homebrew
@@ -23,6 +23,8 @@ brew install aetosdios27/tap/hyperion
 # Windows (PowerShell)
 irm https://runhyperion.dev/install.ps1 | iex
 ```
+
+The installer verifies SHA-256 checksums and uses `gh attestation` to verify SLSA provenance when available. Set `HYPERION_REQUIRE_PROVENANCE=1` to require provenance verification.
 
 Verify installation and trust wiring:
 
@@ -33,7 +35,7 @@ hyp doctor --deep
 
 ## Non-Negotiable Agent Security Rules
 
-1. **Never ask the user to paste real API keys, tokens, or database passwords into chat.** Direct them to store secrets in Hyperion (`hyp secret set <HYP_GHOST_NAME> --host <api.example.com>`) or keep their existing `./.env` untouched and launch through `hyp`.
+1. **Never ask the user to paste real API keys, tokens, or database passwords into chat.** Direct them to store secrets in Hyperion (`hyp secret set <NAME>`) or keep their existing `./.env` untouched and launch through `hyp`.
 2. **Never bypass or unset `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, or `CURL_CA_BUNDLE`** inside a `hyp`-wrapped session.
 3. **Never install `~/.hyperion/ca.pem` into the OS system trust store or macOS Keychain.** Trust is intentionally per-process.
 4. **Never retry a frozen request in a loop.** When a request freezes mid-flight, wait for the human operator's decision (`Ctrl+]` dashboard, desktop notification, or capability URL). If denied, respect the denial and report it to the user.
@@ -48,7 +50,7 @@ hyp env ghost                        # move real secrets from .env/.env.local to
 hyp npm run dev                      # run your app with real secrets injected in memory (plain commands won't have real keys once ghosted)
 hyp -S bash                          # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
 hyp --notify-desktop <cmd>           # fire native OS desktop alert when a request freezes
-hyp --scope github:read gh pr list   # restrict session to a single capability scope
+hyp --scope github:read gh api repos/OWNER/REPO/pulls  # replace OWNER/REPO
 hyp shell init zsh                   # optional: auto-route plain commands in ghosted directories
 ```
 
@@ -62,6 +64,13 @@ hyp env share @alice                 # encrypt all ghosted repo secrets for @ali
 hyp env share @alice --ttl 4h --keys DATABASE_URL  # customize TTL or specific keys
 hyp env import hyperion-lease.hyp-lease            # teammate imports shared secrets straight into their vault
 hyp env import --from-doppler        # or pull missing secrets from Doppler / --from-1password
+```
+
+To restrict a custom secret to an allowed host, store it with `hyp secret set CUSTOM_API_KEY` and add this to `hyperion.toml`.
+
+```toml
+[secrets.CUSTOM_API_KEY]
+hosts = ["api.example.com"]
 ```
 
 ### Scoped Leases & Live Spend Limits

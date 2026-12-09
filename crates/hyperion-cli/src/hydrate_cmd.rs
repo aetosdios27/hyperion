@@ -78,7 +78,9 @@ pub struct LeaseShareArgs {
     #[arg(long, conflicts_with = "recipient")]
     pub to: Option<String>,
 
-    /// Lease lifetime, e.g. `30m`, `4h`, `24h`, `7d` (default `24h`).
+    /// Time limit for importing and using shared credentials in Hyperion (e.g. `30m`, `4h`, `7d`).
+    ///
+    /// The underlying provider credential stays valid until the provider expires or revokes it.
     #[arg(long, default_value = "24h", value_parser = parse_lease_ttl)]
     pub ttl: Duration,
 

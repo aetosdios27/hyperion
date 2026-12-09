@@ -165,9 +165,7 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
             "Start a kernel-sandboxed shell (Landlock / Seatbelt)"
         );
         anstream::println!(
-            "  {:<38} {}",
-            format!("{bin} --scope github:read gh pr list"),
-            "Restrict a command to a scoped, ephemeral lease"
+            "  {bin} --scope github:read gh api repos/OWNER/REPO/pulls  # List pull requests with a read-only lease"
         );
         anstream::println!(
             "  {:<38} {}",

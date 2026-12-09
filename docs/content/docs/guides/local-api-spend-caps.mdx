@@ -37,7 +37,7 @@ hyp lease revoke <lease_id>     # fail closed on the very next request
 For interactive local runs, attach `--scope` and `--ttl` directly to `hyp`:
 
 ```bash
-hyp --scope github:read --ttl 30m gh pr list
+hyp --scope github:read --ttl 30m gh api repos/OWNER/REPO/pulls
 ```
 
 Hyperion mints an ephemeral session lease at startup and automatically revokes it the moment the command exits.

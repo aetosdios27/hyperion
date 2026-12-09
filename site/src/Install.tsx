@@ -8,7 +8,7 @@ const METHODS = [
     id: "unix",
     label: "macOS / Linux",
     command: "curl -fsSL https://runhyperion.dev/install.sh | sh",
-    note: "verifies SHA-256 and SLSA provenance",
+    note: "verifies SHA-256 checksums",
   },
   { id: "brew", label: "Homebrew", command: "brew install aetosdios27/tap/hyperion", note: "tap formula" },
   {
@@ -146,6 +146,13 @@ export function Install() {
 
             <div id="install-panel" role="tabpanel" aria-labelledby={`install-tab-${active.id}`}>
               <CommandBar command={active.command} />
+              {active.id === "unix" && (
+                <p className="mt-3 text-center font-mono text-[12px] leading-[1.8] text-muted">
+                  SLSA provenance is verified with <code className="text-fg">gh attestation</code> when available. Set{" "}
+                  <wbr />
+                  <code className="text-fg">HYPERION_REQUIRE_PROVENANCE=1</code> to require verification.
+                </p>
+              )}
             </div>
 
             <p className="mt-4 text-center font-mono text-[12px] leading-[1.8] text-muted sm:text-[12.5px]">

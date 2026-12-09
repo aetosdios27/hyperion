@@ -19,7 +19,7 @@ description: HTTP egress proxies only cover REST APIs—forcing teams to mount r
 
 ```bash
 # Postgres: destructive SQL freezes for approval
-hyp psql "$DATABASE_URL"
+hyp sh -c 'exec psql "$DATABASE_URL"'
 
 # AWS: ghost credentials in the child, real SigV4 signing on the wire
 hyp --aws aws s3 ls

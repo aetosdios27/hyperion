@@ -195,7 +195,7 @@ pub fn acquire_daemon_exclusion_lock(dir: &Path) -> Result<fs::File> {
     )
     .map_err(|_| {
         anyhow::anyhow!(
-            "a Hyperion session is running from {}; end it (`hyp down` / exit `hyp run`) before hydrating a lease bundle, so its host scopes apply",
+            "a Hyperion session is running from {}. Press Ctrl+C in the terminal running `hyp up`, `hyp gateway`, or `hyp run` before hydrating a lease bundle so its host scopes apply.",
             dir.display()
         )
     })
