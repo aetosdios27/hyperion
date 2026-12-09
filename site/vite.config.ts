@@ -13,6 +13,9 @@ export default defineConfig({
   resolve: {
     alias: { "@": page("./src") },
   },
+  ssr: {
+    noExternal: ["@scritto/core", "@scritto/react"],
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

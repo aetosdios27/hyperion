@@ -3,23 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hyperion — Let it run.</title>
-  <meta name="description" content="Let it run. Your agent calls real APIs holding fake keys (HYP_GHOST_*). The real ones go on the wire outside the agent, and repo deletes, DROP TABLE, anything your policy names freezes mid-flight until you approve it. One Rust binary for Linux, macOS and Windows.">
+  <title>Hyperion (runhyperion.dev) — Local Rust Wire Firewall &amp; Secret Isolation Runtime</title>
+  <meta name="description" content="Hyperion (runhyperion.dev, CLI: hyp) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Agents and CLIs only hold fake HYP_GHOST_* keys; real secrets are injected on the wire outside the process, scrubbed from responses, and destructive calls freeze mid-flight until you approve.">
   <meta name="theme-color" content="#09090B">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://runhyperion.dev/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://runhyperion.dev/">
-  <meta property="og:title" content="Hyperion — Let it run.">
-  <meta property="og:site_name" content="Hyperion">
-  <meta property="og:description" content="Your agent holds fake keys; the real ones go on the wire outside it. Repo deletes and DROP TABLE freeze mid-flight until you approve. v0.3.0: WebSocket + Basic auth swap, --strict on Linux and macOS.">
+  <meta property="og:title" content="Hyperion — Local Rust Wire Firewall &amp; Secret Isolation Runtime">
+  <meta property="og:site_name" content="Hyperion (runhyperion.dev)">
+  <meta property="og:description" content="Fake HYP_GHOST_* keys inside the process; real keys on the wire outside it. Repo deletes, DROP TABLE, and spend caps freeze or enforce locally. v0.4.0 single Rust binary for Linux, macOS, and Windows.">
   <meta property="og:image" content="https://runhyperion.dev/assets/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Hyperion: Let it run. A frozen DELETE request waiting for approval.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Hyperion — Let it run.">
-  <meta name="twitter:description" content="Fake keys in the agent, real keys on the wire. Risky requests freeze until you approve.">
+  <meta name="twitter:title" content="Hyperion — Local Rust Wire Firewall &amp; Secret Isolation Runtime">
+  <meta name="twitter:description" content="Fake HYP_GHOST_* keys in the process, real keys on the wire. Risky requests freeze until you approve. One Rust binary.">
   <meta name="twitter:image" content="https://runhyperion.dev/assets/og.png">
   <meta name="twitter:image:alt" content="Hyperion: Let it run. A frozen DELETE request waiting for approval.">
   <link rel="icon" href="/assets/favicon.ico" sizes="48x48">
@@ -37,15 +37,31 @@
     "@graph": [
       {
         "@type": "SoftwareApplication",
+        "@id": "https://runhyperion.dev/#software",
         "name": "Hyperion",
-        "alternateName": "hyp",
-        "description": "Single-binary, local-first Rust proxy for AI coding agents. Agents only ever see placeholder credentials (HYP_GHOST_*), real secrets are swapped on the wire and scrubbed from responses, and dangerous outbound requests pause until a human approves.",
-        "applicationCategory": "DeveloperApplication",
+        "alternateName": ["hyp", "Hyperion CLI", "runhyperion.dev"],
+        "url": "https://runhyperion.dev/",
+        "mainEntityOfPage": "https://runhyperion.dev/",
+        "description": "Hyperion (runhyperion.dev) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Untrusted processes and AI coding agents only hold HYP_GHOST_* placeholder tokens; real credentials are swapped on the wire outside the process, scrubbed from responses, and destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until a human approves.",
+        "applicationCategory": "DeveloperApplication, SecurityApplication",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.3.0",
+        "softwareVersion": "0.4.0",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
         "codeRepository": "https://github.com/aetosdios27/hyperion",
         "downloadUrl": "https://github.com/aetosdios27/hyperion/releases/latest",
+        "installUrl": "https://runhyperion.dev/install.sh",
+        "softwareHelp": {
+          "@type": "WebSite",
+          "url": "https://docs.runhyperion.dev/"
+        },
+        "sameAs": [
+          "https://github.com/aetosdios27/hyperion",
+          "https://docs.runhyperion.dev/",
+          "https://runhyperion.dev/"
+        ],
+        "author": {
+          "@id": "https://runhyperion.dev/#creator"
+        },
         "isAccessibleForFree": true,
         "offers": {
           "@type": "Offer",
@@ -54,30 +70,48 @@
         }
       },
       {
+        "@type": "Person",
+        "@id": "https://runhyperion.dev/#creator",
+        "name": "aetosdios27",
+        "url": "https://aetosdios.xyz",
+        "sameAs": [
+          "https://github.com/aetosdios27",
+          "https://aetosdios.xyz"
+        ]
+      },
+      {
         "@type": "FAQPage",
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "How does Hyperion hide API keys from AI coding agents?",
+            "name": "What is Hyperion (runhyperion.dev)?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Hyperion injects HYP_GHOST_* placeholder tokens into the agent's environment. Its local Rust MITM proxy swaps placeholders for real secrets in memory on allowed outbound API hosts and scrubs real secrets back to [REDACTED:HYP_GHOST_*] from responses, including streaming SSE responses. Non-LLM secrets never substitute on LLM API hosts and LLM request bodies are never substituted."
+              "text": "Hyperion (runhyperion.dev, CLI: hyp) is an open-source, Apache-2.0 single-binary local Rust wire firewall and secret isolation runtime. It runs locally on your machine with no cloud account or telemetry, keeping real secrets off disk and out of untrusted processes while pausing destructive outbound requests for human approval."
             }
           },
           {
             "@type": "Question",
-            "name": "Which AI coding agents and harnesses work with Hyperion?",
+            "name": "How does Hyperion hide .env secrets from AI coding agents?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Hyperion wraps any HTTP-proxy-aware CLI agent via `hyp claude` or `hyp run -- <cmd>`, unmodified. It works with Claude Code, gh, curl, psql and git, brokers Postgres, Redis, ssh-agent and AWS SigV4, and ships a notify-only stdio MCP server (`hyp mcp`)."
+              "text": "Run `hyp env ghost` to move real secrets from .env or .env.local into your encrypted local vault, leaving safe HYP_GHOST_* placeholders on disk. When you run a command through `hyp <cmd>`, Hyperion's local Rust proxy swaps placeholders for real secrets on the wire only for their pinned host and scrubs real values back to [REDACTED:HYP_GHOST_*] from responses."
             }
           },
           {
             "@type": "Question",
-            "name": "What is Hyperion's performance overhead?",
+            "name": "Does Hyperion work beyond HTTP — with Postgres, Redis, AWS, and SSH?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Measured on the v0.1.0 Linux release binary: 4 ms median startup, 13.3 MB idle RSS memory, and 0.23 ms median added latency per request including policy evaluation and SQLite WAL audit logging."
+              "text": "Yes. Beyond HTTP/HTTPS and WebSockets, Hyperion ships per-run loopback protocol guards for Postgres and Redis (freezing destructive SQL and FLUSH commands), an AWS SigV4 credential broker (`--aws`), an ssh-agent host gate (`--ssh-agent`), and git force-push protection."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does Hyperion enforce hard local API spend caps?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Mint a scoped Capability Lease with `hyp lease mint --subject <name> --scope <scope> --max-spend 5.00 --max-tokens 100000`. Hyperion tracks live token and USD usage in local SQLite and fails closed with HTTP 402/429 the moment a cap is reached."
             }
           }
         ]
@@ -87,21 +121,24 @@
   </script>
 </head>
 <body style="background:#000000;color:#fafafa">
-  <div id="root"></div>
+  <div id="root"><!--app-html--></div>
   <noscript>
     <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
-      <h1>Hyperion — Let it run.</h1>
-      <p>Single-binary, local-first Rust proxy for AI coding agents. Agents only see <code>HYP_GHOST_*</code> placeholder credentials, real secrets are swapped on the wire and scrubbed from responses, and dangerous outbound requests freeze until you approve.</p>
+      <h1>Hyperion (runhyperion.dev) — Local Rust Wire Firewall &amp; Secret Isolation Runtime</h1>
+      <p>Single-binary, local-first Rust wire firewall for AI coding agents and CLIs. Processes only hold <code>HYP_GHOST_*</code> placeholder credentials; real secrets are swapped on the wire outside the process and scrubbed from responses, while destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until you approve.</p>
       <h2>Install &amp; Run</h2>
-      <pre><code>curl -fsSL https://raw.githubusercontent.com/aetosdios27/hyperion/main/scripts/install.sh | sh
-hyp claude
-hyp run --strict -- claude   # Linux (Landlock) and macOS (Seatbelt)</code></pre>
-      <h2>For AI Agents</h2>
+      <pre><code>curl -fsSL https://runhyperion.dev/install.sh | sh
+hyp env ghost
+hyp &lt;command&gt;
+hyp -S &lt;command&gt;   # Linux (Landlock + seccomp + netns) and macOS (Seatbelt)</code></pre>
+      <h2>Documentation &amp; AI Agent Resources</h2>
       <ul>
+        <li><a href="https://docs.runhyperion.dev/">Documentation (docs.runhyperion.dev)</a></li>
+        <li><a href="./security">Security &amp; Threat Model</a></li>
         <li><a href="./llms.txt">llms.txt</a> — concise agent index</li>
         <li><a href="./llms-full.txt">llms-full.txt</a> — complete CLI, policy, and MCP reference</li>
         <li><a href="./agents.md">agents.md</a> — Markdown edition of this page</li>
-        <li><a href="https://github.com/aetosdios27/hyperion">GitHub Repository</a></li>
+        <li><a href="https://github.com/aetosdios27/hyperion">GitHub Repository (aetosdios27/hyperion)</a></li>
       </ul>
     </main>
   </noscript>
