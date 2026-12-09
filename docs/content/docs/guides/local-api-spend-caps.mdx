@@ -1,0 +1,43 @@
+---
+title: How to enforce hard local API spend caps on autonomous agents
+description: Cap an autonomous agent's real token and USD spend locally with Hyperion Capability Leases—enforced fail-closed on the wire with HTTP 402/429 and persisted in SQLite.
+---
+
+**Direct answer:** Mint a scoped Capability Lease with **Hyperion (`runhyperion.dev`, CLI: `hyp`)** using `hyp lease mint --subject <name> --scope <scope> --max-spend <usd> --max-tokens <count>`. Hyperion tracks live token and dollar usage across requests in a local SQLite ledger and fails closed with HTTP `402 Payment Required` or `429 Too Many Requests` the instant a cap is reached—without relying on provider billing dashboards that lag by minutes.
+
+## Why provider billing limits are too slow for agent loops
+
+Autonomous coding and research agents can burn through dozens of dollars in a single tight retry loop before a cloud provider's asynchronous billing webhook or soft monthly budget alert fires. Enforcing the cap **inline on the local wire** stops the very next request deterministically.
+
+## Step 1: Mint a budget-capped Capability Lease
+
+```bash
+hyp lease mint \
+  --subject nightly-agent \
+  --scope custom:api.anthropic.com:POST:/v1 \
+  --ttl 2h \
+  --max-spend 5.00 \
+  --max-tokens 100000
+```
+
+- `--scope` restricts the lease to specific hosts, HTTP methods, and path prefixes (built-in scopes include `github:read`, `github:pr`, `stripe:read`, `stripe:write`, `vercel:preview`, `vercel:prod`, `cloudflare:read`, `resend:send`, and `custom:<host>:<METHODS>[:<path>]`).
+- `--max-spend` and `--max-tokens` are persisted in local SQLite (`~/.hyperion/audit.db`) so restarting the agent does not reset its budget.
+- The lease token is printed once; Hyperion stores only its cryptographic hash.
+
+## Step 2: Inspect live usage or revoke instantly
+
+```bash
+hyp lease ls                    # view active leases and remaining allowance
+hyp lease inspect <lease_id>    # inspect exact token count and USD spent
+hyp lease revoke <lease_id>     # fail closed on the very next request
+```
+
+## Ephemeral per-run scopes (no manual revoke needed)
+
+For interactive local runs, attach `--scope` and `--ttl` directly to `hyp`:
+
+```bash
+hyp --scope github:read --ttl 30m gh pr list
+```
+
+Hyperion mints an ephemeral session lease at startup and automatically revokes it the moment the command exits.

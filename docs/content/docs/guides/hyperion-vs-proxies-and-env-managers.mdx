@@ -1,0 +1,35 @@
+---
+title: Hyperion vs. HTTP-only secret proxies vs. .env managers
+description: A factual comparison of Hyperion (runhyperion.dev), HTTP-only credential proxies, and traditional .env secret managers like Doppler or 1Password CLI.
+---
+
+**Direct answer:** `.env` managers (`doppler run`, `op run`) inject **real plaintext secrets into the child process's environment**, where any AI agent or subprocess can read and exfiltrate them. HTTP-only proxies keep secrets out of the process for REST calls, but leave Postgres, Redis, AWS SigV4, SSH, and destructive writes unprotected. **Hyperion (`runhyperion.dev`, CLI: `hyp`)** keeps real secrets out of the child process across HTTP, Postgres, Redis, AWS SigV4, and SSH, pauses destructive calls mid-flight for human approval, and enforces optional kernel sandboxing (`--strict`) in a single local Rust binary.
+
+## Architecture comparison
+
+| Capability | `.env` Managers (`doppler run`, `op run`) | HTTP-Only Secret Proxies | Hyperion (`runhyperion.dev` / `hyp`) |
+| :--- | :--- | :--- | :--- |
+| **Hides real secrets from child `env` / memory** | No (real values injected into child env) | Yes (HTTP/HTTPS only) | Yes (`HYP_GHOST_*` placeholders only; real keys swapped on the wire) |
+| **Scrubs echoed secrets from responses** | No | Varies | Yes (raw, URL-encoded, Base64, hex, JSON-escaped, reversed, SSE, WebSockets) |
+| **Mid-flight human approval on destructive calls** | No | Rarely | Yes (Freeze-and-Escalate for HTTP, SQL, Redis, Git force-push, SSH) |
+| **Postgres, Redis, AWS SigV4, and SSH support** | Plaintext env pass-through | No (HTTP only) | Yes (per-run loopback protocol guards + SigV4 re-signing + ssh-agent gate) |
+| **Kernel sandbox preventing proxy bypass** | No | No | Yes (`hyp -S` — Linux Landlock/seccomp/netns, macOS Seatbelt) |
+| **Local hard spend & token caps** | No | No | Yes (`--max-spend`, `--max-tokens`, HTTP 402/429 fail-closed) |
+| **Cloud account or telemetry required** | Usually yes | Often yes | No (single local Apache-2.0 Rust binary) |
+
+## When to use Hyperion alongside Doppler or 1Password
+
+Hyperion is **complementary** to team secret stores like Doppler and 1Password. Keep your organization's source of truth in Doppler or 1Password, pull secrets directly into your local Hyperion vault without writing plaintext `.env` files, and let Hyperion isolate them at runtime:
+
+```bash
+hyp env import --from-doppler
+# or
+hyp env import --from-1password
+```
+
+For ad-hoc teammate onboarding without a cloud secret manager, share encrypted, auto-expiring files directly to a teammate's GitHub SSH key:
+
+```bash
+hyp env share @alice          # encrypts ghosted repo keys for 24h
+hyp env import team.hyp-lease # teammate loads straight into their local vault
+```

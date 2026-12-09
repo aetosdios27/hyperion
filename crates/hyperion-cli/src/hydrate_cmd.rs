@@ -8,7 +8,7 @@
 //! - Hydrated bundle secrets record their `expires_at_ms` in `<dir>/secret-expiries.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -85,6 +85,10 @@ pub struct LeaseShareArgs {
     /// Output path for the encrypted `.hyp-lease` file.
     #[arg(long, default_value = "hyperion-lease.hyp-lease")]
     pub out: PathBuf,
+
+    /// Replace an existing regular output file. Symlinks are refused.
+    #[arg(long)]
+    pub force: bool,
 
     /// Your ssh-ed25519 private key, used to sign the file (defaults to `~/.ssh/id_ed25519`).
     #[arg(long)]
@@ -273,7 +277,7 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
     let ciphertext = seal_signed_lease_bundle(&payload, &recipient_pubkeys, &signer)
         .context("failed to encrypt and sign lease bundle")?;
 
-    write_restricted_file(&args.out, &ciphertext)?;
+    write_restricted_file(&args.out, &ciphertext, args.force)?;
 
     let key_names: Vec<&str> = payload.secrets.keys().map(String::as_str).collect();
     println!(
@@ -1066,44 +1070,144 @@ fn read_text_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("'{}' is not valid UTF-8", path.display()))
 }
 
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create parent directory '{}'", parent.display()))?;
-    }
+fn write_restricted_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    let exists_error = || {
+        anyhow!(
+            "output file '{}' already exists; pass --out <new-path> or --force to overwrite",
+            path.display()
+        )
+    };
+    let check_destination = || -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => bail!("refusing symlink output '{}'", path.display()),
+            Ok(_) if !force => Err(exists_error()),
+            Ok(meta) if !meta.is_file() => {
+                bail!("output '{}' is not a regular file", path.display())
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("failed to inspect '{}'", path.display())),
+        }
+    };
+    check_destination()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create parent directory '{}'", parent.display()))?;
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("failed to open '{}' for writing", path.display()))?;
-
+    let mut file = tempfile::Builder::new()
+        .make_in(parent, |temp_path| {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            }
+            opts.open(temp_path)
+        })
+        .with_context(|| format!("failed to create temporary file in '{}'", parent.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to set permissions on '{}'", path.display()))?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-
     file.write_all(bytes)
         .with_context(|| format!("failed to write '{}'", path.display()))?;
-    file.sync_all()
+    file.flush()?;
+    file.as_file()
+        .sync_all()
         .with_context(|| format!("failed to sync '{}'", path.display()))?;
-    Ok(())
+
+    let published = if force {
+        check_destination()?;
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    };
+    match published {
+        Ok(_) => Ok(()),
+        Err(err) if !force && err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(exists_error())
+        }
+        Err(err) => {
+            Err(err.error).with_context(|| format!("failed to publish '{}'", path.display()))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_preserves_existing_output_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lease");
+        fs::write(&path, b"original").unwrap();
+        let err = write_restricted_file(&path, b"new", false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "output file '{}' already exists; pass --out <new-path> or --force to overwrite",
+                path.display()
+            )
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn share_refuses_symlinks_with_or_without_force() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("lease");
+        fs::write(&target, b"original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+        for force in [false, true] {
+            let err = write_restricted_file(&link, b"new", force).unwrap_err();
+            assert!(err.to_string().contains("symlink"));
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        fs::remove_file(&target).unwrap();
+        assert!(write_restricted_file(&link, b"new", true).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn share_force_replaces_regular_file_with_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lease");
+        let old = dir.path().join("old-inode");
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&path, &old).unwrap();
+        write_restricted_file(&path, b"new", true).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        assert_eq!(
+            fs::metadata(old).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     const TEST_PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDHhxYV8db7JwOaFnGkLVg25S5UlZDod2vchhlZKWWmZ alice@test";
     const TEST_PRIV: &str = "\
@@ -1344,7 +1448,7 @@ TRAILING_PREFIX=HYP_GHOST_
             .await
             .expect("resolve pubkey");
         let ciphertext = encrypt_lease_bundle(&payload, &pubkeys).expect("encrypt");
-        write_restricted_file(&bundle_path, &ciphertext).expect("write bundle");
+        write_restricted_file(&bundle_path, &ciphertext, false).expect("write bundle");
 
         // Decrypt and hydrate into receiver's vault + expiry store.
         let decrypted =
