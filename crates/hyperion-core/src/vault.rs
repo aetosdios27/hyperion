@@ -332,6 +332,14 @@ impl EncryptedFileVault {
             VaultError::Io(e.kind().to_string())
         })?;
         set_restricted_permissions(&self.path)?;
+        #[cfg(target_os = "linux")]
+        {
+            // Persist the rename as well as the encrypted file's contents.
+            let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
+            fs::File::open(parent.unwrap_or(Path::new(".")))
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| VaultError::Io(e.kind().to_string()))?;
+        }
         Ok(())
     }
 }
@@ -509,7 +517,8 @@ impl SecretVault for KeyringVault {
 
 pub struct FallbackVault {
     primary: Box<dyn SecretVault>,
-    fallback: Box<dyn SecretVault>,
+    durable: Box<dyn SecretVault>,
+    mutation_lock: Mutex<()>,
 }
 
 impl fmt::Debug for FallbackVault {
@@ -519,38 +528,60 @@ impl fmt::Debug for FallbackVault {
 }
 
 impl FallbackVault {
-    pub fn new(primary: Box<dyn SecretVault>, fallback: Box<dyn SecretVault>) -> Self {
-        Self { primary, fallback }
+    pub fn new(primary: Box<dyn SecretVault>, durable: Box<dyn SecretVault>) -> Self {
+        Self {
+            primary,
+            durable,
+            mutation_lock: Mutex::new(()),
+        }
     }
 }
 
 impl SecretVault for FallbackVault {
     fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
-        match self.primary.get(placeholder) {
-            Err(VaultError::BackendUnavailable(_)) => self.fallback.get(placeholder),
+        match self.durable.get(placeholder) {
+            // Older versions could leave a secret only in the keyring. Read it
+            // without side effects (including in dry runs) until the next set.
+            Err(missing @ VaultError::NotFound(_)) => match self.primary.get(placeholder) {
+                Err(VaultError::BackendUnavailable(_)) => Err(missing),
+                other => other,
+            },
             other => other,
         }
     }
 
     fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
-        match self.primary.set(placeholder, value.clone()) {
-            Err(VaultError::BackendUnavailable(_)) => self.fallback.set(placeholder, value),
-            other => other,
-        }
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| VaultError::LockPoisoned)?;
+        // Ghosting may replace the last plaintext copy as soon as this returns.
+        self.durable.set(placeholder, value.clone())?;
+        let _ = self.primary.set(placeholder, value);
+        Ok(())
     }
 
     fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
-        match self.primary.remove(placeholder) {
-            Err(VaultError::BackendUnavailable(_)) => self.fallback.remove(placeholder),
-            other => other,
-        }
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| VaultError::LockPoisoned)?;
+        // Keep the authoritative copy until any stale keyring copy is gone.
+        let primary_removed = self.primary.remove(placeholder)?;
+        let durable_removed = self.durable.remove(placeholder)?;
+        Ok(primary_removed || durable_removed)
     }
 
     fn list(&self) -> Result<Vec<String>, VaultError> {
+        let mut keys = self.durable.list()?;
         match self.primary.list() {
-            Err(VaultError::BackendUnavailable(_)) => self.fallback.list(),
-            other => other,
+            Ok(primary_keys) => keys.extend(primary_keys),
+            Err(VaultError::BackendUnavailable(_)) => {}
+            Err(err) => return Err(err),
         }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
     }
 }
 
@@ -810,7 +841,72 @@ mod tests {
             "ghp_abc"
         );
         assert_eq!(fallback.list().expect("list"), vec!["HYP_GHOST_GITHUB"]);
-        assert!(fallback.remove("HYP_GHOST_GITHUB").expect("remove"));
+        assert!(matches!(
+            fallback.remove("HYP_GHOST_GITHUB"),
+            Err(VaultError::BackendUnavailable(_))
+        ));
+        assert_eq!(
+            fallback.get("HYP_GHOST_GITHUB").expect("retained").expose(),
+            "ghp_abc"
+        );
+    }
+
+    #[test]
+    fn mirrored_secret_survives_reboot_and_primary_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let path = dir.path().join("vault.enc");
+        let file = || Box::new(EncryptedFileVault::new(&path, [7; 32]));
+        let primary = std::sync::Arc::new(InMemoryVault::new());
+        let key = "HYP_GHOST_TEST";
+        let online = FallbackVault::new(Box::new(primary.clone()), file());
+        primary.set(key, SecretValue::new("legacy"))?;
+        assert_eq!(online.get(key)?.expose(), "legacy");
+        online.set(key, SecretValue::new("persisted"))?;
+        assert_eq!(primary.get(key)?.expose(), "persisted");
+
+        let rebooted = FallbackVault::new(Box::new(InMemoryVault::new()), file());
+        assert_eq!(rebooted.get(key)?.expose(), "persisted");
+        FallbackVault::new(Box::new(UnavailableVault), file())
+            .set(key, SecretValue::new("rotated"))?;
+        assert_eq!(online.get(key)?.expose(), "rotated");
+        Ok(())
+    }
+
+    #[test]
+    fn mirrored_list_unions_keys_and_remove_clears_both_copies() -> Result<(), VaultError> {
+        let primary = std::sync::Arc::new(InMemoryVault::new());
+        let durable = std::sync::Arc::new(InMemoryVault::new());
+        let vault = FallbackVault::new(Box::new(primary.clone()), Box::new(durable.clone()));
+        primary.set("HYP_GHOST_A", SecretValue::new("a"))?;
+        durable.set("HYP_GHOST_C", SecretValue::new("c"))?;
+        vault.set("HYP_GHOST_B", SecretValue::new("b"))?;
+        assert_eq!(vault.list()?, ["HYP_GHOST_A", "HYP_GHOST_B", "HYP_GHOST_C"]);
+        for key in vault.list()? {
+            assert!(vault.remove(&key)?);
+            assert!(!vault.remove(&key)?);
+            assert!(matches!(vault.get(&key), Err(VaultError::NotFound(_))));
+        }
+        assert!(primary.list()?.is_empty());
+        assert!(durable.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_durable_write_leaves_keyring_untouched() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let primary = std::sync::Arc::new(InMemoryVault::new());
+        let vault = FallbackVault::new(
+            Box::new(primary.clone()),
+            Box::new(EncryptedFileVault::new(dir.path(), [7; 32])),
+        );
+        assert!(
+            vault
+                .set("HYP_GHOST_TEST", SecretValue::new("value"))
+                .is_err()
+        );
+        assert!(primary.list()?.is_empty());
+        Ok(())
     }
 
     #[test]
