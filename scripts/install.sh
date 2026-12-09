@@ -116,8 +116,12 @@ main() {
 
   tar -xzf "${tmpdir}/${archive}" -C "$tmpdir" hyperion
   mkdir -p "$INSTALL_DIR"
-  cp "${tmpdir}/hyperion" "${INSTALL_DIR}/hyperion"
-  chmod 0755 "${INSTALL_DIR}/hyperion"
+  staged="$(mktemp "${INSTALL_DIR}/.hyperion.tmp.XXXXXX")"
+  trap 'rm -rf "$tmpdir" "${staged:-}"' EXIT INT TERM
+  cp "${tmpdir}/hyperion" "$staged"
+  chmod 0755 "$staged"
+  mv -f "$staged" "${INSTALL_DIR}/hyperion"
+  staged=""
   if [ ! -e "${INSTALL_DIR}/hyp" ] || [ -L "${INSTALL_DIR}/hyp" ]; then
     ln -sf hyperion "${INSTALL_DIR}/hyp"
   fi
