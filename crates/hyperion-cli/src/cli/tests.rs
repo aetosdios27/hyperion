@@ -148,6 +148,37 @@ fn shorthand_preserves_globals_legacy_flags_and_child_passthrough() {
 }
 
 #[test]
+fn shorthand_accepts_leading_verbose_with_or_without_dir() {
+    for globals in [
+        &["-v"][..],
+        &["--verbose", "--dir", "/tmp"][..],
+        &["--dir", "/tmp", "-v"][..],
+        &["--dir=/tmp", "--verbose"][..],
+    ] {
+        let mut argv = globals.to_vec();
+        argv.extend(["-S", "echo", "hi"]);
+        let cli = parse(&argv);
+        assert!(cli.verbose);
+        if globals.len() > 1 {
+            assert_eq!(cli.dir.as_deref(), Some(Path::new("/tmp")));
+        }
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(args.strict);
+        assert_eq!(args.cmd, ["echo", "hi"]);
+    }
+}
+
+#[test]
+fn shorthand_displays_run_help_after_leading_verbose() {
+    let argv = ["hyp", "-v", "-S", "--help"].map(OsString::from);
+    let err = Cli::try_parse_invocation(argv.into()).expect_err("expected run help");
+    assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+    assert!(err.to_string().contains("Usage: hyp run"));
+}
+
+#[test]
 fn shorthand_rejects_invalid_run_options() {
     for (args, kind) in [
         (&["--strict"][..], ErrorKind::MissingRequiredArgument),
