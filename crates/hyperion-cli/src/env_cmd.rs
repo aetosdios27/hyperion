@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
-use crate::dotenv::ghost_reference;
+use crate::dotenv::{expand_reference, ghost_reference, is_malformed_reference};
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::open_vault;
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
@@ -632,6 +632,8 @@ pub enum KeepReason {
     Secret(SecretSignal),
     /// `--config`: the placeholder has no vault value to classify or restore.
     MissingInVault,
+    /// `--config`: the vault value is neither this URL nor its password.
+    NotAUrl,
     /// `KEY ...`: not one of the named keys.
     NotNamed,
 }
@@ -641,6 +643,7 @@ impl KeepReason {
         match self {
             Self::Secret(signal) => format!("secret, {}", signal.label()),
             Self::MissingInVault => "missing in vault".to_owned(),
+            Self::NotAUrl => "vault value is not a matching URL".to_owned(),
             Self::NotNamed => "not named".to_owned(),
         }
     }
@@ -1264,6 +1267,17 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
                 return Ok(None);
             }
 
+            // Storing it would hide the typo behind a valid placeholder that holds the typo.
+            if is_malformed_reference(value.expose()) {
+                return Err(Hint::new(
+                    format!(
+                        "{key} at line {line_no} looks like a HYP_GHOST_* placeholder but is not a valid one"
+                    ),
+                    format!("fix the placeholder name, or leave the line alone with --skip {key}"),
+                )
+                .into());
+            }
+
             let placeholder = env_key_to_ghost_placeholder(key).with_context(|| {
                 format!(
                     "cannot map env key '{key}' at line {line_no} to a valid HYP_GHOST_* placeholder"
@@ -1320,6 +1334,7 @@ pub fn plan_unghost_dotenv(
     let mut present_keys: HashSet<&str> = HashSet::new();
     let mut missing: Vec<(String, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut unusable: Vec<String> = Vec::new();
 
     let rewrite = rewrite_assignments(content, |Assignment { key, value, .. }| {
         present_keys.insert(key);
@@ -1365,7 +1380,19 @@ pub fn plan_unghost_dotenv(
             }
         };
 
-        let effective_class = classify_ghosted_entry(key, &placeholder, real.expose());
+        let Some(restored) = expand_reference(value.expose(), &real) else {
+            if named.is_some() {
+                unusable.push(format!("{key} ({placeholder})"));
+            } else {
+                actions.push(UnghostLineAction::Kept {
+                    key: key.to_owned(),
+                    placeholder,
+                    reason: KeepReason::NotAUrl,
+                });
+            }
+            return Ok(None);
+        };
+        let effective_class = classify_ghosted_entry(key, &placeholder, restored.expose());
 
         match (effective_class, selection) {
             (Ok(signal), _) => {
@@ -1374,7 +1401,7 @@ pub fn plan_unghost_dotenv(
                     placeholder,
                     signal,
                 });
-                Ok(Some(real))
+                Ok(Some(restored))
             }
             (Err(signal), UnghostSelection::Config) => {
                 actions.push(UnghostLineAction::Kept {
@@ -1395,7 +1422,7 @@ pub fn plan_unghost_dotenv(
                     placeholder,
                     signal,
                 });
-                Ok(Some(real))
+                Ok(Some(restored))
             }
             (
                 Err(signal),
@@ -1425,6 +1452,16 @@ pub fn plan_unghost_dotenv(
         return Err(Hint::new(
             format!("no vault value to restore for: {}", keys.join(", ")),
             format!("store the real value first with {}", commands.join(", ")),
+        )
+        .into());
+    }
+    if !unusable.is_empty() {
+        return Err(Hint::new(
+            format!(
+                "the vault value cannot replace the URL for: {}",
+                unusable.join(", ")
+            ),
+            "store the whole connection URL with `hyp secret set`, or edit the line by hand",
         )
         .into());
     }

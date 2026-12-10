@@ -14,7 +14,9 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
-use crate::dotenv::{SourceLine, describe_parse_error, ghost_reference};
+use crate::dotenv::{
+    SourceLine, UrlTemplates, describe_parse_error, ghost_reference, is_url_template,
+};
 use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
@@ -587,6 +589,8 @@ pub type ConfigEnvVars = Vec<(String, SecretValue)>;
 pub struct LoadedEnvVault {
     pub vault: std::sync::Arc<dyn SecretVault>,
     pub bindings: GhostEnvBindings,
+    /// Database URLs written around a placeholder, by env var name.
+    pub(crate) url_templates: UrlTemplates,
     /// Non-secret config values to pass through to a child process as plaintext.
     pub config_env: ConfigEnvVars,
     /// Path of the auto-loaded dotenv file (`./.env` or `./.env.local`) when loaded without `--env-file`.
@@ -651,6 +655,7 @@ pub fn load_env_file_vault_with_auto(
     let nothing_loaded = |base_vault: Box<dyn SecretVault>| LoadedEnvVault {
         vault: std::sync::Arc::from(base_vault),
         bindings: Vec::new(),
+        url_templates: UrlTemplates::new(),
         config_env: Vec::new(),
         auto_loaded_dotenv: None,
         auto_dotenv_warning: None,
@@ -661,6 +666,7 @@ pub fn load_env_file_vault_with_auto(
         LoadedEnvVault {
             vault: std::sync::Arc::new(CompositeVault::new(staged.vault, base_vault)),
             bindings: staged.bindings,
+            url_templates: staged.url_templates,
             config_env: staged.config_env,
             auto_loaded_dotenv: auto,
             auto_dotenv_warning: None,
@@ -731,13 +737,17 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
 struct StagedEnv {
     vault: InMemoryVault,
     bindings: GhostEnvBindings,
+    url_templates: UrlTemplates,
     config_env: ConfigEnvVars,
     sources: EnvSources,
 }
 
 fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
     enum StagedEntry {
-        Ghost(String),
+        Ghost {
+            placeholder: String,
+            url_template: Option<SecretValue>,
+        },
         Plaintext {
             placeholder: String,
             secret: SecretValue,
@@ -775,7 +785,10 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
                 line,
             };
             let entry = if let Some(placeholder) = ghost_reference(secret.expose()) {
-                StagedEntry::Ghost(placeholder)
+                StagedEntry::Ghost {
+                    placeholder,
+                    url_template: is_url_template(secret.expose()).then_some(secret),
+                }
             } else if classify(&env_key, secret.expose()).is_positive_config() {
                 // Only pass values through as plaintext config when we have positive evidence
                 // (known setting, public prefix, or a boolean / small number under a harmless
@@ -807,22 +820,29 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
     let mut ghost_placeholders: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for entry in final_entries.values() {
-        if let StagedEntry::Ghost(ph) = entry {
-            ghost_placeholders.insert(ph.clone());
+        if let StagedEntry::Ghost { placeholder, .. } = entry {
+            ghost_placeholders.insert(placeholder.clone());
         }
     }
 
     let ephemeral = InMemoryVault::new();
     let mut bindings: Vec<(String, String)> = Vec::with_capacity(ordered_keys.len());
     let mut config_env: ConfigEnvVars = Vec::new();
+    let mut url_templates = UrlTemplates::new();
 
     for env_key in ordered_keys {
         let Some(entry) = final_entries.remove(&env_key) else {
             continue;
         };
         match entry {
-            StagedEntry::Ghost(ph) => {
-                bindings.push((env_key, ph));
+            StagedEntry::Ghost {
+                placeholder,
+                url_template,
+            } => {
+                if let Some(template) = url_template {
+                    url_templates.insert(env_key.clone(), template.expose().to_owned());
+                }
+                bindings.push((env_key, placeholder));
             }
             StagedEntry::Config(value) => {
                 config_env.push((env_key, value));
@@ -864,6 +884,7 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
     Ok(StagedEnv {
         vault: ephemeral,
         bindings,
+        url_templates,
         config_env,
         sources,
     })

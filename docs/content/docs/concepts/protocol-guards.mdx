@@ -20,6 +20,8 @@ hyp psql "$(grep -o 'postgres://[^ ]*' .env)"
 hyp sh -c 'exec psql "$DATABASE_URL"'
 ```
 
+You can also write the URL yourself with a placeholder as the password (`postgres://app:HYP_GHOST_DB_PASS@db.example.com/app`, or the same for Redis). If the vault holds a whole URL under that name, it is used. Otherwise the vault value is the password and the rest comes from your `.env`, so anything that can edit that file picks where the password is sent. Pin it with `[secrets.DB_PASS] hosts = ["db.example.com"]` in your policy.
+
 The run must load the `.env` (or `--secret`) that holds the URL. In arguments only the user, password, host and port change. Other local users can read process arguments, so on a shared machine prefer the environment variable.
 
 Client options in your stored URL (`schema`, `connection_limit`, `pool_timeout`, `connect_timeout`, `socket_timeout`, `pgbouncer`, `statement_cache_size`, `max_connection_lifetime`, `max_idle_connection_lifetime`, `application_name`) are kept on the environment variable. `psql` rejects the Prisma-only ones, as it would with your real URL. `application_name`, `search_path` and the statement, lock and idle-transaction timeouts a client sends at startup are repeated to the server.

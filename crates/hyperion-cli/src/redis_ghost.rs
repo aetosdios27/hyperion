@@ -15,34 +15,37 @@ use hyperion_proxy::{
 };
 use zeroize::Zeroizing;
 
+use crate::dotenv::{DbGrant, UrlTemplates, db_url, grant_vault};
+
 /// Env bindings whose placeholder resolves to a `redis://` / `rediss://` DSN:
-/// `(env var, placeholder, database index)`.
+/// `(env var, listener grant, database index)`.
 pub(crate) fn redis_bindings(
     bindings: &[(String, String)],
     vault: &Arc<dyn SecretVault>,
-) -> Vec<(String, String, u32)> {
+    templates: &UrlTemplates,
+) -> Vec<(String, DbGrant, u32)> {
     bindings
         .iter()
         .filter_map(|(env_var, placeholder)| {
-            let value = vault.get(placeholder).ok()?;
-            let dsn = parse_redis_dsn(value.expose())?;
-            Some((env_var.clone(), placeholder.clone(), dsn.db))
+            let (grant, url) = db_url(env_var, placeholder, vault.as_ref(), templates)?;
+            let dsn = parse_redis_dsn(url.expose())?;
+            Some((env_var.clone(), grant, dsn.db))
         })
         .collect()
 }
 
-/// Running Ghost Redis listeners for one daemon: (placeholder, ghost user, handle).
+/// Running Ghost Redis listeners for one daemon: (grant, ghost user, handle).
 #[derive(Default)]
 pub(crate) struct RedisGhosts {
-    listeners: Vec<(String, String, RedisProxyHandle)>,
+    listeners: Vec<(DbGrant, String, RedisProxyHandle)>,
     token: Option<Zeroizing<String>>,
 }
 
 impl RedisGhosts {
-    /// The child-facing DSN for a granted placeholder, or `None` without a listener.
-    pub(crate) fn child_dsn(&self, placeholder: &str, db: u32) -> Option<String> {
+    /// The child-facing DSN for a grant, or `None` without a listener.
+    pub(crate) fn child_dsn(&self, grant: &DbGrant, db: u32) -> Option<String> {
         let token = self.token.as_ref()?;
-        let (_, user, handle) = self.listeners.iter().find(|(ph, _, _)| ph == placeholder)?;
+        let (_, user, handle) = self.listeners.iter().find(|(g, _, _)| g == grant)?;
         Some(build_ghost_redis_session_dsn(
             user,
             token.as_str(),
@@ -66,7 +69,7 @@ impl RedisGhosts {
 }
 
 pub(crate) struct RedisGhostParams<'a> {
-    pub(crate) grants: &'a BTreeSet<String>,
+    pub(crate) grants: &'a BTreeSet<DbGrant>,
     pub(crate) vault: Arc<dyn SecretVault>,
     pub(crate) coordinator: Arc<EscalationCoordinator>,
     pub(crate) ledger: Arc<AuditLedger>,
@@ -81,11 +84,12 @@ pub(crate) async fn start_redis_ghosts(params: RedisGhostParams<'_>) -> Result<R
         listeners: Vec::with_capacity(params.grants.len()),
         token: Some(token.clone()),
     };
-    for placeholder in params.grants {
+    for grant in params.grants {
+        let placeholder = &grant.0;
         let ghost_user = ghost_redis_user_for(placeholder);
         let started = start_redis_proxy(RedisProxyConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            vault: Arc::clone(&params.vault),
+            vault: grant_vault(&params.vault, grant),
             coordinator: Arc::clone(&params.coordinator),
             ledger: Arc::clone(&params.ledger),
             escalation_timeout_secs: params.escalation_timeout_secs,
@@ -97,9 +101,7 @@ pub(crate) async fn start_redis_ghosts(params: RedisGhostParams<'_>) -> Result<R
         })
         .await;
         match started {
-            Ok(handle) => ghosts
-                .listeners
-                .push((placeholder.clone(), ghost_user, handle)),
+            Ok(handle) => ghosts.listeners.push((grant.clone(), ghost_user, handle)),
             Err(err) => {
                 ghosts.shutdown().await;
                 return Err(anyhow::Error::new(err))
@@ -141,8 +143,12 @@ mod tests {
             ("MISSING".to_owned(), "HYP_GHOST_NOPE".to_owned()),
         ];
         assert_eq!(
-            redis_bindings(&bindings, &vault),
-            vec![("REDIS_URL".to_owned(), "HYP_GHOST_CACHE".to_owned(), 4)]
+            redis_bindings(&bindings, &vault, &UrlTemplates::new()),
+            vec![(
+                "REDIS_URL".to_owned(),
+                ("HYP_GHOST_CACHE".to_owned(), None),
+                4
+            )]
         );
     }
 
@@ -150,7 +156,7 @@ mod tests {
     fn no_listener_means_no_child_dsn() {
         assert!(
             RedisGhosts::default()
-                .child_dsn("HYP_GHOST_CACHE", 0)
+                .child_dsn(&("HYP_GHOST_CACHE".to_owned(), None), 0)
                 .is_none()
         );
     }
