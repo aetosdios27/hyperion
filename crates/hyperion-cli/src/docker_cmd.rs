@@ -30,9 +30,9 @@ use zeroize::Zeroizing;
 
 use crate::cli::{DockerArgs, DockerCommand, DockerRunArgs};
 use crate::commands::{
-    DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS, NoDbGhosts,
-    display_command, ensure_initialized, exit_code_from_status, report_env_load,
-    report_unresolved_secrets, start_daemon_with_options, unresolved_secret_flag,
+    AddressRow, DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS,
+    NoDbGhosts, display_command, ensure_initialized, exit_code_from_status, print_command_line,
+    report_env_load, report_unresolved_secrets, start_daemon_with_options, unresolved_secret_flag,
     warn_unusable_db_ghosts,
 };
 use crate::gateway_cmd::validate_public_url;
@@ -42,7 +42,7 @@ use crate::storage::{
     PlainPolicy, is_hyperion_managed_env_var, load_env_file_vault_with_auto, open_vault,
     parse_secret_binding,
 };
-use crate::term::{self, ACCENT, BOLD, DIM, Hint, LINK, OK, paint};
+use crate::term::{self, DIM, Hint, LINK, OK, paint};
 
 /// Mount destination inside the container for Hyperion's local MITM CA certificate.
 pub const CONTAINER_CA_PATH: &str = "/etc/hyperion/ca.pem";
@@ -397,28 +397,16 @@ pub async fn cmd_docker_run(
     drop(lease_token);
 
     if verbose {
-        let data_plane = format!(
-            "http://{} {}",
-            daemon.proxy_addr,
-            paint(DIM, "· lease-authenticated proxy only")
-        );
-        let control = format!(
-            "{} {}",
-            paint(LINK, daemon.dashboard_url()),
-            paint(DIM, "· host loopback only")
-        );
-        let ca_mount = format!(
-            "{} {}",
-            term::tilde(&daemon.ca_cert_path),
-            paint(DIM, format!("→ {CONTAINER_CA_PATH}:ro"))
-        );
+        let data_plane = AddressRow::new("data plane", format!("http://{}", daemon.proxy_addr))
+            .note("lease-authenticated proxy only");
+        let control = AddressRow::new("control", daemon.dashboard_url())
+            .style(LINK)
+            .note("host loopback only");
+        let ca_mount = AddressRow::new("ca mount", term::tilde(&daemon.ca_cert_path))
+            .note(format!("→ {CONTAINER_CA_PATH}:ro"));
         daemon.print_banner_with(
             &paint(OK, "docker gateway ready"),
-            &[
-                ("data plane", data_plane),
-                ("control", control),
-                ("ca mount", ca_mount),
-            ],
+            &[data_plane, control, ca_mount],
             &secret_env_bindings,
             &config_env,
             auto_env_loaded.as_deref(),
@@ -432,11 +420,7 @@ pub async fn cmd_docker_run(
         }
 
         let child_args = std::iter::once("run").chain(args.docker_args.iter().map(String::as_str));
-        anstream::eprintln!(
-            "  {} {}",
-            paint(ACCENT, "▸"),
-            paint(BOLD, display_command(&args.docker_bin, child_args))
-        );
+        print_command_line(&display_command(&args.docker_bin, child_args));
         anstream::eprintln!("{}", term::rule());
     } else {
         daemon.print_compact_banner(&secret_env_bindings, Some("docker gateway ready"), None);

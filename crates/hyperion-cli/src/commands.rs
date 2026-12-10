@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anstyle::Style;
 use anyhow::{Context, Result, bail};
 use hyperion_core::ledger::AuditEntry;
 use hyperion_core::{
@@ -48,7 +49,9 @@ use crate::storage::{
     ensure_data_dir, load_env_file_vault_with_auto, normalize_secret_name, open_vault,
     parse_secret_binding, resolve_data_dir, write_control_token,
 };
-use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
+use crate::term::{
+    self, ACCENT, BOLD, Cell, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint,
+};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
 use crate::ui::ui_static_router;
 
@@ -844,7 +847,7 @@ impl RunningDaemon {
         }
 
         use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
-        let Ok(_raw) = crate::pty::RawModeGuard::enter() else {
+        let Ok(keys) = term::OperatorKeys::enter() else {
             wait_for_shutdown_signal().await;
             return;
         };
@@ -868,7 +871,7 @@ impl RunningDaemon {
                 }
                 Ok(Ok(_)) => {}
                 _ => {
-                    drop(_raw);
+                    drop(keys);
                     stop.await;
                     return;
                 }
@@ -919,7 +922,7 @@ impl RunningDaemon {
         label: Option<&str>,
         shortcut: Option<&str>,
     ) {
-        let mut parts = vec![paint(BOLD, "◆ hyperion")];
+        let mut parts = vec!["◆ hyperion".to_owned()];
         parts.extend(label.map(str::to_owned));
         if self.policy.default_preset_auto_applied {
             parts.push("default preset".to_owned());
@@ -941,7 +944,7 @@ impl RunningDaemon {
         if let Some(shortcut) = shortcut {
             parts.push(format!("{shortcut}: dashboard"));
         }
-        anstream::eprintln!("{}", parts.join(" · "));
+        anstream::eprintln!("{}", term::compact_banner(&parts, term::banner_width()));
     }
 
     /// Prints the session banner (addresses, policy, optional ghost bindings, plaintext config
@@ -955,10 +958,12 @@ impl RunningDaemon {
         lease: Option<&SessionLease>,
     ) {
         let proxy = format!("http://{}", self.proxy_addr);
-        let dashboard = paint(LINK, self.dashboard_url());
         self.print_banner_with(
             title,
-            &[("proxy", proxy), ("dashboard", dashboard)],
+            &[
+                AddressRow::new("proxy", proxy),
+                AddressRow::new("dashboard", self.dashboard_url()).style(LINK),
+            ],
             ghosts,
             config_env,
             auto_env_loaded,
@@ -970,7 +975,7 @@ impl RunningDaemon {
     pub(crate) fn print_banner_with(
         &self,
         title: &str,
-        address_rows: &[(&str, String)],
+        address_rows: &[AddressRow],
         ghosts: &[(String, String)],
         config_env: &[(String, SecretValue)],
         auto_env_loaded: Option<&Path>,
@@ -979,8 +984,13 @@ impl RunningDaemon {
         anstream::eprintln!();
         anstream::eprintln!("{}", term::header(title));
         anstream::eprintln!();
-        for (key, value) in address_rows {
-            anstream::eprintln!("{}", term::kv(key, value));
+        let cols = term::banner_width();
+        for row in address_rows {
+            let note = row.note.as_deref();
+            anstream::eprintln!(
+                "{}",
+                term::kv_note(row.key, &row.value, row.style, note, cols)
+            );
         }
         if let Some(relay_addr) = self.relay_addr {
             anstream::eprintln!("{}", term::kv("relay", format!("http://{relay_addr}")));
@@ -994,9 +1004,9 @@ impl RunningDaemon {
             n => format!("{n} rules"),
         };
         let unmatched = match self.policy.unmatched {
-            PolicyAction::Allow => paint(DIM, "unmatched → allow"),
-            PolicyAction::Deny => paint(WARN, "unmatched → deny"),
-            PolicyAction::Freeze => paint(WARN, "unmatched → freeze"),
+            PolicyAction::Allow => Cell::new(DIM, "unmatched → allow"),
+            PolicyAction::Deny => Cell::new(WARN, "unmatched → deny"),
+            PolicyAction::Freeze => Cell::new(WARN, "unmatched → freeze"),
         };
         let source = self
             .policy
@@ -1004,70 +1014,104 @@ impl RunningDaemon {
             .as_ref()
             .map(|p| term::tilde(p))
             .unwrap_or_else(|| "built-in defaults".to_owned());
-        let sep = paint(DIM, "·");
-        let policy_desc = if self.policy.default_preset_auto_applied {
-            format!("{source} {sep} default preset {sep} {rules} {sep} {unmatched}")
+        let room = cols.saturating_sub(16);
+        let mut cells = vec![Cell::new(
+            Style::new(),
+            term::middle_truncate(&source, room),
+        )];
+        if self.policy.default_preset_auto_applied {
+            cells.push(Cell::new(Style::new(), "default preset").dotted());
         } else if !self.policy.presets.is_empty() {
             let preset_list = self.policy.presets.join(", ");
-            format!("{source} {sep} preset: {preset_list} {sep} {rules} {sep} {unmatched}")
-        } else {
-            format!("{source} {sep} {rules} {sep} {unmatched}")
-        };
-        anstream::eprintln!("{}", term::kv("policy", policy_desc));
+            cells.push(Cell::new(Style::new(), format!("preset: {preset_list}")).dotted());
+        }
+        cells.push(Cell::new(Style::new(), rules).dotted());
+        cells.push(unmatched.dotted());
+        anstream::eprintln!("{}", term::kv_cells("policy", &cells, cols));
         if !ghosts.is_empty() {
-            const MAX_PREVIEW: usize = 3;
-            let mut preview_names: Vec<String> = ghosts
-                .iter()
-                .take(MAX_PREVIEW)
-                .map(|(env_var, _)| paint(GHOST, env_var))
-                .collect();
-            if ghosts.len() > MAX_PREVIEW {
-                preview_names.push(paint(DIM, format!("+{} more", ghosts.len() - MAX_PREVIEW)));
+            let mut cells = vec![Cell::new(Style::new(), format!("{} loaded", ghosts.len()))];
+            if let Some(path) = auto_env_loaded {
+                let path = path.display().to_string();
+                let path = term::middle_truncate(&path, room.saturating_sub(7));
+                cells.push(Cell::new(Style::new(), format!("(auto {path})")).lead(" "));
             }
-            let count = format!("{} loaded", ghosts.len());
-            let origin = match auto_env_loaded {
-                Some(path) => format!(" (auto {})", path.display()),
-                None => String::new(),
-            };
-            anstream::eprintln!(
-                "{}",
-                term::kv(
-                    "ghosts",
-                    format!("{count}{origin} {sep} {}", preview_names.join(", "))
-                )
-            );
+            let names = ghosts.iter().map(|(env_var, _)| env_var.as_str());
+            cells.extend(name_preview_cells(names, GHOST));
+            anstream::eprintln!("{}", term::kv_cells("ghosts", &cells, cols));
         }
         if let Some(lease) = lease {
-            anstream::eprintln!("{}", term::kv("lease", lease.banner()));
+            anstream::eprintln!("{}", term::kv_cells("lease", &lease.banner_cells(), cols));
         }
         if !config_env.is_empty() {
             // Names only: these values are non-secret config, but the banner never prints values.
-            const MAX_PREVIEW: usize = 3;
-            let mut preview_names: Vec<String> = config_env
-                .iter()
-                .take(MAX_PREVIEW)
-                .map(|(env_var, _)| paint(DIM, env_var))
-                .collect();
-            if config_env.len() > MAX_PREVIEW {
-                preview_names.push(paint(
-                    DIM,
-                    format!("+{} more", config_env.len() - MAX_PREVIEW),
-                ));
-            }
-            anstream::eprintln!(
-                "{}",
-                term::kv(
-                    "config",
-                    format!(
-                        "{} plaintext {sep} {}",
-                        config_env.len(),
-                        preview_names.join(", ")
-                    )
-                )
-            );
+            let count = format!("{} plaintext", config_env.len());
+            let mut cells = vec![Cell::new(Style::new(), count)];
+            let names = config_env.iter().map(|(env_var, _)| env_var.as_str());
+            cells.extend(name_preview_cells(names, DIM));
+            anstream::eprintln!("{}", term::kv_cells("config", &cells, cols));
         }
         anstream::eprintln!();
     }
+}
+
+/// An address or path row at the top of the verbose banner.
+pub(crate) struct AddressRow {
+    key: &'static str,
+    value: String,
+    style: Style,
+    note: Option<String>,
+}
+
+impl AddressRow {
+    pub(crate) fn new(key: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            key,
+            value: value.into(),
+            style: Style::new(),
+            note: None,
+        }
+    }
+
+    pub(crate) fn style(mut self, style: Style) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub(crate) fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+/// The `▸ command` line under a verbose banner, shortened to fit the terminal.
+pub(crate) fn print_command_line(command: &str) {
+    let command = term::middle_truncate(command, term::banner_width().saturating_sub(4));
+    anstream::eprintln!("  {} {}", paint(ACCENT, "▸"), paint(BOLD, command));
+}
+
+/// The first few names for a banner row, then how many more there are.
+fn name_preview_cells<'a>(
+    names: impl ExactSizeIterator<Item = &'a str>,
+    style: Style,
+) -> Vec<Cell> {
+    const MAX_PREVIEW: usize = 3;
+    let total = names.len();
+    let mut cells: Vec<Cell> = names
+        .take(MAX_PREVIEW)
+        .enumerate()
+        .map(|(i, name)| {
+            let cell = Cell::new(style, name);
+            if i == 0 {
+                cell.dotted()
+            } else {
+                cell.lead(", ")
+            }
+        })
+        .collect();
+    if total > MAX_PREVIEW {
+        cells.push(Cell::new(DIM, format!("+{} more", total - MAX_PREVIEW)).lead(", "));
+    }
+    cells
 }
 
 pub(crate) struct DaemonStartParams<'a> {
@@ -2194,14 +2238,10 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         } else {
             (args.cmd[0].as_str(), &args.cmd[1..])
         };
-        anstream::eprintln!(
-            "  {} {}",
-            paint(ACCENT, "▸"),
-            paint(
-                BOLD,
-                display_command(program, child_args.iter().map(String::as_str))
-            )
-        );
+        print_command_line(&display_command(
+            program,
+            child_args.iter().map(String::as_str),
+        ));
         anstream::eprintln!("{}", term::rule());
     } else {
         daemon.print_compact_banner(
