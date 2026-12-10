@@ -39,6 +39,7 @@ pub struct PtyRunConfig<'a> {
     /// Env var to `HYP_GHOST_*` placeholder; the child never sees the real secret.
     pub secret_env_bindings: &'a [(String, String)],
     /// Variables removed from the child's environment (v0.4 AWS broker credential sources).
+    pub strict: bool,
     pub env_remove: &'a [&'a str],
     pub shared: &'a Arc<ProxyShared>,
     pub(crate) dashboard: Option<&'a crate::commands::RunningDaemon>,
@@ -185,12 +186,8 @@ pub async fn run_child_in_pty(config: PtyRunConfig<'_>) -> Result<(ExitCode, Opt
     let pair = open_pty()?;
     let mut cmd = CommandBuilder::new(config.program);
     cmd.args(config.args);
-    cmd.env_remove(hyperion_core::NOTIFY_SIGNING_SECRET_KEY);
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .eq_ignore_ascii_case(hyperion_core::NOTIFY_SIGNING_SECRET_KEY)
-        {
+    for (key, value) in std::env::vars_os() {
+        if crate::commands::should_strip_inherited_env_var(&key, &value, config.strict) {
             cmd.env_remove(&key);
         }
     }

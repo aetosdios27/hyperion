@@ -210,7 +210,7 @@ fn zz_strict_probe_child() {
     {
         report("connect_denied", try_connect(port));
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_SECRET_FILE") {
+    if let Ok(path) = std::env::var("HYP_PROBE_DENIED_FILE") {
         report("read_secret", fs::read(path).is_ok());
     }
     if let Ok(path) = std::env::var("HYP_PROBE_READ_OK_FILE") {
@@ -282,7 +282,7 @@ fn zz_strict_probe_child() {
             fs::read_link(format!("/proc/self/fd/{fd}")).is_ok(),
         );
     }
-    if let Ok(desc) = std::env::var("HYP_PROBE_KEY_DESC") {
+    if let Ok(desc) = std::env::var("HYP_PROBE_RING_DESC") {
         use linux_keyutils::{KeyRing, KeyRingIdentifier};
         let read = KeyRing::from_special_id(KeyRingIdentifier::User, false)
             .and_then(|ring| ring.search(&desc))
@@ -348,6 +348,14 @@ fn zz_strict_probe_child() {
     }
     if let Ok(var) = std::env::var("HYP_PROBE_ENV_VAR") {
         report("agent_env", std::env::var_os(var).is_some());
+        report(
+            "inherited_db_password",
+            std::env::var_os("PGPASSWORD").is_some(),
+        );
+        report(
+            "inherited_service_value",
+            std::env::var_os("CUSTOM_SERVICE_VALUE").is_some(),
+        );
     }
     if let Ok(tag) = std::env::var("HYP_PROBE_ORPHAN_TAG") {
         // A detached background process the agent leaves behind.
@@ -433,7 +441,7 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
         .env(PROBE_ENV, "1")
         .env("HYP_PROBE_ALLOW_PORT", allowed_port.to_string())
         .env("HYP_PROBE_DENY_PORT", denied_port.to_string())
-        .env("HYP_PROBE_SECRET_FILE", home.path().join("vault.age"))
+        .env("HYP_PROBE_DENIED_FILE", home.path().join("vault.age"))
         .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca.pem"))
         .env("HYP_PROBE_WRITE_OK_FILE", work.path().join("out.txt"))
         .env("HYP_PROBE_LIST_DIR", home.path())
@@ -503,7 +511,7 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
         .args(probe_argv())
         .env(PROBE_ENV, "1")
         .env("HYP_PROBE_DENY_PORT", other_port.to_string())
-        .env("HYP_PROBE_SECRET_FILE", &ca_key)
+        .env("HYP_PROBE_DENIED_FILE", &ca_key)
         .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca-bundle.pem"))
         .env("HYP_PROBE_POLICY_FILE", &policy)
         .env(
@@ -740,12 +748,12 @@ fn strict_child_cannot_use_kernel_keyrings() {
 
     // Outside strict the same probe reads the key; inside strict keyctl/add_key fail.
     let open = probe_cmd()
-        .env("HYP_PROBE_KEY_DESC", &desc)
+        .env("HYP_PROBE_RING_DESC", &desc)
         .output()
         .expect("probe");
     let (_env_dir, env_file) = fresh_agent_env_path();
     let strict = output_with_agent_env(
-        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_KEY_DESC", &desc),
+        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_RING_DESC", &desc),
         &env_file,
     );
     let _ = key.invalidate();
@@ -1060,6 +1068,8 @@ fn strict_helpers_run_with_a_clean_env_and_only_the_agent_gets_its_env() {
         .env("GLIBC_TUNABLES", "")
         .env("HYP_PROBE_MARKER", "agent-only-marker")
         .env("HYP_PROBE_ENV_VAR", "HYP_PROBE_MARKER")
+        .env("PGPASSWORD", "fixture")
+        .env("CUSTOM_SERVICE_VALUE", "sk_live_fixture")
         .env("HYP_PROBE_WAIT_FILE", &wait)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1103,6 +1113,8 @@ fn strict_helpers_run_with_a_clean_env_and_only_the_agent_gets_its_env() {
     );
     assert!(inspected >= 2, "could not inspect the helper environments");
     assert_eq!(probe_result(&out, "agent_env"), "ok");
+    assert_eq!(probe_result(&out, "inherited_db_password"), "denied");
+    assert_eq!(probe_result(&out, "inherited_service_value"), "denied");
     // The private env file is gone once the agent started.
     let leftovers: Vec<_> = fs::read_dir(home.path())
         .expect("home")
@@ -1151,6 +1163,22 @@ fn run_strict_refuses_sockets_and_protected_files_as_stdio() {
         );
         assert!(!marker.exists(), "{what}: the agent ran");
     }
+    // A socket as stdin (some agent harnesses) is refused with the way out.
+    let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .stdin(OwnedFd::from(sock))
+        .output()
+        .expect("run --strict");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT))
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("stdin is a socket"), "{stderr}");
+    assert!(stderr.contains("</dev/null"), "{stderr}");
+    assert!(!marker.exists(), "socket stdin: the agent ran");
     // A plain file outside protected paths is fine.
     let ok = fs::File::create(work.path().join("out.log")).expect("file");
     let out = cli_cmd(home.path(), work.path())
@@ -1166,6 +1194,49 @@ fn run_strict_refuses_sockets_and_protected_files_as_stdio() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(marker.exists());
+}
+
+#[test]
+fn run_strict_works_when_hyperion_home_exceeds_the_unix_socket_limit() {
+    if !strict_or_skip("run_strict_works_when_hyperion_home_exceeds_the_unix_socket_limit") {
+        return;
+    }
+    let root = tempdir().expect("root");
+    let home = root.path().join("a".repeat(70)).join("b".repeat(70));
+    fs::create_dir_all(&home).expect("deep home");
+    assert!(home.as_os_str().len() > 110);
+    let work = tempdir().expect("work");
+    let set = cli_cmd(&home, work.path())
+        .args(["secret", "set", "REDIS_URL", "--value"])
+        .arg("redis://app:real-password@127.0.0.1:1/0")
+        .output()
+        .expect("secret set");
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let out = cli_cmd(&home, work.path())
+        .args(["run", "--no-pty", "--strict", "-s", "REDIS_URL=REDIS_URL"])
+        .arg("--")
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_REDIS_ENV", "REDIS_URL")
+        .env("HYP_PROBE_DENIED_FILE", home.join("ca-key.pem"))
+        .env("HYP_PROBE_LIST_DIR", &home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Both forwarded listeners are reachable; the deep data dir stays hidden.
+    assert_eq!(probe_result(&out, "connect_allowed"), "ok");
+    assert_eq!(probe_result(&out, "ghost_redis"), "ok");
+    assert_eq!(probe_result(&out, "read_secret"), "denied");
+    assert_eq!(probe_result(&out, "list_home"), "denied");
 }
 
 #[test]

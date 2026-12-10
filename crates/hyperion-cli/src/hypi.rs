@@ -9,7 +9,6 @@
 //! - Never prints real secret values — key names only.
 //! - Restores terminal raw mode and cursor state via an RAII drop guard on every exit path.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,14 +18,16 @@ use anstyle::{Color, RgbColor, Style};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use hyperion_core::{GHOST_PLACEHOLDER_PREFIX, parse_dotenv};
+use hyperion_core::{GHOST_PLACEHOLDER_PREFIX, parse_dotenv_entries};
 use zeroize::Zeroizing;
 
-use crate::env_cmd::{Classification, classify};
-use crate::storage::{
-    DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME, open_vault_readonly, resolve_data_dir,
+use crate::dotenv::{
+    LookupFailure, SourceLine, VarProblem, auto_dotenv, describe_parse_error, ghost_reference,
+    lookup_failure, run_prefix, variant_dotenvs,
 };
-use crate::term::{self, BOLD, DIM, GHOST, WARN_BOLD, paint};
+use crate::env_cmd::classify;
+use crate::storage::{open_vault_readonly, resolve_data_dir};
+use crate::term::{BOLD, DIM, GHOST, WARN_BOLD, paint};
 
 const MAX_DOTENV_SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
@@ -234,19 +235,40 @@ pub enum FolderState {
         file: PathBuf,
         exposed_keys: Vec<String>,
         already_ghosted: usize,
+        problems: Vec<VarProblem>,
     },
-    /// A `.env*` file references `HYP_GHOST_*` placeholders missing from the local vault.
-    MissingVaultKeys {
+    /// A `.env*` file references `HYP_GHOST_*` secrets the vault cannot supply (missing,
+    /// expired, or unreadable).
+    UnresolvedSecrets {
         file: PathBuf,
-        missing_keys: Vec<String>,
+        problems: Vec<VarProblem>,
         present_count: usize,
     },
+    /// A `.env*` file exists but cannot be read or parsed.
+    BrokenDotenv { file: PathBuf, reason: String },
     /// All secrets in the `.env*` file are safely hidden and present in the vault.
     Protected { file: PathBuf, secret_count: usize },
     /// A `.env*` file exists, but only contains non-secret config.
     ConfigOnly { file: PathBuf },
     /// No `.env*` file found in the current working directory.
-    NoDotenv { vault_secret_count: usize },
+    NoDotenv {
+        vault_secret_count: usize,
+        vault_error: Option<String>,
+    },
+}
+
+impl FolderState {
+    /// The dotenv file this state describes.
+    fn file(&self) -> Option<&Path> {
+        match self {
+            Self::ExposedSecrets { file, .. }
+            | Self::UnresolvedSecrets { file, .. }
+            | Self::BrokenDotenv { file, .. }
+            | Self::Protected { file, .. }
+            | Self::ConfigOnly { file } => Some(file),
+            Self::NoDotenv { .. } => None,
+        }
+    }
 }
 
 /// Runs the interactive Hypi butler when bare `hyp` is invoked in a TTY.
@@ -255,12 +277,24 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let data_dir = resolve_data_dir(None)?;
     let state = inspect_folder_state(&cwd, &data_dir);
-    let project_cmd = detect_project_run_command(&cwd, bin);
+    // `.env.<name>` files only load with `--env-file`, so every suggested command carries it.
+    let hyp = state
+        .file()
+        .map_or_else(|| bin.to_owned(), |file| run_prefix(bin, &cwd, file));
+    let auto_loads = hyp == bin;
+    let project_cmd = detect_project_run_command(&cwd, &hyp);
     let shell_name = detect_user_shell();
+    let other_variants: Vec<String> = variant_dotenvs(&cwd)
+        .into_iter()
+        .filter(|name| state.file() != Some(Path::new(name)))
+        .collect();
 
     match state {
         FolderState::ExposedSecrets {
-            file, exposed_keys, ..
+            file,
+            exposed_keys,
+            problems,
+            ..
         } => {
             let count = exposed_keys.len();
             let noun = if count == 1 { "secret" } else { "secrets" };
@@ -316,7 +350,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                 );
                 anstream::println!(
                     "    Prefix commands with {} so your app gets real keys in memory:",
-                    paint(BOLD, bin)
+                    paint(BOLD, &hyp)
                 );
                 anstream::println!(
                     "      {:<28} {}",
@@ -341,34 +375,20 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                 );
                 anstream::println!();
             }
+            print_problems(&problems);
         }
-        FolderState::MissingVaultKeys {
-            file, missing_keys, ..
-        } => {
-            let count = missing_keys.len();
-            let noun = if count == 1 { "secret" } else { "secrets" };
-            let preview = format_key_preview(&missing_keys, 3);
-            let first_key = missing_keys
-                .first()
-                .map(String::as_str)
-                .unwrap_or("API_KEY");
+        FolderState::UnresolvedSecrets { file, problems, .. } => {
+            let count = problems.len();
+            let noun = if count == 1 { "variable" } else { "variables" };
+            let names: Vec<String> = problems.iter().map(|p| p.key.clone()).collect();
 
             print_hypi_header(
                 HypiMood::Curious,
-                &format!(
-                    "{} needs {count} {noun} not in your local vault yet",
-                    file.display()
-                ),
-                Some(&preview),
+                &format!("{count} {noun} in {} will not work", file.display()),
+                Some(&format_key_preview(&names, 3)),
             );
             anstream::println!();
-            anstream::println!("  Add a key yourself:");
-            anstream::println!(
-                "    {:<34} {}",
-                paint(BOLD, format!("{bin} secret set {first_key}")),
-                paint(DIM, "Paste a key into your local vault")
-            );
-            anstream::println!();
+            print_problems(&problems);
             anstream::println!(
                 "  Or import an encrypted file from a teammate (or Doppler / 1Password):"
             );
@@ -383,7 +403,28 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                 paint(
                     DIM,
                     format!(
-                        "Run `{bin} env status` for the full list, or `{bin} --help` for all commands."
+                        "Run `{bin} env status {}` for the full list, or `{bin} --help` for all commands.",
+                        file.display()
+                    )
+                )
+            );
+            anstream::println!();
+        }
+        FolderState::BrokenDotenv { file, reason } => {
+            print_hypi_header(
+                HypiMood::Oops,
+                &format!("I can't load {}", file.display()),
+                None,
+            );
+            anstream::println!();
+            anstream::println!("  {} {reason}", paint(WARN_BOLD, "!"));
+            anstream::println!();
+            anstream::println!(
+                "  {}",
+                paint(
+                    DIM,
+                    format!(
+                        "Fix it, then run `{bin}` again. Until then none of its variables load."
                     )
                 )
             );
@@ -409,7 +450,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
                 paint(DIM, "·"),
                 paint(BOLD, file.display()),
                 paint(GHOST, "HYP_GHOST_*"),
-                paint(BOLD, bin)
+                paint(BOLD, &hyp)
             );
             anstream::println!();
             anstream::println!(
@@ -419,14 +460,16 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!(
                 "    {:<28} {}",
-                paint(BOLD, format!("{bin} -S bash")),
+                paint(BOLD, format!("{hyp} -S bash")),
                 paint(DIM, "Open a locked-down shell")
             );
-            anstream::println!(
-                "    {:<28} {}",
-                paint(BOLD, format!("{bin} env share @teammate")),
-                paint(DIM, "Share this repo's keys via GitHub SSH")
-            );
+            if auto_loads {
+                anstream::println!(
+                    "    {:<28} {}",
+                    paint(BOLD, format!("{bin} env share @teammate")),
+                    paint(DIM, "Share this repo's keys via GitHub SSH")
+                );
+            }
             anstream::println!(
                 "    {:<28} {}",
                 paint(BOLD, format!("{bin} shell init {shell_name}")),
@@ -456,7 +499,7 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!(
                 "    {:<28} {}",
-                paint(BOLD, format!("{bin} -S bash")),
+                paint(BOLD, format!("{hyp} -S bash")),
                 paint(DIM, "Open a locked-down shell")
             );
             anstream::println!(
@@ -471,7 +514,10 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             );
             anstream::println!();
         }
-        FolderState::NoDotenv { vault_secret_count } => {
+        FolderState::NoDotenv {
+            vault_secret_count,
+            vault_error,
+        } => {
             let subtitle = if vault_secret_count > 0 {
                 let noun = if vault_secret_count == 1 {
                     "secret"
@@ -484,6 +530,13 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
             };
             print_hypi_header(HypiMood::Curious, &subtitle, None);
             anstream::println!();
+            if let Some(reason) = vault_error {
+                anstream::println!(
+                    "  {} could not read your vault ({reason}) · try {bin} doctor",
+                    paint(WARN_BOLD, "!")
+                );
+                anstream::println!();
+            }
             anstream::println!("  How to start:");
             anstream::println!(
                 "    1. cd into a project with a .env file and run {}",
@@ -506,7 +559,33 @@ pub fn run_interactive_butler(argv0: Option<&str>) -> Result<()> {
         }
     }
 
+    if let Some(first) = other_variants.first() {
+        anstream::println!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "Also here: {} · use one with `{bin} --env-file {first} <command>`",
+                    other_variants.join(", ")
+                )
+            )
+        );
+        anstream::println!();
+    }
+
     Ok(())
+}
+
+/// One line per variable that will not resolve, each followed by its fix.
+fn print_problems(problems: &[VarProblem]) {
+    if problems.is_empty() {
+        return;
+    }
+    for problem in problems {
+        anstream::println!("  {} {problem}", paint(WARN_BOLD, "!"));
+        anstream::println!("    {}", paint(DIM, format!("fix: {}", problem.remedy())));
+    }
+    anstream::println!();
 }
 
 /// Builds the [`FACE_ROWS`] header lines: the circular face side-by-side with the title,
@@ -550,101 +629,96 @@ fn print_hypi_header(mood: HypiMood, summary: &str, detail: Option<&str>) {
 }
 
 /// Inspects `cwd` and the local vault strictly read-only to decide which Hypi state applies.
+///
+/// Looks at the file `hyp run` would load, else the first `.env.<name>` variant.
 pub fn inspect_folder_state(cwd: &Path, data_dir: &Path) -> FolderState {
-    let vault_keys: HashSet<String> = open_vault_readonly(data_dir)
-        .ok()
-        .and_then(|v| v.list().ok())
-        .map(|keys| {
-            keys.into_iter()
-                .filter(|k| k.starts_with(GHOST_PLACEHOLDER_PREFIX))
-                .collect()
-        })
-        .unwrap_or_default();
+    let vault = open_vault_readonly(data_dir).map_err(|err| format!("{err:#}"));
 
-    let Some(dotenv_file) = find_primary_dotenv(cwd) else {
+    let primary = auto_dotenv(cwd)
+        .map(PathBuf::from)
+        .or_else(|| variant_dotenvs(cwd).into_iter().next().map(PathBuf::from));
+    let Some(file) = primary else {
+        let listed = vault.and_then(|v| {
+            v.list()
+                .map_err(|err| format!("could not list secrets: {err}"))
+        });
+        let (vault_secret_count, vault_error) = match listed {
+            Ok(keys) => (
+                keys.iter()
+                    .filter(|k| k.starts_with(GHOST_PLACEHOLDER_PREFIX))
+                    .count(),
+                None,
+            ),
+            Err(reason) => (0, Some(reason)),
+        };
         return FolderState::NoDotenv {
-            vault_secret_count: vault_keys.len(),
+            vault_secret_count,
+            vault_error,
         };
     };
 
-    let full_path = cwd.join(&dotenv_file);
-    let Ok(raw) = read_bounded_zeroizing(&full_path, MAX_DOTENV_SCAN_BYTES) else {
-        return FolderState::NoDotenv {
-            vault_secret_count: vault_keys.len(),
-        };
-    };
-    let Ok(entries) = parse_dotenv(&raw) else {
-        return FolderState::NoDotenv {
-            vault_secret_count: vault_keys.len(),
-        };
+    let entries = read_bounded_zeroizing(&cwd.join(&file), MAX_DOTENV_SCAN_BYTES)
+        .map_err(|err| format!("{}: {err}", file.display()))
+        .and_then(|raw| {
+            parse_dotenv_entries(&raw).map_err(|err| describe_parse_error(&file, &err))
+        });
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(reason) => return FolderState::BrokenDotenv { file, reason },
     };
 
     let mut exposed_keys = Vec::new();
-    let mut missing_keys = Vec::new();
+    let mut problems = Vec::new();
     let mut present_count = 0usize;
 
-    for (key, val) in &entries {
-        let v = val.expose().trim();
+    for entry in &entries {
+        let v = entry.value.expose().trim();
         if v.is_empty() {
             continue;
         }
-        if v.starts_with(GHOST_PLACEHOLDER_PREFIX) {
-            if vault_keys.contains(v) {
-                present_count += 1;
-            } else {
-                missing_keys.push(term::ghost_name(v).to_owned());
+        if let Some(placeholder) = ghost_reference(v) {
+            let failure = match &vault {
+                Ok(vault) => lookup_failure(vault.as_ref(), &placeholder),
+                Err(reason) => Some(LookupFailure::Unreadable(reason.clone())),
+            };
+            match failure {
+                None => present_count += 1,
+                Some(failure) => problems.push(VarProblem {
+                    key: entry.key.clone(),
+                    source: Some(SourceLine {
+                        file: file.clone(),
+                        line: entry.line,
+                    }),
+                    placeholder,
+                    failure,
+                }),
             }
-        } else if matches!(classify(key, v), Classification::Secret(_)) {
-            exposed_keys.push(key.clone());
+        } else if classify(&entry.key, v).is_secret() {
+            exposed_keys.push(entry.key.clone());
         }
     }
 
     if !exposed_keys.is_empty() {
         FolderState::ExposedSecrets {
-            file: dotenv_file,
+            file,
             exposed_keys,
             already_ghosted: present_count,
+            problems,
         }
-    } else if !missing_keys.is_empty() {
-        FolderState::MissingVaultKeys {
-            file: dotenv_file,
-            missing_keys,
+    } else if !problems.is_empty() {
+        FolderState::UnresolvedSecrets {
+            file,
+            problems,
             present_count,
         }
     } else if present_count > 0 {
         FolderState::Protected {
-            file: dotenv_file,
+            file,
             secret_count: present_count,
         }
     } else {
-        FolderState::ConfigOnly { file: dotenv_file }
+        FolderState::ConfigOnly { file }
     }
-}
-
-/// Finds `.env`, else `.env.local`, else the first `.env.*` variant (skipping example templates).
-fn find_primary_dotenv(cwd: &Path) -> Option<PathBuf> {
-    for name in [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME] {
-        let path = cwd.join(name);
-        if path.is_file() {
-            return Some(PathBuf::from(name));
-        }
-    }
-    let entries = fs::read_dir(cwd).ok()?;
-    let mut variants: Vec<String> = entries
-        .take(256)
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| {
-            name.starts_with(".env.")
-                && !matches!(
-                    name.as_str(),
-                    ".env.example" | ".env.sample" | ".env.template"
-                )
-        })
-        .collect();
-    variants.sort();
-    variants.into_iter().next().map(PathBuf::from)
 }
 
 /// Detects the most likely command to run the project in `cwd` (e.g. `hyp bun run dev`).
@@ -911,7 +985,9 @@ mod tests {
                 file,
                 exposed_keys,
                 already_ghosted,
+                problems,
             } => {
+                assert!(problems.is_empty());
                 assert_eq!(file, PathBuf::from(".env.local"));
                 assert_eq!(exposed_keys, vec!["PGPASSWORD"]);
                 assert_eq!(already_ghosted, 0);
@@ -933,17 +1009,40 @@ mod tests {
         .expect("write .env.local");
 
         match inspect_folder_state(&work, &home) {
-            FolderState::MissingVaultKeys {
+            FolderState::UnresolvedSecrets {
                 file,
-                missing_keys,
+                problems,
                 present_count,
             } => {
                 assert_eq!(file, PathBuf::from(".env.local"));
-                assert_eq!(missing_keys, vec!["TEST_ONLY_MISSING_KEY_999"]);
+                assert_eq!(
+                    problems[0].to_string(),
+                    "TEST_ONLY_MISSING_KEY_999 (.env.local:1): secret TEST_ONLY_MISSING_KEY_999 is not in the vault"
+                );
                 assert_eq!(present_count, 0);
             }
             other => panic!("expected MissingVaultKeys, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reports_a_broken_dotenv_instead_of_calling_it_absent() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env.staging"),
+            "PORT=3000\nAPI_KEY=\"sk_live_never_leak_me\n",
+        )
+        .expect("write");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert_eq!(
+            state,
+            FolderState::BrokenDotenv {
+                file: PathBuf::from(".env.staging"),
+                reason: ".env.staging:2: unterminated \" quote at line 2 (variable API_KEY)"
+                    .to_owned(),
+            }
+        );
     }
 
     #[test]
