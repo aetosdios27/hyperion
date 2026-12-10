@@ -379,7 +379,7 @@ async fn wss_swaps_pinned_headers_and_query_and_scrubs_downstream_messages() {
         .await
         .expect("ack upstream");
 
-    let event = proxy.upgrade_event(&path);
+    let event = proxy.upgrade_event("/realtime?key=[REDACTED]");
     assert_eq!(event.status_code, Some(101));
     assert_eq!(event.action, PolicyAction::Allow);
     assert_eq!(event.ghost_placeholders, [GHOST]);
@@ -417,7 +417,7 @@ async fn wss_at_unpinned_host_forwards_only_literals() {
     ws.send(Message::text("received"))
         .await
         .expect("ack upstream");
-    let event = proxy.upgrade_event(&path);
+    let event = proxy.upgrade_event("/realtime?key=[REDACTED]");
     assert_eq!(event.status_code, Some(101));
     assert!(event.ghost_placeholders.is_empty());
     timeout(TIMEOUT, upstream_task)
@@ -455,7 +455,12 @@ async fn ws_over_plain_http_connect_uses_ghost_substitution() {
     ws.send(Message::text("received"))
         .await
         .expect("ack upstream");
-    assert_eq!(proxy.upgrade_event(&path).ghost_placeholders, [GHOST]);
+    assert_eq!(
+        proxy
+            .upgrade_event("/realtime?key=[REDACTED]")
+            .ghost_placeholders,
+        [GHOST]
+    );
     timeout(TIMEOUT, upstream_task)
         .await
         .expect("upstream timed out")

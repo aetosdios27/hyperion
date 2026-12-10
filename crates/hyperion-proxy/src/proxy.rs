@@ -20,6 +20,7 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::ledger::{sanitize_audit_path, sanitize_card_path};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
@@ -890,10 +891,14 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
-        let (audit_path, audit_host) = {
+        // Audit rows keep query keys only; the approval card keeps ordinary query values
+        // (a human decides from what is on the wire) and hides credential-looking ones.
+        let (audit_path, card_path, audit_host) = {
             let scrubber = self.shared.load_approval_scrubber().await;
+            let scrubbed = scrub_preview_text(scrubber.as_ref(), &path);
             (
-                scrub_preview_text(scrubber.as_ref(), &path),
+                sanitize_audit_path(&scrubbed),
+                sanitize_card_path(&scrubbed),
                 scrub_audit_host(scrubber.as_ref(), &host),
             )
         };
@@ -1220,7 +1225,7 @@ impl HyperionProxyHandler {
                     },
                     method: method.clone(),
                     host: audit_host.clone(),
-                    path: audit_path.clone(),
+                    path: card_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),

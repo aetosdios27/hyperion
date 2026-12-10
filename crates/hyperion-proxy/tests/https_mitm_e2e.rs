@@ -632,7 +632,7 @@ async fn push_approval_is_request_bound_and_scrubs_https_reflections() {
     );
     assert_eq!(detail.approval.scheme.as_deref(), Some("https"));
     assert_eq!(detail.host, format!("localhost:{}", upstream.port));
-    assert_eq!(detail.path, format!("/deploy?key={PUSH_HEADER_GHOST}"));
+    assert_eq!(detail.path, "/deploy?key=[REDACTED]");
     assert_eq!(
         detail.ghost_placeholders,
         [PUSH_BODY_GHOST, PUSH_HEADER_GHOST]
