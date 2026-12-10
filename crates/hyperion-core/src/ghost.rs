@@ -95,14 +95,30 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 }
 
+fn transport_allows_substitution(host: &str, is_https: bool) -> bool {
+    let host = host.trim();
+    let hostname = host
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(hostname, _)| hostname);
+    is_https
+        || matches!(hostname, "127.0.0.1" | "[::1]")
+        || hostname.eq_ignore_ascii_case("localhost")
+}
+
 /// Determines whether `placeholder` is permitted to be substituted on `target_host`
 /// in either HTTP headers (`in_body == false`) or the HTTP request body (`in_body == true`).
+/// HTTPS is required for targets outside loopback.
 pub fn is_placeholder_allowed_for_host(
     placeholder: &str,
     target_host: &str,
+    is_https: bool,
     in_body: bool,
     secret_scopes: &BTreeMap<String, SecretScopeConfig>,
 ) -> bool {
+    if !transport_allows_substitution(target_host, is_https) {
+        return false;
+    }
     let normalized_host = normalize_host(target_host);
     let llm_host = KNOWN_LLM_API_HOSTS.contains(&normalized_host.as_str());
 
@@ -687,17 +703,20 @@ pub struct GhostEngine;
 /// Host pins and exceptions approved for a single outbound push request.
 pub struct GhostPushScope<'a> {
     pub host: &'a str,
+    pub is_https: bool,
     pub secret_scopes: &'a BTreeMap<String, SecretScopeConfig>,
     pub approved: &'a [String],
 }
 
 impl GhostPushScope<'_> {
     fn allows(&self, placeholder: &str, in_body: bool) -> bool {
-        self.approved.iter().any(|approved| approved == placeholder)
+        (self.approved.iter().any(|approved| approved == placeholder)
+            && transport_allows_substitution(self.host, self.is_https))
             || (is_placeholder_host_pinned(placeholder, self.host, self.secret_scopes)
                 && is_placeholder_allowed_for_host(
                     placeholder,
                     self.host,
+                    self.is_https,
                     in_body,
                     self.secret_scopes,
                 ))
@@ -760,11 +779,12 @@ impl GhostEngine {
         &self,
         path_and_query: &str,
         host: &str,
+        is_https: bool,
         vault: &dyn SecretVault,
         secret_scopes: &BTreeMap<String, SecretScopeConfig>,
     ) -> Result<(String, Vec<InjectedSecret>), GhostError> {
         self.substitute_path_and_query_inner(path_and_query, vault, |placeholder| {
-            is_placeholder_allowed_for_host(placeholder, host, false, secret_scopes)
+            is_placeholder_allowed_for_host(placeholder, host, is_https, false, secret_scopes)
         })
     }
 
@@ -836,16 +856,18 @@ impl GhostEngine {
     }
 
     /// Substitutes ghost credential placeholders in headers and (when permitted) body
-    /// for a specific target `host`, enforcing LLM API body protection, built-in
+    /// for a specific target `host`, enforcing secure transport, LLM API body protection, built-in
     /// provider host scoping, explicit `[secrets.*]` overrides, and `[REDACTED:...]`
     /// marker preservation.
     ///
     /// Placeholders that are not permitted for `host` (or that appear in the body of a
     /// known LLM inference host, or inside `[REDACTED:...]`) are left literal without
     /// querying the vault or recording them as injected.
+    #[allow(clippy::too_many_arguments)]
     pub fn substitute_request_for_host(
         &self,
         host: &str,
+        is_https: bool,
         headers: &[(String, String)],
         body: &[u8],
         max_body_bytes: usize,
@@ -858,7 +880,7 @@ impl GhostEngine {
             max_body_bytes,
             vault,
             |placeholder, in_body| {
-                is_placeholder_allowed_for_host(placeholder, host, in_body, secret_scopes)
+                is_placeholder_allowed_for_host(placeholder, host, is_https, in_body, secret_scopes)
             },
             if is_llm_api_host(host) {
                 RequestBodySubstitution::Skip
@@ -1546,6 +1568,7 @@ mod tests {
             let sub = engine
                 .substitute_request_for_host(
                     "api.stripe.com",
+                    true,
                     &headers,
                     b"",
                     MAX_REQUEST_BODY_BYTES,
@@ -1581,6 +1604,7 @@ mod tests {
         let sub = GhostEngine::new()
             .substitute_request_for_host(
                 "attacker.example",
+                true,
                 &headers,
                 b"",
                 MAX_REQUEST_BODY_BYTES,
@@ -1661,6 +1685,7 @@ mod tests {
         let sub = engine
             .substitute_request_for_host(
                 "api.stripe.com",
+                true,
                 &headers,
                 b"",
                 MAX_REQUEST_BODY_BYTES,
@@ -2329,6 +2354,7 @@ mod tests {
         let sub_scoped = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2363,6 +2389,7 @@ mod tests {
         let httpbin = engine
             .substitute_request_for_host(
                 "httpbin.org:443",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2381,6 +2408,7 @@ mod tests {
         let anthropic = engine
             .substitute_request_for_host(
                 "API.ANTHROPIC.COM:443",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2415,6 +2443,7 @@ mod tests {
         let on_anthropic = engine
             .substitute_request_for_host(
                 "api.anthropic.com",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2433,6 +2462,7 @@ mod tests {
         let on_evil = engine
             .substitute_request_for_host(
                 "evil.com",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2467,6 +2497,7 @@ mod tests {
         let on_stripe = engine
             .substitute_request_for_host(
                 "api.stripe.com",
+                true,
                 &headers,
                 body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2486,6 +2517,7 @@ mod tests {
             let res = engine
                 .substitute_request_for_host(
                     blocked_host,
+                    true,
                     &headers,
                     body,
                     MAX_REQUEST_BODY_BYTES,
@@ -2497,6 +2529,58 @@ mod tests {
             assert_eq!(res.body, body);
             assert!(res.injected.is_empty());
         }
+    }
+
+    #[test]
+    fn substitution_requires_https_outside_loopback() {
+        let scopes = BTreeMap::new();
+        let placeholder = "HYP_GHOST_STRIPE";
+        assert!(!is_placeholder_allowed_for_host(
+            placeholder,
+            "api.stripe.com:443",
+            false,
+            false,
+            &scopes,
+        ));
+        assert!(is_placeholder_allowed_for_host(
+            placeholder,
+            "api.stripe.com",
+            true,
+            false,
+            &scopes,
+        ));
+
+        for host in ["127.0.0.1:1234", "LOCALHOST:1234", "[::1]:1234"] {
+            assert!(is_placeholder_allowed_for_host(
+                "HYP_GHOST_CUSTOM",
+                host,
+                false,
+                false,
+                &scopes,
+            ));
+        }
+        for host in ["localhost.example", "127.0.0.1.", "[::1]@example.com"] {
+            assert!(!is_placeholder_allowed_for_host(
+                "HYP_GHOST_CUSTOM",
+                host,
+                false,
+                false,
+                &scopes,
+            ));
+        }
+
+        let approved = [placeholder.to_owned()];
+        let mut push_scope = GhostPushScope {
+            host: "api.stripe.com",
+            is_https: false,
+            secret_scopes: &scopes,
+            approved: &approved,
+        };
+        assert!(!push_scope.allows(placeholder, false));
+        assert!(!push_scope.allows(placeholder, true));
+        push_scope.is_https = true;
+        assert!(push_scope.allows(placeholder, false));
+        assert!(push_scope.allows(placeholder, true));
     }
 
     #[test]
@@ -2531,6 +2615,7 @@ mod tests {
         let ok = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &demo_headers,
                 demo_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2547,6 +2632,7 @@ mod tests {
             let skipped = engine
                 .substitute_request_for_host(
                     other,
+                    true,
                     &demo_headers,
                     demo_body,
                     MAX_REQUEST_BODY_BYTES,
@@ -2568,6 +2654,7 @@ mod tests {
         let sub = engine
             .substitute_request_for_host(
                 "api.example.com",
+                true,
                 &hdr_headers,
                 hdr_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2584,6 +2671,7 @@ mod tests {
             let res = engine
                 .substitute_request_for_host(
                     non_match,
+                    true,
                     &hdr_headers,
                     hdr_body,
                     MAX_REQUEST_BODY_BYTES,
@@ -2718,6 +2806,7 @@ mod tests {
             .substitute_path_and_query(
                 "/v1beta/models?key=HYP_GHOST_GEMINI&alt=json",
                 "generativelanguage.googleapis.com",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2731,6 +2820,7 @@ mod tests {
             .substitute_path_and_query(
                 "/botHYP_GHOST_GEMINI/send",
                 "GenerativeLanguage.googleapis.com:443",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2739,7 +2829,7 @@ mod tests {
 
         // No placeholders -> unchanged, nothing injected.
         let (out, injected) = engine
-            .substitute_path_and_query("/v1/models?x=1", "api.openai.com", &vault, &scopes)
+            .substitute_path_and_query("/v1/models?x=1", "api.openai.com", true, &vault, &scopes)
             .expect("substitute");
         assert_eq!(out, "/v1/models?x=1");
         assert!(injected.is_empty());
@@ -2756,6 +2846,7 @@ mod tests {
             .substitute_path_and_query(
                 "/collect?key=HYP_GHOST_GEMINI",
                 "evil.example",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2767,6 +2858,7 @@ mod tests {
             .substitute_path_and_query(
                 "/?key=HYP_GHOST_GEMINI",
                 "generativelanguage.googleapis.com.evil.example",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2786,6 +2878,7 @@ mod tests {
             .substitute_path_and_query(
                 "/v1?token=HYP_GHOST_CUSTOM_API",
                 "api.custom.example",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2796,6 +2889,7 @@ mod tests {
             .substitute_path_and_query(
                 "/v1?token=HYP_GHOST_CUSTOM_API",
                 "other.example",
+                true,
                 &vault,
                 &scopes,
             )
@@ -2808,6 +2902,7 @@ mod tests {
             .substitute_path_and_query(
                 "/v1?k=HYP_GHOST_CUSTOM_API",
                 "api.openai.com",
+                true,
                 &vault,
                 &BTreeMap::new(),
             )
@@ -2832,6 +2927,7 @@ mod tests {
             let res = engine.substitute_path_and_query(
                 "/v1?key=HYP_GHOST_GEMINI",
                 "generativelanguage.googleapis.com",
+                true,
                 &vault,
                 &scopes,
             );
@@ -2853,6 +2949,7 @@ mod tests {
             .substitute_path_and_query(
                 "/v1?key=HYP_GHOST_GEMINI",
                 "generativelanguage.googleapis.com",
+                true,
                 &vault,
                 &BTreeMap::new(),
             )
@@ -2893,6 +2990,7 @@ mod tests {
         let gh_res = engine
             .substitute_request_for_host(
                 "api.github.com",
+                true,
                 &gh_headers,
                 gh_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2909,6 +3007,7 @@ mod tests {
         let custom_res = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &custom_headers,
                 custom_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2931,6 +3030,7 @@ mod tests {
         let scoped_default = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &custom_headers,
                 custom_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2960,6 +3060,7 @@ mod tests {
         let opted_in = engine
             .substitute_request_for_host(
                 "httpbin.org",
+                true,
                 &custom_headers,
                 custom_body,
                 MAX_REQUEST_BODY_BYTES,
@@ -2979,6 +3080,7 @@ mod tests {
         let on_llm = engine
             .substitute_request_for_host(
                 "api.openai.com",
+                true,
                 &llm_headers,
                 llm_body,
                 MAX_REQUEST_BODY_BYTES,
