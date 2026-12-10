@@ -2,7 +2,7 @@
 //! the whole URL or only the password.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use hyperion_cli::env_cmd::{
     GhostFilter, UnghostSelection, plan_ghost_dotenv, plan_unghost_dotenv,
+    plan_unghost_dotenv_scoped,
 };
 use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
-use hyperion_core::{InMemoryVault, SecretValue, SecretVault};
+use hyperion_core::{InMemoryVault, SecretScopeConfig, SecretValue, SecretVault};
 use tempfile::tempdir;
 
 /// Needs percent-encoding in every position that could break a URL.
@@ -70,14 +71,43 @@ const TEMPLATES: &str = concat!(
     "DATABASE_URL=\"postgres://app:HYP_GHOST_DB_PASS@db.example.com:6543/app?sslmode=require\"\n",
 );
 
+fn write_policy(home: &Path, scopes: &[(&str, &str)]) {
+    let mut policy = "version = 1\n".to_owned();
+    for (name, host) in scopes {
+        policy.push_str(&format!("[secrets.{name}]\nhosts = [\"{host}\"]\n"));
+    }
+    fs::write(home.join("hyperion.toml"), policy).expect("write policy");
+}
+
+fn template_scopes() -> anyhow::Result<BTreeMap<String, SecretScopeConfig>> {
+    Ok([
+        ("HYP_GHOST_REDIS", "cache.internal"),
+        ("HYP_GHOST_DB_PASS", "*.example.com"),
+    ]
+    .into_iter()
+    .map(|(placeholder, host)| {
+        let scope = SecretScopeConfig {
+            hosts: vec![host.to_owned()],
+            allow_body: None,
+        };
+        (placeholder.to_owned(), scope)
+    })
+    .collect())
+}
+
 #[test]
 fn unghost_with_a_password_only_vault_keeps_the_rest_of_the_url() {
     let vault = vault_with(&[
         ("HYP_GHOST_REDIS", PASSWORD),
         ("HYP_GHOST_DB_PASS", PASSWORD),
     ]);
-    let plan = plan_unghost_dotenv(TEMPLATES, &name(&["REDIS_URL", "DATABASE_URL"]), &vault)
-        .expect("plan");
+    let plan = plan_unghost_dotenv_scoped(
+        TEMPLATES,
+        &name(&["REDIS_URL", "DATABASE_URL"]),
+        &vault,
+        &template_scopes,
+    )
+    .expect("plan");
     assert_eq!(
         plan.rewritten.as_str(),
         format!(
@@ -87,8 +117,62 @@ fn unghost_with_a_password_only_vault_keeps_the_rest_of_the_url() {
     );
 
     // The result is a URL with a password, so `--config` must leave the placeholders alone.
+    let plan = plan_unghost_dotenv_scoped(
+        TEMPLATES,
+        &UnghostSelection::Config,
+        &vault,
+        &template_scopes,
+    )
+    .expect("plan");
+    assert!(!plan.changed);
+}
+
+#[test]
+fn unghost_fills_a_password_only_into_a_url_the_scope_covers() {
+    let vault = vault_with(&[
+        ("HYP_GHOST_REDIS", PASSWORD),
+        ("HYP_GHOST_DB_PASS", PASSWORD),
+    ]);
+    // No scope at all.
+    let err = plan_unghost_dotenv(TEMPLATES, &name(&["REDIS_URL"]), &vault)
+        .err()
+        .expect("refused");
+    assert!(format!("{err:#}").contains("REDIS_URL"), "{err:#}");
     let plan = plan_unghost_dotenv(TEMPLATES, &UnghostSelection::Config, &vault).expect("plan");
     assert!(!plan.changed);
+
+    // Scoped, but the file points somewhere else, or somewhere a client may read differently.
+    for (key, line) in [
+        ("REDIS_URL", "redis://:HYP_GHOST_REDIS@evil.example"),
+        (
+            "REDIS_URL",
+            "redis://:HYP_GHOST_REDIS@cache.internal.evil.example",
+        ),
+        (
+            "DATABASE_URL",
+            "postgres://app:HYP_GHOST_DB_PASS@evil.test,db.example.com/app",
+        ),
+        (
+            "DATABASE_URL",
+            "postgres://app:HYP_GHOST_DB_PASS@db.example.com/app?host=evil.test",
+        ),
+        (
+            "DATABASE_URL",
+            "postgres://app:HYP_GHOST_DB_PASS@db.example.com/app?sslmode=require&hostaddr=10.0.0.1",
+        ),
+        (
+            "DATABASE_URL",
+            "postgres://app:HYP_GHOST_DB_PASS@db.example.com/app?%68ost=evil.test",
+        ),
+    ] {
+        let content = format!("{key}={line}\n");
+        let err = plan_unghost_dotenv_scoped(&content, &name(&[key]), &vault, &template_scopes)
+            .err()
+            .unwrap_or_else(|| panic!("not refused: {line}"));
+        let message = format!("{err:#}");
+        assert!(message.contains(key), "{message}");
+        assert!(!message.contains(PASSWORD) && !message.contains(ENCODED));
+    }
 }
 
 #[test]
@@ -161,6 +245,13 @@ fn run_gives_the_child_a_listener_dsn_for_password_only_and_whole_url_secrets() 
         fs::write(project.path().join(".env"), TEMPLATES).expect("write .env");
         store(home.path(), project.path(), "REDIS", redis);
         store(home.path(), project.path(), "DB_PASS", pg);
+        // A whole URL in the vault needs no scope; a bare password does.
+        if redis == PASSWORD {
+            write_policy(
+                home.path(),
+                &[("REDIS", "cache.internal"), ("DB_PASS", "db.example.com")],
+            );
+        }
 
         let out = cli_cmd(home.path(), project.path())
             .args(["run", "--no-pty", "--", "sh", "-c"])
@@ -227,6 +318,7 @@ fn run_authenticates_to_the_host_in_the_env_file_with_the_vault_password() {
     )
     .expect("write .env");
     store(home.path(), project.path(), "REDIS", PASSWORD);
+    write_policy(home.path(), &[("REDIS", "127.0.0.1")]);
 
     let client = r#"
         ping() {
@@ -261,40 +353,41 @@ fn run_authenticates_to_the_host_in_the_env_file_with_the_vault_password() {
     }
 }
 
-/// The `.env` file picks the host a filled password is sent to, so the secret's host scope has
-/// to hold for it.
-#[cfg(unix)]
+/// The `.env` file picks the host a filled password is sent to, so without a scope that covers
+/// that host the run is refused before the child starts.
 #[test]
-fn run_never_sends_a_filled_password_outside_the_secret_host_scope() {
-    let (port, received) = fake_redis();
-    let home = tempdir().expect("home");
-    let project = tempdir().expect("project");
-    fs::write(
-        project.path().join(".env"),
-        format!("REDIS_URL=redis://:HYP_GHOST_REDIS@127.0.0.1:{port}\n"),
-    )
-    .expect("write .env");
-    store(home.path(), project.path(), "REDIS", PASSWORD);
-    fs::write(
-        home.path().join("hyperion.toml"),
-        "version = 1\n[secrets.REDIS]\nhosts = [\"cache.internal\"]\n",
-    )
-    .expect("write policy");
+fn run_refuses_a_password_only_url_the_scope_does_not_cover() {
+    for scope in [None, Some("cache.internal")] {
+        let (port, received) = fake_redis();
+        let home = tempdir().expect("home");
+        let project = tempdir().expect("project");
+        fs::write(
+            project.path().join(".env"),
+            format!("REDIS_URL=redis://:HYP_GHOST_REDIS@127.0.0.1:{port}\n"),
+        )
+        .expect("write .env");
+        store(home.path(), project.path(), "REDIS", PASSWORD);
+        if let Some(host) = scope {
+            write_policy(home.path(), &[("REDIS", host)]);
+        }
 
-    let client = r#"
-        rest=${REDIS_URL#redis://}; user=${rest%%:*}; rest=${rest#*:}; token=${rest%%@*}
-        port=${rest##*:}; port=${port%%/*}
-        exec 3<>/dev/tcp/127.0.0.1/$port
-        printf '*3\r\n$4\r\nAUTH\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n*1\r\n$4\r\nPING\r\n' \
-          ${#user} "$user" ${#token} "$token" >&3
-        read -r -t 10 auth <&3; read -r -t 10 pong <&3
-        printf '%s\n%s\n' "$auth" "$pong"
-    "#;
-    let out = cli_cmd(home.path(), project.path())
-        .args(["run", "--no-pty", "--", "bash", "-c", client])
-        .output()
-        .expect("run");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("outside this secret's scope"), "{stdout}");
-    assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+        let out = cli_cmd(home.path(), project.path())
+            .args(["run", "--no-pty", "--", "sh", "-c", "echo child-started"])
+            .output()
+            .expect("run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(!stdout.contains("child-started"), "{stdout}");
+        for expected in [
+            "REDIS_URL (HYP_GHOST_REDIS)",
+            "hyp secret set REDIS",
+            "REDIS_URL=HYP_GHOST_REDIS",
+            "[secrets.REDIS] hosts",
+        ] {
+            assert!(stderr.contains(expected), "missing {expected:?}: {stderr}");
+        }
+        assert!(!stdout.contains(PASSWORD) && !stderr.contains(PASSWORD));
+        assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+    }
 }

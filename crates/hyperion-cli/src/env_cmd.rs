@@ -1,20 +1,23 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    DEFAULT_PG_PROXY_PORT, EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretValue, SecretVault,
-    VaultError, build_ghost_postgres_dsn, env_key_to_ghost_placeholder, is_valid_placeholder,
-    parse_postgres_dsn,
+    DEFAULT_PG_PROXY_PORT, EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretScopeConfig, SecretValue,
+    SecretVault, VaultError, build_ghost_postgres_dsn, env_key_to_ghost_placeholder,
+    is_valid_placeholder, parse_postgres_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
-use crate::dotenv::{expand_reference, ghost_reference, is_malformed_reference};
+use crate::dotenv::{
+    expand_reference, ghost_reference, is_malformed_reference, unpinned_url_error,
+    url_host_is_pinned,
+};
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::open_vault;
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
@@ -634,6 +637,8 @@ pub enum KeepReason {
     MissingInVault,
     /// `--config`: the vault value is neither this URL nor its password.
     NotAUrl,
+    /// `--config`: the vault value is the password, and no host scope covers the URL's host.
+    UnpinnedHost,
     /// `KEY ...`: not one of the named keys.
     NotNamed,
 }
@@ -644,6 +649,7 @@ impl KeepReason {
             Self::Secret(signal) => format!("secret, {}", signal.label()),
             Self::MissingInVault => "missing in vault".to_owned(),
             Self::NotAUrl => "vault value is not a matching URL".to_owned(),
+            Self::UnpinnedHost => "no host scope covers this URL".to_owned(),
             Self::NotNamed => "not named".to_owned(),
         }
     }
@@ -1087,6 +1093,11 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
 
     let selection = UnghostSelection::from_args(&args.keys, args.config, args.allow_secret)?;
 
+    let host_scopes = || {
+        let (policy, _) = crate::storage::load_policy_engine(None, data_dir)?;
+        Ok(policy.secret_scopes().clone())
+    };
+
     if args.dry_run {
         let raw = read_env_file(
             &args.path,
@@ -1094,12 +1105,13 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         )?;
         // Read-only vault open ensures `--dry-run` never creates data_dir or vault.key.
         let vault = crate::storage::open_vault_readonly(data_dir)?;
-        let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-            format!(
-                "cannot unghost {} (no files were modified)",
-                args.path.display()
-            )
-        })?;
+        let plan = plan_unghost_dotenv_scoped(&raw, &selection, vault.as_ref(), &host_scopes)
+            .with_context(|| {
+                format!(
+                    "cannot unghost {} (no files were modified)",
+                    args.path.display()
+                )
+            })?;
         print_unghost_report(&args.path, &plan.actions, true);
         return Ok(());
     }
@@ -1115,12 +1127,13 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     )?;
     // Unghost only reads the vault; the vault keeps every value it restores.
     let vault = crate::storage::open_vault_readonly(data_dir)?;
-    let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-        format!(
-            "cannot unghost {} (no files were modified)",
-            args.path.display()
-        )
-    })?;
+    let plan = plan_unghost_dotenv_scoped(&raw, &selection, vault.as_ref(), &host_scopes)
+        .with_context(|| {
+            format!(
+                "cannot unghost {} (no files were modified)",
+                args.path.display()
+            )
+        })?;
 
     let secret_keys: Vec<&str> = plan
         .actions
@@ -1330,11 +1343,23 @@ pub fn plan_unghost_dotenv(
     selection: &UnghostSelection,
     vault: &dyn SecretVault,
 ) -> Result<UnghostPlan> {
+    plan_unghost_dotenv_scoped(content, selection, vault, &|| Ok(BTreeMap::new()))
+}
+
+/// [`plan_unghost_dotenv`] with the policy's host scopes, which a password-only vault value needs
+/// before it goes into a URL written in the file. `host_scopes` is only called for such a line.
+pub fn plan_unghost_dotenv_scoped(
+    content: &str,
+    selection: &UnghostSelection,
+    vault: &dyn SecretVault,
+    host_scopes: &dyn Fn() -> Result<BTreeMap<String, SecretScopeConfig>>,
+) -> Result<UnghostPlan> {
     let mut actions: Vec<UnghostLineAction> = Vec::new();
     let mut present_keys: HashSet<&str> = HashSet::new();
     let mut missing: Vec<(String, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     let mut unusable: Vec<String> = Vec::new();
+    let mut unpinned: Vec<(String, String)> = Vec::new();
 
     let rewrite = rewrite_assignments(content, |Assignment { key, value, .. }| {
         present_keys.insert(key);
@@ -1392,6 +1417,19 @@ pub fn plan_unghost_dotenv(
             }
             return Ok(None);
         };
+        let fills_password = !is_valid_placeholder(value.expose()) && restored != real;
+        if fills_password && !url_host_is_pinned(&placeholder, value.expose(), &host_scopes()?) {
+            if named.is_some() {
+                unpinned.push((key.to_owned(), placeholder));
+            } else {
+                actions.push(UnghostLineAction::Kept {
+                    key: key.to_owned(),
+                    placeholder,
+                    reason: KeepReason::UnpinnedHost,
+                });
+            }
+            return Ok(None);
+        }
         let effective_class = classify_ghosted_entry(key, &placeholder, restored.expose());
 
         match (effective_class, selection) {
@@ -1464,6 +1502,9 @@ pub fn plan_unghost_dotenv(
             "store the whole connection URL with `hyp secret set`, or edit the line by hand",
         )
         .into());
+    }
+    if !unpinned.is_empty() {
+        return Err(unpinned_url_error(&unpinned).into());
     }
     if !refused.is_empty() {
         return Err(Hint::new(

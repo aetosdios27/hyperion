@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hyperion_core::{
-    EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretValue, SecretVault, VaultError,
-    extract_ghost_pg_placeholder, is_valid_placeholder, parse_dotenv_entries, parse_postgres_dsn,
-    parse_redis_dsn,
+    EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretScopeConfig, SecretValue, SecretVault,
+    VaultError, extract_ghost_pg_placeholder, host_matches_pattern, is_valid_placeholder,
+    parse_dotenv_entries, parse_postgres_dsn, parse_redis_dsn,
 };
 use zeroize::Zeroizing;
 
@@ -191,6 +192,91 @@ fn fill_password(url: &str, password: &str) -> Option<SecretValue> {
     }
     filled.push_str(&url[start + at..]);
     Some(SecretValue::new(std::mem::take(&mut *filled)))
+}
+
+/// Query parameters that never change where a client connects. libpq lets `host`, `hostaddr`,
+/// `port` and `service` override the URL, so anything not listed here is refused.
+const SAME_DESTINATION_PARAMS: &[&str] = &[
+    "application_name",
+    "connect_timeout",
+    "connection_limit",
+    "db",
+    "family",
+    "max_connection_lifetime",
+    "max_idle_connection_lifetime",
+    "pgbouncer",
+    "pool_timeout",
+    "schema",
+    "socket_timeout",
+    "sslmode",
+    "statement_cache_size",
+];
+
+/// Whether `[secrets.<NAME>] hosts` covers the destination of `template`, a hand-written database
+/// URL about to receive a password from the vault. The `.env` file picks that destination, so an
+/// unscoped secret, or a URL a client could read as pointing elsewhere (a host list, `?host=`),
+/// is refused.
+pub(crate) fn url_host_is_pinned(
+    placeholder: &str,
+    template: &str,
+    scopes: &BTreeMap<String, SecretScopeConfig>,
+) -> bool {
+    let Some(scope) = scopes.get(placeholder) else {
+        return false;
+    };
+    let Some(host) = parse_postgres_dsn(template)
+        .map(|dsn| dsn.host)
+        .or_else(|| parse_redis_dsn(template).map(|dsn| dsn.host))
+    else {
+        return false;
+    };
+    let single_host = host.parse::<Ipv6Addr>().is_ok()
+        || host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    let same_destination = template.split_once('?').is_none_or(|(_, query)| {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .all(|pair| {
+                let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+                SAME_DESTINATION_PARAMS.contains(&key)
+            })
+    });
+    single_host
+        && same_destination
+        && scope
+            .hosts
+            .iter()
+            .any(|pattern| host_matches_pattern(&host, pattern))
+}
+
+/// The refusal for password-only secrets whose URL is not pinned; `refused` holds
+/// `(env var, placeholder)` pairs.
+pub(crate) fn unpinned_url_error(refused: &[(String, String)]) -> term::Hint {
+    let listed: Vec<String> = refused
+        .iter()
+        .map(|(var, placeholder)| format!("{var} ({placeholder})"))
+        .collect();
+    let fixes: Vec<String> = refused
+        .iter()
+        .map(|(var, placeholder)| {
+            let name = term::ghost_name(placeholder);
+            format!(
+                "for {var}, store the whole URL with `hyp secret set {name}` and write \
+                 {var}={placeholder}, or add `[secrets.{name}] hosts = [\"<host>\"]` for its \
+                 host to hyperion.toml"
+            )
+        })
+        .collect();
+    term::Hint::new(
+        format!(
+            "refusing to put a vault password into a URL from .env: {}. The vault holds only the \
+             password, and no host scope covers where that URL points",
+            listed.join(", ")
+        ),
+        fixes.join("; "),
+    )
 }
 
 /// One Ghost database listener: its placeholder, and the URL to fill when the vault holds only

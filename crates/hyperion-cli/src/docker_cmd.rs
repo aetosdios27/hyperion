@@ -354,6 +354,7 @@ pub async fn cmd_docker_run(
             gateway: true,
             pg_grants: std::collections::BTreeSet::new(),
             redis_grants: std::collections::BTreeSet::new(),
+            url_fills: Vec::new(),
             aws: None,
         },
         DaemonStartOptions {

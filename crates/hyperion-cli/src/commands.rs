@@ -36,6 +36,7 @@ use crate::cli::{
 };
 use crate::dotenv::{
     DbGrant, LookupFailure, UrlTemplates, VarProblem, db_url, grant_vault, lookup_failure,
+    unpinned_url_error, url_host_is_pinned,
 };
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
@@ -1085,6 +1086,9 @@ pub(crate) struct DaemonStartParams<'a> {
     /// Ghost Redis placeholders this run's child was granted (env bindings resolving to a
     /// `redis://` / `rediss://` DSN). Non-empty starts one loopback listener per DSN.
     pub(crate) redis_grants: BTreeSet<DbGrant>,
+    /// `(env var, grant)` for each grant that fills a vault password into a URL from `.env`.
+    /// The policy must pin that URL's host, or the daemon does not start.
+    pub(crate) url_fills: Vec<(String, DbGrant)>,
     /// v0.4 AWS credential broker. `None`: not offered (no child env to inject). `Some(force)`:
     /// start it when `force` (`hyp run --aws`) or `[aws] enabled = true`.
     pub(crate) aws: Option<bool>,
@@ -1396,6 +1400,23 @@ pub(crate) async fn start_daemon_with_options(
         params.no_default_preset,
         options.strict_unmatched_freeze,
     )?;
+    // Checked against the same policy snapshot the listeners enforce. Gateway and leased runs
+    // start no database listener, so nothing is filled for them.
+    if !params.gateway && params.session_lease_id.is_none() {
+        let scopes = loaded_policy.engine.secret_scopes();
+        let refused: Vec<(String, String)> = params
+            .url_fills
+            .iter()
+            .filter_map(|(env_var, (placeholder, template))| {
+                let template = template.as_deref()?;
+                (!url_host_is_pinned(placeholder, template, scopes))
+                    .then(|| (env_var.clone(), placeholder.clone()))
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(unpinned_url_error(&refused).into());
+        }
+    }
     let policy_info = PolicyInfo {
         path: loaded_policy.config_path,
         rule_count: loaded_policy.engine.rule_count(),
@@ -1873,6 +1894,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
         gateway: false,
         pg_grants: BTreeSet::new(),
         redis_grants: BTreeSet::new(),
+        url_fills: Vec::new(),
         aws: None,
     })
     .await?;
@@ -2134,6 +2156,18 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         .map(|(_, grant, _)| grant.clone())
         .collect();
 
+    let url_fills: Vec<(String, DbGrant)> = pg_bindings
+        .iter()
+        .map(|(env_var, grant, _)| (env_var, grant))
+        .chain(
+            redis_bindings
+                .iter()
+                .map(|(env_var, grant, _)| (env_var, grant)),
+        )
+        .filter(|(_, (_, template))| template.is_some())
+        .map(|(env_var, grant)| (env_var.clone(), grant.clone()))
+        .collect();
+
     let daemon = start_daemon_with_options(
         DaemonStartParams {
             data_dir,
@@ -2155,6 +2189,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             gateway: false,
             pg_grants,
             redis_grants,
+            url_fills,
             aws: Some(args.aws),
         },
         DaemonStartOptions {
