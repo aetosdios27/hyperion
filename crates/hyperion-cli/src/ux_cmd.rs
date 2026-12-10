@@ -845,6 +845,7 @@ fn sanitize_ledger_error(err: &LedgerError) -> &'static str {
         LedgerError::CorruptedData(_) => "corrupted audit ledger record",
         LedgerError::Serialization(_) => "audit ledger serialization error",
         LedgerError::LockPoisoned => "audit ledger lock error",
+        LedgerError::BudgetHold(_) => "audit ledger lock file error",
         LedgerError::EscalationNotFound(_) | LedgerError::InvalidTransition { .. } => {
             "audit ledger state error"
         }

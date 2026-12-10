@@ -13,6 +13,7 @@ pub mod git_push;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lease;
+pub mod lease_hold;
 pub mod ledger;
 pub mod pg_sql;
 pub mod policy;
@@ -61,6 +62,7 @@ pub use lease::{
     MAX_POLICY_SCOPE_NAME_LEN, MAX_SCOPES_PER_LEASE, MAX_SUBJECT_LEN, hash_lease_token,
     is_well_formed_lease_token, mint_lease, validate_policy_scope_name, verify_lease_token,
 };
+pub use lease_hold::LeaseBudgetHold;
 pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
 pub use pg_sql::{
     DEFAULT_PG_PROXY_PORT, GHOST_PG_USER, MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES,

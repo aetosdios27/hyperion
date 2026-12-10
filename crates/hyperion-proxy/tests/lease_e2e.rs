@@ -1338,3 +1338,140 @@ async fn budget_overflow_is_persisted_as_a_veto() {
     )
     .await;
 }
+
+const USAGE_PAYLOAD: &str =
+    r#"{"model":"gpt-4o","usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+const USAGE_TOKENS: u64 = 6;
+
+fn json_response(status: StatusCode, payload: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, payload.len())
+        .body(Body::from(payload))
+        .expect("response")
+}
+
+fn token_cap(tokens: u64) -> hyperion_core::SpendLimitConfig {
+    hyperion_core::SpendLimitConfig {
+        max_spend_usd_micros: None,
+        max_total_tokens: Some(tokens),
+    }
+}
+
+fn spent_tokens(ledger: &AuditLedger, id: &str) -> u64 {
+    let lease = ledger.get_lease(id).expect("read").expect("lease");
+    lease.budget.spent_tokens
+}
+
+/// One metered request through its own handler, as hudsucker does. Returns the denial status.
+async fn metered_call(shared: Arc<ProxyShared>, token: String) -> Option<StatusCode> {
+    let mut handler = HyperionProxyHandler::new(shared);
+    match handler
+        .process_request(llm_request(Some(&token), "{}", false))
+        .await
+    {
+        RequestOrResponse::Response(res) => Some(res.status()),
+        RequestOrResponse::Request(_) => {
+            // Keep the request in flight long enough for the others to arrive.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let res = handler
+                .process_response(json_response(StatusCode::OK, USAGE_PAYLOAD))
+                .await;
+            res.into_body().collect().await.expect("body");
+            None
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_cannot_overspend_a_capped_lease() {
+    const CAP_REQUESTS: usize = 3;
+    const CALLERS: usize = 24;
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.db");
+    let ledger = Arc::new(AuditLedger::open(&path).expect("ledger"));
+    let cap = CAP_REQUESTS as u64 * USAGE_TOKENS;
+    let (id, token) = mint_budget(&ledger, token_cap(cap));
+
+    // Two proxies with separate ledger connections, like two processes sharing the database.
+    let proxies = [
+        harness(SPEND_POLICY, None, ledger),
+        harness(
+            SPEND_POLICY,
+            None,
+            Arc::new(AuditLedger::open(&path).expect("second connection")),
+        ),
+    ];
+    let calls: Vec<_> = (0..CALLERS)
+        .map(|n| {
+            tokio::spawn(metered_call(
+                Arc::clone(&proxies[n % 2].shared),
+                token.clone(),
+            ))
+        })
+        .collect();
+
+    let mut forwarded = 0;
+    for call in calls {
+        match call.await.expect("join") {
+            None => forwarded += 1,
+            Some(status) => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert_eq!(forwarded, CAP_REQUESTS);
+    assert_eq!(spent_tokens(&proxies[0].ledger, &id), cap);
+}
+
+/// Forwards one metered request, failing if an earlier one still holds the budget.
+async fn forwarded_with_free_budget(h: &Harness, token: &str) -> HyperionProxyHandler {
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let req = llm_request(Some(token), "{}", false);
+    tokio::time::timeout(Duration::from_secs(2), forwarded(&mut handler, req))
+        .await
+        .expect("budget must be free");
+    handler
+}
+
+#[tokio::test]
+async fn failed_and_abandoned_requests_release_the_budget_without_a_charge() {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (id, token) = mint_budget(&ledger, token_cap(100));
+    let h = harness(SPEND_POLICY, None, ledger);
+
+    // Upstream error status: the response body carries no usage.
+    let mut handler = forwarded_with_free_budget(&h, &token).await;
+    let res = handler
+        .process_response(json_response(StatusCode::INTERNAL_SERVER_ERROR, "{}"))
+        .await;
+    res.into_body().collect().await.expect("body");
+
+    // Transport failure or client disconnect: the in-flight request is just dropped.
+    drop(forwarded_with_free_budget(&h, &token).await);
+
+    // A response that cannot be metered.
+    let mut handler = forwarded_with_free_budget(&h, &token).await;
+    drop(handler.process_response(Response::new(Body::empty())).await);
+
+    // The client abandons the response body without reading it.
+    let mut handler = forwarded_with_free_budget(&h, &token).await;
+    let unread = json_response(StatusCode::OK, "{}");
+    drop(handler.process_response(unread).await);
+
+    forwarded_with_free_budget(&h, &token).await;
+    assert_eq!(spent_tokens(&h.ledger, &id), 0);
+}
+
+#[tokio::test]
+async fn unreservable_budget_is_denied_before_forwarding() {
+    let dir = tempdir().expect("tempdir");
+    let ledger = Arc::new(AuditLedger::open(dir.path().join("audit.db")).expect("ledger"));
+    let (id, token) = mint_budget(&ledger, token_cap(100));
+    std::fs::create_dir(dir.path().join(format!("audit.db.{id}.lock"))).expect("block lock file");
+    let h = harness(SPEND_POLICY, None, ledger);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+
+    let denied = lease_denial(&mut handler, llm_request(Some(&token), "{}", true)).await;
+    assert_eq!(denied["reason"], "unverifiable");
+    assert_eq!(latest_event(&h.ledger).action, PolicyAction::Deny);
+}

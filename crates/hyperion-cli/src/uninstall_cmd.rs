@@ -173,9 +173,11 @@ fn is_data_file(name: &str, keep_vault: bool) -> bool {
     CA_FILES.contains(&name)
         || DATA_FILES.contains(&name)
         || (!keep_vault && (VAULT_FILES.contains(&name) || is_vault_temp_file(name)))
-        || name
-            .strip_prefix(AUDIT_DB_FILENAME)
-            .is_some_and(|suffix| matches!(suffix, "" | "-wal" | "-shm" | "-journal"))
+        || name.strip_prefix(AUDIT_DB_FILENAME).is_some_and(|suffix| {
+            matches!(suffix, "" | "-wal" | "-shm" | "-journal")
+                    // Lease budget locks: `audit.db.lease_<id>.lock`.
+                    || (suffix.starts_with(".lease_") && suffix.ends_with(".lock"))
+        })
         || name
             .strip_prefix(CONTROL_TOKEN_PREFIX)
             .is_some_and(|suffix| {
@@ -1064,6 +1066,7 @@ mod tests {
             "audit.db-shm",
             "audit.db-wal",
             "audit.db-journal",
+            "audit.db.lease_0123abcd.lock",
             "control-8080.lock",
             "control-8080.token",
         ] {

@@ -20,14 +20,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use http::header::HeaderName;
 use http::{HeaderMap, StatusCode};
 use hyperion_core::{
-    AuditLedger, BudgetDecision, CustomLeaseScope, Lease, LeaseDecision, LeaseDenyReason,
-    LeaseStatus, LlmUsage, RequestMeta, is_well_formed_lease_token,
+    AuditLedger, BudgetDecision, CustomLeaseScope, Lease, LeaseBudgetHold, LeaseDecision,
+    LeaseDenyReason, LeaseStatus, LlmUsage, RequestMeta, is_well_formed_lease_token,
 };
 use serde::Serialize;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::error;
 use zeroize::Zeroizing;
 
@@ -39,6 +42,13 @@ pub const LEASE_AUDIT_RULE_ID: &str = "capability-lease";
 
 /// Machine-readable `error` value in a lease rejection response body.
 pub const LEASE_DENIED_ERROR: &str = "capability_lease_denied";
+
+/// How long a metered request waits for a capped budget held by another request.
+const BUDGET_WAIT: Duration = Duration::from_secs(300);
+/// Most requests that may wait at once; each one keeps its buffered body in memory.
+const MAX_BUDGET_WAITERS: usize = 64;
+const BUDGET_POLL_MIN: Duration = Duration::from_millis(5);
+const BUDGET_POLL_MAX: Duration = Duration::from_millis(100);
 
 const AUDIT_MESSAGE_PREFIX: &str = "capability lease denied (";
 
@@ -111,6 +121,8 @@ pub enum LeaseRejectReason {
     ScopeMismatch,
     SpendLimitExceeded,
     TokenLimitExceeded,
+    /// Another request kept the capped budget for longer than this one could wait.
+    BudgetBusy,
     /// The ledger could not be read; enforcement fails closed.
     Unverifiable,
 }
@@ -125,6 +137,7 @@ impl LeaseRejectReason {
             Self::ScopeMismatch => "scope_mismatch",
             Self::SpendLimitExceeded => "spend_limit_exceeded",
             Self::TokenLimitExceeded => "token_limit_exceeded",
+            Self::BudgetBusy => "budget_busy",
             Self::Unverifiable => "unverifiable",
         }
     }
@@ -142,6 +155,7 @@ impl LeaseRejectReason {
             Self::ScopeMismatch,
             Self::SpendLimitExceeded,
             Self::TokenLimitExceeded,
+            Self::BudgetBusy,
             Self::Unverifiable,
         ]
         .into_iter()
@@ -158,6 +172,7 @@ impl LeaseRejectReason {
             Self::ScopeMismatch => "request is outside the capability lease's scopes",
             Self::SpendLimitExceeded => "capability lease budget exceeded: dollar limit reached",
             Self::TokenLimitExceeded => "capability lease budget exceeded: token limit reached",
+            Self::BudgetBusy => "capability lease budget is held by an in-flight request; retry",
             Self::Unverifiable => "capability lease could not be verified",
         }
     }
@@ -200,7 +215,9 @@ impl LeaseRejection {
     pub const fn status(&self) -> StatusCode {
         match self.reason {
             LeaseRejectReason::SpendLimitExceeded => StatusCode::PAYMENT_REQUIRED,
-            LeaseRejectReason::TokenLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            LeaseRejectReason::TokenLimitExceeded | LeaseRejectReason::BudgetBusy => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             _ => StatusCode::FORBIDDEN,
         }
     }
@@ -236,24 +253,24 @@ pub struct LeaseGrant {
 pub(crate) struct AuthorizedLeases {
     pub primary: LeaseGrant,
     pub ids: Vec<String>,
-    pub limited: bool,
+    /// The subset of `ids` that has a spend or token cap.
+    pub capped_ids: Vec<String>,
 }
 
 impl AuthorizedLeases {
-    fn include(grants: &mut Option<Self>, grant: LeaseGrant, limited: bool) {
-        if let Some(grants) = grants {
-            if !grants.ids.contains(&grant.lease_id) {
-                grants.ids.push(grant.lease_id.clone());
+    fn include(grants: &mut Option<Self>, grant: LeaseGrant, capped: bool) {
+        let grants = grants.get_or_insert_with(|| Self {
+            primary: grant.clone(),
+            ids: Vec::new(),
+            capped_ids: Vec::new(),
+        });
+        if !grants.ids.contains(&grant.lease_id) {
+            grants.ids.push(grant.lease_id.clone());
+            if capped {
+                grants.capped_ids.push(grant.lease_id.clone());
             }
-            grants.primary = grant;
-            grants.limited |= limited;
-        } else {
-            *grants = Some(Self {
-                ids: vec![grant.lease_id.clone()],
-                primary: grant,
-                limited,
-            });
         }
+        grants.primary = grant;
     }
 }
 
@@ -264,6 +281,8 @@ pub struct LeaseGate {
     session_lease_id: Option<String>,
     custom_scopes: Arc<BTreeMap<String, CustomLeaseScope>>,
     accounting_failed: Arc<AtomicBool>,
+    budget_waiters: Arc<Semaphore>,
+    budget_wait: Duration,
 }
 
 impl LeaseGate {
@@ -273,6 +292,8 @@ impl LeaseGate {
             session_lease_id: None,
             custom_scopes: Arc::new(BTreeMap::new()),
             accounting_failed: Arc::new(AtomicBool::new(false)),
+            budget_waiters: Arc::new(Semaphore::new(MAX_BUDGET_WAITERS)),
+            budget_wait: BUDGET_WAIT,
         }
     }
 
@@ -439,6 +460,48 @@ impl LeaseGate {
         Ok(grants)
     }
 
+    /// Takes the capped budgets of `capped_ids` for one metered request, waiting a bounded
+    /// time behind the request that has them. Every lease in `ids` is then re-read, so the
+    /// decision includes all usage committed before this request's turn.
+    pub(crate) async fn reserve_budget(
+        &self,
+        ids: &[String],
+        capped_ids: &[String],
+        clock: fn() -> u64,
+    ) -> Result<LeaseBudgetHold, LeaseRejection> {
+        let capped_id = capped_ids.first().map(String::as_str);
+        let busy = || rejection(capped_id, LeaseRejectReason::BudgetBusy);
+        let unverifiable = || rejection(capped_id, LeaseRejectReason::Unverifiable);
+        let deadline = Instant::now() + self.budget_wait;
+        let mut delay = BUDGET_POLL_MIN;
+        let mut waiter = None;
+        let hold = loop {
+            match self.ledger.try_hold_lease_budgets(capped_ids) {
+                Ok(Some(hold)) => break hold,
+                Ok(None) => {}
+                Err(err) => {
+                    error!(error = %err, "lease budget could not be reserved; failing closed");
+                    return Err(unverifiable());
+                }
+            }
+            if waiter.is_none() {
+                waiter = Some(self.budget_waiters.try_acquire().map_err(|_| busy())?);
+            }
+            if Instant::now() >= deadline {
+                return Err(busy());
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(BUDGET_POLL_MAX);
+        };
+        if self.accounting_failed.load(Ordering::Acquire) {
+            return Err(unverifiable());
+        }
+        for id in ids {
+            self.check_lease_liveness(id, clock())?;
+        }
+        Ok(hold)
+    }
+
     pub(crate) fn record_usage(&self, ids: &[String], usage: &LlmUsage) -> std::io::Result<()> {
         self.ledger.record_lease_usage(ids, usage).map_err(|err| {
             self.accounting_failed.store(true, Ordering::Release);
@@ -594,6 +657,55 @@ mod tests {
 
         let dbg = format!("{:?}", PresentedLease::Token(Zeroizing::new(token.clone())));
         assert!(!dbg.contains(&token));
+    }
+
+    fn clock() -> u64 {
+        NOW
+    }
+
+    #[tokio::test]
+    async fn busy_budget_is_denied_after_the_wait_or_when_the_queue_is_full() {
+        let (mut gate, lease_id, _) = gate_with_lease(vec![CapabilityScope::GithubRead]);
+        gate.budget_wait = Duration::from_millis(20);
+        let ids = vec![lease_id.clone()];
+        let busy = LeaseRejection {
+            lease_id: Some(lease_id),
+            reason: LeaseRejectReason::BudgetBusy,
+        };
+
+        let held = gate.reserve_budget(&ids, &ids, clock).await.expect("free");
+        assert_eq!(
+            gate.reserve_budget(&ids, &ids, clock).await.err(),
+            Some(busy.clone())
+        );
+
+        gate.budget_wait = BUDGET_WAIT;
+        gate.budget_waiters = Arc::new(Semaphore::new(0));
+        assert_eq!(
+            gate.reserve_budget(&ids, &ids, clock).await.err(),
+            Some(busy)
+        );
+
+        drop(held);
+        assert!(gate.reserve_budget(&ids, &ids, clock).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn revocation_while_waiting_for_the_budget_wins() {
+        let (gate, lease_id, _) = gate_with_lease(vec![CapabilityScope::GithubRead]);
+        let ids = vec![lease_id.clone()];
+        let held = gate.reserve_budget(&ids, &ids, clock).await.expect("free");
+        let waiting = gate.reserve_budget(&ids, &ids, clock);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate.ledger.revoke_lease(&lease_id, NOW).expect("revoke");
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(waiting, release);
+        assert_eq!(
+            result.err().map(|r| r.reason),
+            Some(LeaseRejectReason::Revoked)
+        );
     }
 
     #[test]

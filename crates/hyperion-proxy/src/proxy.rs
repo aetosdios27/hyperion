@@ -23,8 +23,8 @@ use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
-    LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber,
+    LeaseBudgetHold, LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY,
+    PolicyAction, PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber,
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_destructive_rule,
     is_hop_by_hop_header, is_llm_api_host, is_metered_llm_host, is_unscoped_custom_placeholder,
     normalize_host, validate_response_encoding,
@@ -257,6 +257,8 @@ struct InFlightRequest {
     injected: Vec<InjectedSecret>,
     metered_host: Option<String>,
     metered_lease_ids: Vec<String>,
+    /// Held while a request under a capped lease is unsettled; dropping it releases it.
+    budget_hold: Option<LeaseBudgetHold>,
     /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
     aws_brokered: bool,
 }
@@ -1453,6 +1455,43 @@ impl HyperionProxyHandler {
             }
         }
         drop(presented_lease);
+
+        // Usage is only known from the response, so a capped budget admits one metered
+        // request at a time. Taken after any freeze, so waiting on a human holds nothing.
+        let budget_hold = match authorized_leases
+            .as_ref()
+            .filter(|grants| metered_host.is_some() && !grants.capped_ids.is_empty())
+        {
+            Some(grants) => match self
+                .shared
+                .lease_gate()
+                .reserve_budget(&grants.ids, &grants.capped_ids, current_time_ms)
+                .await
+            {
+                Ok(hold) => Some(hold),
+                Err(rejection) => {
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host: audit_host,
+                        path: audit_path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                        ghost_placeholders: placeholders,
+                        status_code: Some(rejection.status().as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(rejection.audit_message()),
+                        lease_id: rejection.lease_id.clone(),
+                    });
+                    return lease_denied_response(&rejection).into();
+                }
+            },
+            None => None,
+        };
+
         if aws_brokered.is_some() {
             // Session approvals are keyed by method/host/path, which for AWS query APIs is
             // `POST /` for every action: never remember them for brokered requests.
@@ -1594,7 +1633,7 @@ impl HyperionProxyHandler {
                 && parts.uri.path().trim_end_matches('/') == "/v1/chat/completions"
                 && authorized_leases
                     .as_ref()
-                    .is_some_and(|grants| grants.limited)
+                    .is_some_and(|grants| !grants.capped_ids.is_empty())
                 && let Some(body) = enable_openai_stream_usage(&substituted.body)
             {
                 substituted.body = body;
@@ -1800,6 +1839,7 @@ impl HyperionProxyHandler {
             injected: all_injected,
             metered_host,
             metered_lease_ids: authorized_leases.map_or_else(Vec::new, |grants| grants.ids),
+            budget_hold,
             aws_brokered: aws_was_brokered,
         });
 
@@ -1852,6 +1892,7 @@ impl HyperionProxyHandler {
                     inspector,
                     self.shared.lease_gate().clone(),
                     std::mem::take(&mut in_flight.metered_lease_ids),
+                    in_flight.budget_hold.take(),
                 )
             });
         let has_injected = !in_flight.injected.is_empty();

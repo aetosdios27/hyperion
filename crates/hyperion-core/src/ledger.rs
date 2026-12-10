@@ -7,6 +7,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token};
+use crate::lease_hold::{HoldStore, LeaseBudgetHold};
 use crate::protocol::{
     AuditEvent, EscalationDetail, EscalationStatus, EscalationSummary, PolicyAction,
 };
@@ -191,6 +192,9 @@ pub enum LedgerError {
 
     #[error("ledger lock poisoned")]
     LockPoisoned,
+
+    #[error("lease budget hold unavailable: {0}")]
+    BudgetHold(std::io::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +207,7 @@ pub struct LedgerCounts {
 #[derive(Debug)]
 pub struct AuditLedger {
     conn: Mutex<Connection>,
+    holds: HoldStore,
 }
 
 impl AuditLedger {
@@ -277,6 +282,7 @@ impl AuditLedger {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "
@@ -286,8 +292,11 @@ impl AuditLedger {
             PRAGMA busy_timeout = 5000;
             ",
         )?;
+        // Resolve symlinks so every process sharing the database locks the same files.
+        let holds = HoldStore::Files(std::fs::canonicalize(path).map_err(LedgerError::BudgetHold)?);
         let ledger = Self {
             conn: Mutex::new(conn),
+            holds,
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -298,6 +307,7 @@ impl AuditLedger {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let ledger = Self {
             conn: Mutex::new(conn),
+            holds: HoldStore::Memory(Default::default()),
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -1029,6 +1039,15 @@ impl AuditLedger {
             leases.push(decode_lease_row(row_res?)?);
         }
         Ok(leases)
+    }
+
+    /// Claims exclusive use of these leases' budgets until the returned hold is dropped.
+    /// Returns `Ok(None)` while another request, in this or any process, holds one of them.
+    pub fn try_hold_lease_budgets(
+        &self,
+        lease_ids: &[String],
+    ) -> Result<Option<LeaseBudgetHold>, LedgerError> {
+        self.holds.try_hold(lease_ids)
     }
 
     /// Charge every distinct lease that authorized a response in one transaction.

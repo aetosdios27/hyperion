@@ -1,7 +1,7 @@
 use http_body::Body as _;
 use http_body_util::{BodyExt, StreamBody};
 use hudsucker::Body;
-use hyperion_core::LlmUsageInspector;
+use hyperion_core::{LeaseBudgetHold, LlmUsageInspector};
 use tokio::task::JoinHandle;
 
 use crate::lease::LeaseGate;
@@ -13,6 +13,8 @@ pub(crate) struct ResponseMeter {
     inspector: Option<LlmUsageInspector>,
     gate: LeaseGate,
     lease_ids: Vec<String>,
+    /// Released only once this response's charge is committed.
+    budget_hold: Option<LeaseBudgetHold>,
 }
 
 impl ResponseMeter {
@@ -20,11 +22,13 @@ impl ResponseMeter {
         inspector: LlmUsageInspector,
         gate: LeaseGate,
         lease_ids: Vec<String>,
+        budget_hold: Option<LeaseBudgetHold>,
     ) -> Self {
         Self {
             inspector: Some(inspector),
             gate,
             lease_ids,
+            budget_hold,
         }
     }
 
@@ -35,11 +39,16 @@ impl ResponseMeter {
     }
 
     fn commit(&mut self, complete: bool) -> Option<JoinHandle<std::io::Result<()>>> {
-        let usage = self.inspector.take()?.finish(complete)?;
+        let inspector = self.inspector.take()?;
+        // With nothing to charge, returning early releases the hold.
+        let budget_hold = self.budget_hold.take();
+        let usage = inspector.finish(complete)?;
         let lease_ids = std::mem::take(&mut self.lease_ids);
         let gate = self.gate.clone();
         Some(tokio::task::spawn_blocking(move || {
-            gate.record_usage(&lease_ids, &usage)
+            let recorded = gate.record_usage(&lease_ids, &usage);
+            drop(budget_hold);
+            recorded
         }))
     }
 
