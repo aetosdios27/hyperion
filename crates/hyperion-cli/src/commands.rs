@@ -452,12 +452,7 @@ fn read_secret_value(
     let raw_secret: Zeroizing<String> = if let Some(val) = value {
         Zeroizing::new(val)
     } else if from_stdin {
-        let mut buf = Zeroizing::new(String::new());
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("failed to read secret value from stdin")?;
-        trim_trailing_newlines_in_place(&mut buf);
-        buf
+        read_stdin_secret(io::stdin().lock())?
     } else {
         // Before the prompt, so nobody types a secret into a terminal that would show it.
         term::ensure_hidden_input()?;
@@ -482,6 +477,24 @@ fn read_secret_value(
         .into());
     }
     Ok(raw_secret)
+}
+
+fn read_stdin_secret(stdin: impl Read) -> Result<Zeroizing<String>> {
+    const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
+
+    let mut raw = Zeroizing::new(Vec::new());
+    stdin
+        .take(MAX_STDIN_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .context("failed to read secret value from stdin")?;
+    if raw.len() > MAX_STDIN_SECRET_BYTES {
+        bail!("secret value from stdin exceeds the 64 KiB limit");
+    }
+    let content =
+        std::str::from_utf8(&raw).context("secret value from stdin is not valid UTF-8")?;
+    let mut secret = Zeroizing::new(content.to_owned());
+    trim_trailing_newlines_in_place(&mut secret);
+    Ok(secret)
 }
 
 fn cmd_secret_list(data_dir: &Path) -> Result<()> {
@@ -2027,8 +2040,27 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     ensure_initialized(data_dir, false)?;
 
+    let env_files = if args.strict {
+        strict_env_files(Path::new("."), &args.env_files)
+            .context(crate::sandbox::StrictSetupError)?
+    } else {
+        Vec::new()
+    };
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    if args.strict
+        && let Some(warning) = &loaded_env.auto_dotenv_warning
+    {
+        return Err(anyhow::Error::from(Hint::new(
+            format!(
+                "--strict could not load ./{} ({})",
+                warning.file.display(),
+                warning.reason
+            ),
+            "fix the dotenv file or pass --no-env-file to skip loading it",
+        ))
+        .context(crate::sandbox::StrictSetupError));
+    }
     report_env_load(&loaded_env);
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
@@ -2259,7 +2291,6 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     } else {
         &[]
     };
-    let env_files = loaded_env_files(&args.env_files, auto_env_loaded.as_deref());
     if args.strict && ssh_auth_sock.is_some() {
         // The per-run agent socket lives outside the sandbox's network namespace and Unix
         // sockets are filtered inside it, so the combination cannot work: refuse clearly.
@@ -2521,13 +2552,27 @@ impl StrictRun {
     }
 }
 
-/// The env files loaded for this run (explicit `--env-file`s, plus any auto-loaded dotenv).
-fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: Option<&Path>) -> Vec<PathBuf> {
+/// Select masks independently of which file was loaded, including with `--no-env-file`.
+fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = explicit.to_vec();
-    if let Some(auto_path) = auto_loaded_dotenv {
-        files.push(auto_path.to_path_buf());
+    for entry in fs::read_dir(cwd).context("strict sandbox: cannot scan cwd for dotenv files")? {
+        let entry = entry.context("strict sandbox: cannot enumerate dotenv files")?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if (name == b".env" || name.starts_with(b".env."))
+            && !matches!(name, b".env.example" | b".env.sample" | b".env.template")
+        {
+            let path = entry.path();
+            let metadata = fs::metadata(&path)
+                .with_context(|| format!("strict sandbox: cannot inspect {}", path.display()))?;
+            if metadata.is_file() {
+                files.push(path);
+            }
+        }
     }
-    files
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Verifies that the target executable exists before starting the MITM proxy, so typos and
@@ -3416,8 +3461,8 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{
-        NoDbGhosts, merge_no_proxy, rewrite_argv_pg_dsns, unusable_db_ghost_warnings,
-        with_shutdown_cancellation,
+        NoDbGhosts, merge_no_proxy, read_stdin_secret, rewrite_argv_pg_dsns,
+        unusable_db_ghost_warnings, with_shutdown_cancellation,
     };
 
     #[test]
@@ -3486,6 +3531,26 @@ mod tests {
         for secret in ["real-s3cret", "also-s3cret", "real_user", "db.internal"] {
             assert!(!all.contains(secret), "{all}");
         }
+    }
+
+    #[test]
+    fn oversized_stdin_secret_is_rejected_without_echoing_its_contents() {
+        use std::io::{Read, repeat};
+
+        let stdin = "private-test-value".as_bytes().chain(repeat(b'x'));
+        let error = read_stdin_secret(stdin).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "secret value from stdin exceeds the 64 KiB limit"
+        );
+    }
+
+    #[test]
+    fn stdin_secret_at_the_limit_is_accepted_and_trimmed() {
+        let mut stdin = vec![b'x'; 64 * 1024 - 2];
+        stdin.extend_from_slice(b"\r\n");
+        let secret = read_stdin_secret(stdin.as_slice()).unwrap();
+        assert_eq!(secret.as_bytes(), &stdin[..stdin.len() - 2]);
     }
 
     #[test]
@@ -3748,14 +3813,29 @@ mod tests {
     }
 
     #[test]
-    fn strict_hides_explicit_and_auto_loaded_env_files() {
-        let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
-        assert_eq!(super::loaded_env_files(&explicit, None), explicit);
-        let auto = super::loaded_env_files(&[], Some(std::path::Path::new(".env")));
-        assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
-        let auto_local = super::loaded_env_files(&[], Some(std::path::Path::new(".env.local")));
-        assert_eq!(auto_local, vec![std::path::PathBuf::from(".env.local")]);
-        assert!(super::loaded_env_files(&[], None).is_empty());
+    fn strict_discovers_all_dotenv_masks_independently_of_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+        ] {
+            std::fs::write(cwd.join(name), "malformed").unwrap();
+        }
+        let explicit = cwd.join("secrets");
+        assert_eq!(
+            super::strict_env_files(cwd, std::slice::from_ref(&explicit)).unwrap(),
+            [
+                cwd.join(".env"),
+                cwd.join(".env.local"),
+                cwd.join(".env.production"),
+                explicit
+            ]
+        );
     }
 
     #[test]
