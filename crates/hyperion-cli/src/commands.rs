@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,6 +40,7 @@ use crate::mcp::run_stdio_mcp_server;
 use crate::popup::{ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::prompt::run_prompt_standalone;
 use crate::pty::{PtyRunConfig, run_child_in_pty};
+use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
     acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
@@ -548,21 +549,12 @@ fn cmd_secret_export(data_dir: &Path, raw_name: &str) -> Result<()> {
     }
 
     let (name, placeholder) = normalize_secret_name(raw_name)?;
-    let (tty_input, mut tty_output) = export_terminal()?;
-    write!(
-        tty_output,
-        "Export real value of {name} to stdout? Type 'yes' to confirm: "
-    )
-    .and_then(|()| tty_output.flush())
-    .context("could not prompt on the controlling terminal")?;
-
-    let mut answer = Vec::new();
-    io::BufReader::new(tty_input.take(5))
-        .read_until(b'\n', &mut answer)
-        .context("could not read confirmation from the controlling terminal")?;
-    if !matches!(answer.as_slice(), b"yes\n" | b"yes\r\n") {
-        bail!("secret export was not confirmed");
-    }
+    confirm_reveal(
+        controlling_terminal,
+        "secret export",
+        "printed to stdout",
+        &[&name],
+    )?;
 
     // Use an unbuffered handle so stdout's line buffer cannot retain a copy of the secret.
     #[cfg(unix)]
@@ -584,41 +576,6 @@ fn cmd_secret_export(data_dir: &Path, raw_name: &str) -> Result<()> {
     let result = stdout.write_all(secret.expose().as_bytes());
     drop(secret); // SecretValue zeroizes its buffer on drop, including on write failure.
     result.context("could not write secret to stdout")
-}
-
-fn export_terminal() -> Result<(fs::File, fs::File)> {
-    const REQUIRED: &str = "secret export requires an interactive controlling terminal";
-    #[cfg(unix)]
-    {
-        use rustix::process::getpgrp;
-        use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
-
-        let tty = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .context(REQUIRED)?;
-        if tcgetpgrp(&tty).context(REQUIRED)? != getpgrp() {
-            bail!("{REQUIRED} in the foreground");
-        }
-        tcflush(&tty, QueueSelector::IFlush).context(REQUIRED)?;
-        let output = tty.try_clone().context(REQUIRED)?;
-        Ok((tty, output))
-    }
-    #[cfg(windows)]
-    {
-        let input = fs::File::open("CONIN$").context(REQUIRED)?;
-        let output = fs::OpenOptions::new()
-            .write(true)
-            .open("CONOUT$")
-            .context(REQUIRED)?;
-        if !input.is_terminal() || !output.is_terminal() {
-            bail!("{REQUIRED}");
-        }
-        Ok((input, output))
-    }
-    #[cfg(not(any(unix, windows)))]
-    bail!("{REQUIRED}");
 }
 
 fn cmd_notify(data_dir: &Path, args: NotifyArgs) -> Result<()> {

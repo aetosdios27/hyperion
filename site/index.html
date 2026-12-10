@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hyperion (runhyperion.dev) — Local Rust Wire Firewall &amp; Secret Isolation Runtime</title>
-  <meta name="description" content="Hyperion (runhyperion.dev, CLI: hyp) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Agents and CLIs only hold fake HYP_GHOST_* keys; real secrets are injected on the wire outside the process, scrubbed from responses, and destructive calls freeze mid-flight until you approve.">
+  <meta name="description" content="Hyperion (runhyperion.dev, CLI: hyp) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Agents and CLIs are handed fake HYP_GHOST_* keys; real secrets are injected on the wire outside the process, scrubbed from responses, and destructive calls freeze mid-flight until you approve.">
   <meta name="theme-color" content="#09090B">
   <meta name="color-scheme" content="dark">
   <link rel="canonical" href="https://runhyperion.dev/">
@@ -42,7 +42,7 @@
         "alternateName": ["hyp", "Hyperion CLI", "runhyperion.dev"],
         "url": "https://runhyperion.dev/",
         "mainEntityOfPage": "https://runhyperion.dev/",
-        "description": "Hyperion (runhyperion.dev) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Untrusted processes and AI coding agents only hold HYP_GHOST_* placeholder tokens; real credentials are swapped on the wire outside the process, scrubbed from responses, and destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until a human approves.",
+        "description": "Hyperion (runhyperion.dev) is a single-binary, local-first Rust wire firewall and secret isolation runtime. Untrusted processes and AI coding agents are handed HYP_GHOST_* placeholder tokens; real credentials are swapped on the wire outside the process, scrubbed from responses, and destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until a human approves.",
         "applicationCategory": "DeveloperApplication, SecurityApplication",
         "operatingSystem": "Linux, macOS, Windows",
         "softwareVersion": "0.4.0",
@@ -87,7 +87,7 @@
             "name": "What is Hyperion (runhyperion.dev)?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Hyperion (runhyperion.dev, CLI: hyp) is an open-source, Apache-2.0 single-binary local Rust wire firewall and secret isolation runtime. It runs locally on your machine with no cloud account or telemetry, keeping real secrets off disk and out of untrusted processes while pausing destructive outbound requests for human approval."
+              "text": "Hyperion (runhyperion.dev, CLI: hyp) is an open-source, Apache-2.0 single-binary local Rust wire firewall and secret isolation runtime. It runs locally on your machine with no cloud account or telemetry, keeping real secrets out of .env files and agent environments while pausing destructive outbound requests for human approval."
             }
           },
           {
@@ -125,7 +125,7 @@
   <noscript>
     <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
       <h1>Hyperion (runhyperion.dev) — Local Rust Wire Firewall &amp; Secret Isolation Runtime</h1>
-      <p>Single-binary, local-first Rust wire firewall for AI coding agents and CLIs. Processes only hold <code>HYP_GHOST_*</code> placeholder credentials; real secrets are swapped on the wire outside the process and scrubbed from responses, while destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until you approve.</p>
+      <p>Single-binary, local-first Rust wire firewall for AI coding agents and CLIs. Processes are handed <code>HYP_GHOST_*</code> placeholder credentials; real secrets are swapped on the wire outside the process and scrubbed from responses, while destructive HTTP, Postgres, Redis, Git, AWS SigV4, and SSH calls freeze mid-flight until you approve.</p>
       <h2>Install &amp; Run</h2>
       <pre><code>curl -fsSL https://runhyperion.dev/install.sh | sh
 hyp env ghost

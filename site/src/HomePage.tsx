@@ -37,9 +37,10 @@ export function HomePage() {
           title="Real API calls. Zero real keys."
           lede={
             <p>
-              Prefix your command with <code className="ic">hyp</code>. Your agent only sees{" "}
+              Prefix your command with <code className="ic">hyp</code>. Your agent is handed{" "}
               <code className="ic">HYP_GHOST_*</code> placeholders. Hyperion injects the real key only for its intended
-              host, strips it from every response, and pauses destructive calls until you say go.
+              host, strips it from every response, and pauses destructive calls until you say go. To also keep the agent out of the vault, run it with{" "}
+              <code className="ic">hyp -S</code> (Linux, macOS).
             </p>
           }
         >

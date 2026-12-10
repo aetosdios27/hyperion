@@ -24,7 +24,7 @@ export const TIERS = [
   {
     cmd: "hyp run",
     where: "Linux · macOS · Windows",
-    body: "Real keys stay out of the agent's environment, prompts and logs, and anything your policy names waits for you. A hostile process running as you can still read your files or open sockets that ignore HTTP_PROXY.",
+    body: "Real keys stay out of the agent's environment, files and wire traffic, and anything your policy names waits for you. A hostile process running as you can still read your files, reach the vault or open sockets that ignore HTTP_PROXY.",
   },
   {
     cmd: "hyp run --strict",
@@ -117,7 +117,7 @@ export const GROUPS: readonly { title: string; items: readonly Feature[] }[] = [
       { name: "--ssh-agent", body: "A private per-run socket. Signatures auto-approve only for verified, allowlisted hosts; the rest freeze." },
       { name: "hyp policy trust", body: "A repo-local hyperion.toml is pinned by SHA-256. Change it and Hyperion fails closed until you re-trust." },
       { name: "hyp mcp", body: "Notify-only. It lists what's frozen and has no decide path, so the agent can't approve itself." },
-      { name: "hyp --push", body: "Single-request high-risk wire swap for deploy CLIs (fly, vercel, wrangler), frozen until approved. hyp secret export is strictly TTY-gated." },
+      { name: "hyp --push", body: "Single-request high-risk wire swap for deploy CLIs (fly, vercel, wrangler), frozen until approved. hyp secret export asks for confirmation at your terminal." },
       { name: "terminal drawer", body: "Destructive approvals require typing yes+Enter, guarded by a 150ms paste delay and scrubbed CONNECT/TOFU/edit previews." },
       { name: "hyp uninstall", body: "Removes the CA, vault, keyring entries, shell hooks and binaries. --dry-run shows every path first." },
     ],

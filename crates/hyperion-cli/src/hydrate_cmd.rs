@@ -40,6 +40,7 @@ use tokio::process::Command as TokioCommand;
 use zeroize::Zeroizing;
 
 use crate::lease_cmd::parse_lease_ttl;
+use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::{
     acquire_daemon_exclusion_lock, acquire_vault_lock, ensure_data_dir, load_policy_engine,
     normalize_secret_name, open_vault,
@@ -153,6 +154,10 @@ pub struct EnvHydrateArgs {
 /// into a TTL-bounded `.hyp-lease` bundle addressed to the recipient's SSH public key(s), and
 /// writes the ciphertext to `args.out`.
 pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
+    // The caller picks the recipient, so a bundle is a way to read the vault.
+    if std::env::var_os("HYPERION_ACTIVE").is_some_and(|v| v == "1") {
+        bail!("sharing secrets is disabled inside a Hyperion-managed session");
+    }
     let raw_recipient = args
         .recipient
         .as_deref()
@@ -205,6 +210,17 @@ pub async fn run_lease_share(dir: &Path, args: LeaseShareArgs) -> Result<()> {
             "no secrets to share — ghost your .env first (`hyp env ghost`) or pass `--keys KEY1,KEY2`"
         );
     }
+
+    let names: Vec<&str> = normalized_keys
+        .iter()
+        .map(|(env_key, _)| env_key.as_str())
+        .collect();
+    confirm_reveal(
+        controlling_terminal,
+        "env share",
+        &format!("encrypted for {recipient}, who can decrypt it"),
+        &names,
+    )?;
 
     let now_ms = current_unix_ms()?;
     let ttl_ms = i64::try_from(args.ttl.as_millis())

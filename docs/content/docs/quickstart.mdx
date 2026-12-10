@@ -58,6 +58,8 @@ hyp -S <cmd>                     # --strict: kernel-enforced Linux/macOS sandbox
 hyp --scope github:read gh api repos/OWNER/REPO/pulls
 ```
 
+In default mode Hyperion keeps real keys out of the agent's environment, files and wire traffic, but a determined agent running as your user can still reach the vault; `hyp -S` is what enforces the boundary.
+
 Replace `OWNER/REPO` with your repository. The `github:read` scope permits GET, HEAD, and OPTIONS. The pull request example uses a REST GET because `gh pr list` sends a GraphQL POST.
 
 On first run, Hyperion:
