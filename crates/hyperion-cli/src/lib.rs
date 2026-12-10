@@ -18,6 +18,7 @@ pub mod popup;
 pub mod prompt;
 pub mod pty;
 pub mod redis_ghost;
+mod reveal;
 pub mod sandbox;
 pub mod sandbox_macos;
 pub mod sandbox_net;

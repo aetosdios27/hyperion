@@ -7,7 +7,7 @@ description: Use Hyperion (`hyp` / `hyperion`) to run AI coding agents and CLIs 
 
 Hyperion is a single-binary, local-first zero-trust proxy between AI coding agents and the network.
 
-- **Ghost Credentials:** Agents only ever hold `HYP_GHOST_*` placeholders in memory and environment variables. Hyperion swaps in the real secret on the wire — pinned strictly to its intended host — and scrubs credentials injected into a request from its corresponding response to prevent reflection.
+- **Ghost Credentials:** Wrapped agents are handed `HYP_GHOST_*` placeholders in environment variables; in default mode a process running as the same user can still reach the vault, and `hyp -S` (`--strict`) is what enforces the boundary. Hyperion swaps in the real secret on the wire — pinned strictly to its intended host — and scrubs credentials injected into a request from its corresponding response to prevent reflection.
 - **Freeze-and-Escalate:** Policy-matched HTTP requests, PostgreSQL statements (`DROP`, `TRUNCATE`, `DELETE`), Redis commands (`FLUSHALL`, `FLUSHDB`), and Git pushes freeze mid-flight until a human approves, denies, or edits the exact payload.
 - **Fail-Closed:** If policy evaluation fails, a lease expires, a spend cap is exceeded, or an escalation times out, Hyperion denies the request.
 

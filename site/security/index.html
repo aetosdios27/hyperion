@@ -43,7 +43,7 @@
   <noscript>
     <main style="max-width: 720px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
       <h1>Hyperion security</h1>
-      <p>In default mode the agent never holds a real key and cannot send a policy-matched request without you. It can still read files your user can read. <code>hyp run --strict</code> closes that gap on Linux and macOS.</p>
+      <p>In default mode Hyperion keeps real keys out of the agent's environment, files and wire traffic, and holds policy-matched requests until you answer. A determined agent running as your user can still read your files and reach the vault. <code>hyp run --strict</code> closes that gap on Linux and macOS.</p>
       <p>The full threat model is in <a href="https://github.com/aetosdios27/hyperion/blob/main/SECURITY.md">SECURITY.md</a>. Report vulnerabilities privately at <a href="https://github.com/aetosdios27/hyperion/security/advisories/new">GitHub Security Advisories</a>.</p>
     </main>
   </noscript>

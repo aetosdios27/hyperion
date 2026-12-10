@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -971,6 +974,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
     assert!(again_stdout.contains(".env unchanged"), "{again_stdout}");
 }
 
+#[cfg(unix)]
 #[test]
 fn env_unghost_explicit_keys_allow_secret_and_fail_closed() {
     use hyperion_core::SecretVault;
@@ -1088,7 +1092,11 @@ MISSING_TOKEN=HYP_GHOST_MISSING_TOKEN
             .contains(openai_secret)
     );
 
-    let out = run(&["OPENAI_API_KEY", "--allow-secret"]);
+    // Restoring a secret is confirmed on the controlling terminal.
+    let mut restore = cli_cmd(home_dir.path(), project_dir.path());
+    restore.args(["env", "unghost", "--file", ".env.local"]);
+    restore.args(["OPENAI_API_KEY", "--allow-secret"]);
+    let out = support::run_on_terminal(&restore, "reveal");
     assert!(
         out.status.success(),
         "{}",

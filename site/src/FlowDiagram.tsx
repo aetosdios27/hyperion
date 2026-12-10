@@ -75,7 +75,7 @@ function caption(s: State): { step: number; text: string } {
       case "upstream":
         return { step: 3, text: "The real key is swapped in on the wire, for api.stripe.com and nothing else." };
       default:
-        return { step: 4, text: "The reply is scrubbed on the way back. The agent never holds the real key." };
+        return { step: 4, text: "The reply is scrubbed on the way back. The agent was only handed the placeholder." };
     }
   }
   switch (s.phase) {

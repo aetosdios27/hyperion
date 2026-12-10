@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
+use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::open_vault;
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
 
@@ -1041,10 +1042,22 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         )
     })?;
 
-    let restores_secret = plan
+    let secret_keys: Vec<&str> = plan
         .actions
         .iter()
-        .any(|a| matches!(a, UnghostLineAction::RestoredSecret { .. }));
+        .filter(|a| matches!(a, UnghostLineAction::RestoredSecret { .. }))
+        .map(UnghostLineAction::key)
+        .collect();
+    let restores_secret = !secret_keys.is_empty();
+    if restores_secret {
+        // The locks stay held so the confirmed plan is exactly what gets written.
+        confirm_reveal(
+            controlling_terminal,
+            "env unghost --allow-secret",
+            &format!("written in plaintext to {}", args.path.display()),
+            &secret_keys,
+        )?;
+    }
 
     if plan.changed {
         atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), restores_secret)?;

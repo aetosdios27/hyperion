@@ -333,7 +333,8 @@ pub enum EnvCommand {
     ///
     /// --config restores every ghosted key whose real value looks like plain config (for
     /// example PORT=HYP_GHOST_PORT back to PORT=3000). Naming keys restores exactly those;
-    /// restoring a value that looks like a secret also needs --allow-secret.
+    /// restoring a value that looks like a secret also needs --allow-secret and a confirmation
+    /// typed at your terminal.
     Unghost(EnvUnghostArgs),
 
     /// Show which .env keys are ghosted, missing from the vault, exposed secrets, or plain config.

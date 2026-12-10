@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -50,6 +53,7 @@ fn open_isolated_vault(home: &Path) -> ExpiryCheckingVault<EncryptedFileVault> {
     ExpiryCheckingVault::new(file_vault, expiries)
 }
 
+#[cfg(unix)]
 #[test]
 fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
     let key_dir = tempdir().expect("tempdir for ssh keys");
@@ -107,23 +111,22 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
 
     // 2. Sender exports an age-encrypted TTL lease bundle.
     let bundle_path = project_dir.path().join("team.hyp-lease");
-    let share_out = cli_cmd(sender_home.path(), project_dir.path())
-        .args([
-            "lease",
-            "share",
-            "--keys",
-            "STRIPE_API_KEY,INTERNAL_API_TOKEN",
-            "--identity",
-            privkey_path.to_str().expect("utf8 privkey path"),
-            "--to",
-            pubkey_path.to_str().expect("utf8 pubkey path"),
-            "--ttl",
-            "1h",
-            "--out",
-            bundle_path.to_str().expect("utf8 bundle path"),
-        ])
-        .output()
-        .expect("run hyperion lease share");
+    let mut share = cli_cmd(sender_home.path(), project_dir.path());
+    share.args([
+        "lease",
+        "share",
+        "--keys",
+        "STRIPE_API_KEY,INTERNAL_API_TOKEN",
+        "--identity",
+        privkey_path.to_str().expect("utf8 privkey path"),
+        "--to",
+        pubkey_path.to_str().expect("utf8 pubkey path"),
+        "--ttl",
+        "1h",
+        "--out",
+        bundle_path.to_str().expect("utf8 bundle path"),
+    ]);
+    let share_out = support::run_on_terminal(&share, "reveal");
     assert!(
         share_out.status.success(),
         "lease share failed: {}",
