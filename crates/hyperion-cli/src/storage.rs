@@ -626,7 +626,7 @@ pub fn load_env_file_vault(
         return Ok((std::sync::Arc::from(base_vault), Vec::new(), Vec::new()));
     }
 
-    let staged = stage_env_files(env_files)?;
+    let staged = stage_env_files(env_files, DotenvSource::Explicit)?;
     let composite = CompositeVault::new(staged.vault, base_vault);
     Ok((
         std::sync::Arc::new(composite),
@@ -668,7 +668,7 @@ pub fn load_env_file_vault_with_auto(
     };
 
     if !env_files.is_empty() {
-        let staged = stage_env_files(env_files)?;
+        let staged = stage_env_files(env_files, DotenvSource::Explicit)?;
         return Ok(loaded(staged, base_vault, None));
     }
     if no_env_file {
@@ -683,7 +683,7 @@ pub fn load_env_file_vault_with_auto(
             ..nothing_loaded(base_vault)
         });
     };
-    match stage_env_files(std::slice::from_ref(&auto_path)) {
+    match stage_env_files(std::slice::from_ref(&auto_path), DotenvSource::RegularFile) {
         Ok(staged) if staged.bindings.is_empty() && staged.config_env.is_empty() => {
             Ok(nothing_loaded(base_vault))
         }
@@ -726,14 +726,53 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
     ) || upper.starts_with("HYPERION_")
 }
 
-pub(crate) fn read_dotenv_file(file: fs::File, path: &Path) -> Result<Zeroizing<String>> {
+/// What a dotenv path may point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DotenvSource {
+    /// A regular file: auto-detected dotenv files, and every file `hyp env` inspects or
+    /// rewrites.
+    RegularFile,
+    /// A path the user passed as `--env-file`: also a pipe (`<(op inject ...)`) or a character
+    /// device (`/dev/stdin`).
+    Explicit,
+}
+
+impl DotenvSource {
+    fn accepts(self, kind: fs::FileType) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if self == Self::Explicit && (kind.is_fifo() || kind.is_char_device()) {
+                return true;
+            }
+        }
+        kind.is_file()
+    }
+
+    fn expected(self) -> &'static str {
+        match self {
+            Self::RegularFile => "a regular file",
+            Self::Explicit => "a regular file, pipe or character device",
+        }
+    }
+}
+
+pub(crate) fn read_dotenv_file(
+    file: fs::File,
+    path: &Path,
+    source: DotenvSource,
+) -> Result<Zeroizing<String>> {
     const MAX_DOTENV_BYTES: usize = 4 * 1024 * 1024;
 
     let metadata = file
         .metadata()
         .with_context(|| format!("failed to inspect dotenv file {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("dotenv file {} must be a regular file", path.display());
+    if !source.accepts(metadata.file_type()) {
+        bail!(
+            "dotenv file {} must be {}",
+            path.display(),
+            source.expected()
+        );
     }
 
     let mut raw = Zeroizing::new(Vec::new());
@@ -755,7 +794,7 @@ struct StagedEnv {
     sources: EnvSources,
 }
 
-fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
+fn stage_env_files(env_files: &[PathBuf], source_kind: DotenvSource) -> Result<StagedEnv> {
     enum StagedEntry {
         Ghost(String),
         Plaintext {
@@ -774,15 +813,16 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
-        {
+        if source_kind == DotenvSource::RegularFile {
             use std::os::unix::fs::OpenOptionsExt;
-            // Opening a FIFO without this flag can block before we can check its type.
+            // Opening a FIFO without this flag can block before we can check its type. An
+            // explicit pipe must block, so a slow writer is waited for rather than cut off.
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
         let file = options
             .open(path)
             .with_context(|| format!("failed to read --env-file {}", path.display()))?;
-        let raw = read_dotenv_file(file, path)?;
+        let raw = read_dotenv_file(file, path, source_kind)?;
         let parsed = parse_dotenv_entries(&raw).map_err(|err| {
             anyhow::anyhow!(describe_parse_error(path, &err))
                 .context(format!("failed to parse --env-file {}", path.display()))
@@ -1075,19 +1115,80 @@ fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Resu
 mod tests {
     use super::*;
 
+    fn stage_error(path: &Path, source: DotenvSource) -> String {
+        let error = stage_env_files(&[path.to_path_buf()], source)
+            .map(drop)
+            .expect_err("staging must fail");
+        format!("{error:#}")
+    }
+
     #[test]
     fn stage_env_files_rejects_oversized_dotenv() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(4 * 1024 * 1024 + 1).unwrap();
-        let error = stage_env_files(&[file.path().to_path_buf()])
-            .map(drop)
-            .expect_err("staging must reject an oversized dotenv file");
-        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
+        let error = stage_error(file.path(), DotenvSource::Explicit);
+        assert!(error.contains("exceeds the 4 MiB limit"), "{error}");
+    }
+
+    /// A FIFO that receives `content` once a reader opens it.
+    #[cfg(unix)]
+    fn fed_fifo(dir: &Path, content: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let fifo = dir.join("env.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut pipe = OpenOptions::new().write(true).open(path).unwrap();
+            // Fails with a broken pipe once an over-limit reader gives up.
+            let _ = pipe.write_all(&content);
+        });
+        (fifo, writer)
     }
 
     #[cfg(unix)]
     #[test]
-    fn stage_env_files_rejects_non_regular_dotenv_paths() {
+    fn stage_env_files_reads_an_explicit_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, writer) = fed_fifo(dir.path(), b"PORT=3000\nAPI_KEY=from-a-pipe\n".to_vec());
+        let staged = stage_env_files(&[fifo], DotenvSource::Explicit).expect("read the FIFO");
+        writer.join().unwrap();
+        assert_eq!(staged.config_env.len(), 1);
+        assert_eq!(staged.bindings.len(), 1);
+        let secret = staged.vault.get("HYP_GHOST_API_KEY").unwrap();
+        assert_eq!(secret.expose(), "from-a-pipe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_env_files_caps_an_explicit_fifo_and_character_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, writer) = fed_fifo(dir.path(), vec![b'#'; 4 * 1024 * 1024 + 1]);
+        for path in [fifo, PathBuf::from("/dev/zero")] {
+            let error = stage_error(&path, DotenvSource::Explicit);
+            assert!(error.contains("exceeds the 4 MiB limit"), "{error}");
+        }
+        writer.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_env_files_rejects_directories_and_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        for source in [DotenvSource::Explicit, DotenvSource::RegularFile] {
+            let error = stage_error(dir.path(), source);
+            assert!(error.contains("must be a regular file"), "{error}");
+        }
+        let socket = dir.path().join("env.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        stage_error(&socket, DotenvSource::Explicit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_detected_dotenv_must_be_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join(".env");
         let status = std::process::Command::new("mkfifo")
@@ -1095,12 +1196,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        for path in [dir.path().to_path_buf(), fifo] {
-            let error = stage_env_files(&[path])
-                .map(drop)
-                .expect_err("staging must reject a non-regular dotenv file");
-            assert!(error.to_string().contains("must be a regular file"));
-        }
+        // No writer: this must fail at once instead of waiting for one.
+        let error = stage_error(&fifo, DotenvSource::RegularFile);
+        assert!(error.contains("must be a regular file"), "{error}");
     }
 
     #[test]

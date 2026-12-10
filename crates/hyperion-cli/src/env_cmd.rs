@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
 use crate::reveal::{confirm_reveal, controlling_terminal};
-use crate::storage::{open_vault, read_dotenv_file};
+use crate::storage::{DotenvSource, open_vault, read_dotenv_file};
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
 
 // ---------------------------------------------------------------------------------------
@@ -1219,7 +1219,7 @@ fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
             return Err(err).with_context(|| format!("failed to open {}", path.display()));
         }
     };
-    read_dotenv_file(file, path)
+    read_dotenv_file(file, path, DotenvSource::RegularFile)
 }
 
 /// Builds a [`GhostPlan`] for `filter` without side effects.
