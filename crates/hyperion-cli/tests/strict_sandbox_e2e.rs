@@ -1151,6 +1151,22 @@ fn run_strict_refuses_sockets_and_protected_files_as_stdio() {
         );
         assert!(!marker.exists(), "{what}: the agent ran");
     }
+    // A socket as stdin (some agent harnesses) is refused with the way out.
+    let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .stdin(OwnedFd::from(sock))
+        .output()
+        .expect("run --strict");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(SANDBOX_SETUP_FAILED_EXIT))
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("stdin is a socket"), "{stderr}");
+    assert!(stderr.contains("</dev/null"), "{stderr}");
+    assert!(!marker.exists(), "socket stdin: the agent ran");
     // A plain file outside protected paths is fine.
     let ok = fs::File::create(work.path().join("out.log")).expect("file");
     let out = cli_cmd(home.path(), work.path())
@@ -1166,6 +1182,49 @@ fn run_strict_refuses_sockets_and_protected_files_as_stdio() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(marker.exists());
+}
+
+#[test]
+fn run_strict_works_when_hyperion_home_exceeds_the_unix_socket_limit() {
+    if !strict_or_skip("run_strict_works_when_hyperion_home_exceeds_the_unix_socket_limit") {
+        return;
+    }
+    let root = tempdir().expect("root");
+    let home = root.path().join("a".repeat(70)).join("b".repeat(70));
+    fs::create_dir_all(&home).expect("deep home");
+    assert!(home.as_os_str().len() > 110);
+    let work = tempdir().expect("work");
+    let set = cli_cmd(&home, work.path())
+        .args(["secret", "set", "REDIS_URL", "--value"])
+        .arg("redis://app:real-password@127.0.0.1:1/0")
+        .output()
+        .expect("secret set");
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let out = cli_cmd(&home, work.path())
+        .args(["run", "--no-pty", "--strict", "-s", "REDIS_URL=REDIS_URL"])
+        .arg("--")
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_REDIS_ENV", "REDIS_URL")
+        .env("HYP_PROBE_SECRET_FILE", home.join("ca-key.pem"))
+        .env("HYP_PROBE_LIST_DIR", &home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Both forwarded listeners are reachable; the deep data dir stays hidden.
+    assert_eq!(probe_result(&out, "connect_allowed"), "ok");
+    assert_eq!(probe_result(&out, "ghost_redis"), "ok");
+    assert_eq!(probe_result(&out, "read_secret"), "denied");
+    assert_eq!(probe_result(&out, "list_home"), "denied");
 }
 
 #[test]

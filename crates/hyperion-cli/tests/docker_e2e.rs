@@ -728,3 +728,67 @@ exit 0
         "the lease must still be revoked when the container cannot be stopped"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn database_bindings_warn_before_docker_and_leased_runs() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    for (name, value) in [
+        ("DATABASE_URL", "postgres://u:pg-s3cret@db.invalid/app"),
+        ("REDIS_URL", "redis://u:redis-s3cret@cache.invalid:6379/0"),
+    ] {
+        let out = cli_cmd(&home)
+            .args(["secret", "set", name, "--value", value])
+            .output()
+            .expect("secret set");
+        assert!(out.status.success(), "secret set failed");
+    }
+    let fake_docker = dir.path().join("fake-docker");
+    write_executable_script(&fake_docker, "#!/bin/sh\nexit 0\n");
+    let bindings = [
+        "-s",
+        "DATABASE_URL=DATABASE_URL",
+        "-s",
+        "REDIS_URL=REDIS_URL",
+    ];
+
+    let docker = cli_cmd(&home)
+        .current_dir(dir.path())
+        .args(["docker", "run", "--lease-scope", "github:read"])
+        .args(["--control-addr", "127.0.0.1:0"])
+        .args(bindings)
+        .arg("--docker-bin")
+        .arg(&fake_docker)
+        .args(["--", "--rm", "alpine:3.20", "true"])
+        .output()
+        .expect("docker run");
+    let leased = cli_cmd(&home)
+        .current_dir(dir.path())
+        .args(["run", "--no-pty", "--scope", "github:read"])
+        .args([
+            "--proxy-addr",
+            "127.0.0.1:0",
+            "--control-addr",
+            "127.0.0.1:0",
+        ])
+        .args(bindings)
+        .args(["--", "true"])
+        .output()
+        .expect("run --scope");
+
+    for (what, out, wording) in [
+        ("docker", docker, "under `hyp docker run`"),
+        ("leased", leased, "with --scope"),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}: {stderr}");
+        for line in [
+            format!("DATABASE_URL will not connect: Ghost Postgres does not run {wording}"),
+            format!("REDIS_URL will not connect: Ghost Redis does not run {wording}"),
+        ] {
+            assert_eq!(stderr.matches(&line).count(), 1, "{what}: {stderr}");
+        }
+        assert!(!stderr.contains("s3cret"), "{what} leaked a secret");
+    }
+}

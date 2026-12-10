@@ -30,9 +30,9 @@ use zeroize::Zeroizing;
 
 use crate::cli::{DockerArgs, DockerCommand, DockerRunArgs};
 use crate::commands::{
-    DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS,
+    DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS, NoDbGhosts,
     display_command, ensure_initialized, exit_code_from_status, start_daemon_with_options,
-    warn_auto_dotenv,
+    warn_auto_dotenv, warn_unusable_db_ghosts,
 };
 use crate::gateway_cmd::validate_public_url;
 use crate::lease_cmd::SessionLease;
@@ -302,6 +302,8 @@ pub async fn cmd_docker_run(
             secret_env_bindings.push((env_var, placeholder));
         }
     }
+
+    warn_unusable_db_ghosts(NoDbGhosts::Docker, &secret_env_bindings, &vault);
 
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);

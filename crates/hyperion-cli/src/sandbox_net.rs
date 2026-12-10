@@ -96,6 +96,51 @@ pub fn check_socket_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The name to `bind` / `connect` a forward socket by. On Linux it goes through an open
+/// descriptor of the forward directory (`/proc/self/fd/<n>/<addr>.sock`), so it fits
+/// `sun_path` however deep `HYPERION_HOME` is, while the socket itself stays inside that
+/// directory (hidden from the agent). The path is only valid while this value is alive.
+#[cfg(unix)]
+pub struct ForwardSocket {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    _dir: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl ForwardSocket {
+    pub fn open(dir: &Path, addr: SocketAddr) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let (fd, base) = {
+            use std::os::fd::AsRawFd;
+
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(dir, flags, Mode::empty()).map_err(|e| {
+                anyhow::anyhow!(
+                    "strict sandbox: cannot open the forward socket directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            let base = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+            (fd, base)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let base = dir.to_path_buf();
+        let path = forward_socket_path(&base, addr);
+        check_socket_path(&path)?;
+        Ok(Self {
+            path,
+            #[cfg(target_os = "linux")]
+            _dir: fd,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Human explanation of why unprivileged user namespaces are unavailable, from sysctls.
 pub fn userns_diagnosis() -> Option<String> {
     let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
@@ -194,8 +239,8 @@ mod linux {
     use anyhow::{Result, anyhow, bail};
 
     use super::{
-        MAX_FORWARD_CONNECTIONS, check_socket_path, forward_socket_path, parse_netlink_ack,
-        simulated_unavailable, userns_diagnosis,
+        ForwardSocket, MAX_FORWARD_CONNECTIONS, parse_netlink_ack, simulated_unavailable,
+        userns_diagnosis,
     };
 
     const RTM_NEWLINK: u16 = 16;
@@ -307,8 +352,7 @@ mod linux {
         };
         let active = Arc::new(AtomicUsize::new(0));
         for addr in addrs {
-            let sock = forward_socket_path(dir, *addr);
-            check_socket_path(&sock)?;
+            let sock = ForwardSocket::open(dir, *addr)?;
             let listener = TcpListener::bind(addr)
                 .map_err(|e| anyhow!("strict sandbox: cannot bind forwarder on {addr}: {e}"))?;
             let active = Arc::clone(&active);
@@ -320,7 +364,7 @@ mod linux {
         Ok(())
     }
 
-    fn accept_loop(listener: &TcpListener, sock: &Path, active: &Arc<AtomicUsize>) {
+    fn accept_loop(listener: &TcpListener, sock: &ForwardSocket, active: &Arc<AtomicUsize>) {
         for conn in listener.incoming() {
             let Ok(tcp) = conn else { continue };
             if active.fetch_add(1, Ordering::SeqCst) >= MAX_FORWARD_CONNECTIONS {
@@ -328,7 +372,8 @@ mod linux {
                 let _ = tcp.shutdown(Shutdown::Both);
                 continue;
             }
-            let sock = sock.to_path_buf();
+            // The accept loop never returns, so its directory descriptor outlives this name.
+            let sock = sock.path().to_path_buf();
             let active_conn = Arc::clone(active);
             let spawned = std::thread::Builder::new()
                 .name("hyperion-fwd-conn".to_owned())

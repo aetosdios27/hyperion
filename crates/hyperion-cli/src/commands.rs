@@ -1617,13 +1617,9 @@ pub(crate) async fn start_daemon_with_options(
     // Per-run Ghost Postgres listener: ephemeral loopback port, a random per-run password, and
     // only the DSNs this run was granted. Public placeholder names never authenticate. Leased
     // runs get no listener until SQL sessions enforce lease scope/expiry/revocation.
-    let (pg_proxies, session_pg_token) = if params.pg_grants.is_empty() || params.gateway {
-        (Vec::new(), None)
-    } else if params.session_lease_id.is_some() {
-        anstream::eprintln!(
-            "  {} Ghost Postgres is disabled for --scope runs; database URLs will not connect",
-            paint(WARN, "!")
-        );
+    // `warn_unusable_db_ghosts` has already told the user.
+    let no_db_ghosts = params.gateway || params.session_lease_id.is_some();
+    let (pg_proxies, session_pg_token) = if params.pg_grants.is_empty() || no_db_ghosts {
         (Vec::new(), None)
     } else {
         // One listener (own port, own `hyp_ghost_<id>` user) per granted DSN, so routing never
@@ -1664,13 +1660,7 @@ pub(crate) async fn start_daemon_with_options(
     };
 
     // Per-run Ghost Redis listeners, with the same gating as Ghost Postgres.
-    let redis_ghosts = if params.redis_grants.is_empty() || params.gateway {
-        crate::redis_ghost::RedisGhosts::default()
-    } else if params.session_lease_id.is_some() {
-        anstream::eprintln!(
-            "  {} Ghost Redis is disabled for --scope runs; Redis URLs will not connect",
-            paint(WARN, "!")
-        );
+    let redis_ghosts = if params.redis_grants.is_empty() || no_db_ghosts {
         crate::redis_ghost::RedisGhosts::default()
     } else {
         let host_scopes = params
@@ -2002,12 +1992,16 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
-    for (env_var, _, dsn) in &pg_bindings {
-        if let Some(reason) = unsupported_pg_option(dsn) {
-            anstream::eprintln!(
-                "  {} {env_var} will not connect: {reason}",
-                paint(WARN, "!")
-            );
+    if session_lease.is_some() {
+        warn_unusable_db_ghosts(NoDbGhosts::Leased, &secret_env_bindings, &vault);
+    } else {
+        for (env_var, _, dsn) in &pg_bindings {
+            if let Some(reason) = unsupported_pg_option(dsn) {
+                anstream::eprintln!(
+                    "  {} {env_var} will not connect: {reason}",
+                    paint(WARN, "!")
+                );
+            }
         }
     }
     let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
@@ -2979,6 +2973,54 @@ fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
     }
 }
 
+/// A mode in which no Ghost Postgres / Redis listener is started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NoDbGhosts {
+    /// `hyp run --scope`: SQL / RESP sessions cannot enforce a Capability Lease yet.
+    Leased,
+    /// `hyp docker run`: the container only reaches the HTTP/S gateway.
+    Docker,
+}
+
+/// Preflight: one warning per env binding holding a Postgres or Redis URL that cannot
+/// connect in `mode`. Names the variable only, never the URL.
+fn unusable_db_ghost_warnings(
+    mode: NoDbGhosts,
+    bindings: &[(String, String)],
+    vault: &Arc<dyn SecretVault>,
+) -> Vec<String> {
+    let (mode, remedy) = match mode {
+        NoDbGhosts::Leased => ("with --scope", "run without --scope to use it"),
+        NoDbGhosts::Docker => ("under `hyp docker run`", "use `hyp run` without --scope"),
+    };
+    bindings
+        .iter()
+        .filter_map(|(env_var, placeholder)| {
+            let value = vault.get(placeholder).ok()?;
+            let kind = if parse_postgres_dsn(value.expose()).is_some() {
+                "Postgres"
+            } else if hyperion_core::parse_redis_dsn(value.expose()).is_some() {
+                "Redis"
+            } else {
+                return None;
+            };
+            Some(format!(
+                "{env_var} will not connect: Ghost {kind} does not run {mode} ({remedy})"
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn warn_unusable_db_ghosts(
+    mode: NoDbGhosts,
+    bindings: &[(String, String)],
+    vault: &Arc<dyn SecretVault>,
+) {
+    for warning in unusable_db_ghost_warnings(mode, bindings, vault) {
+        anstream::eprintln!("  {} {warning}", paint(WARN, "!"));
+    }
+}
+
 /// Points Ghost Postgres DSNs in the child's arguments at this run's listeners.
 ///
 /// Other local users can read argv (`/proc/<pid>/cmdline`), so only the per-run loopback DSN
@@ -3299,7 +3341,51 @@ fn with_shutdown_cancellation(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_no_proxy, rewrite_argv_pg_dsns, with_shutdown_cancellation};
+    use super::{
+        NoDbGhosts, merge_no_proxy, rewrite_argv_pg_dsns, unusable_db_ghost_warnings,
+        with_shutdown_cancellation,
+    };
+
+    #[test]
+    fn database_bindings_warn_by_name_where_no_ghost_listener_runs() {
+        use hyperion_core::{InMemoryVault, SecretValue, SecretVault};
+        let vault = std::sync::Arc::new(InMemoryVault::new());
+        for (name, value) in [
+            ("HYP_GHOST_DB", "postgres://u:pg-s3cret@db.internal/app"),
+            (
+                "HYP_GHOST_CACHE",
+                "rediss://u:redis-s3cret@cache.internal:6380/4",
+            ),
+            ("HYP_GHOST_KEY", "sk-live-123"),
+        ] {
+            vault
+                .set(name, SecretValue::new(value.to_owned()))
+                .expect("set");
+        }
+        let vault: std::sync::Arc<dyn SecretVault> = vault;
+        let bindings = [
+            ("DATABASE_URL", "HYP_GHOST_DB"),
+            ("REDIS_URL", "HYP_GHOST_CACHE"),
+            ("API_KEY", "HYP_GHOST_KEY"),
+            ("MISSING", "HYP_GHOST_NOPE"),
+        ]
+        .map(|(var, ph)| (var.to_owned(), ph.to_owned()));
+        for (mode, wording) in [
+            (NoDbGhosts::Leased, "with --scope"),
+            (NoDbGhosts::Docker, "under `hyp docker run`"),
+        ] {
+            let warnings = unusable_db_ghost_warnings(mode, &bindings, &vault);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].starts_with("DATABASE_URL will not connect: Ghost Postgres"));
+            assert!(warnings[1].starts_with("REDIS_URL will not connect: Ghost Redis"));
+            let all = warnings.join("\n");
+            assert!(all.contains(wording), "{all}");
+            for secret in ["s3cret", "internal"] {
+                assert!(!all.contains(secret), "{all}");
+            }
+        }
+        assert!(unusable_db_ghost_warnings(NoDbGhosts::Docker, &[], &vault).is_empty());
+    }
 
     #[test]
     fn argv_rewrite_only_ever_writes_the_per_run_dsn() {

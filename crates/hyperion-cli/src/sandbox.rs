@@ -1054,6 +1054,22 @@ pub fn stdio_refusal(
     }
 }
 
+/// The refusal for a stdio descriptor (`fd` 0, 1 or 2) that is `why`, with the way out.
+pub fn stdio_refusal_message(fd: usize, why: &str) -> String {
+    let (name, remedy) = match fd {
+        0 => (
+            "stdin",
+            "If the command needs no input, add `</dev/null`; to feed it input, pipe it in \
+             (`cat | hyp run --strict -- …`)",
+        ),
+        1 => ("stdout", "Pipe the output instead (append `| cat`)"),
+        _ => ("stderr", "Pipe the output instead (append `2>&1 | cat`)"),
+    };
+    format!(
+        "strict sandbox: {name} is {why}; the agent could bypass the sandbox through it. {remedy}"
+    )
+}
+
 /// Test hook: when set to a truthy value, the kernel is treated as unable to enforce
 /// `--strict`. It can only make Hyperion refuse more, never enforce less.
 pub const SIMULATE_UNSUPPORTED_ENV: &str = "HYPERION_STRICT_SIMULATE_UNSUPPORTED";
@@ -1729,10 +1745,7 @@ mod imp {
             };
             let path = std::fs::read_link(format!("/proc/self/fd/{n}")).ok();
             if let Some(why) = super::stdio_refusal(kind, path.as_deref(), rules) {
-                bail!(
-                    "strict sandbox: {} is {why}; the agent could bypass the sandbox through it",
-                    ["stdin", "stdout", "stderr"][n]
-                );
+                bail!("{}", super::stdio_refusal_message(n, why));
             }
         }
         Ok(())
