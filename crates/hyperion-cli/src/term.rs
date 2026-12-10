@@ -204,7 +204,7 @@ pub fn now_ms() -> u64 {
 // Terminal capabilities
 // ---------------------------------------------------------------------------------------
 
-fn term_width() -> usize {
+pub(crate) fn term_width() -> usize {
     #[cfg(unix)]
     {
         if let Ok(ws) = rustix::termios::tcgetwinsize(io::stderr())

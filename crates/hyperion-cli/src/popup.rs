@@ -208,6 +208,8 @@ pub struct SurfaceCommandInput<'a> {
     pub control_url: &'a str,
     pub token_file: Option<&'a Path>,
     pub browser_url: &'a str,
+    /// Width of the invoking terminal; tmux refuses a popup wider than its client.
+    pub columns: usize,
 }
 
 /// Resolves the external program + arguments to spawn for `surface`, or `None` if no external
@@ -251,7 +253,7 @@ where
                     "display-popup".to_owned(),
                     "-E".to_owned(),
                     "-w".to_owned(),
-                    "70".to_owned(),
+                    input.columns.min(70).to_string(),
                     "-h".to_owned(),
                     "18".to_owned(),
                     "-T".to_owned(),
@@ -366,6 +368,7 @@ pub fn dispatch_external_surface(
         control_url,
         token_file: token_file.as_deref(),
         browser_url,
+        columns: crate::term::term_width(),
     };
 
     let spawned = resolve_surface_command(surface, &input)
@@ -651,6 +654,7 @@ mod tests {
             control_url: "http://127.0.0.1:8788",
             token_file: Some(&token_path),
             browser_url: SAMPLE_URL,
+            columns: 60,
         };
 
         let (tmux_bin, tmux_args) = resolve_surface_command_with(
@@ -663,6 +667,7 @@ mod tests {
         .expect("tmux command");
         assert_eq!(tmux_bin, "tmux");
         assert_eq!(tmux_args[0], "display-popup");
+        assert_eq!(&tmux_args[2..4], ["-w", "60"], "no wider than the terminal");
         assert!(tmux_args.contains(&"--token-file".to_owned()));
         assert!(tmux_args.contains(&token_path.to_string_lossy().into_owned()));
         assert!(
