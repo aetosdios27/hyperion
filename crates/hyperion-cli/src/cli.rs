@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "HYPERION_HOME", value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
-    /// Show proxy, dashboard, and policy details at startup.
+    /// Show startup details, and print approval links (they carry a live token) on freeze.
     #[arg(short, long, global = true)]
     pub verbose: bool,
 

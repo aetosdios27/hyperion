@@ -1069,6 +1069,8 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) tunnel: bool,
     pub(crate) notify_desktop: bool,
     pub(crate) surface: ResolvedSurface,
+    /// Print capability links (which carry the approval token) in the live feed.
+    pub(crate) verbose: bool,
     pub(crate) vault: Arc<dyn SecretVault>,
     /// Capability Lease every proxied request must satisfy (`hyp run --scope`).
     pub(crate) session_lease_id: Option<&'a str>,
@@ -1608,6 +1610,7 @@ pub(crate) async fn start_daemon_with_options(
         control_url,
         params.surface,
         params.data_dir.to_path_buf(),
+        params.verbose,
     );
 
     // Per-run Ghost Postgres listener: ephemeral loopback port, a random per-run password, and
@@ -1783,6 +1786,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
         tunnel: args.tunnel,
         notify_desktop: args.notify_desktop,
         surface,
+        verbose,
         vault: loaded_env.vault,
         session_lease_id: None,
         gateway: false,
@@ -2020,6 +2024,7 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             tunnel: args.tunnel,
             notify_desktop: args.notify_desktop,
             surface,
+            verbose,
             vault,
             session_lease_id: session_lease.as_ref().map(SessionLease::id),
             gateway: false,
@@ -2935,12 +2940,16 @@ fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
     }
     if let Some(esc) = ev.escalation_status {
         return match esc {
-            EscalationStatus::Approved => ("⏸ frozen → approved".to_owned(), OK),
-            EscalationStatus::EditedAndApproved => ("⏸ frozen → edited".to_owned(), OK),
-            EscalationStatus::Denied => ("⏸ frozen → denied".to_owned(), ERR),
-            EscalationStatus::TimedOut => ("⏸ frozen → timed out".to_owned(), ERR),
-            EscalationStatus::Cancelled => ("⏸ frozen → cancelled".to_owned(), WARN),
-            EscalationStatus::Pending => ("⏸ frozen".to_owned(), WARN),
+            EscalationStatus::Approved => (format!("{} frozen → approved", term::SYM_FROZEN), OK),
+            EscalationStatus::EditedAndApproved => {
+                (format!("{} frozen → edited", term::SYM_FROZEN), OK)
+            }
+            EscalationStatus::Denied => (format!("{} frozen → denied", term::SYM_FROZEN), ERR),
+            EscalationStatus::TimedOut => (format!("{} frozen → timed out", term::SYM_FROZEN), ERR),
+            EscalationStatus::Cancelled => {
+                (format!("{} frozen → cancelled", term::SYM_FROZEN), WARN)
+            }
+            EscalationStatus::Pending => (format!("{} frozen", term::SYM_FROZEN), WARN),
         };
     }
     match (ev.action, ev.method.as_str(), &ev.error) {

@@ -49,7 +49,7 @@ Mint a scoped lease on the gateway with `hyp lease mint --subject remote-agent -
 - **`--preset <NAME>`:** `default`, `stripe`, `github`, `cloud`, `messaging`, `demo` (repeatable).
 - **`--surface <auto|terminal|tmux|floating|browser|none>`:** Choose approval surface (`--tunnel` enables Cloudflare quick tunnel for escalation pages only).
 - **`--notify-desktop`:** Fire a native OS desktop notification (`notify-send` on Linux, `osascript` on macOS) whenever a request freezes (also supported on `hyp up` and `hyp gateway`).
-- **`-v`, `--verbose`:** Print full multi-line startup diagnostics instead of the default 1-line compact status strip.
+- **`-v`, `--verbose`:** Print full multi-line startup diagnostics instead of the default 1-line compact status strip. Also prints each frozen request's approval link, which carries a live token.
 
 ## Lease spend & token limits
 

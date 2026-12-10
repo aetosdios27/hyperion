@@ -342,6 +342,7 @@ pub async fn cmd_docker_run(
             tunnel: args.tunnel,
             notify_desktop: false,
             surface,
+            verbose,
             vault,
             session_lease_id: Some(session_lease.id()),
             gateway: true,

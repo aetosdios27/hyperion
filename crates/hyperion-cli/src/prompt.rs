@@ -1395,7 +1395,8 @@ pub(crate) fn format_receipt(
         }
     };
     let held = format!(
-        "⏸ held {}",
+        "{} held {}",
+        term::SYM_FROZEN,
         term::duration_ms(end.saturating_sub(detail.created_at_ms))
     );
     let target = format!(
@@ -2170,7 +2171,10 @@ pub fn render_inline_drawer(
             "  {}",
             paint(
                 ttl_style,
-                clip_text(&format!("⏸ held · {ttl} left"), width.saturating_sub(2))
+                clip_text(
+                    &format!("{} held · {ttl} left", term::SYM_FROZEN),
+                    width.saturating_sub(2)
+                )
             )
         ),
         format!(
@@ -2765,7 +2769,7 @@ mod tests {
             let receipt = strip_test_styles(&format_receipt(&detail, Some(event), at_ms, 100));
             assert_eq!(
                 receipt,
-                format!("⏸ held 2.60s · DELETE api.github.com/repos/acme/demo · {verdict}")
+                format!("‖ held 2.60s · DELETE api.github.com/repos/acme/demo · {verdict}")
             );
         }
     }

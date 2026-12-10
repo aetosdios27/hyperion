@@ -328,7 +328,8 @@ fn shell_quote(s: &str) -> String {
 
 /// Best-effort, fail-safe dispatcher for external approval surfaces (`tmux`, `floating`,
 /// `browser`). Writes a `0600` ephemeral token file in `<data_dir>/tmp/` when spawning
-/// `hyperion prompt` so tokens never appear on process `argv`.
+/// `hyperion prompt` so tokens never appear on process `argv`. Returns whether a launcher
+/// process was started (not whether the operator can see it).
 pub fn dispatch_external_surface(
     surface: ResolvedSurface,
     data_dir: &Path,
@@ -336,19 +337,19 @@ pub fn dispatch_external_surface(
     control_url: &str,
     capability_token: Option<&str>,
     browser_url: &str,
-) {
+) -> bool {
     if matches!(surface, ResolvedSurface::None | ResolvedSurface::Terminal) {
-        return;
+        return false;
     }
 
     let token_file = match surface {
         ResolvedSurface::Tmux | ResolvedSurface::Floating => {
             let Some(token) = capability_token else {
-                return;
+                return false;
             };
             match write_ephemeral_token_file(data_dir, token) {
                 Ok(path) => Some(path),
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
         ResolvedSurface::Browser | ResolvedSurface::Terminal | ResolvedSurface::None => None,
@@ -367,15 +368,12 @@ pub fn dispatch_external_surface(
         browser_url,
     };
 
-    if let Some((program, args)) = resolve_surface_command(surface, &input) {
-        if !spawn_popup_command(&program, &args)
-            && let Some(path) = token_file
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    } else if let Some(path) = token_file {
+    let spawned = resolve_surface_command(surface, &input)
+        .is_some_and(|(program, args)| spawn_popup_command(&program, &args));
+    if !spawned && let Some(path) = token_file {
         let _ = std::fs::remove_file(path);
     }
+    spawned
 }
 
 /// Resolves the command and arguments to launch the desktop browser permission card for `url`, or

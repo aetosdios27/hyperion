@@ -112,6 +112,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         tunnel: args.tunnel,
         notify_desktop: args.notify_desktop,
         surface,
+        verbose,
         vault: loaded_env.vault,
         session_lease_id: None,
         gateway: true,
