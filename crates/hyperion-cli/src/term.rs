@@ -47,7 +47,8 @@ pub fn paint(style: Style, text: impl Display) -> String {
 const POLICY_DENY_MESSAGE: &str = "request denied by Hyperion policy";
 const SYM_OK: &str = "✓";
 const SYM_DENY: &str = "✗";
-const SYM_FROZEN: &str = "⏸";
+// Not U+23F8: terminals draw it two cells wide as an emoji, which wraps fitted lines.
+pub(crate) const SYM_FROZEN: &str = "‖";
 const SYM_WARN: &str = "!";
 
 /// `hyperion  <title>` header line.
@@ -203,7 +204,7 @@ pub fn now_ms() -> u64 {
 // Terminal capabilities
 // ---------------------------------------------------------------------------------------
 
-fn term_width() -> usize {
+pub(crate) fn term_width() -> usize {
     #[cfg(unix)]
     {
         if let Ok(ws) = rustix::termios::tcgetwinsize(io::stderr())
@@ -331,17 +332,20 @@ impl Feed {
             base_url,
             surface,
             std::env::temp_dir(),
+            false,
         )
     }
 
-    /// `base_url` prefixes printed escalation capability links (dashboard, relay or tunnel URL),
-    /// while `control_url` is always the localhost control plane used by `hyperion prompt`.
+    /// `base_url` prefixes escalation capability links (dashboard, relay or tunnel URL), while
+    /// `control_url` is always the localhost control plane used by `hyperion prompt`. The links
+    /// carry a live approval token, so they are printed only when `verbose` is set.
     pub fn spawn_with_surface(
         mut rx: broadcast::Receiver<WsServerEvent>,
         base_url: String,
         control_url: String,
         surface: crate::popup::ResolvedSurface,
         data_dir: std::path::PathBuf,
+        verbose: bool,
     ) -> Self {
         let stats = Arc::new(Mutex::new(SessionStats::default()));
         let task_stats = Arc::clone(&stats);
@@ -354,6 +358,7 @@ impl Feed {
                         &control_url,
                         surface,
                         &data_dir,
+                        verbose,
                         &task_stats,
                     ),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -389,6 +394,7 @@ fn handle_event(
     control_url: &str,
     surface: crate::popup::ResolvedSurface,
     data_dir: &std::path::Path,
+    verbose: bool,
     stats: &Mutex<SessionStats>,
 ) {
     let line = match event {
@@ -413,7 +419,7 @@ fn handle_event(
                 .capability_path
                 .as_deref()
                 .and_then(crate::prompt::extract_token_from_capability_path);
-            crate::popup::dispatch_external_surface(
+            let opened = crate::popup::dispatch_external_surface(
                 surface,
                 data_dir,
                 &escalation.id,
@@ -421,7 +427,14 @@ fn handle_event(
                 token.as_deref().map(String::as_str),
                 &url,
             );
-            Some(render_frozen(escalation, &url))
+            let access = if verbose {
+                ApprovalAccess::Link(&url)
+            } else if opened {
+                ApprovalAccess::Opened(surface)
+            } else {
+                ApprovalAccess::Hidden
+            };
+            Some(render_frozen(escalation, &access, term_width()))
         }
         _ => None,
     };
@@ -501,56 +514,173 @@ pub(crate) fn middle_truncate(text: &str, width: usize) -> String {
     truncated
 }
 
-fn target_cell_with_width(host: &str, path: &str, cols: usize) -> String {
-    let width = cols.saturating_sub(58).clamp(18, 56);
-    let full = format!("{}{path}", display_host(host));
-    let count = full.chars().count();
-    if count <= width {
-        format!("{full:<width$}")
-    } else {
-        let keep: String = full.chars().take(width.saturating_sub(1)).collect();
-        format!("{keep}…")
+/// A styled column after the target. `lead` joins it to the previous column and is dropped
+/// when the cell starts a continuation line.
+struct Cell {
+    lead: &'static str,
+    text: String,
+    style: Style,
+    droppable: bool,
+}
+
+impl Cell {
+    fn new(style: Style, text: impl Into<String>) -> Self {
+        Self {
+            lead: "  ",
+            text: text.into(),
+            style,
+            droppable: false,
+        }
+    }
+
+    fn lead(mut self, lead: &'static str) -> Self {
+        self.lead = lead;
+        self
+    }
+
+    fn droppable(mut self) -> Self {
+        self.droppable = true;
+        self
     }
 }
 
-fn line_prefix_with_width(
+/// Narrower terminals drop the timestamp so the target keeps the room.
+const TIMESTAMP_MIN_COLS: usize = 80;
+
+/// Lays out one feed row in at most `cols` display cells. Columns give way in order: padding,
+/// timestamp, droppable cells, then the rest move to continuation lines. The target is only
+/// truncated when it cannot fit on a line of its own.
+fn feed_row(
     ts_ms: u64,
-    symbol: String,
+    symbol: (Style, &str),
     method: &str,
     host: &str,
     path: &str,
+    cells: &[Cell],
     cols: usize,
 ) -> String {
-    format!(
-        "  {}  {}  {}  {}",
-        paint(DIM, clock(ts_ms)),
-        symbol,
-        paint(BOLD, format!("{method:<6}")),
-        target_cell_with_width(host, path, cols)
-    )
+    use unicode_width::UnicodeWidthStr as _;
+
+    let target = format!("{}{path}", display_host(host));
+    let pad = cols.saturating_sub(58).clamp(18, 56);
+    let head = |stamp: bool, target: &str, pad: usize| {
+        let time = if stamp {
+            format!("{}  ", paint(DIM, clock(ts_ms)))
+        } else {
+            String::new()
+        };
+        let fill = " ".repeat(pad.saturating_sub(target.width()));
+        format!(
+            "  {time}{}  {}  {target}{fill}",
+            paint(symbol.0, symbol.1),
+            paint(BOLD, format!("{method:<6}")),
+        )
+    };
+    // Columns before the method (indent, optional timestamp, symbol), then before the target.
+    let lead_width = |stamp: bool| if stamp { 15 } else { 5 };
+    let head_width = |stamp: bool| lead_width(stamp) + method.width().max(6) + 2;
+
+    let stamp = cols >= TIMESTAMP_MIN_COLS;
+    for (stamp, pad, keep_all) in [
+        (stamp, pad, true),
+        (stamp, 0, true),
+        (false, 0, true),
+        (false, 0, false),
+    ] {
+        let kept = cells.iter().filter(|c| keep_all || !c.droppable);
+        let width = head_width(stamp)
+            + target.width().max(pad)
+            + kept
+                .clone()
+                .map(|c| c.lead.width() + c.text.width())
+                .sum::<usize>();
+        if width <= cols {
+            let mut line = head(stamp, &target, pad);
+            for cell in kept {
+                line.push_str(&paint(cell.style, format!("{}{}", cell.lead, cell.text)));
+            }
+            return line;
+        }
+    }
+
+    let stamp = stamp && head_width(true) + target.width() <= cols;
+    let target = middle_truncate(&target, cols.saturating_sub(head_width(stamp)));
+    let mut lines = vec![head(stamp, &target, 0)];
+    lines.extend(wrap_cells(cells, lead_width(stamp), cols));
+    lines.join("\n")
 }
 
-fn status_cell(code: Option<u16>) -> String {
+/// Packs `cells` into lines indented by `indent` and at most `cols` wide, wrapping long text
+/// at spaces (or mid-word when a single word is wider than the line).
+fn wrap_cells(cells: &[Cell], indent: usize, cols: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+    let room = cols.saturating_sub(indent).max(2);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for cell in cells {
+        let width = cell.lead.width() + cell.text.width();
+        if used > 0 && used + width <= room {
+            line.push_str(&paint(cell.style, format!("{}{}", cell.lead, cell.text)));
+            used += width;
+            continue;
+        }
+        if used > 0 {
+            lines.push(std::mem::take(&mut line));
+        }
+        let mut chunk = String::new();
+        let mut chunk_width = 0;
+        for word in cell.text.split_whitespace() {
+            let gap = usize::from(!chunk.is_empty());
+            if !chunk.is_empty() && chunk_width + gap + word.width() > room {
+                lines.push(paint(cell.style, std::mem::take(&mut chunk)));
+                chunk_width = 0;
+            } else if gap == 1 {
+                chunk.push(' ');
+                chunk_width += 1;
+            }
+            for ch in word.chars().filter(|ch| !ch.is_control()) {
+                let w = ch.width().unwrap_or(0);
+                if chunk_width + w > room {
+                    lines.push(paint(cell.style, std::mem::take(&mut chunk)));
+                    chunk_width = 0;
+                }
+                chunk.push(ch);
+                chunk_width += w;
+            }
+        }
+        line = paint(cell.style, chunk);
+        used = chunk_width;
+    }
+    if used > 0 {
+        lines.push(line);
+    }
+    let indent = " ".repeat(indent);
+    lines.into_iter().map(|l| format!("{indent}{l}")).collect()
+}
+
+fn status_cell(code: Option<u16>) -> Cell {
     match code {
-        Some(c) if c < 300 => paint(OK, c),
-        Some(c) if c < 400 => paint(DIM, c),
-        Some(c) if c < 500 => paint(WARN, c),
-        Some(c) => paint(ERR, c),
-        None => paint(DIM, "—"),
+        Some(c) if c < 300 => Cell::new(OK, c.to_string()),
+        Some(c) if c < 400 => Cell::new(DIM, c.to_string()),
+        Some(c) if c < 500 => Cell::new(WARN, c.to_string()),
+        Some(c) => Cell::new(ERR, c.to_string()),
+        None => Cell::new(DIM, "—"),
     }
 }
 
-fn ghosts_cell(placeholders: &[String]) -> String {
+fn ghosts_cell(placeholders: &[String]) -> Option<Cell> {
     if placeholders.is_empty() {
-        return String::new();
+        return None;
     }
     let names: Vec<&str> = placeholders.iter().map(|p| ghost_name(p)).collect();
-    format!("  {}", paint(GHOST, format!("⇄ {}", names.join(" "))))
+    // Not U+21C4, which some terminal fonts draw two cells wide.
+    Some(Cell::new(GHOST, format!("↦ {}", names.join(" "))))
 }
 
-fn latency_cell(ms: Option<u64>) -> String {
-    ms.map(|ms| format!("  {}", paint(DIM, duration_ms(ms))))
-        .unwrap_or_default()
+fn latency_cell(ms: Option<u64>) -> Option<Cell> {
+    ms.map(|ms| Cell::new(DIM, duration_ms(ms)).droppable())
 }
 
 fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
@@ -558,28 +688,37 @@ fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
 }
 
 fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -> Option<String> {
+    let row = |style: Style, symbol: &str, path: &str, cells: Vec<Cell>| {
+        let method = if ev.method == "CONNECT" {
+            "TUNNEL"
+        } else {
+            &ev.method
+        };
+        Some(feed_row(
+            ev.ts_ms,
+            (style, symbol),
+            method,
+            &ev.host,
+            path,
+            &cells,
+            cols,
+        ))
+    };
+
     if ev.method == "CONNECT" {
         // Tunnels are plumbing; only a refused one is worth a line.
         if ev.action != PolicyAction::Deny {
             return None;
         }
         s.tunnels_refused += 1;
-        return Some(format!(
-            "  {}  {}  {}  {}  {}",
-            paint(DIM, clock(ev.ts_ms)),
-            paint(ERR, SYM_DENY),
-            paint(BOLD, "TUNNEL"),
-            target_cell_with_width(&ev.host, "", cols),
-            paint(ERR, "refused · not TLS or HTTP")
-        ));
+        let refused = Cell::new(ERR, "refused · not TLS or HTTP");
+        return row(ERR, SYM_DENY, "", vec![refused]);
     }
 
     s.requests += 1;
-    let tail = format!(
-        "{}{}",
-        latency_cell(ev.latency_ms),
-        ghosts_cell(&ev.ghost_placeholders)
-    );
+    let tail = latency_cell(ev.latency_ms)
+        .into_iter()
+        .chain(ghosts_cell(&ev.ghost_placeholders));
 
     // Before the escalation branch: a lease revoked mid-freeze denies an approved request.
     if ev.action == PolicyAction::Deny && ev.rule_id.as_deref() == Some(LEASE_AUDIT_RULE_ID) {
@@ -593,24 +732,16 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
             .as_deref()
             .and_then(LeaseRejectReason::from_audit_message)
             .map_or("denied", LeaseRejectReason::message);
-        return Some(format!(
-            "{}  {}  {}{}",
-            line_prefix_with_width(
-                ev.ts_ms,
-                paint(ERR, SYM_DENY),
-                &ev.method,
-                &ev.host,
-                &ev.path,
-                cols
-            ),
+        let mut cells = vec![
             status_cell(ev.status_code),
-            paint(ERR, format!("lease · {reason}")),
-            ghosts_cell(&ev.ghost_placeholders)
-        ));
+            Cell::new(ERR, format!("lease · {reason}")),
+        ];
+        cells.extend(ghosts_cell(&ev.ghost_placeholders));
+        return row(ERR, SYM_DENY, &ev.path, cells);
     }
 
     if let Some(esc) = ev.escalation_status {
-        let (sym, verdict) = match esc {
+        let (style, symbol, mut cells) = match esc {
             EscalationStatus::Approved | EscalationStatus::EditedAndApproved => {
                 s.held_approved += 1;
                 s.ghost_swaps += ev.ghost_placeholders.len() as u64;
@@ -619,43 +750,40 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
                 } else {
                     "edited & approved"
                 };
-                (
-                    paint(OK, SYM_OK),
-                    format!("{} {}", paint(OK, word), paint(DIM, "→")),
-                )
+                let cells = vec![
+                    Cell::new(OK, word),
+                    Cell::new(DIM, "→").lead(" "),
+                    status_cell(ev.status_code).lead(" "),
+                ];
+                (OK, SYM_OK, cells)
             }
             EscalationStatus::Denied => {
                 s.held_denied += 1;
-                (paint(ERR, SYM_DENY), paint(ERR, "denied by reviewer"))
+                (ERR, SYM_DENY, vec![Cell::new(ERR, "denied by reviewer")])
             }
             EscalationStatus::TimedOut => {
                 s.timed_out += 1;
-                (paint(ERR, SYM_DENY), paint(ERR, "timed out · no decision"))
+                (
+                    ERR,
+                    SYM_DENY,
+                    vec![Cell::new(ERR, "timed out · no decision")],
+                )
             }
             EscalationStatus::Cancelled => {
                 s.held_cancelled += 1;
                 (
-                    paint(ERR, SYM_DENY),
-                    paint(WARN, "cancelled · agent disconnected"),
+                    ERR,
+                    SYM_DENY,
+                    vec![Cell::new(WARN, "cancelled · agent disconnected")],
                 )
             }
             EscalationStatus::Pending => {
                 s.held_pending += 1;
-                (paint(WARN, SYM_FROZEN), paint(WARN, "pending"))
+                (WARN, SYM_FROZEN, vec![Cell::new(WARN, "pending")])
             }
         };
-        let status = if matches!(
-            esc,
-            EscalationStatus::Approved | EscalationStatus::EditedAndApproved
-        ) {
-            format!(" {}", status_cell(ev.status_code))
-        } else {
-            String::new()
-        };
-        return Some(format!(
-            "{}  {verdict}{status}{tail}",
-            line_prefix_with_width(ev.ts_ms, sym, &ev.method, &ev.host, &ev.path, cols)
-        ));
+        cells.extend(tail);
+        return row(style, symbol, &ev.path, cells);
     }
 
     if ev.action == PolicyAction::Allow
@@ -666,6 +794,7 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         s.ghost_swaps += ev.ghost_placeholders.len() as u64;
     }
 
+    let mut cells = vec![status_cell(ev.status_code)];
     match ev.action {
         PolicyAction::Deny => {
             s.denied += 1;
@@ -676,102 +805,96 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
                 }
                 (None, Some(err)) => err.to_owned(),
             };
+            cells.push(Cell::new(ERR, reason));
             // Policy denies are instant; a latency column would only be noise.
-            Some(format!(
-                "{}  {}  {}{}",
-                line_prefix_with_width(
-                    ev.ts_ms,
-                    paint(ERR, SYM_DENY),
-                    &ev.method,
-                    &ev.host,
-                    &ev.path,
-                    cols
-                ),
-                status_cell(ev.status_code),
-                paint(ERR, reason),
-                ghosts_cell(&ev.ghost_placeholders)
-            ))
+            cells.extend(ghosts_cell(&ev.ghost_placeholders));
+            row(ERR, SYM_DENY, &ev.path, cells)
         }
         PolicyAction::Freeze => {
             // Freeze that failed before an escalation existed (e.g. queue full).
             s.denied += 1;
-            Some(format!(
-                "{}  {}  {}{tail}",
-                line_prefix_with_width(
-                    ev.ts_ms,
-                    paint(ERR, SYM_DENY),
-                    &ev.method,
-                    &ev.host,
-                    &ev.path,
-                    cols
-                ),
-                status_cell(ev.status_code),
-                paint(ERR, ev.error.as_deref().unwrap_or("escalation failed"))
-            ))
+            let err = ev.error.as_deref().unwrap_or("escalation failed");
+            cells.push(Cell::new(ERR, err));
+            cells.extend(tail);
+            row(ERR, SYM_DENY, &ev.path, cells)
         }
         PolicyAction::Allow => match &ev.error {
             Some(err) => {
                 s.failed += 1;
-                Some(format!(
-                    "{}  {}  {}{tail}",
-                    line_prefix_with_width(
-                        ev.ts_ms,
-                        paint(WARN, SYM_WARN),
-                        &ev.method,
-                        &ev.host,
-                        &ev.path,
-                        cols
-                    ),
-                    status_cell(ev.status_code),
-                    paint(WARN, err)
-                ))
+                cells.push(Cell::new(WARN, err));
+                cells.extend(tail);
+                row(WARN, SYM_WARN, &ev.path, cells)
             }
             None => {
                 s.passed += 1;
-                Some(format!(
-                    "{}  {}{tail}",
-                    line_prefix_with_width(
-                        ev.ts_ms,
-                        paint(OK, SYM_OK),
-                        &ev.method,
-                        &ev.host,
-                        &ev.path,
-                        cols
-                    ),
-                    status_cell(ev.status_code)
-                ))
+                cells.extend(tail);
+                row(OK, SYM_OK, &ev.path, cells)
             }
         },
     }
 }
 
-fn render_frozen(esc: &EscalationSummary, url: &str) -> String {
-    let rule = esc
-        .rule_id
-        .as_deref()
-        .map(|r| format!(" · {r}"))
-        .unwrap_or_default();
+/// How the operator reaches a frozen request's approval card.
+enum ApprovalAccess<'a> {
+    /// `--verbose`: print the capability link, token included.
+    Link(&'a str),
+    /// An external surface was launched for it.
+    Opened(crate::popup::ResolvedSurface),
+    /// Nothing was opened (popups disabled, headless, or the launcher failed).
+    Hidden,
+}
+
+fn render_frozen(esc: &EscalationSummary, access: &ApprovalAccess<'_>, cols: usize) -> String {
+    use crate::popup::ResolvedSurface;
+
+    let mut cells = vec![Cell::new(WARN_BOLD, "FROZEN")];
+    if let Some(rule) = &esc.rule_id {
+        cells.push(Cell::new(WARN, rule).lead(" · "));
+    }
     let expires = esc
         .expires_at_ms
         .saturating_sub(esc.created_at_ms)
         .div_ceil(1_000);
-    format!(
-        "{}  {}{}\n               {} {}  {}\n               {}",
-        line_prefix_with_width(
-            esc.created_at_ms,
-            paint(WARN_BOLD, SYM_FROZEN),
-            &esc.method,
-            &esc.host,
-            &esc.path,
-            term_width()
-        ),
-        paint(WARN_BOLD, "FROZEN"),
-        paint(WARN, rule),
-        paint(WARN, "↳"),
-        paint(BOLD, "awaiting your decision"),
-        paint(DIM, format!("expires in {}", duration_secs(expires))),
-        paint(LINK, url),
-    )
+    let mut out = feed_row(
+        esc.created_at_ms,
+        (WARN_BOLD, SYM_FROZEN),
+        &esc.method,
+        &esc.host,
+        &esc.path,
+        &cells,
+        cols,
+    );
+    let indent = if cols >= TIMESTAMP_MIN_COLS { 15 } else { 5 };
+    let waiting = [
+        Cell::new(WARN, "↳"),
+        Cell::new(BOLD, "awaiting your decision").lead(" "),
+        Cell::new(DIM, format!("expires in {}", duration_secs(expires))),
+    ];
+    let hint = match access {
+        ApprovalAccess::Link(_) => None,
+        ApprovalAccess::Opened(ResolvedSurface::Tmux) => {
+            Some("answer in the tmux popup · -v prints the link")
+        }
+        ApprovalAccess::Opened(ResolvedSurface::Floating) => {
+            Some("card opened in a window · -v prints the link")
+        }
+        ApprovalAccess::Opened(_) => Some("card sent to your browser · -v prints the link"),
+        ApprovalAccess::Hidden => Some("no popup · restart with -v to print approval links"),
+    };
+    let mut id = vec![Cell::new(DIM, &esc.id)];
+    id.extend(hint.map(|hint| Cell::new(DIM, hint).lead(" · ")));
+    for line in wrap_cells(&waiting, indent, cols)
+        .into_iter()
+        .chain(wrap_cells(&id, indent + 2, cols))
+    {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    if let ApprovalAccess::Link(url) = access {
+        // Never wrapped or truncated: it has to stay copyable.
+        out.push_str(&format!("\n{}{}", " ".repeat(indent + 2), paint(LINK, url)));
+    }
+    out
 }
 
 /// How a session ended, for the summary header.
@@ -975,16 +1098,9 @@ mod tests {
         let line =
             render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s, 100)
                 .expect("rendered");
-        assert!(line.contains("⇄ DEMO"));
+        assert!(line.contains("↦ DEMO"));
         assert!(line.contains("api.example.com/v1/things"));
         assert!(!line.contains(":443"));
-
-        // Narrow terminals (<=80 cols) truncate the target cell cleanly with an ellipsis.
-        let narrow =
-            render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s, 80)
-                .expect("rendered narrow");
-        assert!(narrow.contains("⇄ DEMO"));
-        assert!(narrow.contains('…'));
     }
 
     #[test]
@@ -1000,7 +1116,7 @@ mod tests {
             .audit_message(),
         );
         ev.lease_id = Some("lease_1".to_owned());
-        let line = render_audit_with_width(&ev, &mut s, 100).expect("rendered");
+        let line = render_audit_with_width(&ev, &mut s, 200).expect("rendered");
         assert!(line.contains("lease · request is outside the capability lease's scopes"));
         assert!(!line.contains("denied by policy"));
 
@@ -1101,9 +1217,112 @@ mod tests {
             status: EscalationStatus::Pending,
             capability_path: Some("/escalate/esc_1?token=test".to_owned()),
         };
-        let frozen_line = render_frozen(&esc, "http://127.0.0.1:43120/escalate/esc_1?token=test");
+        let frozen_line = render_frozen(&esc, &ApprovalAccess::Hidden, 105);
         assert!(!frozen_line.contains("●·●"));
         assert!(frozen_line.contains("FROZEN"));
         assert!(frozen_line.contains("awaiting your decision"));
+    }
+
+    const FAKE_ID: &str = "esc_0123456789abcdef0123456789abcdef";
+    const FAKE_TOKEN: &str = "not-a-real-token.for-tests-only";
+    const LONG_HOST: &str =
+        "a-very-long-internal-service-name.eu-central-1.prod.example-corp.internal:8443";
+
+    fn visible(line: &str) -> String {
+        anstream::adapter::strip_str(line).to_string()
+    }
+
+    fn assert_fits(rendered: &str, cols: usize) {
+        use unicode_width::UnicodeWidthStr as _;
+        for line in visible(rendered).lines() {
+            assert!(line.width() <= cols, "{} > {cols}: {line:?}", line.width());
+        }
+    }
+
+    fn sql_summary(host: &str) -> EscalationSummary {
+        EscalationSummary {
+            id: FAKE_ID.to_owned(),
+            created_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_300_000,
+            method: "SQL".to_owned(),
+            host: host.to_owned(),
+            path: "/appdb/drop_table".to_owned(),
+            rule_id: Some("pg-destructive-drop-table".to_owned()),
+            rule_description: None,
+            ghost_placeholders: vec!["HYP_GHOST_DATABASE_URL".to_owned()],
+            status: EscalationStatus::Pending,
+            capability_path: Some(format!("/escalate/{FAKE_ID}?token={FAKE_TOKEN}")),
+        }
+    }
+
+    #[test]
+    fn feed_lines_fit_the_terminal_and_hide_the_capability_token() {
+        use crate::popup::ResolvedSurface;
+
+        for cols in [60, 80, 105, 140] {
+            for host in ["127.0.0.1:55432", LONG_HOST] {
+                for access in [
+                    ApprovalAccess::Hidden,
+                    ApprovalAccess::Opened(ResolvedSurface::Tmux),
+                    ApprovalAccess::Opened(ResolvedSurface::Floating),
+                    ApprovalAccess::Opened(ResolvedSurface::Browser),
+                ] {
+                    let frozen = render_frozen(&sql_summary(host), &access, cols);
+                    assert_fits(&frozen, cols);
+                    let text = visible(&frozen);
+                    assert!(!text.contains(FAKE_TOKEN) && !text.contains("token="));
+                    assert!(!text.contains("http://"));
+                    assert!(text.contains(FAKE_ID));
+                    assert!(text.contains("pg-destructive-drop-table"));
+                    assert!(text.contains("-v"));
+                    if host != LONG_HOST {
+                        assert!(
+                            text.contains("127.0.0.1:55432/appdb/drop_table"),
+                            "{cols}: {text}"
+                        );
+                    }
+                }
+
+                let mut denied = audit(PolicyAction::Freeze, "SQL", None);
+                denied.host = host.to_owned();
+                denied.path = "/appdb/drop_table".to_owned();
+                denied.escalation_status = Some(EscalationStatus::Denied);
+                denied.ghost_placeholders = vec!["HYP_GHOST_DATABASE_URL".to_owned()];
+                let line = render_audit_with_width(&denied, &mut SessionStats::default(), cols)
+                    .expect("rendered");
+                assert_fits(&line, cols);
+                let text = visible(&line);
+                assert!(text.contains("denied by reviewer"), "{cols}: {text}");
+                assert!(text.contains("DATABASE_URL"), "{cols}: {text}");
+                assert!(text.contains("drop_table"), "{cols}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_reasons_and_errors_wrap_inside_the_terminal() {
+        for cols in [60, 80, 105, 140] {
+            let mut failed = audit(PolicyAction::Allow, "OPTIONS", Some(502));
+            failed.host = LONG_HOST.to_owned();
+            failed.path = format!("/{}", "segment/".repeat(40));
+            failed.error = Some(format!("upstream failed:\n\u{1b}[2J{}", "漢".repeat(200)));
+            let line = render_audit_with_width(&failed, &mut SessionStats::default(), cols)
+                .expect("rendered");
+            assert_fits(&line, cols);
+            assert!(!line.contains("\u{1b}[2J"));
+
+            let refused = audit(PolicyAction::Deny, "CONNECT", None);
+            let line = render_audit_with_width(&refused, &mut SessionStats::default(), cols)
+                .expect("rendered");
+            assert_fits(&line, cols);
+        }
+    }
+
+    #[test]
+    fn verbose_freeze_prints_the_whole_link() {
+        let url = format!("http://127.0.0.1:43120/escalate/{FAKE_ID}?token={FAKE_TOKEN}");
+        let esc = sql_summary("127.0.0.1:55432");
+        let frozen = render_frozen(&esc, &ApprovalAccess::Link(&url), 60);
+        assert!(visible(&frozen).lines().any(|line| line.trim() == url));
     }
 }

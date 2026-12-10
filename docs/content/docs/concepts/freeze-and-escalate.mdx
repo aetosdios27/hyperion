@@ -33,6 +33,14 @@ Pick a surface with `--surface auto|terminal|tmux|floating|browser|none`:
 | `--tunnel` | Exposes **only** escalation pages via Cloudflare quick tunnel (audit/events endpoints return `403`) |
 | Slack / Webhooks | Block Kit or HMAC-SHA256 signed webhooks (`hyp secret set --webhook`) |
 
+## Approval links
+
+The live feed names a frozen request by its escalation ID and says where its card opened. It does not print the capability link, because the link carries a live approval token that would stay in scrollback, logs, and screen recordings.
+
+Pass `-v` / `--verbose` (for example `hyp -v <command>`) to print each link. With popups disabled (`--no-popup`, `HYPERION_NO_POPUP=1`, headless hosts) `hyp <command>` opens nothing, so `-v` is how you reach the approval page there; without it the request times out and is denied.
+
+`hyp up` and `hyp gateway` in an interactive terminal keep the live feed quiet; press `o` to open the dashboard. When they run without a terminal on stdin (a service, for example), add `-v` to log the links.
+
 <Callout type="warn" title="The agent cannot approve itself">
 `hyp mcp` is strictly notify-only: it exposes `hyperion_list_pending` and `hyperion_request_approval` to report pending escalations and has no approve, deny, or edit path.
 </Callout>

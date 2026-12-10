@@ -141,7 +141,7 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
     anstream::println!(
         "  {:<18} {}",
         "-v, --verbose",
-        "Show proxy and policy details"
+        "Show proxy, policy, and approval links"
     );
     anstream::println!("  {:<18} {}", "-h, --help", "Show compact or full help");
     anstream::println!("  {:<18} {}", "-V, --version", "Print version");
