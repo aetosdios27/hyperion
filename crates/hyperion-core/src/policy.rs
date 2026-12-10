@@ -8,6 +8,7 @@ use crate::ghost::{GHOST_PLACEHOLDER_PREFIX, is_valid_placeholder};
 use crate::git_push::{GitGuardConfig, validate_git_guard_config};
 use crate::lease::{CustomLeaseScope, LeasesConfig, validate_policy_scope_name};
 use crate::presets::PolicyPreset;
+use crate::pricing::ModelPriceConfig;
 use crate::protocol::{
     DEFAULT_ESCALATION_TIMEOUT_SECS, MAX_ESCALATION_TIMEOUT_SECS, MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BODY_BYTES, PolicyAction,
@@ -389,6 +390,7 @@ pub struct PolicyEngine {
     rules: Vec<CompiledRule>,
     secrets: BTreeMap<String, SecretScopeConfig>,
     lease_scopes: BTreeMap<String, CustomLeaseScope>,
+    lease_prices: BTreeMap<String, ModelPriceConfig>,
     notifications: Option<NotificationsConfig>,
     ssh_agent: SshAgentConfig,
     git_guard: GitGuardConfig,
@@ -684,6 +686,7 @@ impl PolicyEngine {
             rules: compiled_rules,
             secrets: compiled_secrets,
             lease_scopes: compiled_lease_scopes,
+            lease_prices: config.leases.prices,
             notifications,
             ssh_agent: config.ssh_agent,
             git_guard: config.git_guard,
@@ -703,6 +706,11 @@ impl PolicyEngine {
     /// Configured declarative custom lease scopes from `[leases.scopes.<name>]`.
     pub fn lease_scopes(&self) -> &BTreeMap<String, CustomLeaseScope> {
         &self.lease_scopes
+    }
+
+    /// Model price overrides from `[leases.prices."<model>"]`.
+    pub fn lease_prices(&self) -> &BTreeMap<String, ModelPriceConfig> {
+        &self.lease_prices
     }
 
     /// Optional outbound escalation notification sinks (`[notifications]` in `hyperion.toml`).
