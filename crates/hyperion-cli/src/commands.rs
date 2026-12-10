@@ -34,6 +34,7 @@ use crate::cli::{
     InitArgs, McpArgs, McpCommand, NotifyArgs, NotifyCommand, PromptArgs, RunArgs, SecretArgs,
     SecretCommand, SecretRmArgs, SecretSetArgs, ShellCommand, SystemCommand, UpArgs,
 };
+use crate::dotenv::{LookupFailure, VarProblem, lookup_failure};
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
@@ -42,9 +43,10 @@ use crate::prompt::run_prompt_standalone;
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
-    acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
-    normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir, write_control_token,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, EnvSources, LoadedEnvVault, STARTER_CONFIG_TOML,
+    acquire_daemon_liveness_lock, acquire_daemon_lock, control_lock_path, ensure_data_dir,
+    load_env_file_vault_with_auto, normalize_secret_name, open_vault, parse_secret_binding,
+    resolve_data_dir, write_control_token,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -1741,26 +1743,81 @@ pub(crate) async fn start_daemon_with_options(
     })
 }
 
-pub(crate) fn warn_auto_dotenv(reason: &str) {
-    anstream::eprintln!(
-        "  {} {}",
-        paint(WARN, "!"),
-        paint(
-            DIM,
-            format!(
-                "skipped ./.env ({reason}); pass --env-file .env to require it or --no-env-file to silence"
-            )
-        )
-    );
+/// Says what a launch could not load: a broken auto-detected dotenv file, or `.env.<name>`
+/// files that need `--env-file`.
+pub(crate) fn report_env_load(loaded: &LoadedEnvVault) {
+    if let Some(warning) = &loaded.auto_dotenv_warning {
+        let file = warning.file.display();
+        launch_warning(&format!(
+            "skipped ./{file} ({}); none of its variables were loaded — fix it, pass --env-file {file} to require it, or --no-env-file to silence",
+            warning.reason
+        ));
+    }
+    if let Some(first) = loaded.unloaded_variants.first() {
+        launch_warning(&format!(
+            "no ./.env or ./.env.local, and {} not loaded; pass --env-file {first} to use it",
+            match loaded.unloaded_variants.as_slice() {
+                [only] => format!("{only} is"),
+                many => format!("{} are", many.join(", ")),
+            }
+        ));
+    }
+}
+
+/// Names every binding whose secret will not resolve. The launch continues: the proxy refuses
+/// any request still carrying such a placeholder.
+pub(crate) fn report_unresolved_secrets(
+    vault: &dyn SecretVault,
+    bindings: &[(String, String)],
+    sources: &EnvSources,
+) {
+    for (env_var, placeholder) in bindings {
+        let Some(failure) = lookup_failure(vault, placeholder) else {
+            continue;
+        };
+        let problem = VarProblem {
+            key: env_var.clone(),
+            source: sources.get(env_var).cloned(),
+            placeholder: placeholder.clone(),
+            failure,
+        };
+        launch_warning(&format!("{problem} · fix: {}", problem.remedy()));
+    }
+}
+
+fn launch_warning(message: &str) {
+    anstream::eprintln!("  {} {}", paint(WARN, "!"), paint(DIM, message));
+}
+
+/// The error for an explicit `--secret` whose vault entry cannot be read.
+pub(crate) fn unresolved_secret_flag(spec: &str, name: &str, err: VaultError) -> anyhow::Error {
+    let (message, fix) = match LookupFailure::from(err) {
+        LookupFailure::Missing => (
+            format!("secret {name} is not in the vault (needed by --secret {spec})"),
+            format!("store it first: hyp secret set {name}"),
+        ),
+        LookupFailure::Expired => (
+            format!("secret {name} has expired (needed by --secret {spec})"),
+            format!("re-import the lease, or hyp secret set {name}"),
+        ),
+        LookupFailure::Unreadable(reason) => (
+            format!("could not read secret {name} (needed by --secret {spec}): {reason}"),
+            "check the vault with: hyp doctor".to_owned(),
+        ),
+    };
+    Hint::new(message, fix).into()
 }
 
 async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
     ensure_initialized(data_dir, false)?;
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(warning);
-    }
+    report_env_load(&loaded_env);
+    report_unresolved_secrets(
+        loaded_env.vault.as_ref(),
+        &loaded_env.bindings,
+        &loaded_env.sources,
+    );
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);
     let daemon = start_daemon(DaemonStartParams {
@@ -1931,9 +1988,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(warning);
-    }
+    report_env_load(&loaded_env);
+    let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
     let mut config_env = loaded_env.config_env;
@@ -1943,12 +1999,9 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     for spec in &args.secrets {
         let (env_var, _name, placeholder) = parse_secret_binding(spec)?;
         let name = term::ghost_name(&placeholder).to_owned();
-        vault.get(&placeholder).map_err(|err| {
-            anyhow::Error::new(err).context(Hint::new(
-                format!("secret {name} is not in the vault (needed by --secret {spec})"),
-                format!("store it first: hyp secret set {name}"),
-            ))
-        })?;
+        vault
+            .get(&placeholder)
+            .map_err(|err| unresolved_secret_flag(spec, &name, err))?;
         // An explicit --secret wins over a plaintext config value for the same variable.
         config_env.retain(|(k, _)| k != &env_var);
         if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
@@ -1957,6 +2010,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             secret_env_bindings.push((env_var, placeholder));
         }
     }
+
+    report_unresolved_secrets(vault.as_ref(), &secret_env_bindings, &env_sources);
 
     let supports_pty_overlay =
         !args.no_pty && io::stdin().is_terminal() && io::stdout().is_terminal();
