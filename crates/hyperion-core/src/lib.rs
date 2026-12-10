@@ -10,6 +10,7 @@ pub mod bundle;
 pub mod envfile;
 pub mod ghost;
 pub mod git_push;
+pub mod hold;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lease;
@@ -18,6 +19,7 @@ pub mod pg_sql;
 pub mod policy;
 pub mod policy_trust;
 pub mod presets;
+pub mod pricing;
 pub mod protocol;
 pub mod redis_resp;
 pub mod sni;
@@ -58,13 +60,17 @@ pub use git_push::{
     classify_push_endpoint, is_receive_pack_request, parse_commit_parents,
     parse_receive_pack_commands,
 };
+pub use hold::{
+    Amount, BudgetState, Generation, HOLD_TTL_MS, HoldDenial, MAX_ACTIVE_HOLDS_PER_LEASE,
+    RequestClass, Settlement, classify_request, settlement,
+};
 pub use lease::{
     CapabilityScope, CustomLeaseScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision,
     LeaseDenyReason, LeaseError, LeaseMintResult, LeaseStatus, LeasesConfig,
     MAX_POLICY_SCOPE_NAME_LEN, MAX_SCOPES_PER_LEASE, MAX_SUBJECT_LEN, hash_lease_token,
     is_well_formed_lease_token, mint_lease, validate_policy_scope_name, verify_lease_token,
 };
-pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
+pub use ledger::{AuditEntry, AuditLedger, HoldRefusal, LeaseHold, LedgerCounts, LedgerError};
 pub use pg_sql::{
     DEFAULT_PG_PROXY_PORT, GHOST_PG_USER, MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES,
     PG_CANCEL_REQUEST_CODE, PG_PROTOCOL_V3, PG_SSL_REQUEST_CODE, PgDsn, PgFrontendFrame,
@@ -88,6 +94,7 @@ pub use policy_trust::{
     policy_digest, render_policy_lock, verify_policy_trust,
 };
 pub use presets::PolicyPreset;
+pub use pricing::{ModelPrice, ModelPriceConfig, PriceTable, UsdPerMillion};
 pub use protocol::{
     ApprovalMetadata, AuditEvent, AuditFeedResponse, CA_BUNDLE_ENV_VARS, DEFAULT_CONTROL_ADDR,
     DEFAULT_ESCALATION_TIMEOUT_SECS, DEFAULT_PROXY_ADDR, DecisionAction, DecisionRequest,
