@@ -2294,7 +2294,7 @@ mod tests {
             .set(
                 "HYP_GHOST_DB",
                 SecretValue::new(
-                    "postgres://realuser:realpass@127.0.0.1:1/app?channel_binding=require"
+                    "postgres://realuser:realpass@127.0.0.1:1/app?sslmode=disable&channel_binding=require"
                         .to_owned(),
                 ),
             )
@@ -2321,7 +2321,7 @@ mod tests {
         assert_eq!(tag, b'E');
         let text = String::from_utf8_lossy(&payload);
         assert!(text.contains("HYP_GHOST_DB"), "{text}");
-        assert!(text.contains("channel_binding=require"), "{text}");
+        assert!(text.contains("channel_binding needs TLS"), "{text}");
         assert!(!text.contains("realpass"), "{text}");
         assert!(upstream_tags(&h).is_empty());
         h.handle.shutdown().await;
