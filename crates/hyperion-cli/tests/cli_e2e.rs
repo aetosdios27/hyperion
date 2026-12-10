@@ -1614,7 +1614,9 @@ fn e2e_session_output_has_no_dashboard_credentials() {
         assert_eq!(output.stdout, b"child-output");
         let stderr = String::from_utf8(output.stderr).expect("terminal output");
         assert!(!stderr.contains("token=") && !stderr.contains("#code="));
+        assert!(!stderr.contains("printf child-output"));
         if verbose {
+            assert!(stderr.contains("sh (2 args)"));
             let url = banner_value(&stderr, "dashboard").expect("dashboard URL");
             assert!(url.starts_with("http://127.0.0.1:"));
             assert!(!url.contains('#'));
