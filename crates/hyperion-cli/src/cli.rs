@@ -33,13 +33,13 @@ pub struct Cli {
 impl Cli {
     /// Parse the full CLI, including run options supplied before an external command.
     pub fn try_parse_invocation(mut argv: Vec<OsString>) -> Result<Self, clap::Error> {
-        // A leading --dir belongs to Hyperion in either form. Stop before the first
-        // other token so arguments following the child command stay untouched.
+        // Skip leading Hyperion globals. Stop before the first other token so
+        // arguments following the child command stay untouched.
         let mut first = 1;
         while let Some(arg) = argv.get(first).and_then(|arg| arg.to_str()) {
             if arg == "--dir" {
                 first += 2;
-            } else if arg.starts_with("--dir=") {
+            } else if arg.starts_with("--dir=") || matches!(arg, "-v" | "--verbose") {
                 first += 1;
             } else {
                 break;
