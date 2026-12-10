@@ -1643,6 +1643,7 @@ pub(crate) async fn start_daemon_with_options(
                     .secret_scopes()
                     .get(placeholder)
                     .map(|scope| scope.hosts.clone()),
+                freeze_writes: shared.policy.defaults().pg_freeze_writes,
             };
             match start_pg_proxy(pg_cfg).await {
                 Ok(handle) => listeners.push((placeholder.clone(), ghost_user, handle)),
