@@ -40,6 +40,7 @@ hyp doctor --deep
 3. **Never install `~/.hyperion/ca.pem` into the OS system trust store or macOS Keychain.** Trust is intentionally per-process.
 4. **Never retry a frozen request in a loop.** When a request freezes mid-flight, wait for the human operator's decision (`Ctrl+]` dashboard, desktop notification, or capability URL). If denied, respect the denial and report it to the user.
 5. **Never print or log decrypted secrets.** Refer to credentials strictly by their `HYP_GHOST_*` placeholder name.
+6. **Never answer the "keep them plain?" question or run `hyp env plain` yourself.** If a config value arrives as `HYP_GHOST_*`, ask the user to run `hyp env plain <NAME>` in their own terminal.
 
 ## Common Commands
 

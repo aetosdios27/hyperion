@@ -38,8 +38,12 @@ Installs [`skills/hyperion/SKILL.md`](https://github.com/aetosdios27/hyperion/bl
 </Tab>
 <Tab value="Cargo (from source)">
 
+Requires Rust 1.89+ and [Bun](https://bun.sh). Build the web dashboard before compiling: the binary embeds `ui/dist`, and without it you get only a placeholder page.
+
 ```bash
-git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo install --path crates/hyperion-cli
+git clone https://github.com/aetosdios27/hyperion.git && cd hyperion
+(cd ui && bun install && bun run build)
+cargo install --path crates/hyperion-cli
 ```
 
 </Tab>
@@ -64,7 +68,7 @@ Replace `OWNER/REPO` with your repository. The `github:read` scope permits GET, 
 
 On first run, Hyperion:
 1. Initializes `~/.hyperion` (local CA, encrypted vault, starter `hyperion.toml`, SQLite WAL audit ledger).
-2. Loads `./.env` into an in-memory session vault: secret-looking values become `HYP_GHOST_*` placeholders, while non-secrets like `PORT=3000` pass through untouched.
+2. Loads `./.env` into an in-memory session vault: values become `HYP_GHOST_*` placeholders, while unambiguous config like `PORT=3000` passes through. For values that only look like config (`FEATURE_FLAG=false`), it [asks you once](/docs/guides/hide-env-secrets-from-ai-agents#confirming-config).
 3. Applies the `default` policy preset (freezes destructive GitHub, Stripe, Vercel/Fly/Cloudflare, and Slack/Resend/SendGrid calls).
 
 ## 3. Try the 15-second safe demo (no real keys)
