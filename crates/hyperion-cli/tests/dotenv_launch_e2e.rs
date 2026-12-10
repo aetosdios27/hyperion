@@ -133,7 +133,7 @@ mod unix {
         let out = project.run(&["env", "ghost", ".env.staging"]);
         assert!(out.status.success(), "{}", stderr(&out));
         assert!(
-            stdout(&out).contains("hyp --env-file .env.staging npm run dev"),
+            stdout(&out).contains("hyperion --env-file .env.staging <your command>"),
             "{}",
             stdout(&out)
         );

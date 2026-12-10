@@ -163,7 +163,7 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
         anstream::println!(
             "  {:<38} {}",
             format!("{bin} npm run dev"),
-            "Run your dev server with real secrets injected in memory"
+            "Run your dev server (Hyperion swaps real keys on the wire)"
         );
         anstream::println!(
             "  {:<38} {}",
@@ -231,7 +231,7 @@ fn print_root_help_inner(argv0: Option<&str>, long: bool) {
         anstream::println!(
             "  {:<22} {}",
             format!("{bin} npm run dev"),
-            "Run your app with real secrets injected in memory"
+            "Run your app (Hyperion swaps real keys on the wire)"
         );
         anstream::println!(
             "  {:<22} {}",

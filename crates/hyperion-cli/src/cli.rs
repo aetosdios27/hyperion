@@ -809,7 +809,7 @@ pub struct DockerRunArgs {
 #[derive(Debug, Args)]
 #[command(after_help = "\
 Examples:
-  hyp npm run dev          Run your app with real secrets injected in memory
+  hyp npm run dev          Run your app (Hyperion swaps real keys on the wire)
   hyp bun dev              Shorthand: you can omit \"run\" before any command
   hyp -S bash              Start a kernel-sandboxed shell behind the proxy
   hyp curl https://api.github.com/user")]

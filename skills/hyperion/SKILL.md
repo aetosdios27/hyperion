@@ -47,7 +47,7 @@ hyp doctor --deep
 
 ```bash
 hyp env ghost                        # move real secrets from .env/.env.local to vault, leave HYP_GHOST_* on disk
-hyp npm run dev                      # run your app with real secrets injected in memory (plain commands won't have real keys once ghosted)
+hyp npm run dev                      # run your app so Hyperion can swap real keys on the wire
 hyp -S bash                          # --strict: Linux Landlock+seccomp+netns / macOS Seatbelt
 hyp --notify-desktop <cmd>           # fire native OS desktop alert when a request freezes
 hyp --scope github:read gh api repos/OWNER/REPO/pulls  # replace OWNER/REPO
