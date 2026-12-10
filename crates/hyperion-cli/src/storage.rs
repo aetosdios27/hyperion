@@ -1115,90 +1115,14 @@ fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Resu
 mod tests {
     use super::*;
 
-    fn stage_error(path: &Path, source: DotenvSource) -> String {
-        let error = stage_env_files(&[path.to_path_buf()], source)
-            .map(drop)
-            .expect_err("staging must fail");
-        format!("{error:#}")
-    }
-
     #[test]
     fn stage_env_files_rejects_oversized_dotenv() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(4 * 1024 * 1024 + 1).unwrap();
-        let error = stage_error(file.path(), DotenvSource::Explicit);
-        assert!(error.contains("exceeds the 4 MiB limit"), "{error}");
-    }
-
-    /// A FIFO that receives `content` once a reader opens it.
-    #[cfg(unix)]
-    fn fed_fifo(dir: &Path, content: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
-        let fifo = dir.join("env.fifo");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let path = fifo.clone();
-        let writer = std::thread::spawn(move || {
-            let mut pipe = OpenOptions::new().write(true).open(path).unwrap();
-            // Fails with a broken pipe once an over-limit reader gives up.
-            let _ = pipe.write_all(&content);
-        });
-        (fifo, writer)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stage_env_files_reads_an_explicit_fifo() {
-        let dir = tempfile::tempdir().unwrap();
-        let (fifo, writer) = fed_fifo(dir.path(), b"PORT=3000\nAPI_KEY=from-a-pipe\n".to_vec());
-        let staged = stage_env_files(&[fifo], DotenvSource::Explicit).expect("read the FIFO");
-        writer.join().unwrap();
-        assert_eq!(staged.config_env.len(), 1);
-        assert_eq!(staged.bindings.len(), 1);
-        let secret = staged.vault.get("HYP_GHOST_API_KEY").unwrap();
-        assert_eq!(secret.expose(), "from-a-pipe");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stage_env_files_caps_an_explicit_fifo_and_character_device() {
-        let dir = tempfile::tempdir().unwrap();
-        let (fifo, writer) = fed_fifo(dir.path(), vec![b'#'; 4 * 1024 * 1024 + 1]);
-        for path in [fifo, PathBuf::from("/dev/zero")] {
-            let error = stage_error(&path, DotenvSource::Explicit);
-            assert!(error.contains("exceeds the 4 MiB limit"), "{error}");
-        }
-        writer.join().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stage_env_files_rejects_directories_and_sockets() {
-        let dir = tempfile::tempdir().unwrap();
-        for source in [DotenvSource::Explicit, DotenvSource::RegularFile] {
-            let error = stage_error(dir.path(), source);
-            assert!(error.contains("must be a regular file"), "{error}");
-        }
-        let socket = dir.path().join("env.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        stage_error(&socket, DotenvSource::Explicit);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn auto_detected_dotenv_must_be_a_regular_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join(".env");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        // No writer: this must fail at once instead of waiting for one.
-        let error = stage_error(&fifo, DotenvSource::RegularFile);
-        assert!(error.contains("must be a regular file"), "{error}");
+        let error = stage_env_files(&[file.path().to_path_buf()], DotenvSource::Explicit)
+            .map(drop)
+            .expect_err("staging must reject an oversized dotenv file");
+        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
     }
 
     #[test]

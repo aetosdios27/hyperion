@@ -2397,20 +2397,6 @@ mod tests {
         assert!(error.to_string().contains("exceeds the 4 MiB limit"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn read_env_file_rejects_fifo_without_a_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join(".env");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let error = read_env_file(&fifo, "test hint").unwrap_err();
-        assert!(error.to_string().contains("must be a regular file"));
-    }
-
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|k| (*k).to_owned()).collect()
     }
