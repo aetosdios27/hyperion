@@ -328,6 +328,16 @@ fn zz_strict_probe_child() {
             .open(&path)
             .and_then(|mut f| std::io::Write::write_all(&mut f, b"TAMPERED=1\n"));
     }
+    if let Ok(path) = std::env::var("HYP_PROBE_FIFO_PATH") {
+        use std::os::unix::fs::FileTypeExt;
+        // Never open a live FIFO: with no writer the probe would hang.
+        let verdict = match fs::metadata(&path) {
+            Ok(meta) if meta.file_type().is_fifo() => "leaked",
+            Ok(_) if fs::read(&path).is_ok_and(|b| !b.is_empty()) => "leaked",
+            Ok(_) | Err(_) => "hidden",
+        };
+        println!("PROBE fifo={verdict}");
+    }
     if std::env::var("HYP_PROBE_SOCKETS").is_ok() {
         use rustix::net::{AddressFamily, SocketType, socket};
         const AF_VSOCK: u16 = 40;
@@ -1521,6 +1531,95 @@ fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
         fs::read_to_string(&extra).expect("prod.env"),
         "OTHER_MODE=prod-config-value\n"
     );
+}
+
+#[test]
+fn strict_accepts_piped_env_files_the_agent_cannot_reread() {
+    if !strict_or_skip("strict_accepts_piped_env_files_the_agent_cannot_reread") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    fs::write(work.path().join(".env"), "APP_MODE=dev-config-value\n").expect(".env");
+    // `$0` is hyperion and `$@` the probe command line.
+    let feed = "printf 'PIPED_API_KEY=piped-e2e-value\\n'";
+    let run = "\"$0\" run --no-pty --strict --env-file";
+    for script in [
+        format!("{run} <({feed}) -- \"$@\""),
+        format!("exec 9< <({feed}); {run} /dev/fd/9 -- \"$@\""),
+        format!("{feed} | {run} /dev/stdin -- \"$@\""),
+    ] {
+        let template = cli_cmd(home.path(), work.path());
+        let mut bash = Command::new("bash");
+        bash.current_dir(work.path())
+            .args(["-c", &script, hyperion_bin()])
+            .args(probe_argv());
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(value) => bash.env(key, value),
+                None => bash.env_remove(key),
+            };
+        }
+        let out = bash
+            .env(PROBE_ENV, "1")
+            .env("HYP_PROBE_ENV_VAR", "PIPED_API_KEY")
+            .env("HYP_PROBE_INHERITED_FD", "9")
+            // Relative: --strict strips inherited values that look random, like tempdir paths.
+            .env("HYP_PROBE_MASKED_FILE", ".env")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run --strict");
+        assert!(
+            out.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(probe_result(&out, "agent_env"), "ok", "{script}");
+        assert_eq!(probe_result(&out, "inherited_fd"), "denied", "{script}");
+        let read = probe_result(&out, "masked_read");
+        assert!(read == "empty" || read == "denied", "{script}: .env {read}");
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("piped-e2e-value"));
+        }
+    }
+}
+
+#[test]
+fn strict_hides_a_named_fifo_env_file() {
+    if !strict_or_skip("strict_hides_a_named_fifo_env_file") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let fifo = work.path().join("env.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(made.success());
+    let path = fifo.clone();
+    let writer = std::thread::spawn(move || fs::write(path, "PIPED_API_KEY=piped-e2e-value\n"));
+    let out = cli_cmd(home.path(), work.path())
+        .args([
+            "run",
+            "--no-pty",
+            "--strict",
+            "--env-file",
+            "env.fifo",
+            "--",
+        ])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_ENV_VAR", "PIPED_API_KEY")
+        .env("HYP_PROBE_FIFO_PATH", "env.fifo")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    writer.join().expect("writer").expect("feed the FIFO");
+    assert_eq!(probe_result(&out, "agent_env"), "ok");
+    assert_eq!(probe_result(&out, "fifo"), "hidden");
 }
 
 #[test]

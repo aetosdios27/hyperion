@@ -138,6 +138,19 @@ pub fn write_control_token(dir: &Path, port: u16, token: &str) -> Result<PathBuf
 /// starting (S27). Only ever probed exclusively for an instant.
 pub const DAEMON_LIVENESS_LOCK_FILENAME: &str = "daemon.lock";
 
+/// A held file lock, released by an explicit unlock on drop. Closing the descriptor is not
+/// enough: a child being forked on another thread shares the open file description until it
+/// execs, which would keep the lock held after its owner let go.
+#[derive(Debug)]
+pub struct FileLock(fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // On failure the lock is still released when the last descriptor closes.
+        let _ = self.0.unlock();
+    }
+}
+
 fn open_lock_file(path: &Path) -> Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).write(true);
@@ -156,7 +169,7 @@ fn lock_with_timeout(
     name: &str,
     shared: bool,
     timeout: std::time::Duration,
-) -> Result<fs::File> {
+) -> Result<FileLock> {
     ensure_data_dir(dir)?;
     let path = dir.join(name);
     let file = open_lock_file(&path)?;
@@ -168,7 +181,7 @@ fn lock_with_timeout(
             file.try_lock()
         };
         match attempt {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(FileLock(file)),
             Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
@@ -183,13 +196,13 @@ fn lock_with_timeout(
 }
 
 /// Registers a daemon as live for this data dir (shared liveness lock; hold for its lifetime).
-pub fn acquire_daemon_liveness_lock(dir: &Path, timeout: std::time::Duration) -> Result<fs::File> {
+pub fn acquire_daemon_liveness_lock(dir: &Path, timeout: std::time::Duration) -> Result<FileLock> {
     lock_with_timeout(dir, DAEMON_LIVENESS_LOCK_FILENAME, true, timeout)
 }
 
 /// Excludes daemons of this data dir (exclusive liveness lock) for as long as the returned file
 /// is held. Fails immediately if one is running, rather than waiting for it to exit.
-pub fn acquire_daemon_exclusion_lock(dir: &Path) -> Result<fs::File> {
+pub fn acquire_daemon_exclusion_lock(dir: &Path) -> Result<FileLock> {
     lock_with_timeout(
         dir,
         DAEMON_LIVENESS_LOCK_FILENAME,
@@ -225,24 +238,15 @@ pub fn control_lock_path(dir: &Path, port: u16) -> PathBuf {
 }
 
 /// Takes the exclusive per-daemon liveness lock `<dir>/control-<port>.lock` and returns the
-/// open handle; the lock is held for as long as the handle lives and is released by the OS
+/// guard; the lock is held for as long as the guard lives and is released by the OS
 /// when the daemon exits or crashes. Lets `hyp doctor` tell whether *this* data dir's daemon is
 /// running without any network probe (and so without sending the audit credential).
-pub fn acquire_daemon_lock(dir: &Path, port: u16) -> Result<fs::File> {
+pub fn acquire_daemon_lock(dir: &Path, port: u16) -> Result<FileLock> {
     ensure_data_dir(dir)?;
     let path = control_lock_path(dir, port);
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(&path)
-        .with_context(|| format!("failed to open daemon lock {}", path.display()))?;
+    let file = open_lock_file(&path)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(FileLock(file)),
         Err(fs::TryLockError::WouldBlock) => bail!(
             "another Hyperion daemon for this data dir already holds {}",
             path.display()

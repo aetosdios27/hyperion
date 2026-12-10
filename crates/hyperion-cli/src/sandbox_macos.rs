@@ -830,6 +830,29 @@ mod tests {
         assert!(profile.contains(r#"(global-name "com.apple.system.logger")"#));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wraps_a_run_whose_env_file_was_a_pipe() {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(writer);
+        let pipe = PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+        let data = tempfile::tempdir().expect("data dir");
+        let ca = tempfile::tempdir().expect("ca dir");
+        let env_files =
+            crate::commands::strict_env_files(data.path(), &[pipe]).expect("select masks");
+        launch::wrap_command(
+            data.path(),
+            None,
+            &env_files,
+            &[],
+            ca.path(),
+            None,
+            ("/usr/bin/true", &[]),
+        )
+        .expect("Seatbelt accepts the profile");
+    }
+
     #[test]
     fn hides_credentials_env_files_and_resolved_aliases() {
         let env_files = [

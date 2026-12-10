@@ -1851,7 +1851,7 @@ mod imp {
     fn apply_masks(masked: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
         use nix::mount::{MsFlags, mount};
         use nix::sys::statvfs::{FsFlags, statvfs};
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         if masked.is_empty() {
             return Ok(());
         }
@@ -1892,9 +1892,9 @@ mod imp {
                     real.display()
                 )
             })?;
-            if !meta.is_file() {
+            if !meta.is_file() && !meta.file_type().is_fifo() {
                 bail!(
-                    "strict sandbox: masked path {} is not a regular file",
+                    "strict sandbox: masked path {} is not a regular file or named pipe",
                     real.display()
                 );
             }

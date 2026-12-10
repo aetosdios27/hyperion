@@ -32,8 +32,16 @@ pub const CA_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// sequence atomic, e.g. "is it legacy? is a daemon live? rotate". Released on drop.
 #[derive(Debug)]
 pub struct CaLock {
-    _file: fs::File,
+    file: fs::File,
     dir: PathBuf,
+}
+
+impl Drop for CaLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child being forked on another thread shares the open file
+        // description until it execs. On failure the last close still releases the lock.
+        let _ = self.file.unlock();
+    }
 }
 
 impl CaLock {
@@ -63,7 +71,7 @@ impl CaLock {
             match file.try_lock() {
                 Ok(()) => {
                     return Ok(Self {
-                        _file: file,
+                        file,
                         dir: dir.to_path_buf(),
                     });
                 }
@@ -101,7 +109,7 @@ impl CaLock {
             match file.try_lock_shared() {
                 Ok(()) => {
                     return Ok(Some(Self {
-                        _file: file,
+                        file,
                         dir: dir.to_path_buf(),
                     }));
                 }
