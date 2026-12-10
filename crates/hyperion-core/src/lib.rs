@@ -42,7 +42,10 @@ pub use bundle::{
     open_signed_lease_bundle, parse_ssh_recipient, read_ssh_identity_file,
     seal_signed_lease_bundle, ssh_ed25519_fingerprint,
 };
-pub use envfile::{CompositeVault, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv};
+pub use envfile::{
+    CompositeVault, DotenvEntry, EnvFileError, env_key_to_ghost_placeholder, parse_dotenv,
+    parse_dotenv_entries,
+};
 pub use ghost::{
     GHOST_PLACEHOLDER_PREFIX, GhostEngine, GhostError, InjectedSecret, KNOWN_LLM_API_HOSTS,
     RedactedResponse, SecretValue, StreamScrubber, SubstitutedRequest,
