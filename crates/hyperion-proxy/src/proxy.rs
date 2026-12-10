@@ -25,7 +25,7 @@ use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
     LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber,
+    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber, VaultError,
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_destructive_rule,
     is_hop_by_hop_header, is_llm_api_host, is_metered_llm_host, is_unscoped_custom_placeholder,
     normalize_host, validate_response_encoding,
@@ -2899,7 +2899,11 @@ fn approval_scrubber(vault: &dyn SecretVault) -> Option<StreamScrubber> {
     }
     let mut secrets = Vec::with_capacity(names.len());
     for placeholder in names {
-        let secret = vault.get(&placeholder).ok()?;
+        let secret = match vault.get(&placeholder) {
+            Ok(secret) => secret,
+            Err(VaultError::Expired { .. } | VaultError::NotFound(_)) => continue,
+            Err(_) => return None,
+        };
         if secret.expose().len() > MAX_SECRET_BYTES {
             return None;
         }
@@ -3427,6 +3431,43 @@ mod tests {
         assert!(err.contains("safety cap"), "{err}");
         let bomb = zlib(&vec![0u8; 4 * 1024 * 1024]);
         assert!(decompress_bounded(&bomb, FallbackCompression::Deflate).is_err());
+    }
+
+    #[test]
+    fn expired_entry_preserves_approval_destination_and_active_secret_redaction() {
+        use hyperion_core::{ExpiryCheckingVault, InMemoryVault, SecretExpiryStore, SecretValue};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = ExpiryCheckingVault::new(
+            InMemoryVault::new(),
+            SecretExpiryStore::new(dir.path().join("expiries.json")),
+        );
+        vault
+            .set_with_expiry("HYP_GHOST_EXPIRED", SecretValue::new("expired-value"), 1)
+            .expect("store expired secret");
+        vault
+            .set("HYP_GHOST_ACTIVE", SecretValue::new("active-value"))
+            .expect("store active secret");
+        assert!(
+            vault
+                .list()
+                .expect("list vault entries")
+                .iter()
+                .any(|name| name == "HYP_GHOST_EXPIRED")
+        );
+        assert!(matches!(
+            vault.get("HYP_GHOST_EXPIRED"),
+            Err(VaultError::Expired { .. })
+        ));
+
+        let scrubber = approval_scrubber(&vault).expect("build approval scrubber");
+        assert_eq!(
+            scrub_audit_host(Some(&scrubber), "api.example"),
+            "api.example"
+        );
+        assert_eq!(scrub_preview_text(Some(&scrubber), "/v1/jobs"), "/v1/jobs");
+        let preview = ApprovalPreview::new(Some(&scrubber), &[], b"token=active-value");
+        assert_eq!(preview.body, b"token=[REDACTED:HYP_GHOST_ACTIVE]");
     }
 
     struct FailingListVault;
