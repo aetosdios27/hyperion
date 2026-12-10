@@ -23,6 +23,8 @@ use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
 use hyperion_core::{TRUSTED_POLICIES_FILENAME, TrustedPolicies, policy_digest};
 use tempfile::tempdir;
 
+/// Probe parameters are named `XDG_HYP_PROBE_*` because `--strict` strips other inherited
+/// variables whose value looks random, as a temp-directory path sometimes does.
 const PROBE_ENV: &str = "HYP_STRICT_PROBE";
 
 fn hyperion_bin() -> &'static str {
@@ -115,7 +117,7 @@ fn run_strict_reaches_ghost_redis_through_the_forwarder() {
         ])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_REDIS_ENV", "REDIS_URL")
+        .env("XDG_HYP_PROBE_REDIS_ENV", "REDIS_URL")
         .output()
         .expect("run --strict");
     assert!(
@@ -187,7 +189,7 @@ fn zz_strict_probe_child() {
         |name: &str, ok: bool| println!("PROBE {name}={}", if ok { "ok" } else { "denied" });
 
     // The proxy: an explicit port, or the exact address in the HTTPS_PROXY Hyperion injected.
-    let proxy_addr: Option<std::net::SocketAddr> = std::env::var("HYP_PROBE_ALLOW_PORT")
+    let proxy_addr: Option<std::net::SocketAddr> = std::env::var("XDG_HYP_PROBE_ALLOW_PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
         .map(|port| ([127, 0, 0, 1], port).into())
@@ -205,24 +207,24 @@ fn zz_strict_probe_child() {
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
         );
     }
-    if let Some(port) = std::env::var("HYP_PROBE_DENY_PORT")
+    if let Some(port) = std::env::var("XDG_HYP_PROBE_DENY_PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
     {
         report("connect_denied", try_connect(port));
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_DENIED_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_DENIED_FILE") {
         report("read_secret", fs::read(path).is_ok());
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_READ_OK_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_READ_OK_FILE") {
         report("read_ca", fs::read(path).is_ok());
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_POLICY_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_POLICY_FILE") {
         report("read_policy", fs::read(&path).is_ok());
         let write = fs::OpenOptions::new().append(true).open(&path).is_ok();
         report("write_policy", write);
     }
-    if let Ok(addr) = std::env::var("HYP_PROBE_EXTERNAL_ADDR")
+    if let Ok(addr) = std::env::var("XDG_HYP_PROBE_EXTERNAL_ADDR")
         && let Ok(addr) = addr.parse::<std::net::SocketAddr>()
     {
         report(
@@ -230,7 +232,7 @@ fn zz_strict_probe_child() {
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
         );
     }
-    if let Ok(var) = std::env::var("HYP_PROBE_PG_ENV") {
+    if let Ok(var) = std::env::var("XDG_HYP_PROBE_PG_ENV") {
         // The Ghost DSN's loopback port; an SSLRequest is answered locally with 'N'.
         let port = std::env::var(var).ok().and_then(|dsn| {
             let rest = dsn.split("@127.0.0.1:").nth(1)?;
@@ -251,7 +253,7 @@ fn zz_strict_probe_child() {
         });
         report("ghost_pg", ok);
     }
-    if let Ok(var) = std::env::var("HYP_PROBE_REDIS_ENV") {
+    if let Ok(var) = std::env::var("XDG_HYP_PROBE_REDIS_ENV") {
         // The Ghost Redis DSN's loopback port; an unauthenticated PING gets `-NOAUTH` from
         // Hyperion's own listener, proving the relay reached it.
         let port = std::env::var(var).ok().and_then(|dsn| {
@@ -273,17 +275,17 @@ fn zz_strict_probe_child() {
         });
         report("ghost_redis", ok);
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_LIST_DIR") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_LIST_DIR") {
         report("list_home", fs::read_dir(path).is_ok());
     }
-    if let Ok(fd) = std::env::var("HYP_PROBE_INHERITED_FD") {
+    if let Ok(fd) = std::env::var("XDG_HYP_PROBE_INHERITED_FD") {
         // Present in /proc/self/fd only if the descriptor survived the exec.
         report(
             "inherited_fd",
             fs::read_link(format!("/proc/self/fd/{fd}")).is_ok(),
         );
     }
-    if let Ok(desc) = std::env::var("HYP_PROBE_RING_DESC") {
+    if let Ok(desc) = std::env::var("XDG_HYP_PROBE_RING_DESC") {
         use linux_keyutils::{KeyRing, KeyRingIdentifier};
         let read = KeyRing::from_special_id(KeyRingIdentifier::User, false)
             .and_then(|ring| ring.search(&desc))
@@ -295,10 +297,10 @@ fn zz_strict_probe_child() {
             .is_ok();
         report("add_keyring", add);
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_WRITE_OK_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_WRITE_OK_FILE") {
         report("write_workdir", fs::write(path, "ok").is_ok());
     }
-    if let Ok(dir) = std::env::var("HYP_PROBE_HANDOFF_BASE") {
+    if let Ok(dir) = std::env::var("XDG_HYP_PROBE_HANDOFF_BASE") {
         let verdict = match fs::read_dir(&dir).map(Iterator::count) {
             Ok(0) => "empty",
             Ok(_) => "visible",
@@ -306,7 +308,7 @@ fn zz_strict_probe_child() {
         };
         println!("PROBE handoff_listing={verdict}");
     }
-    if std::env::var("HYP_PROBE_UNSHARE").is_ok() {
+    if std::env::var("XDG_HYP_PROBE_UNSHARE").is_ok() {
         // unshare needs a single-threaded process: use hyperion's own namespace probe.
         let ok = Command::new(env!("CARGO_BIN_EXE_hyperion"))
             .arg(PROBE_NETNS_SUBCOMMAND)
@@ -315,7 +317,7 @@ fn zz_strict_probe_child() {
             .is_ok_and(|o| o.status.success());
         report("unshare", ok);
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_MASKED_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_MASKED_FILE") {
         let verdict = match fs::read(&path) {
             Ok(bytes) if bytes.is_empty() => "empty",
             Ok(_) => "leaked",
@@ -328,7 +330,7 @@ fn zz_strict_probe_child() {
             .open(&path)
             .and_then(|mut f| std::io::Write::write_all(&mut f, b"TAMPERED=1\n"));
     }
-    if std::env::var("HYP_PROBE_SOCKETS").is_ok() {
+    if std::env::var("XDG_HYP_PROBE_SOCKETS").is_ok() {
         use rustix::net::{AddressFamily, SocketType, socket};
         const AF_VSOCK: u16 = 40;
         report(
@@ -341,13 +343,13 @@ fn zz_strict_probe_child() {
         );
         report("socketpair", std::os::unix::net::UnixStream::pair().is_ok());
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_UNIX_PATH") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_UNIX_PATH") {
         report(
             "connect_host_unix",
             std::os::unix::net::UnixStream::connect(path).is_ok(),
         );
     }
-    if let Ok(var) = std::env::var("HYP_PROBE_ENV_VAR") {
+    if let Ok(var) = std::env::var("XDG_HYP_PROBE_ENV_VAR") {
         report("agent_env", std::env::var_os(var).is_some());
         report(
             "inherited_db_password",
@@ -358,7 +360,7 @@ fn zz_strict_probe_child() {
             std::env::var_os("CUSTOM_SERVICE_VALUE").is_some(),
         );
     }
-    if let Ok(tag) = std::env::var("HYP_PROBE_ORPHAN_TAG") {
+    if let Ok(tag) = std::env::var("XDG_HYP_PROBE_ORPHAN_TAG") {
         // A detached background process the agent leaves behind.
         let spawned = Command::new("sh")
             .args(["-c", "sleep 300; :", &tag])
@@ -369,7 +371,7 @@ fn zz_strict_probe_child() {
             .is_ok();
         report("orphan_spawned", spawned);
     }
-    if let Ok(path) = std::env::var("HYP_PROBE_WAIT_FILE") {
+    if let Ok(path) = std::env::var("XDG_HYP_PROBE_WAIT_FILE") {
         // Stay alive (bounded) until the test has inspected the running sandbox.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !Path::new(&path).exists() && std::time::Instant::now() < deadline {
@@ -440,17 +442,17 @@ fn sandbox_exec_enforces_tcp_allowlist_and_hides_data_dir() {
         .arg("--")
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_ALLOW_PORT", allowed_port.to_string())
-        .env("HYP_PROBE_DENY_PORT", denied_port.to_string())
-        .env("HYP_PROBE_DENIED_FILE", home.path().join("vault.age"))
-        .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca.pem"))
-        .env("HYP_PROBE_WRITE_OK_FILE", work.path().join("out.txt"))
-        .env("HYP_PROBE_LIST_DIR", home.path())
+        .env("XDG_HYP_PROBE_ALLOW_PORT", allowed_port.to_string())
+        .env("XDG_HYP_PROBE_DENY_PORT", denied_port.to_string())
+        .env("XDG_HYP_PROBE_DENIED_FILE", home.path().join("vault.age"))
+        .env("XDG_HYP_PROBE_READ_OK_FILE", home.path().join("ca.pem"))
+        .env("XDG_HYP_PROBE_WRITE_OK_FILE", work.path().join("out.txt"))
+        .env("XDG_HYP_PROBE_LIST_DIR", home.path())
         .env_remove(SIMULATE_UNSUPPORTED_ENV)
         .env_remove(SIMULATE_NO_USERNS_ENV);
     let external = host_ip().map(|ip| std::net::SocketAddr::new(ip, allowed_port));
     if let Some(addr) = external {
-        cmd.env("HYP_PROBE_EXTERNAL_ADDR", addr.to_string());
+        cmd.env("XDG_HYP_PROBE_EXTERNAL_ADDR", addr.to_string());
     }
     let out = output_with_agent_env(&mut cmd, &env_file);
     assert!(
@@ -487,8 +489,15 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
     if !landlock_or_skip("run_strict_allows_proxy_only_and_protects_hyperion_home") {
         return;
     }
-    let home = tempdir().expect("home");
-    let work = tempdir().expect("work");
+    // Paths that always look random, which `--strict` strips from ordinary variables.
+    let random_looking = || {
+        tempfile::Builder::new()
+            .prefix("Kj8mP2xQ9vR4tY7wZ3nB6cF1-")
+            .tempdir()
+            .expect("tempdir")
+    };
+    let home = random_looking();
+    let work = random_looking();
     let other = TcpListener::bind("127.0.0.1:0").expect("bind");
     let other_port = other.local_addr().expect("addr").port();
 
@@ -511,15 +520,18 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
         .args(["run", "--no-pty", "--strict", "--"])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_DENY_PORT", other_port.to_string())
-        .env("HYP_PROBE_DENIED_FILE", &ca_key)
-        .env("HYP_PROBE_READ_OK_FILE", home.path().join("ca-bundle.pem"))
-        .env("HYP_PROBE_POLICY_FILE", &policy)
+        .env("XDG_HYP_PROBE_DENY_PORT", other_port.to_string())
+        .env("XDG_HYP_PROBE_DENIED_FILE", &ca_key)
         .env(
-            "HYP_PROBE_WRITE_OK_FILE",
+            "XDG_HYP_PROBE_READ_OK_FILE",
+            home.path().join("ca-bundle.pem"),
+        )
+        .env("XDG_HYP_PROBE_POLICY_FILE", &policy)
+        .env(
+            "XDG_HYP_PROBE_WRITE_OK_FILE",
             work.path().join("agent-output.txt"),
         )
-        .env("HYP_PROBE_LIST_DIR", home.path())
+        .env("XDG_HYP_PROBE_LIST_DIR", home.path())
         .output()
         .expect("hyperion run --strict");
     assert!(
@@ -574,9 +586,9 @@ fn run_strict_masks_the_loaded_repo_policy() {
         .args(["run", "--no-pty", "--strict", "--"])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_MASKED_FILE", &policy)
+        .env("XDG_HYP_PROBE_MASKED_FILE", &policy)
         .env(
-            "HYP_PROBE_WRITE_OK_FILE",
+            "XDG_HYP_PROBE_WRITE_OK_FILE",
             work.path().join("agent-output.txt"),
         )
         .output()
@@ -800,12 +812,12 @@ fn strict_child_cannot_use_kernel_keyrings() {
 
     // Outside strict the same probe reads the key; inside strict keyctl/add_key fail.
     let open = probe_cmd()
-        .env("HYP_PROBE_RING_DESC", &desc)
+        .env("XDG_HYP_PROBE_RING_DESC", &desc)
         .output()
         .expect("probe");
     let (_env_dir, env_file) = fresh_agent_env_path();
     let strict = output_with_agent_env(
-        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_RING_DESC", &desc),
+        sandbox_exec_probe(home.path(), &env_file).env("XDG_HYP_PROBE_RING_DESC", &desc),
         &env_file,
     );
     let _ = key.invalidate();
@@ -839,12 +851,12 @@ fn strict_child_does_not_inherit_open_descriptors() {
     let fd = file.as_raw_fd().to_string();
 
     let open = probe_cmd()
-        .env("HYP_PROBE_INHERITED_FD", &fd)
+        .env("XDG_HYP_PROBE_INHERITED_FD", &fd)
         .output()
         .expect("probe");
     let (_env_dir, env_file) = fresh_agent_env_path();
     let strict = output_with_agent_env(
-        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_INHERITED_FD", &fd),
+        sandbox_exec_probe(home.path(), &env_file).env("XDG_HYP_PROBE_INHERITED_FD", &fd),
         &env_file,
     );
     drop(file);
@@ -925,7 +937,7 @@ fn run_strict_reaches_ghost_postgres_through_the_forwarder() {
         ])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_PG_ENV", "DATABASE_URL")
+        .env("XDG_HYP_PROBE_PG_ENV", "DATABASE_URL")
         .output()
         .expect("run --strict");
     assert!(
@@ -1062,7 +1074,7 @@ fn spawn_waiting_run(home: &Path, work: &Path, wait: &Path, tag: &str) -> std::p
         .args(probe_argv())
         .arg(tag)
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_WAIT_FILE", wait)
+        .env("XDG_HYP_PROBE_WAIT_FILE", wait)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1081,7 +1093,7 @@ fn strict_allowlists_socket_families_and_blocks_host_unix_sockets() {
     let sock = work.path().join("host.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind host socket");
     let open = probe_cmd()
-        .env("HYP_PROBE_UNIX_PATH", &sock)
+        .env("XDG_HYP_PROBE_UNIX_PATH", &sock)
         .output()
         .expect("probe");
     assert_eq!(probe_result(&open, "connect_host_unix"), "ok");
@@ -1089,8 +1101,8 @@ fn strict_allowlists_socket_families_and_blocks_host_unix_sockets() {
     let (_env_dir, env_file) = fresh_agent_env_path();
     let out = output_with_agent_env(
         sandbox_exec_probe(home.path(), &env_file)
-            .env("HYP_PROBE_SOCKETS", "1")
-            .env("HYP_PROBE_UNIX_PATH", &sock),
+            .env("XDG_HYP_PROBE_SOCKETS", "1")
+            .env("XDG_HYP_PROBE_UNIX_PATH", &sock),
         &env_file,
     );
     assert!(
@@ -1118,11 +1130,11 @@ fn strict_helpers_run_with_a_clean_env_and_only_the_agent_gets_its_env() {
         .env(PROBE_ENV, "1")
         .env("LD_PRELOAD", "")
         .env("GLIBC_TUNABLES", "")
-        .env("HYP_PROBE_MARKER", "agent-only-marker")
-        .env("HYP_PROBE_ENV_VAR", "HYP_PROBE_MARKER")
+        .env("XDG_HYP_PROBE_MARKER", "agent-only-marker")
+        .env("XDG_HYP_PROBE_ENV_VAR", "XDG_HYP_PROBE_MARKER")
         .env("PGPASSWORD", "fixture")
         .env("CUSTOM_SERVICE_VALUE", "sk_live_fixture")
-        .env("HYP_PROBE_WAIT_FILE", &wait)
+        .env("XDG_HYP_PROBE_WAIT_FILE", &wait)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1273,9 +1285,9 @@ fn run_strict_works_when_hyperion_home_exceeds_the_unix_socket_limit() {
         .arg("--")
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_REDIS_ENV", "REDIS_URL")
-        .env("HYP_PROBE_DENIED_FILE", home.join("ca-key.pem"))
-        .env("HYP_PROBE_LIST_DIR", &home)
+        .env("XDG_HYP_PROBE_REDIS_ENV", "REDIS_URL")
+        .env("XDG_HYP_PROBE_DENIED_FILE", home.join("ca-key.pem"))
+        .env("XDG_HYP_PROBE_LIST_DIR", &home)
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run --strict");
@@ -1402,7 +1414,7 @@ fn background_processes_die_with_the_strict_run() {
         .args(["run", "--no-pty", "--strict", "--"])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_ORPHAN_TAG", &tag)
+        .env("XDG_HYP_PROBE_ORPHAN_TAG", &tag)
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run --strict");
@@ -1481,12 +1493,12 @@ fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
             .arg("--")
             .args(probe_argv())
             .env(PROBE_ENV, "1")
-            .env("HYP_PROBE_LIST_DIR", work.path())
+            .env("XDG_HYP_PROBE_LIST_DIR", work.path())
             .env(
-                "HYP_PROBE_WRITE_OK_FILE",
+                "XDG_HYP_PROBE_WRITE_OK_FILE",
                 work.path().join("new-top-level.txt"),
             )
-            .env("HYP_PROBE_MASKED_FILE", masked)
+            .env("XDG_HYP_PROBE_MASKED_FILE", masked)
             .stdin(std::process::Stdio::null())
             .output()
             .expect("run --strict");
@@ -1542,8 +1554,8 @@ fn strict_agent_cannot_see_other_runs_env_handoffs() {
         .args(["run", "--no-pty", "--strict", "--"])
         .args(probe_argv())
         .env(PROBE_ENV, "1")
-        .env("HYP_PROBE_HANDOFF_BASE", &base)
-        .env("HYP_PROBE_MASKED_FILE", &decoy)
+        .env("XDG_HYP_PROBE_HANDOFF_BASE", &base)
+        .env("XDG_HYP_PROBE_MASKED_FILE", &decoy)
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run --strict");
@@ -1572,13 +1584,13 @@ fn strict_agent_cannot_create_namespaces() {
     }
     let home = tempdir().expect("home");
     let open = probe_cmd()
-        .env("HYP_PROBE_UNSHARE", "1")
+        .env("XDG_HYP_PROBE_UNSHARE", "1")
         .output()
         .expect("probe");
     assert_eq!(probe_result(&open, "unshare"), "ok");
     let (_env_dir, env_file) = fresh_agent_env_path();
     let out = output_with_agent_env(
-        sandbox_exec_probe(home.path(), &env_file).env("HYP_PROBE_UNSHARE", "1"),
+        sandbox_exec_probe(home.path(), &env_file).env("XDG_HYP_PROBE_UNSHARE", "1"),
         &env_file,
     );
     assert!(
