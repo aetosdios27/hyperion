@@ -5,6 +5,7 @@
 mod unix {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Output, Stdio};
 
@@ -33,7 +34,10 @@ mod unix {
 
         fn cmd(&self) -> Command {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_hyperion"));
-            cmd.current_dir(self.tmp.path().join("work"))
+            // A background process group, so nothing here can prompt on the terminal that
+            // `cargo test` was started from.
+            cmd.process_group(0)
+                .current_dir(self.tmp.path().join("work"))
                 .env("HYPERION_HOME", self.home())
                 .env(DISABLE_KEYRING_ENV, "1")
                 .env(NO_POPUP_ENV, "1")
@@ -87,7 +91,7 @@ mod unix {
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(
             stdout(&out),
-            "PORT=3000\nNODE_ENV=development\nDEBUG=1\nFEATURE_FLAG=false\n\
+            "PORT=3000\nNODE_ENV=development\nDEBUG=1\nFEATURE_FLAG=HYP_GHOST_FEATURE_FLAG\n\
              PASSWORD=HYP_GHOST_PASSWORD\nAPI_KEY=HYP_GHOST_API_KEY\n\
              HANDLE=HYP_GHOST_HANDLE\nONLY_BASE=<unset>\n"
         );

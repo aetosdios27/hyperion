@@ -1,5 +1,6 @@
 //! The confirmation in front of every command that hands a real vault value to its caller:
-//! `secret export`, `env unghost --allow-secret` and `env share`.
+//! `secret export`, `env unghost --allow-secret` and `env share`. [`ask_yes_no`] asks the
+//! `.env` plaintext questions (see [`crate::plain`]) over the same terminal.
 //!
 //! The answer is read from the controlling terminal, never from stdin, and no flag or
 //! environment variable skips it. Without a controlling terminal the command refuses.
@@ -53,6 +54,31 @@ pub(crate) fn confirm_reveal<R: Read, W: Write>(
         bail!("`{operation}` was not confirmed; nothing was revealed");
     }
     Ok(())
+}
+
+/// Longest answer [`ask_yes_no`] reads.
+const MAX_ANSWER_BYTES: u64 = 64;
+
+/// Asks a `[y/N]` question on the controlling terminal, never on stdin. `Err` means there is no
+/// terminal to ask on, `Ok(None)` that no line was typed (end of input); only `y` or `yes`
+/// answers `Some(true)`.
+pub(crate) fn ask_yes_no<R: Read, W: Write>(
+    open_terminal: impl FnOnce() -> Result<(R, W)>,
+    question: &str,
+) -> Result<Option<bool>> {
+    let (input, mut output) = open_terminal()?;
+    write!(output, "{} [y/N] ", escape_for_display(question, false))
+        .and_then(|()| output.flush())
+        .context("could not prompt on the controlling terminal")?;
+
+    let mut answer = Vec::new();
+    io::BufReader::new(input.take(MAX_ANSWER_BYTES))
+        .read_until(b'\n', &mut answer)
+        .context("could not read an answer from the controlling terminal")?;
+    Ok(answer.strip_suffix(b"\n").map(|line| {
+        let line = line.trim_ascii();
+        line.eq_ignore_ascii_case(b"y") || line.eq_ignore_ascii_case(b"yes")
+    }))
 }
 
 /// Opens the process's controlling terminal (`/dev/tty`, or the Windows console), independent
@@ -129,6 +155,25 @@ mod tests {
             let err = confirm_with(typed).0.expect_err("must refuse");
             assert!(err.to_string().contains("was not confirmed"), "{err:#}");
         }
+    }
+
+    #[test]
+    fn yes_no_defaults_to_no_and_needs_a_typed_line() {
+        for (typed, expected) in [
+            (&b"y\n"[..], Some(true)),
+            (b"YES\r\n", Some(true)),
+            (b"\n", Some(false)),
+            (b"n\n", Some(false)),
+            (b"yep\n", Some(false)),
+            (b"y", None),
+            (b"", None),
+        ] {
+            let mut shown = Vec::new();
+            let got = ask_yes_no(|| Ok((typed, &mut shown)), "keep plain? A B").expect("asked");
+            assert_eq!(got, expected, "{typed:?}");
+            assert_eq!(shown, b"keep plain? A B [y/N] ");
+        }
+        ask_yes_no(|| -> Result<(&[u8], Vec<u8>)> { bail!("no tty") }, "q").expect_err("no tty");
     }
 
     #[test]

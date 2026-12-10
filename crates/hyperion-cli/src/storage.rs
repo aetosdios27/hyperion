@@ -15,7 +15,9 @@ use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
 use crate::dotenv::{SourceLine, describe_parse_error, ghost_reference};
-use crate::env_cmd::classify;
+use crate::env_cmd::{Classification, classify};
+use crate::plain::{Candidate, ValueShape};
+use crate::reveal::controlling_terminal;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
@@ -579,8 +581,8 @@ fn enforce_file_0600(path: &Path) -> Result<()> {
 pub type GhostEnvBindings = Vec<(String, String)>;
 
 /// Environment variable name to plaintext value, for `.env` assignments that
-/// [`crate::env_cmd::classify`] calls non-secret config (`PORT=3000`). `hyperion run` passes
-/// these to the child as-is so config keeps working.
+/// [`crate::env_cmd::classify`] calls unambiguous config (`PORT=3000`) or a human confirmed
+/// (see [`crate::plain`]). `hyperion run` passes these to the child as-is.
 pub type ConfigEnvVars = Vec<(String, SecretValue)>;
 
 /// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env` / `./.env.local`).
@@ -610,11 +612,21 @@ pub struct AutoDotenvWarning {
     pub reason: String,
 }
 
+/// How a load treats values that are plain only if a human says so.
+#[derive(Debug, Clone, Copy)]
+pub struct PlainPolicy<'a> {
+    /// Where earlier answers are kept.
+    pub data_dir: &'a Path,
+    /// Ask about the undecided ones. Off for commands that never hand plain values to anyone.
+    pub may_ask: bool,
+}
+
 /// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
 ///
 /// Each plaintext value goes through [`crate::env_cmd::classify`]: secrets stay strictly in
 /// zeroized RAM for the session behind `HYP_GHOST_*` placeholders and are never written to
-/// disk, while non-secret config is returned as plaintext. Returns
+/// disk, while unambiguous config is returned as plaintext. Anything a human would have to
+/// confirm is ghosted. Returns
 /// `(composite_vault, env_var_to_placeholder_bindings, config_env_vars)`.
 pub fn load_env_file_vault(
     env_files: &[PathBuf],
@@ -628,7 +640,7 @@ pub fn load_env_file_vault(
         return Ok((std::sync::Arc::from(base_vault), Vec::new(), Vec::new()));
     }
 
-    let staged = stage_env_files(env_files)?;
+    let staged = stage_env_files(env_files, None)?;
     let composite = CompositeVault::new(staged.vault, base_vault);
     Ok((
         std::sync::Arc::new(composite),
@@ -647,6 +659,7 @@ pub fn load_env_file_vault_with_auto(
     env_files: &[PathBuf],
     no_env_file: bool,
     base_vault: Box<dyn SecretVault>,
+    plain: PlainPolicy<'_>,
 ) -> Result<LoadedEnvVault> {
     let nothing_loaded = |base_vault: Box<dyn SecretVault>| LoadedEnvVault {
         vault: std::sync::Arc::from(base_vault),
@@ -670,7 +683,7 @@ pub fn load_env_file_vault_with_auto(
     };
 
     if !env_files.is_empty() {
-        let staged = stage_env_files(env_files)?;
+        let staged = stage_env_files(env_files, Some(plain))?;
         return Ok(loaded(staged, base_vault, None));
     }
     if no_env_file {
@@ -685,7 +698,7 @@ pub fn load_env_file_vault_with_auto(
             ..nothing_loaded(base_vault)
         });
     };
-    match stage_env_files(std::slice::from_ref(&auto_path)) {
+    match stage_env_files(std::slice::from_ref(&auto_path), Some(plain)) {
         Ok(staged) if staged.bindings.is_empty() && staged.config_env.is_empty() => {
             Ok(nothing_loaded(base_vault))
         }
@@ -735,12 +748,13 @@ struct StagedEnv {
     sources: EnvSources,
 }
 
-fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
+fn stage_env_files(env_files: &[PathBuf], plain: Option<PlainPolicy<'_>>) -> Result<StagedEnv> {
     enum StagedEntry {
         Ghost(String),
-        Plaintext {
-            placeholder: String,
+        Hidden {
             secret: SecretValue,
+            /// `Some` if a human may make it plain; `true` if it is suggested as config.
+            confirmable: Option<bool>,
         },
         Config(SecretValue),
     }
@@ -774,23 +788,22 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
                 file: path.clone(),
                 line,
             };
+            // Only unambiguous config passes through on the classifier's word. Everything else,
+            // including a door code that looks like a small number, is ghosted unless a human
+            // has confirmed it (fail-closed).
             let entry = if let Some(placeholder) = ghost_reference(secret.expose()) {
                 StagedEntry::Ghost(placeholder)
-            } else if classify(&env_key, secret.expose()).is_positive_config() {
-                // Only pass values through as plaintext config when we have positive evidence
-                // (known setting, public prefix, or a boolean / small number under a harmless
-                // name). Unrecognized keys stay ghosted (fail-closed) so credentials like `SESSION=<hex>`
-                // are never handed to the child in plaintext.
-                StagedEntry::Config(secret)
             } else {
-                let placeholder = env_key_to_ghost_placeholder(&env_key).map_err(|_| {
-                    anyhow::anyhow!(
-                        "{source}: cannot map env key '{env_key}' to a valid HYP_GHOST_* placeholder"
-                    )
-                })?;
-                StagedEntry::Plaintext {
-                    placeholder,
-                    secret,
+                match classify(&env_key, secret.expose()) {
+                    Classification::Config(_) => StagedEntry::Config(secret),
+                    class => StagedEntry::Hidden {
+                        secret,
+                        confirmable: match class {
+                            Classification::Suggested(_) => Some(true),
+                            Classification::Unknown => Some(false),
+                            Classification::Secret(_) | Classification::Config(_) => None,
+                        },
+                    },
                 }
             };
             if !final_entries.contains_key(&env_key) {
@@ -798,6 +811,36 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
             }
             sources.insert(env_key.clone(), source);
             final_entries.insert(env_key, entry);
+        }
+    }
+
+    if let Some(policy) = plain {
+        let candidates: Vec<(Candidate, bool)> = ordered_keys
+            .iter()
+            .filter_map(|key| match final_entries.get(key) {
+                Some(StagedEntry::Hidden {
+                    secret,
+                    confirmable: Some(suggested),
+                }) => Some((
+                    Candidate {
+                        file: sources.get(key)?.file.clone(),
+                        key: key.clone(),
+                        shape: ValueShape::of(secret.expose()),
+                    },
+                    *suggested,
+                )),
+                _ => None,
+            })
+            .collect();
+        for key in crate::plain::resolve(
+            policy.data_dir,
+            policy.may_ask,
+            &candidates,
+            controlling_terminal,
+        ) {
+            if let Some(StagedEntry::Hidden { secret, .. }) = final_entries.remove(&key) {
+                final_entries.insert(key, StagedEntry::Config(secret));
+            }
         }
     }
 
@@ -827,14 +870,14 @@ fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
             StagedEntry::Config(value) => {
                 config_env.push((env_key, value));
             }
-            StagedEntry::Plaintext {
-                placeholder,
-                secret,
-            } => {
+            StagedEntry::Hidden { secret, .. } => {
                 let at = sources
                     .get(&env_key)
                     .map(|source| format!("{source}: {env_key}: "))
                     .unwrap_or_default();
+                let placeholder = env_key_to_ghost_placeholder(&env_key).map_err(|_| {
+                    anyhow::anyhow!("{at}cannot map this key to a valid HYP_GHOST_* placeholder")
+                })?;
                 if ghost_placeholders.contains(&placeholder) {
                     bail!(
                         "{at}placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"

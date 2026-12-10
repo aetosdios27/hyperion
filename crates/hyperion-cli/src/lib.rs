@@ -14,6 +14,7 @@ pub mod hydrate_cmd;
 pub mod hypi;
 pub mod lease_cmd;
 pub mod mcp;
+pub mod plain;
 pub mod policy_cmd;
 pub mod popup;
 pub mod prompt;
