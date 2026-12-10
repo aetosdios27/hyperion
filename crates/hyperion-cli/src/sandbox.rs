@@ -146,7 +146,8 @@ pub struct StrictPlan {
     /// Private file carrying the agent's environment; applied only at the final exec.
     pub agent_env: Option<PathBuf>,
     /// Files masked with a read-only `/dev/null` bind mount in the sandbox's private mount
-    /// namespace (loaded policy and env files): unreadable, while their directory stays usable.
+    /// namespace (loaded policy, dotenv and explicit env files): unreadable, while their
+    /// directory stays usable.
     pub masked: BTreeSet<PathBuf>,
 }
 
@@ -346,7 +347,7 @@ pub struct RunPlanInputs<'a> {
     pub policy_path: Option<&'a Path>,
     /// Per-run directory of `<port>.sock` relays (under the hidden data dir).
     pub forward_dir: Option<&'a Path>,
-    /// `.env` / `--env-file` files loaded for this run (hold real secrets): hidden.
+    /// Discovered dotenv files and explicit `--env-file` paths to hide.
     pub env_files: &'a [PathBuf],
     /// Private file carrying the agent environment (inside the forward dir).
     pub agent_env: Option<&'a Path>,
@@ -1872,6 +1873,9 @@ mod imp {
                 remount |= ms;
             }
         }
+        // Several dotenv names can resolve to the same file. Once masked, the
+        // target appears as /dev/null and would fail the regular-file check.
+        let mut masked_targets = std::collections::BTreeSet::new();
         for path in masked {
             let real = std::fs::canonicalize(path).map_err(|e| {
                 anyhow!(
@@ -1879,6 +1883,9 @@ mod imp {
                     path.display()
                 )
             })?;
+            if !masked_targets.insert(real.clone()) {
+                continue;
+            }
             let meta = std::fs::metadata(&real).map_err(|e| {
                 anyhow!(
                     "strict sandbox: cannot inspect masked file {}: {e}",
