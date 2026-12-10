@@ -408,7 +408,17 @@ fn cap_lease_expiry_ms(
 /// into the Hyperion vault without ever writing plaintext back to `.env`.
 pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     let default_bundle = PathBuf::from("hyperion-lease.hyp-lease");
-    let bundle_path = args.bundle.or(args.from_bundle).or_else(|| {
+    let explicit_bundle = args.bundle.or(args.from_bundle);
+    if let Some(path) = &explicit_bundle {
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("failed to access lease bundle '{}'", path.display()))?;
+        if !metadata.is_file() {
+            bail!("lease bundle '{}' is not a regular file", path.display());
+        }
+        fs::File::open(path)
+            .with_context(|| format!("failed to open lease bundle '{}'", path.display()))?;
+    }
+    let bundle_path = explicit_bundle.or_else(|| {
         (!args.from_doppler && !args.from_1password && default_bundle.is_file())
             .then_some(default_bundle)
     });
@@ -475,8 +485,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
     }
 
     if needed.is_empty() {
-        print_hydrate_summary(&dotenv_file, &[], &already_present, &[]);
-        return Ok(());
+        return print_hydrate_summary(&dotenv_file, &[], &already_present, &[]);
     }
 
     let mut hydrated = Vec::new();
@@ -584,8 +593,7 @@ pub async fn run_env_hydrate(dir: &Path, args: EnvHydrateArgs) -> Result<()> {
         }
     }
 
-    print_hydrate_summary(&dotenv_file, &hydrated, &already_present, &still_missing);
-    Ok(())
+    print_hydrate_summary(&dotenv_file, &hydrated, &already_present, &still_missing)
 }
 
 /// Validates a GitHub username strictly before embedding it in `https://github.com/{user}.keys`.
@@ -1011,10 +1019,17 @@ fn print_hydrate_summary(
     hydrated: &[String],
     already_present: &[String],
     still_missing: &[String],
-) {
+) -> Result<()> {
+    let (color, status, heading) = if !still_missing.is_empty() {
+        (WARN, "warn", "Vault import incomplete")
+    } else if hydrated.is_empty() {
+        (OK, "ok", "Vault already contains all requested secrets")
+    } else {
+        (OK, "ok", "Hydrated vault")
+    };
     println!(
-        "{} Hydrated vault from {} (plaintext never written to .env)",
-        paint(OK, "ok"),
+        "{} {heading} for {}",
+        paint(color, status),
         paint(BOLD, env_file.display())
     );
     if !hydrated.is_empty() {
@@ -1034,13 +1049,13 @@ fn print_hydrate_summary(
         );
     }
     if !still_missing.is_empty() {
-        println!(
-            "  {} {} ({})",
-            paint(WARN, "still missing:  "),
-            still_missing.join(", "),
-            still_missing.len()
+        bail!(
+            "{} secret(s) still missing from vault: {}",
+            still_missing.len(),
+            still_missing.join(", ")
         );
     }
+    Ok(())
 }
 
 fn current_unix_ms() -> Result<i64> {
@@ -1404,6 +1419,22 @@ TRAILING_PREFIX=HYP_GHOST_
             format_utc_iso8601(1_700_000_000_000),
             "2023-11-14T22:13:20Z"
         );
+    }
+
+    #[test]
+    fn hydrate_summary_fails_when_secrets_are_missing() {
+        let dotenv = Path::new(".env");
+        let hydrated = ["HYP_GHOST_IMPORTED".to_owned()];
+        let already_present = ["HYP_GHOST_PRESENT".to_owned()];
+        let still_missing = ["HYP_GHOST_MISSING".to_owned()];
+
+        let err = print_hydrate_summary(dotenv, &hydrated, &already_present, &still_missing)
+            .expect_err("a partial import must fail");
+        assert_eq!(
+            err.to_string(),
+            "1 secret(s) still missing from vault: HYP_GHOST_MISSING"
+        );
+        assert!(print_hydrate_summary(dotenv, &[], &already_present, &[]).is_ok());
     }
 
     #[tokio::test]
