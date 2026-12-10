@@ -1110,32 +1110,65 @@ pub(crate) fn has_operator_terminal() -> bool {
         && std::env::var_os("STY").is_none()
 }
 
-/// Returns `true` when an inherited shell environment variable name looks like an ambient
-/// credential/secret that must be stripped in `--strict` mode unless explicitly bound by Hyperion.
-pub(crate) fn is_ambient_secret_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if crate::storage::is_hyperion_managed_env_var(&upper) || upper.starts_with("HYP_PROBE_") {
-        return false;
-    }
-    if matches!(
-        upper.as_str(),
-        "GITHUB_TOKEN"
-            | "GH_TOKEN"
-            | "OPENAI_API_KEY"
-            | "ANTHROPIC_API_KEY"
-            | "STRIPE_API_KEY"
-            | "AWS_SECRET_ACCESS_KEY"
-            | "AWS_SESSION_TOKEN"
-            | "DATABASE_URL"
-            | "REDIS_URL"
-            | "NPM_TOKEN"
-            | "PYPI_TOKEN"
-    ) {
+/// Filters the inherited shell environment before applying explicit child bindings.
+pub(crate) fn should_strip_inherited_env_var(
+    key: &std::ffi::OsStr,
+    value: &std::ffi::OsStr,
+    strict: bool,
+) -> bool {
+    let key = key.to_string_lossy();
+    if key.eq_ignore_ascii_case(NOTIFY_SIGNING_SECRET_KEY) {
         return true;
     }
-    ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    if !strict {
+        return false;
+    }
+    let name = key.as_ref();
+    // These entries are replaced or removed by both launchers, regardless of their value.
+    if PROXY_ENV_VARS.contains(&name)
+        || NO_PROXY_ENV_VARS.contains(&name)
+        || REPLACEMENT_CA_BUNDLE_ENV_VARS.contains(&name)
+        || ADDITIVE_CA_CERT_ENV_VARS.contains(&name)
+        || STRIPPED_CHILD_ENV_VARS.contains(&name)
+        || matches!(
+            name,
+            NODE_USE_ENV_PROXY_ENV | "HYPERION_ACTIVE" | "SSH_AUTH_SOCK"
+        )
+    {
+        return false;
+    }
+    let system_setting = matches!(
+        name,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TERM"
+            | "LANG"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "TMPDIR"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+    ) || name.starts_with("LC_")
+        || name.starts_with("XDG_");
+    let upper = name.to_ascii_uppercase();
+    // Preserve the strict launcher's existing name-based protection even for empty values.
+    matches!(upper.as_str(), "DATABASE_URL" | "REDIS_URL")
+        || ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
+            .iter()
+            .any(|needle| upper.contains(needle))
+        || match crate::env_cmd::classify(name, &value.to_string_lossy()) {
+            // Paths and desktop session IDs can look random. Still honor credential names
+            // and recognizable secret formats under locale and desktop variable prefixes.
+            crate::env_cmd::Classification::Secret(crate::env_cmd::SecretSignal::HighEntropy)
+                if system_setting =>
+            {
+                crate::env_cmd::classify(name, "").is_secret()
+            }
+            classification => classification.is_secret(),
+        }
 }
 
 fn default_hyperion_config() -> hyperion_core::HyperionConfig {
@@ -2247,28 +2280,6 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         }
     };
 
-    let ambient_secret_env_remove: Vec<String> = if args.strict {
-        let managed_keys: HashSet<&str> = secret_env_bindings
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .chain(config_env.iter().map(|(k, _)| k.as_str()))
-            .collect();
-        std::env::vars_os()
-            .filter_map(|(k, _)| {
-                let key = k.into_string().ok()?;
-                if is_ambient_secret_env_var(&key) && !managed_keys.contains(key.as_str()) {
-                    Some(key)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut child_env_remove: Vec<&str> = aws_env_remove.to_vec();
-    child_env_remove.extend(ambient_secret_env_remove.iter().map(String::as_str));
-
     let (ca_cert_path, ca_bundle_path) = (&daemon.ca_cert_path, &daemon.ca_bundle_path);
     #[cfg(target_os = "macos")]
     let (ca_cert_path, ca_bundle_path) = strict_run
@@ -2293,7 +2304,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
-            env_remove: &child_env_remove,
+            env_remove: aws_env_remove,
+            strict: args.strict,
             shared: &daemon.shared,
             dashboard: can_open_dashboard.then_some(&daemon),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
@@ -2324,12 +2336,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             cmd
         };
 
-        command.env_remove(NOTIFY_SIGNING_SECRET_KEY);
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .eq_ignore_ascii_case(NOTIFY_SIGNING_SECRET_KEY)
-            {
+        for (key, value) in std::env::vars_os() {
+            if should_strip_inherited_env_var(&key, &value, args.strict) {
                 command.env_remove(&key);
             }
         }
@@ -2349,7 +2357,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         for var in STRIPPED_CHILD_ENV_VARS {
             command.env_remove(var);
         }
-        for var in &child_env_remove {
+        for var in aws_env_remove {
             command.env_remove(var);
         }
         for var in PROXY_ENV_VARS {
@@ -2760,7 +2768,9 @@ fn strict_spawn_error(err: anyhow::Error, strict: bool) -> anyhow::Error {
 /// leaves the sandbox helper with only its trusted environment.
 fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()> {
     let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
-        std::env::vars_os().collect();
+        std::env::vars_os()
+            .filter(|(key, value)| !should_strip_inherited_env_var(key, value, true))
+            .collect();
     for (key, value) in command.as_std().get_envs() {
         match value {
             Some(value) => env.insert(key.to_owned(), value.to_owned()),
@@ -3612,8 +3622,14 @@ mod tests {
     }
 
     #[test]
-    fn is_ambient_secret_env_var_matches_secrets_and_skips_hyperion_managed() {
+    fn strict_inherited_env_scrubs_secrets_and_preserves_settings() {
         for secret in [
+            "PGPASSWORD",
+            "XDG_SESSION_TOKEN",
+            "PGPASS",
+            "MYSQL_PWD",
+            "PASSWD",
+            "DEPLOY_PRIVATE_KEY",
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "OPENAI_API_KEY",
@@ -3634,9 +3650,39 @@ mod tests {
             "my_service_secret",
         ] {
             assert!(
-                super::is_ambient_secret_env_var(secret),
+                super::should_strip_inherited_env_var(secret.as_ref(), "value".as_ref(), true),
                 "expected {secret} to be treated as an ambient secret env var"
             );
+        }
+
+        for (key, value) in [
+            ("DATABASE_URL", "postgres://u:secret@h/db"),
+            ("CUSTOM_ID", "ghp_example"),
+            ("LC_CUSTOM", "ghp_example"),
+            ("CUSTOM_VAR", "sk_live_12345678901234567890"),
+            ("CUSTOM_ENDPOINT", "postgres://u:secret@h/db"),
+            ("CUSTOM_DATA", "-----BEGIN PRIVATE KEY-----"),
+        ] {
+            assert!(super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                true
+            ));
+            assert!(!super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                false
+            ));
+        }
+        for (key, value) in [
+            ("PORT", "3000"),
+            ("NEXT_PUBLIC_APP_URL", "https://app.example"),
+        ] {
+            assert!(!super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                true
+            ));
         }
 
         for safe in [
@@ -3653,7 +3699,7 @@ mod tests {
             "SSL_CERT_FILE",
         ] {
             assert!(
-                !super::is_ambient_secret_env_var(safe),
+                !super::should_strip_inherited_env_var(safe.as_ref(), "value".as_ref(), true),
                 "expected {safe} NOT to be flagged as an ambient secret env var"
             );
         }
