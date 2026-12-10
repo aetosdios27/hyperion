@@ -24,12 +24,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use http::header::HeaderName;
 use http::{HeaderMap, StatusCode};
 use hyperion_core::{
-    AuditLedger, BudgetDecision, CustomLeaseScope, Lease, LeaseDecision, LeaseDenyReason,
-    LeaseStatus, LlmUsage, RequestMeta, is_well_formed_lease_token,
+    Amount, AuditLedger, BudgetDecision, CustomLeaseScope, HoldDenial, Lease, LeaseDecision,
+    LeaseDenyReason, LeaseHold, LeaseStatus, LedgerError, LlmUsage, PriceTable, RequestClass,
+    RequestMeta, classify_request, is_well_formed_lease_token, sanitize_untrusted_line,
 };
 use serde::Serialize;
 use tracing::error;
 use zeroize::Zeroizing;
+
+use crate::spend::Reserved;
 
 /// Request header a client uses to present a Capability Lease token (`hyp_lease_...`).
 pub const LEASE_HEADER: HeaderName = HeaderName::from_static("x-hyperion-lease");
@@ -97,6 +100,9 @@ impl fmt::Debug for PresentedLease {
     }
 }
 
+/// A placed hold, and the request body to forward instead if it was clamped.
+pub(crate) type Reservation = (Reserved, Option<Vec<u8>>);
+
 /// Why a lease vetoed a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +117,12 @@ pub enum LeaseRejectReason {
     ScopeMismatch,
     SpendLimitExceeded,
     TokenLimitExceeded,
+    /// A dollar cap applies and the requested model has no known price.
+    UnknownModel,
+    /// Too many requests are already in flight under a capped lease.
+    TooManyInFlight,
+    /// A cap applies and the request's cost cannot be bounded up front.
+    UnboundedCost,
     /// The ledger could not be read; enforcement fails closed.
     Unverifiable,
 }
@@ -125,6 +137,9 @@ impl LeaseRejectReason {
             Self::ScopeMismatch => "scope_mismatch",
             Self::SpendLimitExceeded => "spend_limit_exceeded",
             Self::TokenLimitExceeded => "token_limit_exceeded",
+            Self::UnknownModel => "unknown_model",
+            Self::TooManyInFlight => "too_many_in_flight",
+            Self::UnboundedCost => "unbounded_cost",
             Self::Unverifiable => "unverifiable",
         }
     }
@@ -142,6 +157,9 @@ impl LeaseRejectReason {
             Self::ScopeMismatch,
             Self::SpendLimitExceeded,
             Self::TokenLimitExceeded,
+            Self::UnknownModel,
+            Self::TooManyInFlight,
+            Self::UnboundedCost,
             Self::Unverifiable,
         ]
         .into_iter()
@@ -158,6 +176,13 @@ impl LeaseRejectReason {
             Self::ScopeMismatch => "request is outside the capability lease's scopes",
             Self::SpendLimitExceeded => "capability lease budget exceeded: dollar limit reached",
             Self::TokenLimitExceeded => "capability lease budget exceeded: token limit reached",
+            Self::UnknownModel => {
+                "capability lease has a dollar limit and the model has no known price"
+            }
+            Self::TooManyInFlight => "capability lease has too many requests in flight",
+            Self::UnboundedCost => {
+                "capability lease has a budget and this request's cost cannot be bounded"
+            }
             Self::Unverifiable => "capability lease could not be verified",
         }
     }
@@ -185,22 +210,27 @@ pub struct LeaseRejection {
     /// ID of the lease that rejected the request, if the presented token resolved to one.
     pub lease_id: Option<String>,
     pub reason: LeaseRejectReason,
+    /// A more specific message than the reason's. Never contains secret material.
+    pub detail: Option<String>,
 }
 
 impl LeaseRejection {
+    /// The explanation shown to the client and written to the audit log.
+    pub fn message(&self) -> &str {
+        self.detail.as_deref().unwrap_or(self.reason.message())
+    }
+
     /// Text for the audit row's `error` column.
     pub fn audit_message(&self) -> String {
-        format!(
-            "{AUDIT_MESSAGE_PREFIX}{}): {}",
-            self.reason,
-            self.reason.message()
-        )
+        format!("{AUDIT_MESSAGE_PREFIX}{}): {}", self.reason, self.message())
     }
 
     pub const fn status(&self) -> StatusCode {
         match self.reason {
             LeaseRejectReason::SpendLimitExceeded => StatusCode::PAYMENT_REQUIRED,
-            LeaseRejectReason::TokenLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            LeaseRejectReason::TokenLimitExceeded | LeaseRejectReason::TooManyInFlight => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             _ => StatusCode::FORBIDDEN,
         }
     }
@@ -211,14 +241,14 @@ impl LeaseRejection {
         struct Body<'a> {
             error: &'static str,
             reason: LeaseRejectReason,
-            message: &'static str,
+            message: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             lease_id: Option<&'a str>,
         }
         let body = Body {
             error: LEASE_DENIED_ERROR,
             reason: self.reason,
-            message: self.reason.message(),
+            message: self.message(),
             lease_id: self.lease_id.as_deref(),
         };
         serde_json::to_vec(&body)
@@ -264,6 +294,7 @@ pub struct LeaseGate {
     session_lease_id: Option<String>,
     custom_scopes: Arc<BTreeMap<String, CustomLeaseScope>>,
     accounting_failed: Arc<AtomicBool>,
+    prices: Arc<PriceTable>,
 }
 
 impl LeaseGate {
@@ -273,6 +304,7 @@ impl LeaseGate {
             session_lease_id: None,
             custom_scopes: Arc::new(BTreeMap::new()),
             accounting_failed: Arc::new(AtomicBool::new(false)),
+            prices: Arc::new(PriceTable::default()),
         }
     }
 
@@ -280,6 +312,12 @@ impl LeaseGate {
     /// so `policy:<name>` lease scopes resolve against the active policy.
     pub fn with_custom_scopes(mut self, custom_scopes: BTreeMap<String, CustomLeaseScope>) -> Self {
         self.custom_scopes = Arc::new(custom_scopes);
+        self
+    }
+
+    /// Configures `[leases.prices]` overrides used to price holds and charges.
+    pub fn with_prices(mut self, prices: PriceTable) -> Self {
+        self.prices = Arc::new(prices);
         self
     }
 
@@ -439,8 +477,106 @@ impl LeaseGate {
         Ok(grants)
     }
 
+    /// Places a hold covering one request against every capped lease in `lease_ids`.
+    /// Returns the body to forward in place of `body` when the output limit was clamped.
+    /// `Ok(None)` means the request generates nothing and needs no hold.
+    pub(crate) fn reserve(
+        &self,
+        lease_ids: &[String],
+        (host, method, path): (&str, &str, &str),
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<Reservation>, LeaseRejection> {
+        let primary = lease_ids.first().map(String::as_str);
+        let generation = match classify_request(host, method, path, body) {
+            None | Some(RequestClass::Free) => return Ok(None),
+            Some(RequestClass::Unbounded) => {
+                return Err(rejection(primary, LeaseRejectReason::UnboundedCost));
+            }
+            Some(RequestClass::Generation(generation)) => generation,
+        };
+        let quote = generation.quote(&self.prices, body.len());
+        let placed = self
+            .ledger
+            .place_lease_hold(lease_ids, &quote, now_ms)
+            .map_err(|err| {
+                error!(error = %err, "failed to place lease hold; failing closed");
+                rejection(primary, LeaseRejectReason::Unverifiable)
+            })?;
+        let hold = placed.map_err(|refusal| {
+            let (reason, detail) = match refusal.denial {
+                HoldDenial::SpendLimit => (
+                    LeaseRejectReason::SpendLimitExceeded,
+                    Some(
+                        "capability lease budget exceeded: this request does not fit in the \
+                         remaining dollar budget"
+                            .to_owned(),
+                    ),
+                ),
+                HoldDenial::TokenLimit => (
+                    LeaseRejectReason::TokenLimitExceeded,
+                    Some(
+                        "capability lease budget exceeded: this request does not fit in the \
+                         remaining token budget"
+                            .to_owned(),
+                    ),
+                ),
+                HoldDenial::UnknownModel => (
+                    LeaseRejectReason::UnknownModel,
+                    Some(match generation.model.as_deref() {
+                        Some(model) => format!(
+                            "capability lease has a dollar limit and there is no price for model \
+                             '{}'; add it under [leases.prices] in hyperion.toml",
+                            sanitize_untrusted_line(model, 128)
+                        ),
+                        None => "capability lease has a dollar limit and no model could be read \
+                                 from the request"
+                            .to_owned(),
+                    }),
+                ),
+                HoldDenial::TooManyInFlight => (LeaseRejectReason::TooManyInFlight, None),
+            };
+            LeaseRejection {
+                detail,
+                ..rejection(Some(&refusal.lease_id), reason)
+            }
+        })?;
+        let rewritten = match hold.output_limit {
+            Some(limit) => match generation.rewrite(body, limit) {
+                Some(body) => Some(body),
+                None => {
+                    let _ = self.release(&hold);
+                    return Err(rejection(primary, LeaseRejectReason::Unverifiable));
+                }
+            },
+            None => None,
+        };
+        Ok(Some((Reserved { hold, generation }, rewritten)))
+    }
+
+    pub(crate) fn prices(&self) -> &PriceTable {
+        &self.prices
+    }
+
+    pub(crate) fn ledger(&self) -> &AuditLedger {
+        &self.ledger
+    }
+
     pub(crate) fn record_usage(&self, ids: &[String], usage: &LlmUsage) -> std::io::Result<()> {
-        self.ledger.record_lease_usage(ids, usage).map_err(|err| {
+        let amount = usage.amount_with(&self.prices);
+        self.accounted(self.ledger.charge_leases(ids, amount))
+    }
+
+    pub(crate) fn settle(&self, hold: &LeaseHold, amount: Amount) -> std::io::Result<()> {
+        self.accounted(self.ledger.settle_lease_hold(hold, amount))
+    }
+
+    pub(crate) fn release(&self, hold: &LeaseHold) -> std::io::Result<()> {
+        self.accounted(self.ledger.release_lease_hold(hold))
+    }
+
+    fn accounted(&self, written: Result<(), LedgerError>) -> std::io::Result<()> {
+        written.map_err(|err| {
             self.accounting_failed.store(true, Ordering::Release);
             error!(error = %err, "failed to record lease usage; lease authorization disabled");
             std::io::Error::other("lease usage could not be recorded")
@@ -497,6 +633,7 @@ fn rejection(lease_id: Option<&str>, reason: LeaseRejectReason) -> LeaseRejectio
     LeaseRejection {
         lease_id: lease_id.map(ToOwned::to_owned),
         reason,
+        detail: None,
     }
 }
 
@@ -628,6 +765,7 @@ mod tests {
             Err(LeaseRejection {
                 lease_id: Some(lease_id.clone()),
                 reason,
+                detail: None,
             })
         };
         assert_eq!(
@@ -678,14 +816,16 @@ mod tests {
             gate.authorize(&unknown, &req, NOW),
             Err(LeaseRejection {
                 lease_id: None,
-                reason: LeaseRejectReason::Unknown
+                reason: LeaseRejectReason::Unknown,
+                detail: None,
             })
         );
         assert_eq!(
             gate.authorize(&PresentedLease::Malformed, &req, NOW),
             Err(LeaseRejection {
                 lease_id: None,
-                reason: LeaseRejectReason::Malformed
+                reason: LeaseRejectReason::Malformed,
+                detail: None,
             })
         );
     }
@@ -721,7 +861,8 @@ mod tests {
             gate.authorize(&wide_token, &stripe, NOW),
             Err(LeaseRejection {
                 lease_id: Some(session.lease.id.clone()),
-                reason: LeaseRejectReason::ScopeMismatch
+                reason: LeaseRejectReason::ScopeMismatch,
+                detail: None,
             })
         );
         // When both allow, the presented (more specific) lease is credited.
@@ -751,6 +892,7 @@ mod tests {
         let rejection = LeaseRejection {
             lease_id: Some("lease_abc".to_owned()),
             reason: LeaseRejectReason::ScopeMismatch,
+            detail: None,
         };
         let json: serde_json::Value =
             serde_json::from_slice(&rejection.response_json()).expect("json");
@@ -762,6 +904,7 @@ mod tests {
         let anonymous = LeaseRejection {
             lease_id: None,
             reason: LeaseRejectReason::Unknown,
+            detail: None,
         };
         let json: serde_json::Value =
             serde_json::from_slice(&anonymous.response_json()).expect("json");
@@ -778,6 +921,7 @@ mod tests {
             let msg = LeaseRejection {
                 lease_id: None,
                 reason,
+                detail: None,
             }
             .audit_message();
             assert_eq!(LeaseRejectReason::from_audit_message(&msg), Some(reason));
