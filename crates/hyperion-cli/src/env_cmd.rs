@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
@@ -695,33 +695,24 @@ impl EnvKeyStatus {
 // Commands
 // ---------------------------------------------------------------------------------------
 
-/// Dispatches `hyperion env <subcommand>`.
-/// When the caller relied on the default `.env` path and `.env` does not exist in the current
-/// directory, fall back to `.env.local` (standard for Next.js / `vercel env pull`) if present.
-fn resolve_default_dotenv_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    if path == Path::new(".env") && !path.exists() {
-        let env_local = std::path::PathBuf::from(".env.local");
-        if env_local.exists() {
-            return env_local;
+/// Selects .env.local as a fallback for .env only when no path was provided.
+fn resolve_dotenv_path(path: Option<PathBuf>) -> PathBuf {
+    path.unwrap_or_else(|| {
+        let env = PathBuf::from(".env");
+        let env_local = PathBuf::from(".env.local");
+        if !env.exists() && env_local.exists() {
+            env_local
+        } else {
+            env
         }
-    }
-    path
+    })
 }
 
 pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
     match args.command {
-        EnvCommand::Ghost(mut ghost_args) => {
-            ghost_args.path = resolve_default_dotenv_path(ghost_args.path);
-            cmd_env_ghost(data_dir, ghost_args)
-        }
-        EnvCommand::Unghost(mut unghost_args) => {
-            unghost_args.path = resolve_default_dotenv_path(unghost_args.path);
-            cmd_env_unghost(data_dir, unghost_args)
-        }
-        EnvCommand::Status(mut status_args) => {
-            status_args.path = resolve_default_dotenv_path(status_args.path);
-            cmd_env_status(data_dir, status_args)
-        }
+        EnvCommand::Ghost(args) => cmd_env_ghost(data_dir, args),
+        EnvCommand::Unghost(args) => cmd_env_unghost(data_dir, args),
+        EnvCommand::Status(args) => cmd_env_status(data_dir, args),
         EnvCommand::Hydrate(hydrate_args) => {
             crate::hydrate_cmd::run_env_hydrate(data_dir, hydrate_args).await
         }
@@ -780,7 +771,6 @@ fn classify_ghosted_entry(key: &str, placeholder: &str, real_value: &str) -> Cla
 #[cfg(unix)]
 fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-    use std::path::PathBuf;
 
     let canonical = match fs::canonicalize(path) {
         Ok(p) => p,
@@ -876,11 +866,11 @@ fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
 }
 
 /// Ghosts `path` using smart defaults (invoked by both `hyp env ghost` and the Hypi butler).
-pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Result<()> {
+pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: PathBuf) -> Result<()> {
     cmd_env_ghost(
         data_dir,
         EnvGhostArgs {
-            path,
+            path: Some(path),
             dry_run: false,
             all: false,
             only: Vec::new(),
@@ -890,10 +880,11 @@ pub(crate) fn ghost_dotenv_path(data_dir: &Path, path: std::path::PathBuf) -> Re
 }
 
 fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
+    let path = resolve_dotenv_path(args.path);
     // Reject symlinks before touching the vault or rewriting, so we never replace a symlink
     // with a regular file while leaving its target plaintext on disk.
     reject_symlink(
-        &args.path,
+        &path,
         "ghost",
         "resolve the symlink target and run `hyp env ghost <target>` so no plaintext copy remains",
     )?;
@@ -902,17 +893,17 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
 
     if args.dry_run {
         let raw = read_env_file(
-            &args.path,
+            &path,
             "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
         )?;
         let plan = plan_ghost_dotenv(&raw, &filter).with_context(|| {
             format!(
                 "cannot ghost {} (no files or secrets were modified)",
-                args.path.display()
+                path.display()
             )
         })?;
         let counts = GhostCounts::tally(&plan.actions);
-        print_ghost_report(&args.path, &plan.actions, counts, true);
+        print_ghost_report(&path, &plan.actions, counts, true);
         return Ok(());
     }
 
@@ -921,15 +912,15 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     // so concurrent `ghost`, `unghost`, `secret set`, and `secret rm` (even with different `--dir`)
     // cannot race or publish stale snapshots.
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
-    let _env_lock = acquire_dotenv_path_lock(&args.path)?;
+    let _env_lock = acquire_dotenv_path_lock(&path)?;
     let raw = read_env_file(
-        &args.path,
+        &path,
         "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
     )?;
     let plan = plan_ghost_dotenv(&raw, &filter).with_context(|| {
         format!(
             "cannot ghost {} (no files or secrets were modified)",
-            args.path.display()
+            path.display()
         )
     })?;
     let counts = GhostCounts::tally(&plan.actions);
@@ -972,10 +963,10 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     }
 
     if plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), false)?;
+        atomic_write_preserving_perms(&path, plan.rewritten.as_bytes(), false)?;
     }
 
-    print_ghost_report(&args.path, &plan.actions, counts, false);
+    print_ghost_report(&path, &plan.actions, counts, false);
     Ok(())
 }
 
@@ -994,13 +985,14 @@ fn check_unghost_allow_secret_allowed(
 }
 
 fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
+    let path = resolve_dotenv_path(args.path);
     check_unghost_allow_secret_allowed(
         args.allow_secret,
         std::env::var_os("HYPERION_ACTIVE").as_deref(),
     )?;
 
     reject_symlink(
-        &args.path,
+        &path,
         "unghost",
         "resolve the symlink target and run `hyp env unghost --file <target>`",
     )?;
@@ -1009,18 +1001,15 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
 
     if args.dry_run {
         let raw = read_env_file(
-            &args.path,
+            &path,
             "pass the file with --file (e.g. `hyp env unghost --config --file .env.local`)",
         )?;
         // Read-only vault open ensures `--dry-run` never creates data_dir or vault.key.
         let vault = crate::storage::open_vault_readonly(data_dir)?;
         let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-            format!(
-                "cannot unghost {} (no files were modified)",
-                args.path.display()
-            )
+            format!("cannot unghost {} (no files were modified)", path.display())
         })?;
-        print_unghost_report(&args.path, &plan.actions, true);
+        print_unghost_report(&path, &plan.actions, true);
         return Ok(());
     }
 
@@ -1028,19 +1017,15 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     // atomic rewrite so concurrent `secret set`, `secret rm`, `ghost`, and `unghost` cannot
     // interleave even across different `--dir` values.
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
-    let _env_lock = acquire_dotenv_path_lock(&args.path)?;
+    let _env_lock = acquire_dotenv_path_lock(&path)?;
     let raw = read_env_file(
-        &args.path,
+        &path,
         "pass the file with --file (e.g. `hyp env unghost --config --file .env.local`)",
     )?;
     // Unghost only reads the vault; the vault keeps every value it restores.
     let vault = crate::storage::open_vault_readonly(data_dir)?;
-    let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-        format!(
-            "cannot unghost {} (no files were modified)",
-            args.path.display()
-        )
-    })?;
+    let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref())
+        .with_context(|| format!("cannot unghost {} (no files were modified)", path.display()))?;
 
     let secret_keys: Vec<&str> = plan
         .actions
@@ -1054,22 +1039,23 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         confirm_reveal(
             controlling_terminal,
             "env unghost --allow-secret",
-            &format!("written in plaintext to {}", args.path.display()),
+            &format!("written in plaintext to {}", path.display()),
             &secret_keys,
         )?;
     }
 
     if plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), restores_secret)?;
+        atomic_write_preserving_perms(&path, plan.rewritten.as_bytes(), restores_secret)?;
     }
 
-    print_unghost_report(&args.path, &plan.actions, false);
+    print_unghost_report(&path, &plan.actions, false);
     Ok(())
 }
 
 fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
+    let path = resolve_dotenv_path(args.path);
     let raw = read_env_file(
-        &args.path,
+        &path,
         &missing_env_file_hint(
             "status",
             "pass a path (e.g. `hyp env status .env.local`) or run from a directory with a .env file",
@@ -1077,9 +1063,9 @@ fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
     )?;
     let vault = crate::storage::open_vault_readonly(data_dir)?;
     let entries = inspect_dotenv_status(&raw, vault.as_ref())
-        .with_context(|| format!("failed to inspect {}", args.path.display()))?;
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
 
-    print_status_table(&args.path, &entries);
+    print_status_table(&path, &entries);
     Ok(())
 }
 
