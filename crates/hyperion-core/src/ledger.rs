@@ -14,6 +14,31 @@ use crate::spend::{LeaseBudget, LlmUsage, SpendLimitConfig};
 
 /// Preserve query keys for audit and approval displays without retaining their values.
 pub fn sanitize_audit_path(path_and_query: &str) -> String {
+    redact_query(path_and_query, |_, _| true)
+}
+
+/// Query keys whose values are credentials (signed-URL signatures, tokens, keys, codes).
+const CREDENTIAL_QUERY_KEY_PARTS: &[&str] = &[
+    "sig", "token", "key", "secret", "pass", "pwd", "auth", "cred", "session", "code", "jwt",
+    "access", "x-amz-", "x-goog-",
+];
+/// Values at least this long are treated as opaque tokens whatever their key is.
+const OPAQUE_QUERY_VALUE_LEN: usize = 32;
+
+/// Approval-card variant: a human decides from what is on the wire, so ordinary values such as
+/// `amount=500` stay visible, while credential-looking keys, long opaque values and bare
+/// components are redacted (cards can reach Slack, ntfy and webhooks).
+pub fn sanitize_card_path(path_and_query: &str) -> String {
+    redact_query(path_and_query, |key, value| {
+        let key = key.to_ascii_lowercase();
+        CREDENTIAL_QUERY_KEY_PARTS
+            .iter()
+            .any(|part| key.contains(part))
+            || value.len() >= OPAQUE_QUERY_VALUE_LEN
+    })
+}
+
+fn redact_query(path_and_query: &str, redact_value: impl Fn(&str, &str) -> bool) -> String {
     let Some((path, query)) = path_and_query.split_once('?') else {
         return path_and_query.to_owned();
     };
@@ -23,9 +48,14 @@ pub fn sanitize_audit_path(path_and_query: &str) -> String {
         if index > 0 {
             sanitized.push('&');
         }
-        if let Some((key, _)) = field.split_once('=') {
+        if let Some((key, value)) = field.split_once('=') {
             sanitized.push_str(key);
-            sanitized.push_str("=[REDACTED]");
+            sanitized.push('=');
+            if redact_value(key, value) {
+                sanitized.push_str("[REDACTED]");
+            } else {
+                sanitized.push_str(value);
+            }
         } else if !field.is_empty() {
             // A bare query component can itself be an opaque access token.
             sanitized.push_str("[REDACTED]");
@@ -1271,6 +1301,18 @@ mod tests {
             decided_at_ms: None,
             decision_reason: None,
         }
+    }
+
+    #[test]
+    fn card_path_keeps_decision_values_and_hides_credentials() {
+        let path = "/v1/refunds?amount=50000&force=true&X-Amz-Signature=abc&access_token=t&opaque";
+        assert_eq!(
+            sanitize_card_path(path),
+            "/v1/refunds?amount=50000&force=true&X-Amz-Signature=[REDACTED]&access_token=[REDACTED]&[REDACTED]"
+        );
+        let long = format!("/q?state={}", "a".repeat(OPAQUE_QUERY_VALUE_LEN));
+        assert_eq!(sanitize_card_path(&long), "/q?state=[REDACTED]");
+        assert_eq!(sanitize_card_path("/plain"), "/plain");
     }
 
     #[test]
