@@ -25,6 +25,30 @@ description: "Complete v0.4.0 command and flag reference for hyp / hyperion."
 Legacy top-level aliases (`hyp run`, `hyp init`, `hyp hook`, `hyp completion`, `hyp adapter`, `hyp notify`, `hyp lease share`, `hyp env hydrate`) remain supported for backwards compatibility.
 </Callout>
 
+## SSH keys for `env share` and `env import`
+
+**Passphrase-protected SSH keys are not supported**, neither for signing a bundle (`share`) nor for decrypting one (`import`). Hyperion does not prompt for the passphrase and does not use `ssh-agent`.
+
+| Command | Private key it needs, without a passphrase | Default |
+| :--- | :--- | :--- |
+| `hyp env share` | ssh-ed25519 in OpenSSH format, to sign | `~/.ssh/id_ed25519` |
+| `hyp env import <FILE>` | the one matching the recipient public key, to decrypt | `~/.ssh/id_ed25519`, else `~/.ssh/id_rsa` |
+
+If your usual key has a passphrase, keep it that way and create a separate key just for bundles. Both sides pass it with `--identity`:
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/hyperion_share
+
+# Recipient: send hyperion_share.pub to the sender, then import with the private half.
+hyp env import hyperion-lease.hyp-lease --identity ~/.ssh/hyperion_share
+
+# Sender: encrypt to that .pub file (not @handle, unless the new key is on their GitHub account),
+# and sign with your own passphrase-free key.
+hyp env share ./alice_hyperion_share.pub --identity ~/.ssh/hyperion_share
+```
+
+A key without a passphrase is readable by anything running as your user, so use it for nothing else.
+
 To restrict where Hyperion injects a custom secret stored with `hyp secret set CUSTOM_API_KEY`, configure its allowed hosts in `hyperion.toml`.
 
 ```toml
