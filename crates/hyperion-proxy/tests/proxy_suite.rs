@@ -1613,7 +1613,7 @@ async fn session_allow_bypasses_subsequent_policy_freezes_for_same_method_host_a
         .find(|ev| ev.rule_id.as_deref() == Some("session-allow"))
         .expect("session-allow audit event must be recorded");
     assert_eq!(session_ev.action, PolicyAction::Allow);
-    assert_eq!(session_ev.path, "/v1/charges?a=2");
+    assert_eq!(session_ev.path, "/v1/charges?a=[REDACTED]");
 
     // 3. Different path (/v1/refunds) still freezes.
     let shared3 = Arc::clone(&shared);
@@ -1856,7 +1856,7 @@ async fn literal_credentials_are_scrubbed_from_escalation_and_audit_targets() {
         "#,
         &[("HYP_GHOST_FIXTURE", "fixture:key-0123")],
     );
-    let uri = "https://api.example.com/objects/fixture:key-0123?key=fixture%3Akey-0123";
+    let uri = "https://api.example.com/objects/fixture:key-0123?key=fixture%3Akey-0123&X-Amz-Signature=secret123";
     let mut events = shared.coordinator.subscribe();
     let task = {
         let shared = Arc::clone(&shared);
@@ -1872,7 +1872,8 @@ async fn literal_credentials_are_scrubbed_from_escalation_and_audit_targets() {
         })
     };
     let created = recv_created(&mut events).await;
-    let expected = "/objects/[REDACTED:HYP_GHOST_FIXTURE]?key=[REDACTED:HYP_GHOST_FIXTURE]";
+    let expected =
+        "/objects/[REDACTED:HYP_GHOST_FIXTURE]?key=[REDACTED]&X-Amz-Signature=[REDACTED]";
     assert_eq!(created.path, expected);
     assert_eq!(
         shared
