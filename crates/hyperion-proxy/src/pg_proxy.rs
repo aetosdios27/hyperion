@@ -12,8 +12,8 @@ use hmac::{Hmac, Mac};
 use hyperion_core::pg_sql::{
     MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES, PgDsn, PgFrontendFrame, PgStartupPacket, SqlFocus,
     SqlIndeterminate, SqlRisk, assess_sql, build_error_response, build_ready_for_query,
-    build_startup_message, parse_frontend_frame, parse_postgres_dsn, parse_startup_packet,
-    redact_sql_preview, sql_focus, sql_may_start_copy,
+    build_startup_message_with, parse_frontend_frame, parse_postgres_dsn, parse_startup_packet,
+    redact_sql_preview, sql_focus, sql_may_start_copy, unsupported_pg_option,
 };
 use hyperion_core::{AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SecretVault};
 use rand::RngCore;
@@ -805,10 +805,11 @@ async fn authenticate_upstream_and_relay_startup(
     upstream: &mut UpstreamStream,
     client: &mut TcpStream,
     dsn: &PgDsn,
+    client_params: &[(String, String)],
 ) -> Result<u8, String> {
     let target_db = dsn.effective_database();
 
-    let startup = build_startup_message(&dsn.user, target_db);
+    let startup = build_startup_message_with(&dsn.user, target_db, client_params);
     upstream
         .write_all(&startup)
         .await
@@ -1148,7 +1149,7 @@ async fn handle_pg_connection(
     // 1. Client startup + Ghost SCRAM-SHA-256 (or cleartext fallback) authentication.
     let auth = tokio::time::timeout(LOCAL_AUTH_TIMEOUT, async {
         let Some(params) = read_client_startup(&mut client).await? else {
-            return Ok::<Option<AuthenticatedClient>, String>(None);
+            return Ok::<Option<(AuthenticatedClient, Vec<(String, String)>)>, String>(None);
         };
 
         let user = params
@@ -1174,14 +1175,24 @@ async fn handle_pg_connection(
         } else {
             authenticate_local_client_scram(&mut client, &config, database).await?
         };
-        Ok(Some(authed))
+        Ok(Some((authed, params)))
     })
     .await
     .map_err(|_| "timed out during local postgres handshake".to_owned())??;
 
-    let Some(auth) = auth else {
+    let Some((auth, client_params)) = auth else {
         return Ok(());
     };
+
+    // Say why before dialling, rather than drop the option or fail with a generic error.
+    if let Some(reason) = unsupported_pg_option(&auth.upstream_dsn) {
+        let message = format!(
+            "Hyperion cannot use the database URL stored for {}: {reason}",
+            auth.placeholder
+        );
+        send_pg_error_and_flush(&mut client, "08004", &message).await;
+        return Err(message);
+    }
 
     // 2. Connect & authenticate to real upstream Postgres.
     let mut upstream = match connect_upstream(
@@ -1205,7 +1216,12 @@ async fn handle_pg_connection(
 
     let initial_tx_status = match tokio::time::timeout(
         UPSTREAM_AUTH_TIMEOUT,
-        authenticate_upstream_and_relay_startup(&mut upstream, &mut client, &auth.upstream_dsn),
+        authenticate_upstream_and_relay_startup(
+            &mut upstream,
+            &mut client,
+            &auth.upstream_dsn,
+            &client_params,
+        ),
     )
     .await
     {
@@ -2266,6 +2282,64 @@ mod tests {
         assert_eq!(tag, b'E', "another DSN's ghost user is rejected");
         let (_s, tag) = connect_cleartext(h.handle.local_addr, &h.user, TOKEN).await;
         assert_eq!(tag, b'R');
+        h.handle.shutdown().await;
+        h.upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unsupported_dsn_option_fails_clearly_and_never_dials_upstream() {
+        use hyperion_core::SecretValue;
+        let h = harness("HYP_GHOST_DB", "app").await;
+        h.vault
+            .set(
+                "HYP_GHOST_DB",
+                SecretValue::new(
+                    "postgres://realuser:realpass@127.0.0.1:1/app?channel_binding=require"
+                        .to_owned(),
+                ),
+            )
+            .expect("set secret");
+        let mut stream = TcpStream::connect(h.handle.local_addr)
+            .await
+            .expect("connect");
+        let startup = format!("user\0{}\0hyperion_auth\0cleartext\0\0", h.user);
+        let mut message = u32::try_from(8 + startup.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        message.extend_from_slice(&hyperion_core::pg_sql::PG_PROTOCOL_V3.to_be_bytes());
+        message.extend_from_slice(startup.as_bytes());
+        stream.write_all(&message).await.expect("startup");
+        read_tagged_frame(&mut stream, 4096).await.expect("ask");
+        stream
+            .write_all(&build_password_message(format!("{TOKEN}\0").as_bytes()))
+            .await
+            .expect("password");
+        let (tag, _) = read_tagged_frame(&mut stream, 4096).await.expect("ok");
+        assert_eq!(tag, b'R');
+        let (tag, payload) = read_tagged_frame(&mut stream, 4096).await.expect("error");
+        assert_eq!(tag, b'E');
+        let text = String::from_utf8_lossy(&payload);
+        assert!(text.contains("HYP_GHOST_DB"), "{text}");
+        assert!(text.contains("channel_binding=require"), "{text}");
+        assert!(!text.contains("realpass"), "{text}");
+        assert!(upstream_tags(&h).is_empty());
+        h.handle.shutdown().await;
+        h.upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_search_path_and_application_name_reach_upstream() {
+        let h = harness("HYP_GHOST_DB", "app").await;
+        let extra = "search_path\0tenant\0application_name\0api\0role\0admin\0";
+        let user = format!("{}\0{}", h.user, extra.trim_end_matches('\0'));
+        let (_s, tag) = connect_cleartext(h.handle.local_addr, &user, TOKEN).await;
+        assert_eq!(tag, b'R');
+        let startup = h.upstream.lock().expect("lock")[0].1.clone();
+        let startup = String::from_utf8_lossy(&startup);
+        assert!(startup.contains("search_path\0tenant\0"), "{startup}");
+        assert!(startup.contains("application_name\0api\0"), "{startup}");
+        assert!(!startup.contains("role\0admin"), "{startup}");
         h.handle.shutdown().await;
         h.upstream_task.abort();
     }

@@ -69,8 +69,9 @@ pub use pg_sql::{
     build_error_response, build_ghost_postgres_dsn, build_ghost_postgres_session_dsn,
     build_ready_for_query, build_startup_message, classify_destructive_sql,
     extract_ghost_pg_placeholder, ghost_pg_user_for, is_ghost_postgres_dsn, parse_frontend_frame,
-    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, sql_focus, sql_may_start_copy,
-    strip_sql_comments,
+    parse_postgres_dsn, parse_startup_packet, pg_client_options, redact_sql_preview,
+    rewrite_ghost_pg_dsns, sql_focus, sql_may_start_copy, strip_sql_comments,
+    unsupported_pg_option,
 };
 pub use policy::{
     DEFAULT_NOTIFICATION_TIMEOUT_SECS, DefaultsConfig, HyperionConfig,
