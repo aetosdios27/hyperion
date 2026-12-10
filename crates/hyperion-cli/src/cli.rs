@@ -324,16 +324,17 @@ pub struct EnvArgs {
 pub enum EnvCommand {
     /// Replace plaintext secrets in a .env file with committable HYP_GHOST_* placeholders.
     ///
-    /// By default only values that look like secrets are ghosted (secret-looking key names,
-    /// known token formats, URLs with embedded passwords); config such as PORT or NODE_ENV
-    /// stays plaintext. Use --only, --skip or --all to override.
+    /// By default values that look like secrets are ghosted (secret-looking key names, known
+    /// token formats, URLs with embedded passwords), and so are values that only look like
+    /// config (booleans, small numbers) unless you confirm them on your terminal. Config such
+    /// as PORT or NODE_ENV stays plaintext. Use --only, --skip or --all to override.
     Ghost(EnvGhostArgs),
 
     /// Restore ghosted HYP_GHOST_* values in a .env file to their real values from the vault.
     ///
-    /// --config restores every ghosted key whose real value looks like plain config (for
-    /// example PORT=HYP_GHOST_PORT back to PORT=3000). Naming keys restores exactly those;
-    /// restoring a value that looks like a secret also needs --allow-secret and a confirmation
+    /// --config restores every ghosted key whose real value is unambiguous or confirmed config
+    /// (for example PORT=HYP_GHOST_PORT back to PORT=3000). Naming keys restores exactly
+    /// those; restoring anything else also needs --allow-secret and a confirmation
     /// typed at your terminal.
     Unghost(EnvUnghostArgs),
 
@@ -559,7 +560,7 @@ pub struct UpArgs {
 
     /// Load secrets ephemerally from .env file(s) as HYP_GHOST_* placeholders (never written to disk).
     ///
-    /// Only values that classify as secrets become placeholders; non-secret config is ignored.
+    /// Values become placeholders unless they are unambiguous or confirmed config.
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
 

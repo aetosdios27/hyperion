@@ -114,6 +114,9 @@ pub enum SuggestSignal {
     PlainLiteral,
 }
 
+/// Whether a value is one a named setting can take.
+type ValueCheck = fn(&str) -> bool;
+
 /// What a classification rule inspects. Key matchers see the key uppercased; value matchers
 /// see the parsed value exactly (case-sensitive).
 enum Matcher {
@@ -127,7 +130,7 @@ enum Matcher {
     PlainLiteralValue,
     KeyExact(&'static [&'static str]),
     /// `(key, accepts)`: this exact key holding a value `accepts` allows.
-    Setting(&'static [(&'static str, fn(&str) -> bool)]),
+    Setting(&'static [(&'static str, ValueCheck)]),
     KeyPrefix(&'static [&'static str]),
     KeySuffix(&'static [&'static str]),
     KeyContains(&'static [&'static str]),

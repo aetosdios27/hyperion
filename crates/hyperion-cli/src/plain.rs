@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::env_cmd::{is_boolean_literal, is_plain_literal};
 use crate::reveal::ask_yes_no;
@@ -23,6 +22,7 @@ use crate::storage::ensure_data_dir;
 use crate::term::{DIM, WARN, paint};
 
 pub const PLAIN_DECISIONS_FILENAME: &str = "plain-env.json";
+pub const PLAIN_DECISIONS_LOCK_FILENAME: &str = "plain-env.lock";
 const MAX_DECISIONS_FILE_BYTES: u64 = 1024 * 1024;
 /// Values at least this long are [`ValueShape::Long`].
 const LONG_VALUE_CHARS: usize = 24;
@@ -165,7 +165,7 @@ fn update(data_dir: &Path, change: impl FnOnce(&mut DecisionFile)) -> Result<()>
     ensure_data_dir(data_dir)?;
     #[cfg(unix)]
     let _lock = {
-        let path = data_dir.join("plain-env.lock");
+        let path = data_dir.join(PLAIN_DECISIONS_LOCK_FILENAME);
         let lock = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -179,8 +179,12 @@ fn update(data_dir: &Path, change: impl FnOnce(&mut DecisionFile)) -> Result<()>
     let mut file = load_file(data_dir)?;
     change(&mut file);
     let path = data_dir.join(PLAIN_DECISIONS_FILENAME);
-    // `NamedTempFile` is created 0600 on Unix.
-    let mut tmp = NamedTempFile::new_in(data_dir)
+    // Created 0600 on Unix. The name is one `hyp uninstall` recognizes.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!("{PLAIN_DECISIONS_FILENAME}."))
+        .suffix(".tmp")
+        .rand_bytes(12)
+        .tempfile_in(data_dir)
         .with_context(|| format!("failed to write {}", path.display()))?;
     tmp.write_all(&serde_json::to_vec_pretty(&file)?)
         .and_then(|()| tmp.as_file().sync_all())
