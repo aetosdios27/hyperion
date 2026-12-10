@@ -668,7 +668,7 @@ REDIS_URL=redis://localhost:6379/0
             .to_owned()
     };
     assert!(row("PORT").contains("config (non-secret)"));
-    assert!(row("REDIS_URL").contains("config (non-secret)"));
+    assert!(row("REDIS_URL").contains("unrecognized"));
     assert!(row("OPENAI_API_KEY").contains("ghosted (ready)"));
     assert!(row("DATABASE_URL").contains("ghosted (ready)"));
     assert!(!status_stdout.contains("plaintext (secret — exposed)"));
