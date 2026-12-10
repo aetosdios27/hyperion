@@ -1112,6 +1112,7 @@ mod tests {
             hyperion_proxy::LeaseRejection {
                 lease_id: Some("lease_1".to_owned()),
                 reason: LeaseRejectReason::ScopeMismatch,
+                detail: None,
             }
             .audit_message(),
         );
