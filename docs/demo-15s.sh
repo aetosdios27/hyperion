@@ -5,6 +5,8 @@
 #   1. `cat .env` shows `HYP_GHOST_*` placeholders only (raw token lives in encrypted vault).
 #   2. `gh pr list` succeeds unmodified while `echo $GITHUB_TOKEN` only prints `HYP_GHOST_GITHUB_TOKEN`.
 #   3. `gh repo delete` freezes mid-flight at the TLS layer before a single byte hits GitHub.
+#      Runs only when HYPERION_DEMO_REPO is set: if the freeze is approved or fails, the
+#      repository is really deleted. Point it at a throwaway repo.
 #
 # Usage:
 #   ./docs/demo-15s.sh              # Interactive recording mode (press [d] to Deny in Beat 3)
@@ -12,7 +14,7 @@
 #
 # Optional env overrides:
 #   HYPERION_BIN=/path/to/hyperion
-#   HYPERION_DEMO_REPO=owner/repo   (defaults to aetosdios27/hyperion)
+#   HYPERION_DEMO_REPO=owner/repo   (repo for beats 2 and 3; no default for beat 3)
 
 set -euo pipefail
 
@@ -32,6 +34,7 @@ if ! command -v gh >/dev/null 2>&1; then
   exit 1
 fi
 
+# Beat 2 only lists pull requests, so it may default. Beat 3 never does.
 DEMO_REPO="${HYPERION_DEMO_REPO:-aetosdios27/hyperion}"
 DEMO_ROOT="$(mktemp -d)"
 trap 'rm -rf "$DEMO_ROOT"' EXIT
@@ -80,14 +83,16 @@ echo "$ hyp run -- sh -c 'echo GITHUB_TOKEN=\$GITHUB_TOKEN && gh pr list --repo 
 
 echo ""
 echo "━━━ BEAT 3: destructive mutation freezes mid-flight at TLS before bytes leave the box ━━━"
-if [[ "$AUTO_MODE" -eq 1 ]]; then
-  echo "$ hyp run --preset default -- gh repo delete $DEMO_REPO --yes   # (auto-denies on 3s timeout)"
-  "$HYP_BIN" run --preset default -- gh repo delete "$DEMO_REPO" --yes || true
+if [[ -z "${HYPERION_DEMO_REPO:-}" ]]; then
+  echo "skipped: set HYPERION_DEMO_REPO=owner/throwaway-repo to run the repo delete beat" >&2
+elif [[ "$AUTO_MODE" -eq 1 ]]; then
+  echo "$ hyp run --preset default -- gh repo delete $HYPERION_DEMO_REPO --yes   # (auto-denies on 3s timeout)"
+  "$HYP_BIN" run --preset default -- gh repo delete "$HYPERION_DEMO_REPO" --yes || true
 else
-  echo "$ hyp run --preset default -- gh repo delete $DEMO_REPO --yes   # (press [d] to Deny)"
-  "$HYP_BIN" run --preset default -- gh repo delete "$DEMO_REPO" --yes || true
+  echo "$ hyp run --preset default -- gh repo delete $HYPERION_DEMO_REPO --yes   # (press [d] to Deny)"
+  "$HYP_BIN" run --preset default -- gh repo delete "$HYPERION_DEMO_REPO" --yes || true
 fi
 
 echo ""
-echo "━━━ Audit trail (zero raw secrets, blocked DELETE verified) ━━━"
+echo "━━━ Audit trail (zero raw secrets) ━━━"
 "$HYP_BIN" audit --limit 6

@@ -225,9 +225,9 @@ export function KeyArt({ compact = false }: { compact?: boolean }) {
         ctx.textAlign = "left";
       };
       const top = Math.max(40, Math.min(bow.y, H * 0.3) - 80);
-      leader(bow, top, bow.x + 60, "real key", "vault, then the wire. never the agent.", "#efefea");
+      leader(bow, top, bow.x + 60, "real key", "vault, then the wire. not the agent env.", "#efefea");
       const low = Math.min(H - 60, tip.y + 150);
-      leader(tip, low, tip.x - 40, "HYP_GHOST_GITHUB_TOKEN", "all the agent ever holds", "#8b6bff");
+      leader(tip, low, tip.x - 40, "HYP_GHOST_GITHUB_TOKEN", "what the agent is handed", "#8b6bff");
     }
 
     function loop(t: number) {

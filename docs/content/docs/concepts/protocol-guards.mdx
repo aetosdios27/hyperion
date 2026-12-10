@@ -69,4 +69,4 @@ For high-risk deploy CLIs (`fly deploy`, `vercel deploy`, `wrangler deploy`) wit
 hyp --push fly deploy
 ```
 
-Scopes the wire swap to a single frozen, operator-approved high-risk request. For one-off manual operator handoffs, `hyp secret export <NAME>` is strictly TTY-gated and refuses non-interactive stdin/stdout.
+Scopes the wire swap to a single frozen, operator-approved high-risk request. For one-off manual operator handoffs, `hyp secret export <NAME>` asks you to type `reveal` at the controlling terminal and refuses without one (as do `hyp env share` and `hyp env unghost --allow-secret`). That is a speed bump, not a boundary: a same-user agent that drives its own terminal can answer it.

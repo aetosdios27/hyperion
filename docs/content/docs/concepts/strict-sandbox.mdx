@@ -3,7 +3,7 @@ title: "Strict OS Sandbox (--strict)"
 description: "Kernel-enforced filesystem and network isolation on Linux (Landlock + namespaces + seccomp) and macOS (Seatbelt)."
 ---
 
-In default mode (`hyp <agent>`), real keys never enter the agent's environment, prompts, or logs — **but** a hostile process running as the same OS user can still read `~/.hyperion`, `~/.ssh`, `~/.aws`, or open a raw socket that ignores `HTTP_PROXY`.
+In default mode (`hyp <agent>`), Hyperion keeps real keys out of the agent's environment, files, and wire traffic — **but** a determined agent running as your OS user can still reach the vault, read `~/.ssh` or `~/.aws`, or open a raw socket that ignores `HTTP_PROXY`.
 
 `hyp --strict <agent>` (shorthand: **`hyp -S <agent>`**) closes that gap at the OS kernel boundary. If enforcement cannot be guaranteed, Hyperion **refuses to start (exit `125`)** rather than running unconfined. Run `hyp doctor` to verify your platform.
 

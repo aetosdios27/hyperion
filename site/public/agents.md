@@ -2,6 +2,8 @@
 
 Your agent calls real APIs holding **fake keys**. The real ones go on the wire outside the agent. Repo deletes, `DROP TABLE`, anything your policy names **freezes mid-flight** until you approve it.
 
+In default mode Hyperion keeps real keys out of the agent's environment, files and wire traffic, but a determined agent running as your user can still reach the vault. `hyp -S` (`--strict`: Linux Landlock/seccomp, macOS Seatbelt) is what enforces the boundary.
+
 Hyperion is one Rust binary that runs on your machine. It works with `gh`, `curl`, `psql` and AI coding tools, unmodified. Current release: **v0.4.0**. Docs: https://docs.runhyperion.dev.
 
 ## Install

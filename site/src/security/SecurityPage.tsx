@@ -24,7 +24,7 @@ function Intro() {
       </h1>
       <div className="mt-7 max-w-[760px] space-y-4 text-[17px] leading-[1.6] text-soft sm:text-[19px]">
         <p>
-          Hyperion is a local Rust proxy between an AI coding agent and the network. The agent only ever holds
+          Hyperion is a local Rust proxy between an AI coding agent and the network. The agent is handed
           placeholder keys (<code className="ic">HYP_GHOST_*</code>). The real key is swapped onto the wire on the way
           out, pinned to the host it belongs to, and scrubbed from the reply to any request it was swapped into. Requests your policy names freeze until
           a human approves them.
@@ -32,7 +32,7 @@ function Intro() {
         <p>
           It defends against prompt injection that steers the agent into a destructive write, keys leaking into the
           agent's context, logs or commits, and untrusted scripts or dependencies reading the environment. In default
-          mode the agent can still read files your user can read; <code className="ic">hyp run --strict</code> closes
+          mode a determined agent can still read files your user can read and reach the vault; <code className="ic">hyp run --strict</code> closes
           that gap on Linux and macOS. Root, or a same-user process that can ptrace Hyperion, is out of scope in every
           mode.
         </p>
