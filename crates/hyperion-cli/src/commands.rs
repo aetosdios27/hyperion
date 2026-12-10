@@ -455,12 +455,7 @@ fn read_secret_value(
     let raw_secret: Zeroizing<String> = if let Some(val) = value {
         Zeroizing::new(val)
     } else if from_stdin {
-        let mut buf = Zeroizing::new(String::new());
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("failed to read secret value from stdin")?;
-        trim_trailing_newlines_in_place(&mut buf);
-        buf
+        read_stdin_secret(io::stdin().lock())?
     } else {
         anstream::eprint!(
             "  {} {} {} ",
@@ -483,6 +478,24 @@ fn read_secret_value(
         .into());
     }
     Ok(raw_secret)
+}
+
+fn read_stdin_secret(stdin: impl Read) -> Result<Zeroizing<String>> {
+    const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
+
+    let mut raw = Zeroizing::new(Vec::new());
+    stdin
+        .take(MAX_STDIN_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .context("failed to read secret value from stdin")?;
+    if raw.len() > MAX_STDIN_SECRET_BYTES {
+        bail!("secret value from stdin exceeds the 64 KiB limit");
+    }
+    let content =
+        std::str::from_utf8(&raw).context("secret value from stdin is not valid UTF-8")?;
+    let mut secret = Zeroizing::new(content.to_owned());
+    trim_trailing_newlines_in_place(&mut secret);
+    Ok(secret)
 }
 
 fn cmd_secret_list(data_dir: &Path) -> Result<()> {
@@ -3496,8 +3509,8 @@ fn with_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::{
-        NoDbGhosts, merge_no_proxy, rewrite_argv_pg_dsns, unusable_db_ghost_warnings,
-        with_shutdown_cancellation,
+        NoDbGhosts, merge_no_proxy, read_stdin_secret, rewrite_argv_pg_dsns,
+        unusable_db_ghost_warnings, with_shutdown_cancellation,
     };
 
     #[test]
@@ -3569,6 +3582,26 @@ mod tests {
         for secret in ["real-s3cret", "also-s3cret", "real_user", "db.internal"] {
             assert!(!all.contains(secret), "{all}");
         }
+    }
+
+    #[test]
+    fn oversized_stdin_secret_is_rejected_without_echoing_its_contents() {
+        use std::io::{Read, repeat};
+
+        let stdin = "private-test-value".as_bytes().chain(repeat(b'x'));
+        let error = read_stdin_secret(stdin).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "secret value from stdin exceeds the 64 KiB limit"
+        );
+    }
+
+    #[test]
+    fn stdin_secret_at_the_limit_is_accepted_and_trimmed() {
+        let mut stdin = vec![b'x'; 64 * 1024 - 2];
+        stdin.extend_from_slice(b"\r\n");
+        let secret = read_stdin_secret(stdin.as_slice()).unwrap();
+        assert_eq!(secret.as_bytes(), &stdin[..stdin.len() - 2]);
     }
 
     #[test]
