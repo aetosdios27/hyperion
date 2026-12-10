@@ -39,7 +39,8 @@ use crate::gateway_cmd::validate_public_url;
 use crate::lease_cmd::SessionLease;
 use crate::popup::{SurfaceContext, resolve_surface};
 use crate::storage::{
-    is_hyperion_managed_env_var, load_env_file_vault_with_auto, open_vault, parse_secret_binding,
+    PlainPolicy, is_hyperion_managed_env_var, load_env_file_vault_with_auto, open_vault,
+    parse_secret_binding,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, Hint, LINK, OK, paint};
 
@@ -275,7 +276,15 @@ pub async fn cmd_docker_run(
     let run_id = generate_docker_run_id();
 
     let base_vault = open_vault(data_dir)?;
-    let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    let loaded_env = load_env_file_vault_with_auto(
+        &args.env_files,
+        args.no_env_file,
+        base_vault,
+        PlainPolicy {
+            data_dir,
+            may_ask: true,
+        },
+    )?;
     report_env_load(&loaded_env);
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;

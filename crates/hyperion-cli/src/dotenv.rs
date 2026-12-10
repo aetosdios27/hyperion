@@ -18,6 +18,7 @@ use hyperion_core::{
 use zeroize::Zeroizing;
 
 use crate::env_cmd::{DotenvLine, inspect_dotenv_lines};
+use crate::plain::Choices;
 use crate::storage::{DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME};
 use crate::term;
 
@@ -350,8 +351,9 @@ pub(crate) fn scan_assignments(file: &Path, content: &str) -> Result<Vec<DotenvL
         .iter()
         .map(|entry| entry.line)
         .collect();
-    let mut lines =
-        inspect_dotenv_lines(content).map_err(|err| format!("{}: {err}", file.display()))?;
+    // Hypi and doctor only act on secret verdicts, which no confirmation changes.
+    let mut lines = inspect_dotenv_lines(content, &Choices::default())
+        .map_err(|err| format!("{}: {err}", file.display()))?;
     for line in &mut lines {
         line.overridden = !effective.contains(&line.line);
     }

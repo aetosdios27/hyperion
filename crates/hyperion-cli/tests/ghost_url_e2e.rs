@@ -15,6 +15,7 @@ use hyperion_cli::env_cmd::{
     GhostFilter, UnghostSelection, plan_ghost_dotenv, plan_unghost_dotenv,
     plan_unghost_dotenv_scoped,
 };
+use hyperion_cli::plain::Choices;
 use hyperion_cli::popup::NO_POPUP_ENV;
 use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
 use hyperion_core::{InMemoryVault, SecretScopeConfig, SecretValue, SecretVault};
@@ -105,6 +106,7 @@ fn unghost_with_a_password_only_vault_keeps_the_rest_of_the_url() {
         TEMPLATES,
         &name(&["REDIS_URL", "DATABASE_URL"]),
         &vault,
+        &Choices::default(),
         &template_scopes,
     )
     .expect("plan");
@@ -121,6 +123,7 @@ fn unghost_with_a_password_only_vault_keeps_the_rest_of_the_url() {
         TEMPLATES,
         &UnghostSelection::Config,
         &vault,
+        &Choices::default(),
         &template_scopes,
     )
     .expect("plan");
@@ -134,11 +137,22 @@ fn unghost_fills_a_password_only_into_a_url_the_scope_covers() {
         ("HYP_GHOST_DB_PASS", PASSWORD),
     ]);
     // No scope at all.
-    let err = plan_unghost_dotenv(TEMPLATES, &name(&["REDIS_URL"]), &vault)
-        .err()
-        .expect("refused");
+    let err = plan_unghost_dotenv(
+        TEMPLATES,
+        &name(&["REDIS_URL"]),
+        &vault,
+        &Choices::default(),
+    )
+    .err()
+    .expect("refused");
     assert!(format!("{err:#}").contains("REDIS_URL"), "{err:#}");
-    let plan = plan_unghost_dotenv(TEMPLATES, &UnghostSelection::Config, &vault).expect("plan");
+    let plan = plan_unghost_dotenv(
+        TEMPLATES,
+        &UnghostSelection::Config,
+        &vault,
+        &Choices::default(),
+    )
+    .expect("plan");
     assert!(!plan.changed);
 
     // Scoped, but the file points somewhere else, or somewhere a client may read differently.
@@ -166,9 +180,15 @@ fn unghost_fills_a_password_only_into_a_url_the_scope_covers() {
         ),
     ] {
         let content = format!("{key}={line}\n");
-        let err = plan_unghost_dotenv_scoped(&content, &name(&[key]), &vault, &template_scopes)
-            .err()
-            .unwrap_or_else(|| panic!("not refused: {line}"));
+        let err = plan_unghost_dotenv_scoped(
+            &content,
+            &name(&[key]),
+            &vault,
+            &Choices::default(),
+            &template_scopes,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("not refused: {line}"));
         let message = format!("{err:#}");
         assert!(message.contains(key), "{message}");
         assert!(!message.contains(PASSWORD) && !message.contains(ENCODED));
@@ -180,8 +200,13 @@ fn unghost_with_a_whole_url_in_the_vault_restores_that_url() {
     let redis = "redis://:realpw@cache.internal:6379/2";
     let pg = "postgres://app:realpw@db.example.com/app";
     let vault = vault_with(&[("HYP_GHOST_REDIS", redis), ("HYP_GHOST_DB_PASS", pg)]);
-    let plan = plan_unghost_dotenv(TEMPLATES, &name(&["REDIS_URL", "DATABASE_URL"]), &vault)
-        .expect("plan");
+    let plan = plan_unghost_dotenv(
+        TEMPLATES,
+        &name(&["REDIS_URL", "DATABASE_URL"]),
+        &vault,
+        &Choices::default(),
+    )
+    .expect("plan");
     assert_eq!(
         plan.rewritten.as_str(),
         format!("REDIS_URL={redis}\nDATABASE_URL=\"{pg}\"\n")
@@ -193,18 +218,24 @@ fn unghost_never_replaces_a_url_with_something_that_cannot_stand_for_it() {
     // Hyperion's own loopback DSN stands for a whole URL; a bare password cannot replace it.
     let ghost = "DATABASE_URL=postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable\n";
     let vault = vault_with(&[("HYP_GHOST_DATABASE_URL", PASSWORD)]);
-    let err = plan_unghost_dotenv(ghost, &name(&["DATABASE_URL"]), &vault)
+    let err = plan_unghost_dotenv(ghost, &name(&["DATABASE_URL"]), &vault, &Choices::default())
         .err()
         .expect("refused");
     assert!(!format!("{err:#}").contains(PASSWORD), "{err:#}");
-    let plan = plan_unghost_dotenv(ghost, &UnghostSelection::Config, &vault).expect("plan");
+    let plan = plan_unghost_dotenv(
+        ghost,
+        &UnghostSelection::Config,
+        &vault,
+        &Choices::default(),
+    )
+    .expect("plan");
     assert!(!plan.changed);
 
     // A different kind of URL is neither the whole value nor a password.
     let other = "https://user:othersecret@example.com";
     let vault = vault_with(&[("HYP_GHOST_REDIS", other)]);
     let line = "REDIS_URL=redis://:HYP_GHOST_REDIS@cache.internal:6379\n";
-    let err = plan_unghost_dotenv(line, &name(&["REDIS_URL"]), &vault)
+    let err = plan_unghost_dotenv(line, &name(&["REDIS_URL"]), &vault, &Choices::default())
         .err()
         .expect("refused");
     assert!(!format!("{err:#}").contains("othersecret"), "{err:#}");
@@ -219,14 +250,16 @@ fn ghost_refuses_a_malformed_placeholder_instead_of_storing_it() {
         "REDIS_URL=redis://:HYP_GHOST_redis@cache.internal:6379\n",
     ] {
         for filter in [GhostFilter::Smart, GhostFilter::All] {
-            let err = plan_ghost_dotenv(line, &filter).err().expect(line);
+            let err = plan_ghost_dotenv(line, &filter, &Choices::default())
+                .err()
+                .expect(line);
             let message = format!("{err:#}");
             assert!(message.contains("line 1"), "{message}");
             assert!(!message.contains("trailing"), "{message}");
         }
         let key = line.split_once('=').expect("key").0;
         let skip = GhostFilter::Skip(BTreeSet::from([key.to_owned()]));
-        let plan = plan_ghost_dotenv(line, &skip).expect("skipped");
+        let plan = plan_ghost_dotenv(line, &skip, &Choices::default()).expect("skipped");
         assert!(!plan.changed && plan.secrets_to_store.is_empty());
     }
 }
@@ -390,4 +423,28 @@ fn run_refuses_a_password_only_url_the_scope_does_not_cover() {
         assert!(!stdout.contains(PASSWORD) && !stderr.contains(PASSWORD));
         assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
     }
+}
+
+/// The vault holds only a password, but the line stands for a URL that carries it, so nobody can
+/// confirm it plain, and `env ghost` sees an existing placeholder rather than a value to ask about.
+#[test]
+fn a_hand_written_url_placeholder_cannot_be_confirmed_plain() {
+    let home = tempdir().expect("home");
+    let project = tempdir().expect("project");
+    let content = "REDIS_URL=redis://:HYP_GHOST_REDIS@cache.internal:6379\n";
+    fs::write(project.path().join(".env"), content).expect("write .env");
+    store(home.path(), project.path(), "REDIS", "4821");
+
+    let out = cli_cmd(home.path(), project.path())
+        .args(["env", "plain", "REDIS_URL"])
+        .env_remove("HYPERION_ACTIVE")
+        .output()
+        .expect("env plain");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("URL with password"), "{stderr}");
+    assert!(!stderr.contains("4821"), "{stderr}");
+
+    let plan = plan_ghost_dotenv(content, &GhostFilter::Smart, &Choices::default()).expect("plan");
+    assert!(!plan.changed && plan.secrets_to_store.is_empty());
 }
