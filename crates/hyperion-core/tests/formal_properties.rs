@@ -173,8 +173,9 @@ proptest! {
             err,
             EnvFileError::UnterminatedQuote {
                 line: 2,
-                quote: '"'
-            }
+                quote: '"',
+                ref key,
+            } if key == "BROKEN_KEY"
         );
         prop_assert!(is_expected, "unexpected error variant: {err:?}");
         let msg = err.to_string();
