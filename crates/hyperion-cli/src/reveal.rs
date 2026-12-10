@@ -11,6 +11,8 @@
 
 use std::fs;
 use std::io::{self, BufRead as _, Read, Write};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::escape_for_display;
@@ -75,10 +77,49 @@ pub(crate) fn ask_yes_no<R: Read, W: Write>(
     io::BufReader::new(input.take(MAX_ANSWER_BYTES))
         .read_until(b'\n', &mut answer)
         .context("could not read an answer from the controlling terminal")?;
-    Ok(answer.strip_suffix(b"\n").map(|line| {
+    Ok(parse_yes_no(&answer))
+}
+
+/// How long a launch waits for a `[y/N]` answer before treating it as No.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`ask_yes_no`] that gives up after `timeout` with `Ok(None)`, so a terminal nobody is
+/// watching (an agent runner that allocates one) never hangs a launch. The reader thread is
+/// left blocked on the terminal and ends with the process.
+pub(crate) fn ask_yes_no_within<R: Read + Send + 'static, W: Write>(
+    open_terminal: impl FnOnce() -> Result<(R, W)>,
+    question: &str,
+    timeout: Duration,
+) -> Result<Option<bool>> {
+    let (input, mut output) = open_terminal()?;
+    write!(output, "{} [y/N] ", escape_for_display(question, false))
+        .and_then(|()| output.flush())
+        .context("could not prompt on the controlling terminal")?;
+
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut answer = Vec::new();
+        let read = io::BufReader::new(input.take(MAX_ANSWER_BYTES))
+            .read_until(b'\n', &mut answer)
+            .map(|_| answer);
+        let _ = sender.send(read);
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(read) => Ok(parse_yes_no(
+            &read.context("could not read an answer from the controlling terminal")?,
+        )),
+        Err(_) => {
+            let _ = writeln!(output, "\nno answer in {}s", timeout.as_secs());
+            Ok(None)
+        }
+    }
+}
+
+fn parse_yes_no(answer: &[u8]) -> Option<bool> {
+    answer.strip_suffix(b"\n").map(|line| {
         let line = line.trim_ascii();
         line.eq_ignore_ascii_case(b"y") || line.eq_ignore_ascii_case(b"yes")
-    }))
+    })
 }
 
 /// Opens the process's controlling terminal (`/dev/tty`, or the Windows console), independent
@@ -155,6 +196,32 @@ mod tests {
             let err = confirm_with(typed).0.expect_err("must refuse");
             assert!(err.to_string().contains("was not confirmed"), "{err:#}");
         }
+    }
+
+    #[test]
+    fn an_unanswered_launch_prompt_times_out_as_no() {
+        struct Silent;
+        impl Read for Silent {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+        let mut shown = Vec::new();
+        let got = ask_yes_no_within(
+            || Ok((Silent, &mut shown)),
+            "keep plain? A",
+            Duration::from_millis(50),
+        )
+        .expect("asked");
+        assert_eq!(got, None);
+        let answered = ask_yes_no_within(
+            || Ok((&b"y\n"[..], Vec::new())),
+            "q",
+            Duration::from_secs(5),
+        )
+        .expect("asked");
+        assert_eq!(answered, Some(true));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::env_cmd::{is_boolean_literal, is_plain_literal};
-use crate::reveal::ask_yes_no;
+use crate::reveal::{ANSWER_TIMEOUT, ask_yes_no_within};
 use crate::storage::ensure_data_dir;
 use crate::term::{DIM, WARN, paint};
 
@@ -263,7 +263,7 @@ pub fn resolve(
 
 /// Asks once about every undecided variable and records the answer. Returns `true` only if a
 /// human said yes. Without a terminal to ask on, says how to decide later.
-pub(crate) fn decide<R: Read, W: Write>(
+pub(crate) fn decide<R: Read + Send + 'static, W: Write>(
     data_dir: &Path,
     undecided: &[Candidate],
     open_terminal: impl FnOnce() -> Result<(R, W)>,
@@ -276,12 +276,13 @@ pub(crate) fn decide<R: Read, W: Write>(
         None
     } else {
         let names: Vec<&str> = undecided.iter().map(|c| c.key.as_str()).collect();
-        ask_yes_no(
+        ask_yes_no_within(
             open_terminal,
             &format!(
                 "these look like config, keep them plain? {}",
                 names.join(" ")
             ),
+            ANSWER_TIMEOUT,
         )
         .ok()
         .flatten()
