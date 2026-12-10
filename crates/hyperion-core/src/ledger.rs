@@ -6,6 +6,11 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
+mod holds;
+
+pub use holds::{HoldRefusal, LeaseHold};
+
+use crate::hold::Amount;
 use crate::lease::{CapabilityScope, Lease, hash_lease_token, verify_lease_token};
 use crate::protocol::{
     AuditEvent, EscalationDetail, EscalationStatus, EscalationSummary, PolicyAction,
@@ -191,6 +196,9 @@ pub enum LedgerError {
 
     #[error("ledger lock poisoned")]
     LockPoisoned,
+
+    #[error("cannot lock the lease hold owner file: {0}")]
+    HoldOwner(std::io::ErrorKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +211,7 @@ pub struct LedgerCounts {
 #[derive(Debug)]
 pub struct AuditLedger {
     conn: Mutex<Connection>,
+    holds: holds::HoldOwner,
 }
 
 impl AuditLedger {
@@ -277,6 +286,7 @@ impl AuditLedger {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "
@@ -286,8 +296,11 @@ impl AuditLedger {
             PRAGMA busy_timeout = 5000;
             ",
         )?;
+        // Canonical, so every process derives the same hold owner file names.
+        let holds = holds::HoldOwner::new(std::fs::canonicalize(path).ok());
         let ledger = Self {
             conn: Mutex::new(conn),
+            holds,
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -298,6 +311,7 @@ impl AuditLedger {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let ledger = Self {
             conn: Mutex::new(conn),
+            holds: holds::HoldOwner::new(None),
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -367,6 +381,16 @@ impl AuditLedger {
 
             CREATE INDEX IF NOT EXISTS idx_leases_created_at
                 ON leases (created_at_ms DESC, id ASC);
+
+            CREATE TABLE IF NOT EXISTS lease_holds (
+                hold_id TEXT NOT NULL,
+                lease_id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                usd_micros TEXT NOT NULL,
+                tokens TEXT NOT NULL,
+                PRIMARY KEY (hold_id, lease_id)
+            );
             ",
         )?;
 
@@ -1038,34 +1062,18 @@ impl AuditLedger {
         lease_ids: &[String],
         usage: &LlmUsage,
     ) -> Result<(), LedgerError> {
+        self.charge_leases(lease_ids, usage.amount())
+    }
+
+    /// Like [`Self::record_lease_usage`] for an already priced amount.
+    pub fn charge_leases(&self, lease_ids: &[String], amount: Amount) -> Result<(), LedgerError> {
         let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         for (index, id) in lease_ids.iter().enumerate() {
-            if lease_ids[..index].contains(id) {
-                continue;
+            if !lease_ids[..index].contains(id) {
+                holds::charge(&tx, id, amount)?;
             }
-            let row = tx
-                .query_row(
-                    "SELECT max_spend_usd_micros, max_total_tokens, spent_usd_micros, spent_tokens
-                 FROM leases WHERE id = ?1",
-                    [id],
-                    |row| read_lease_budget_row(row, 0),
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    LedgerError::CorruptedData("lease missing while recording usage".to_owned())
-                })?;
-            let mut budget = decode_lease_budget_row(row)?;
-            budget.record(usage);
-            tx.execute(
-                "UPDATE leases SET spent_usd_micros = ?1, spent_tokens = ?2 WHERE id = ?3",
-                params![
-                    budget.spent_usd_micros.to_string(),
-                    budget.spent_tokens.to_string(),
-                    id
-                ],
-            )?;
         }
         tx.commit()?;
         Ok(())

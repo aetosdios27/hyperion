@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::ghost::{SecretValue, host_matches_pattern};
 use crate::policy::{RequestMeta, normalize_host};
+use crate::pricing::ModelPriceConfig;
 
 use crate::spend::LeaseBudget;
 
@@ -44,6 +45,9 @@ const BUILTIN_SCOPE_NAMES: &[&str] = &[
 pub struct LeasesConfig {
     #[serde(default)]
     pub scopes: BTreeMap<String, CustomLeaseScope>,
+    /// Prices for models the built-in table lacks, or overrides of it.
+    #[serde(default)]
+    pub prices: BTreeMap<String, ModelPriceConfig>,
 }
 
 /// Declarative custom lease scope defined under `[leases.scopes.<name>]` in `hyperion.toml`.
