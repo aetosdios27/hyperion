@@ -156,6 +156,45 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
     let dotenv_contents = "STRIPE_API_KEY=HYP_GHOST_STRIPE_API_KEY\nINTERNAL_API_TOKEN=HYP_GHOST_INTERNAL_API_TOKEN\n";
     fs::write(&dotenv_path, dotenv_contents).expect("write ghosted .env");
 
+    for include_available_secret in [true, false] {
+        let incomplete_home = tempdir().expect("tempdir for incomplete import");
+        let incomplete_dotenv = project_dir.path().join("incomplete.env");
+        let mut contents = String::from("MISSING=HYP_GHOST_MISSING\n");
+        if include_available_secret {
+            contents.push_str("STRIPE_API_KEY=HYP_GHOST_STRIPE_API_KEY\n");
+        }
+        fs::write(&incomplete_dotenv, &contents).expect("write incomplete import .env");
+
+        let out = cli_cmd(incomplete_home.path(), project_dir.path())
+            .args(["env", "import"])
+            .arg(&bundle_path)
+            .arg("--file")
+            .arg(&incomplete_dotenv)
+            .arg("--identity")
+            .arg(&privkey_path)
+            .output()
+            .expect("run incomplete env import");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "incomplete import must fail");
+        assert!(stdout.contains("Vault import incomplete"), "{stdout}");
+        assert!(!stdout.contains("Hydrated vault"), "{stdout}");
+        assert!(
+            stderr.contains("1 secret(s) still missing from vault: HYP_GHOST_MISSING"),
+            "{stderr}"
+        );
+        if include_available_secret {
+            let vault = open_isolated_vault(incomplete_home.path());
+            assert_eq!(
+                vault
+                    .get("HYP_GHOST_STRIPE_API_KEY")
+                    .expect("imported secret")
+                    .expose(),
+                real_secret
+            );
+        }
+    }
+
     // 3a. A tampered bundle, or one pinned to a different signer, is refused before anything
     // is decrypted or written.
     let mut tampered = raw_bundle.clone();
@@ -284,6 +323,31 @@ fn lease_share_to_env_hydrate_and_post_ttl_expiry_rejection() {
         ),
         "expected VaultError::Expired for HYP_GHOST_STRIPE_API_KEY, got: {err:?}"
     );
+}
+
+#[test]
+fn env_import_rejects_invalid_explicit_bundle_without_placeholders() {
+    let home = tempdir().expect("tempdir for home");
+    let cwd = tempdir().expect("tempdir for cwd");
+    fs::write(cwd.path().join(".env"), "APP_MODE=development\n").expect("write .env");
+    fs::create_dir(cwd.path().join("directory.hyp-lease")).expect("create bundle directory");
+
+    for source_args in [
+        &["missing.hyp-lease"][..],
+        &["--from-bundle", "directory.hyp-lease"][..],
+    ] {
+        let out = cli_cmd(home.path(), cwd.path())
+            .args(["env", "import"])
+            .args(source_args)
+            .output()
+            .expect("run hyperion env import");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "invalid explicit bundle must fail");
+        assert!(
+            stderr.contains(source_args.last().expect("bundle path")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
