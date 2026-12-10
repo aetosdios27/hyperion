@@ -10,7 +10,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::cli::GatewayArgs;
 use crate::commands::{
-    DaemonStartParams, ensure_initialized, has_operator_terminal, start_daemon, warn_auto_dotenv,
+    DaemonStartParams, ensure_initialized, has_operator_terminal, report_env_load,
+    report_unresolved_secrets, start_daemon,
 };
 use crate::popup::{SurfaceContext, resolve_surface};
 use crate::storage::{load_env_file_vault_with_auto, open_vault};
@@ -91,9 +92,12 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
 
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(reason) = &loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(reason);
-    }
+    report_env_load(&loaded_env);
+    report_unresolved_secrets(
+        loaded_env.vault.as_ref(),
+        &loaded_env.bindings,
+        &loaded_env.sources,
+    );
 
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);

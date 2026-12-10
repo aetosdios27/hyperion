@@ -19,16 +19,42 @@ pub enum EnvFileError {
     #[error("invalid .env key at line {line}: must match [A-Za-z_][A-Za-z0-9_]*")]
     InvalidKey { line: usize },
 
-    #[error("unterminated {quote} quote at line {line}")]
-    UnterminatedQuote { line: usize, quote: char },
+    #[error("unterminated {quote} quote at line {line} (variable {key})")]
+    UnterminatedQuote {
+        line: usize,
+        quote: char,
+        key: String,
+    },
 
-    #[error("unexpected characters after closing quote at line {line}")]
-    TrailingCharactersAfterQuote { line: usize },
+    #[error("unexpected characters after closing quote at line {line} (variable {key})")]
+    TrailingCharactersAfterQuote { line: usize, key: String },
 
     #[error(
         "environment variable name cannot be converted to a valid ghost placeholder (must produce HYP_GHOST_[A-Z][A-Z0-9_]{{0,63}})"
     )]
     InvalidPlaceholderKey,
+}
+
+impl EnvFileError {
+    /// The 1-based line the error points at, if it comes from parsing a file.
+    pub fn line(&self) -> Option<usize> {
+        match self {
+            Self::MissingEquals { line }
+            | Self::InvalidKey { line }
+            | Self::UnterminatedQuote { line, .. }
+            | Self::TrailingCharactersAfterQuote { line, .. } => Some(*line),
+            Self::InvalidPlaceholderKey => None,
+        }
+    }
+}
+
+/// One non-empty assignment from a `.env` file.
+#[derive(Debug, Clone)]
+pub struct DotenvEntry {
+    pub key: String,
+    pub value: SecretValue,
+    /// 1-based line of the assignment that supplied `value` (the last one, for duplicates).
+    pub line: usize,
 }
 
 /// Parses `.env` formatted text into `(key, SecretValue)` pairs.
@@ -42,7 +68,15 @@ pub enum EnvFileError {
 /// - Skips entries whose parsed value is empty (`KEY=`, `KEY=""`, `KEY=''`).
 /// - Deduplicates by key with last-occurrence-wins semantics while preserving first-seen order.
 pub fn parse_dotenv(content: &str) -> Result<Vec<(String, SecretValue)>, EnvFileError> {
-    let mut entries: Vec<(String, SecretValue)> = Vec::new();
+    Ok(parse_dotenv_entries(content)?
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect())
+}
+
+/// [`parse_dotenv`], keeping the line each value came from.
+pub fn parse_dotenv_entries(content: &str) -> Result<Vec<DotenvEntry>, EnvFileError> {
+    let mut entries: Vec<DotenvEntry> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
     for (idx, raw_line) in content.lines().enumerate() {
@@ -68,17 +102,20 @@ pub fn parse_dotenv(content: &str) -> Result<Vec<(String, SecretValue)>, EnvFile
             return Err(EnvFileError::InvalidKey { line: line_no });
         }
 
-        let Some(secret) = parse_value(raw_value, line_no)? else {
+        let Some(value) = parse_value(raw_value, key, line_no)? else {
             continue;
         };
 
+        let entry = DotenvEntry {
+            key: key.to_owned(),
+            value,
+            line: line_no,
+        };
         if let Some(&existing_idx) = index_by_key.get(key) {
-            entries[existing_idx].1 = secret;
+            entries[existing_idx] = entry;
         } else {
-            let owned_key = key.to_owned();
-            let pos = entries.len();
-            index_by_key.insert(owned_key.clone(), pos);
-            entries.push((owned_key, secret));
+            index_by_key.insert(entry.key.clone(), entries.len());
+            entries.push(entry);
         }
     }
 
@@ -120,7 +157,11 @@ fn is_valid_env_key(key: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-fn parse_value(raw_value: &str, line_no: usize) -> Result<Option<SecretValue>, EnvFileError> {
+fn parse_value(
+    raw_value: &str,
+    key: &str,
+    line_no: usize,
+) -> Result<Option<SecretValue>, EnvFileError> {
     let val = raw_value.trim_start();
     if val.is_empty() {
         return Ok(None);
@@ -131,12 +172,16 @@ fn parse_value(raw_value: &str, line_no: usize) -> Result<Option<SecretValue>, E
             return Err(EnvFileError::UnterminatedQuote {
                 line: line_no,
                 quote: '\'',
+                key: key.to_owned(),
             });
         };
         let inner = &rest[..close_idx];
         let trailing = rest[close_idx + 1..].trim();
         if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(EnvFileError::TrailingCharactersAfterQuote { line: line_no });
+            return Err(EnvFileError::TrailingCharactersAfterQuote {
+                line: line_no,
+                key: key.to_owned(),
+            });
         }
         if inner.is_empty() {
             return Ok(None);
@@ -165,6 +210,7 @@ fn parse_value(raw_value: &str, line_no: usize) -> Result<Option<SecretValue>, E
                         return Err(EnvFileError::UnterminatedQuote {
                             line: line_no,
                             quote: '"',
+                            key: key.to_owned(),
                         });
                     }
                 },
@@ -180,12 +226,16 @@ fn parse_value(raw_value: &str, line_no: usize) -> Result<Option<SecretValue>, E
             return Err(EnvFileError::UnterminatedQuote {
                 line: line_no,
                 quote: '"',
+                key: key.to_owned(),
             });
         };
 
         let trailing = rest[end_idx..].trim();
         if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(EnvFileError::TrailingCharactersAfterQuote { line: line_no });
+            return Err(EnvFileError::TrailingCharactersAfterQuote {
+                line: line_no,
+                key: key.to_owned(),
+            });
         }
 
         if out.is_empty() {
@@ -353,7 +403,8 @@ mod tests {
             err,
             EnvFileError::UnterminatedQuote {
                 line: 1,
-                quote: '"'
+                quote: '"',
+                key: "KEY".to_owned(),
             }
         );
         assert!(!err.to_string().contains("sk_live_never_leak_me"));
@@ -364,15 +415,43 @@ mod tests {
             err,
             EnvFileError::UnterminatedQuote {
                 line: 1,
-                quote: '\''
+                quote: '\'',
+                key: "KEY".to_owned(),
             }
         );
         assert!(!err.to_string().contains("sk_live_never_leak_me"));
 
         let trailing = "KEY=\"sk_live_never_leak_me\" garbage";
         let err = parse_dotenv(trailing).expect_err("trailing chars must fail");
-        assert_eq!(err, EnvFileError::TrailingCharactersAfterQuote { line: 1 });
+        assert_eq!(
+            err,
+            EnvFileError::TrailingCharactersAfterQuote {
+                line: 1,
+                key: "KEY".to_owned(),
+            }
+        );
         assert!(!err.to_string().contains("sk_live_never_leak_me"));
+    }
+
+    #[test]
+    fn entries_carry_the_line_of_the_winning_assignment_and_errors_name_it() {
+        let entries = parse_dotenv_entries("# c\nA=1\n\nB=2\nA=3\nC=\n").expect("valid");
+        let seen: Vec<(&str, &str, usize)> = entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.expose(), e.line))
+            .collect();
+        assert_eq!(seen, vec![("A", "3", 5), ("B", "2", 4)]);
+
+        let err = parse_dotenv("A=1\nAPI_KEY=\"sk_live_never_leak_me\n").expect_err("quote");
+        assert_eq!(err.line(), Some(2));
+        assert_eq!(
+            err.to_string(),
+            "unterminated \" quote at line 2 (variable API_KEY)"
+        );
+        // A line with no usable key never echoes any of its own text.
+        let err = parse_dotenv("A=1\nsk_live_never_leak_me\n").expect_err("no equals");
+        assert_eq!(err.line(), Some(2));
+        assert!(!err.to_string().contains("never_leak"));
     }
 
     #[test]

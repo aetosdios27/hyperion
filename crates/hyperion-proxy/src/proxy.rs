@@ -20,11 +20,12 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::ledger::{sanitize_audit_path, sanitize_card_path};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
     LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber,
+    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber, VaultError,
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_destructive_rule,
     is_hop_by_hop_header, is_llm_api_host, is_metered_llm_host, is_unscoped_custom_placeholder,
     normalize_host, validate_response_encoding,
@@ -890,10 +891,14 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
-        let (audit_path, audit_host) = {
+        // Audit rows keep query keys only; the approval card keeps ordinary query values
+        // (a human decides from what is on the wire) and hides credential-looking ones.
+        let (audit_path, card_path, audit_host) = {
             let scrubber = self.shared.load_approval_scrubber().await;
+            let scrubbed = scrub_preview_text(scrubber.as_ref(), &path);
             (
-                scrub_preview_text(scrubber.as_ref(), &path),
+                sanitize_audit_path(&scrubbed),
+                sanitize_card_path(&scrubbed),
                 scrub_audit_host(scrubber.as_ref(), &host),
             )
         };
@@ -985,6 +990,9 @@ impl HyperionProxyHandler {
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
         let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
+        // Hudsucker forwards WSS upgrade requests using HTTPS.
+        let is_https = scheme.as_deref() == Some("https")
+            || (is_websocket && parts.uri.scheme_str() == Some("wss"));
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
@@ -1220,7 +1228,7 @@ impl HyperionProxyHandler {
                     },
                     method: method.clone(),
                     host: audit_host.clone(),
-                    path: audit_path.clone(),
+                    path: card_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1501,6 +1509,7 @@ impl HyperionProxyHandler {
         let vault = self.shared.vault.as_ref();
         let push_scope = self.shared.allow_push.then(|| GhostPushScope {
             host: &host,
+            is_https,
             secret_scopes,
             approved: if escalation_status == Some(EscalationStatus::Approved) {
                 &push_placeholders
@@ -1518,6 +1527,7 @@ impl HyperionProxyHandler {
             ),
             None => ghost.substitute_request_for_host(
                 &host,
+                is_https,
                 &headers_vec,
                 &body_bytes,
                 max_request_body_bytes,
@@ -1618,7 +1628,9 @@ impl HyperionProxyHandler {
         if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
             let substitution = match &push_scope {
                 Some(scope) => ghost.substitute_push_path_and_query(&orig_pq, vault, scope),
-                None => ghost.substitute_path_and_query(&orig_pq, &host, vault, secret_scopes),
+                None => {
+                    ghost.substitute_path_and_query(&orig_pq, &host, is_https, vault, secret_scopes)
+                }
             };
             match substitution {
                 Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
@@ -2894,7 +2906,11 @@ fn approval_scrubber(vault: &dyn SecretVault) -> Option<StreamScrubber> {
     }
     let mut secrets = Vec::with_capacity(names.len());
     for placeholder in names {
-        let secret = vault.get(&placeholder).ok()?;
+        let secret = match vault.get(&placeholder) {
+            Ok(secret) => secret,
+            Err(VaultError::Expired { .. } | VaultError::NotFound(_)) => continue,
+            Err(_) => return None,
+        };
         if secret.expose().len() > MAX_SECRET_BYTES {
             return None;
         }
@@ -3422,6 +3438,43 @@ mod tests {
         assert!(err.contains("safety cap"), "{err}");
         let bomb = zlib(&vec![0u8; 4 * 1024 * 1024]);
         assert!(decompress_bounded(&bomb, FallbackCompression::Deflate).is_err());
+    }
+
+    #[test]
+    fn expired_entry_preserves_approval_destination_and_active_secret_redaction() {
+        use hyperion_core::{ExpiryCheckingVault, InMemoryVault, SecretExpiryStore, SecretValue};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = ExpiryCheckingVault::new(
+            InMemoryVault::new(),
+            SecretExpiryStore::new(dir.path().join("expiries.json")),
+        );
+        vault
+            .set_with_expiry("HYP_GHOST_EXPIRED", SecretValue::new("expired-value"), 1)
+            .expect("store expired secret");
+        vault
+            .set("HYP_GHOST_ACTIVE", SecretValue::new("active-value"))
+            .expect("store active secret");
+        assert!(
+            vault
+                .list()
+                .expect("list vault entries")
+                .iter()
+                .any(|name| name == "HYP_GHOST_EXPIRED")
+        );
+        assert!(matches!(
+            vault.get("HYP_GHOST_EXPIRED"),
+            Err(VaultError::Expired { .. })
+        ));
+
+        let scrubber = approval_scrubber(&vault).expect("build approval scrubber");
+        assert_eq!(
+            scrub_audit_host(Some(&scrubber), "api.example"),
+            "api.example"
+        );
+        assert_eq!(scrub_preview_text(Some(&scrubber), "/v1/jobs"), "/v1/jobs");
+        let preview = ApprovalPreview::new(Some(&scrubber), &[], b"token=active-value");
+        assert_eq!(preview.body, b"token=[REDACTED:HYP_GHOST_ACTIVE]");
     }
 
     struct FailingListVault;
