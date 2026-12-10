@@ -844,12 +844,17 @@ async fn absolute_form_plain_http_is_authenticated_and_never_forwards_proxy_auth
             "Proxy-Authorization reached upstream"
         );
         assert!(!value.contains(&token), "token leaked upstream in {name}");
+        assert!(
+            !value.contains(GITHUB_SECRET),
+            "Ghost Credential leaked over HTTP in {name}"
+        );
     }
     assert!(
         seen[0]
             .headers
             .iter()
-            .any(|(k, v)| k == "authorization" && v == &format!("Bearer {GITHUB_SECRET}"))
+            .any(|(k, v)| k == "authorization" && v == "Bearer HYP_GHOST_GITHUB"),
+        "cleartext upstream must receive the literal placeholder"
     );
     let allowed = gw
         .audit()

@@ -990,6 +990,9 @@ impl HyperionProxyHandler {
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
         let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
+        // Hudsucker forwards WSS upgrade requests using HTTPS.
+        let is_https = scheme.as_deref() == Some("https")
+            || (is_websocket && parts.uri.scheme_str() == Some("wss"));
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
@@ -1506,6 +1509,7 @@ impl HyperionProxyHandler {
         let vault = self.shared.vault.as_ref();
         let push_scope = self.shared.allow_push.then(|| GhostPushScope {
             host: &host,
+            is_https,
             secret_scopes,
             approved: if escalation_status == Some(EscalationStatus::Approved) {
                 &push_placeholders
@@ -1523,6 +1527,7 @@ impl HyperionProxyHandler {
             ),
             None => ghost.substitute_request_for_host(
                 &host,
+                is_https,
                 &headers_vec,
                 &body_bytes,
                 max_request_body_bytes,
@@ -1623,7 +1628,9 @@ impl HyperionProxyHandler {
         if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
             let substitution = match &push_scope {
                 Some(scope) => ghost.substitute_push_path_and_query(&orig_pq, vault, scope),
-                None => ghost.substitute_path_and_query(&orig_pq, &host, vault, secret_scopes),
+                None => {
+                    ghost.substitute_path_and_query(&orig_pq, &host, is_https, vault, secret_scopes)
+                }
             };
             match substitution {
                 Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
