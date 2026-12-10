@@ -33,3 +33,5 @@ For ad-hoc teammate onboarding without a cloud secret manager, share encrypted, 
 hyp env share @alice          # encrypts ghosted repo keys for 24h
 hyp env import team.hyp-lease # teammate loads straight into their local vault
 ```
+
+Passphrase-protected SSH keys are not supported, either for signing or for decrypting. See [SSH keys for `env share` and `env import`](/reference/cli#ssh-keys-for-env-share-and-env-import) for what to do instead.

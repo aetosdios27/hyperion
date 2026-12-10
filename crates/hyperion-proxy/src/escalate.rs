@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{HeaderName, HeaderValue};
@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
 
 use crate::error::ProxyError;
+use crate::session::SessionStats;
 
 const MAX_EDIT_HEADERS: usize = 256;
 const MAX_EDIT_HEADER_VALUE_BYTES: usize = 8_192;
@@ -121,6 +122,7 @@ pub struct EscalationCoordinator {
     ledger: Arc<AuditLedger>,
     token_service: Arc<CapabilityTokenService>,
     events_tx: broadcast::Sender<WsServerEvent>,
+    stats: Arc<Mutex<SessionStats>>,
     pending: Mutex<HashMap<String, PendingEntry>>,
     max_pending: usize,
     max_edit_body_bytes: usize,
@@ -147,6 +149,7 @@ impl EscalationCoordinator {
             ledger,
             token_service,
             events_tx,
+            stats: Arc::default(),
             pending: Mutex::new(HashMap::new()),
             max_pending: max_pending.max(1),
             max_edit_body_bytes: max_edit_body_bytes.max(1),
@@ -165,7 +168,18 @@ impl EscalationCoordinator {
         self.events_tx.subscribe()
     }
 
+    /// Live totals of every published audit event. The handle outlives the coordinator, so
+    /// holding it does not keep the event channel open.
+    pub fn session_stats(&self) -> Arc<Mutex<SessionStats>> {
+        Arc::clone(&self.stats)
+    }
+
     pub fn publish_audit_event(&self, event: AuditEvent) {
+        // Counted before the lossy broadcast. A panic mid-update leaves counters usable.
+        self.stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(&event);
         let _ = self.events_tx.send(WsServerEvent::AuditEvent { event });
     }
 
@@ -697,6 +711,44 @@ mod tests {
     use hyperion_core::{AuditLedger, CapabilityTokenService, DecisionAction, DecisionRequest};
 
     use super::*;
+
+    #[test]
+    fn a_lagged_subscriber_cannot_make_session_stats_undercount() {
+        let coordinator = EscalationCoordinator::new(
+            Arc::new(AuditLedger::open_in_memory().expect("ledger")),
+            Arc::new(CapabilityTokenService::generate()),
+        );
+        let mut events = coordinator.subscribe();
+        let published = EVENT_BROADCAST_CAPACITY * 3;
+        for _ in 0..published {
+            coordinator.publish_audit_event(AuditEvent {
+                id: "evt".to_owned(),
+                ts_ms: 1,
+                method: "GET".to_owned(),
+                host: "api.example.com".to_owned(),
+                path: "/".to_owned(),
+                action: hyperion_core::PolicyAction::Deny,
+                rule_id: None,
+                ghost_placeholders: Vec::new(),
+                status_code: Some(403),
+                escalation_id: None,
+                escalation_status: None,
+                latency_ms: None,
+                error: None,
+                lease_id: None,
+            });
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        let handle = coordinator.session_stats();
+        drop(coordinator);
+        let stats = handle.lock().expect("stats");
+        assert_eq!(stats.requests, published as u64);
+        assert_eq!(stats.denied, published as u64);
+    }
 
     #[tokio::test]
     async fn deadline_rejects_submissions_and_decisions_delivered_too_late() {

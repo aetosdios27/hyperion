@@ -81,6 +81,16 @@ jobs:
           name: ui-dist
           path: ui/dist
 
+      # build.rs falls back to a placeholder page, which must never ship in a release.
+      - name: Require a built UI bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -s ui/dist/index.html ]] || [[ -z "$(find ui/dist/assets -type f -name '*.js' -size +0c 2>/dev/null)" ]]; then
+            echo "::error::ui/dist is missing or empty; refusing to build a release without the dashboard"
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
