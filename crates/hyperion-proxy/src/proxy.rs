@@ -20,6 +20,7 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::ledger::{sanitize_audit_path, sanitize_card_path};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
@@ -890,10 +891,14 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
-        let (audit_path, audit_host) = {
+        // Audit rows keep query keys only; the approval card keeps ordinary query values
+        // (a human decides from what is on the wire) and hides credential-looking ones.
+        let (audit_path, card_path, audit_host) = {
             let scrubber = self.shared.load_approval_scrubber().await;
+            let scrubbed = scrub_preview_text(scrubber.as_ref(), &path);
             (
-                scrub_preview_text(scrubber.as_ref(), &path),
+                sanitize_audit_path(&scrubbed),
+                sanitize_card_path(&scrubbed),
                 scrub_audit_host(scrubber.as_ref(), &host),
             )
         };
@@ -985,6 +990,9 @@ impl HyperionProxyHandler {
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
         let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
+        // Hudsucker forwards WSS upgrade requests using HTTPS.
+        let is_https = scheme.as_deref() == Some("https")
+            || (is_websocket && parts.uri.scheme_str() == Some("wss"));
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
@@ -1220,7 +1228,7 @@ impl HyperionProxyHandler {
                     },
                     method: method.clone(),
                     host: audit_host.clone(),
-                    path: audit_path.clone(),
+                    path: card_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1501,6 +1509,7 @@ impl HyperionProxyHandler {
         let vault = self.shared.vault.as_ref();
         let push_scope = self.shared.allow_push.then(|| GhostPushScope {
             host: &host,
+            is_https,
             secret_scopes,
             approved: if escalation_status == Some(EscalationStatus::Approved) {
                 &push_placeholders
@@ -1518,6 +1527,7 @@ impl HyperionProxyHandler {
             ),
             None => ghost.substitute_request_for_host(
                 &host,
+                is_https,
                 &headers_vec,
                 &body_bytes,
                 max_request_body_bytes,
@@ -1618,7 +1628,9 @@ impl HyperionProxyHandler {
         if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
             let substitution = match &push_scope {
                 Some(scope) => ghost.substitute_push_path_and_query(&orig_pq, vault, scope),
-                None => ghost.substitute_path_and_query(&orig_pq, &host, vault, secret_scopes),
+                None => {
+                    ghost.substitute_path_and_query(&orig_pq, &host, is_https, vault, secret_scopes)
+                }
             };
             match substitution {
                 Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
