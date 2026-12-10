@@ -11,6 +11,22 @@ For any Postgres DSN stored in your vault or `.env`, `hyp run` binds a per-run l
 - Deny or timeout returns SQLSTATE `42501` — the table stays untouched.
 - The approval card leads with the statement that caused the freeze, with every literal and number shown as `[REDACTED]`.
 
+### Connecting
+`hyp env ghost` writes a URL such as `postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable`. Nothing listens there on its own: each run gets its own port and password, and `hyp` swaps them in both for the environment variable and for that URL anywhere in the command's arguments. Both of these work:
+
+```bash
+hyp psql "$(grep -o 'postgres://[^ ]*' .env)"
+hyp sh -c 'exec psql "$DATABASE_URL"'
+```
+
+The run must load the `.env` (or `--secret`) that holds the URL. In arguments only the user, password, host and port change. Other local users can read process arguments, so on a shared machine prefer the environment variable.
+
+Client options in your stored URL (`schema`, `connection_limit`, `pool_timeout`, `connect_timeout`, `socket_timeout`, `pgbouncer`, `statement_cache_size`, `max_connection_lifetime`, `max_idle_connection_lifetime`, `application_name`) are kept on the environment variable. `psql` rejects the Prisma-only ones, as it would with your real URL. `application_name`, `search_path` and the statement, lock and idle-transaction timeouts a client sends at startup are repeated to the server.
+
+Options Hyperion cannot honour fail with an error naming them instead of being dropped: `sslmode` other than `require`, `verify-full` or `disable`, `channel_binding` without TLS, custom CA files and client certificates, `options=`, `target_session_attrs`, and host or credentials in the query string. Remove them from the stored URL.
+
+`channel_binding=require` (Neon adds it by default) is accepted: Hyperion always verifies the upstream certificate against public roots, which is the protection channel binding provides.
+
 ### What passes
 | SQL | Audited |
 | :--- | :--- |

@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::ledger::AuditEntry;
 use hyperion_core::{
     AuditEvent, AuditLedger, CapabilityTokenService, EscalationStatus, GHOST_PLACEHOLDER_PREFIX,
-    NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PolicyAction, SecretValue, SecretVault, VaultError,
-    build_ghost_postgres_session_dsn, ghost_pg_user_for, is_valid_placeholder, parse_postgres_dsn,
+    NOTIFY_SIGNING_SECRET_KEY, PROXY_ENV_VARS, PgDsn, PolicyAction, SecretValue, SecretVault,
+    VaultError, build_ghost_postgres_session_dsn, ghost_pg_user_for, is_valid_placeholder,
+    parse_postgres_dsn, pg_client_options, rewrite_ghost_pg_dsns, unsupported_pg_option,
 };
 use hyperion_proxy::{
     CidrNet, ControlState, DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, EscalationNotifier,
@@ -1878,7 +1879,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCode> {
+async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<ExitCode> {
     if std::env::var_os("HYPERION_ACTIVE").is_some_and(|v| v == "1") {
         return Err(Hint::new(
             "refusing nested `hyp run` inside an active Hyperion session",
@@ -1992,19 +1993,23 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
 
     // Env bindings whose placeholder resolves to a Postgres DSN become explicit grants for this
     // run's Ghost Postgres listener; the child gets a working loopback DSN, never the real one.
-    let pg_bindings: Vec<(String, String, String)> = secret_env_bindings
+    let pg_bindings: Vec<(String, String, PgDsn)> = secret_env_bindings
         .iter()
         .filter_map(|(env_var, placeholder)| {
             let value = vault.get(placeholder).ok()?;
             let dsn = parse_postgres_dsn(value.expose())?;
-            Some((
-                env_var.clone(),
-                placeholder.clone(),
-                dsn.effective_database().to_owned(),
-            ))
+            Some((env_var.clone(), placeholder.clone(), dsn))
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+    for (env_var, _, dsn) in &pg_bindings {
+        if let Some(reason) = unsupported_pg_option(dsn) {
+            anstream::eprintln!(
+                "  {} {env_var} will not connect: {reason}",
+                paint(WARN, "!")
+            );
+        }
+    }
     let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
     let redis_grants: BTreeSet<String> =
         redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
@@ -2096,7 +2101,10 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             let child_dsn = pg_bindings
                 .iter()
                 .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                .and_then(|(_, ph, database)| daemon.ghost_pg_child_dsn(ph, database))
+                .and_then(|(_, ph, dsn)| {
+                    let child = daemon.ghost_pg_child_dsn(ph, dsn.effective_database())?;
+                    Some(child + &pg_client_options(dsn))
+                })
                 .or_else(|| {
                     redis_bindings
                         .iter()
@@ -2106,6 +2114,15 @@ async fn cmd_run(data_dir: &Path, args: RunArgs, verbose: bool) -> Result<ExitCo
             (env_var, child_dsn.unwrap_or(placeholder))
         })
         .collect();
+
+    // The same swap for Ghost DSNs typed or expanded into the command line, which otherwise
+    // point at a port nothing listens on. `program` (cmd[0]) is never rewritten.
+    let first_arg = usize::from(!args.sandbox_agent);
+    rewrite_argv_pg_dsns(
+        args.cmd.iter_mut().skip(first_arg),
+        &pg_bindings,
+        |ph, db| daemon.ghost_pg_child_dsn(ph, db),
+    );
 
     // v0.4 AWS credential broker: ghost credentials only, empty per-run AWS files, and no
     // other credential source. Lives until the child exits (the temp dir is removed on drop).
@@ -2962,6 +2979,42 @@ fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
     }
 }
 
+/// Points Ghost Postgres DSNs in the child's arguments at this run's listeners.
+///
+/// Other local users can read argv (`/proc/<pid>/cmdline`), so only the per-run loopback DSN
+/// from `session_dsn` is ever written, never anything from the stored DSN.
+fn rewrite_argv_pg_dsns<'a>(
+    args: impl Iterator<Item = &'a mut String>,
+    pg_bindings: &[(String, String, PgDsn)],
+    session_dsn: impl Fn(&str, &str) -> Option<String>,
+) {
+    let mut notes = BTreeSet::new();
+    for arg in args {
+        let typed = arg.clone();
+        *arg = rewrite_ghost_pg_dsns(&typed, |placeholder| {
+            let name = term::ghost_name(placeholder);
+            let Some((_, _, stored)) = pg_bindings.iter().find(|(_, ph, _)| ph == placeholder)
+            else {
+                notes.insert(format!(
+                    "argument names a database URL for {name}, which this run was not granted; \
+                     load its .env with --env-file"
+                ));
+                return None;
+            };
+            let session = session_dsn(placeholder, stored.effective_database())?;
+            if pg_client_options(stored).contains("&schema=") && !typed.contains("schema=") {
+                notes.insert(format!(
+                    "argument URL for {name} has no schema=; the environment variable keeps it"
+                ));
+            }
+            Some(session)
+        });
+    }
+    for note in notes {
+        anstream::eprintln!("  {} {note}", paint(WARN, "!"));
+    }
+}
+
 /// Shell-ish rendering of the wrapped command for the banner.
 pub(crate) fn display_command(cmd: &[String], sandbox_agent: bool) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(cmd.len() + 1);
@@ -3246,7 +3299,34 @@ fn with_shutdown_cancellation(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_no_proxy, with_shutdown_cancellation};
+    use super::{merge_no_proxy, rewrite_argv_pg_dsns, with_shutdown_cancellation};
+
+    #[test]
+    fn argv_rewrite_only_ever_writes_the_per_run_dsn() {
+        let stored = hyperion_core::parse_postgres_dsn(
+            "postgres://real_user:real-s3cret@db.internal/app?schema=t&password=also-s3cret",
+        )
+        .expect("dsn");
+        let bindings = vec![("DATABASE_URL".to_owned(), "HYP_GHOST_DB".to_owned(), stored)];
+        let ghost = "postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1:15432/app?sslmode=disable";
+        let unknown = "postgres://hyp_ghost:HYP_GHOST_NOPE@127.0.0.1:15432/app";
+        let mut args = vec![
+            ghost.to_owned(),
+            format!("--url={ghost}"),
+            unknown.to_owned(),
+        ];
+        rewrite_argv_pg_dsns(args.iter_mut(), &bindings, |_, database| {
+            Some(format!(
+                "postgres://hyp_ghost_ab12:tok@127.0.0.1:40111/{database}?sslmode=disable"
+            ))
+        });
+        let session = "postgres://hyp_ghost_ab12:tok@127.0.0.1:40111/app?sslmode=disable";
+        assert_eq!(args, [session, &format!("--url={session}"), unknown]);
+        let all = args.join(" ");
+        for secret in ["real-s3cret", "also-s3cret", "real_user", "db.internal"] {
+            assert!(!all.contains(secret), "{all}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
