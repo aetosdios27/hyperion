@@ -942,6 +942,7 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
         placeholder: PG_GHOST_PLACEHOLDER.to_owned(),
         ghost_user: hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
         upstream_host_scope: None,
+        freeze_writes: false,
     })
     .await
     .expect("start pg proxy");
@@ -1225,4 +1226,119 @@ async fn pg_ghost_proxy_scram_sha256_relays_select_and_freezes_destructive_sql()
 
     pg_proxy.shutdown().await;
     mock_pg.shutdown().await;
+}
+
+/// Routine writes reach upstream without an escalation and are audited. A batch with one
+/// unverifiable statement, or any write under `freeze_writes`, is held and (unanswered) denied.
+#[tokio::test]
+async fn pg_ghost_proxy_forwards_routine_writes_and_holds_the_rest() {
+    for freeze_writes in [false, true] {
+        let mock_pg = MockPostgresServer::start().await;
+        let vault = Arc::new(InMemoryVault::new());
+        let real_dsn = format!(
+            "postgres://{PG_REAL_USER}:{PG_REAL_PASSWORD}@127.0.0.1:{}/{PG_DATABASE}?sslmode=disable",
+            mock_pg.addr.port()
+        );
+        vault
+            .set(PG_GHOST_PLACEHOLDER, SecretValue::new(real_dsn))
+            .expect("store ghost database url");
+        let ledger = Arc::new(AuditLedger::open_in_memory().expect("open ledger"));
+        let tokens = Arc::new(CapabilityTokenService::generate());
+        let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
+        let pg_proxy = start_pg_proxy(PgProxyConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+            vault: vault as Arc<dyn SecretVault>,
+            coordinator: Arc::clone(&coordinator),
+            ledger: Arc::clone(&ledger),
+            escalation_timeout_secs: 1,
+            upstream_tls_root_store: None,
+            session_token: zeroize::Zeroizing::new(PG_SESSION_TOKEN.to_owned()),
+            placeholder: PG_GHOST_PLACEHOLDER.to_owned(),
+            ghost_user: hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
+            upstream_host_scope: None,
+            freeze_writes,
+        })
+        .await
+        .expect("start pg proxy");
+
+        let mut client = TcpStream::connect(pg_proxy.local_addr)
+            .await
+            .expect("connect to pg proxy");
+        let startup = build_startup_message(
+            &hyperion_core::ghost_pg_user_for(PG_GHOST_PLACEHOLDER),
+            PG_DATABASE,
+        );
+        client.write_all(&startup).await.expect("write startup");
+        client_scram_authenticate(&mut client, PG_SESSION_TOKEN)
+            .await
+            .expect("authenticate");
+
+        let mut events = coordinator.subscribe();
+        let routine = "INSERT INTO users VALUES (101, 'secret-value')";
+        let unverifiable = "INSERT INTO users VALUES (1); ALTER TABLE users RENAME TO gone";
+        for sql in [routine, unverifiable] {
+            client
+                .write_all(&build_simple_query_frame(sql))
+                .await
+                .expect("write query");
+            let frames = read_frames_until_ready(&mut client).await;
+            let held = freeze_writes || sql == unverifiable;
+            assert_eq!(
+                frames.iter().any(|(tag, _)| *tag == b'E'),
+                held,
+                "{sql} (freeze_writes={freeze_writes})"
+            );
+            let forwarded = mock_pg
+                .recorded_queries
+                .lock()
+                .expect("queries lock")
+                .iter()
+                .any(|q| q == sql);
+            assert_eq!(forwarded, !held, "{sql} (freeze_writes={freeze_writes})");
+        }
+
+        let mut held_paths = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let WsServerEvent::EscalationCreated { escalation } = event {
+                held_paths.push(escalation.path);
+            }
+        }
+        let audit = ledger.list_audit_events(10).expect("audit");
+        let renamed = format!("/{PG_DATABASE}/alter_table");
+        let inserted = format!("/{PG_DATABASE}/insert");
+        if freeze_writes {
+            assert_eq!(held_paths, vec![inserted.clone(), renamed]);
+        } else {
+            assert_eq!(held_paths, vec![renamed]);
+            let allowed = audit
+                .iter()
+                .find(|e| e.rule_id.as_deref() == Some("pg-routine-write"))
+                .expect("routine write audited");
+            assert_eq!(allowed.action, hyperion_core::PolicyAction::Allow);
+            assert_eq!(allowed.path, inserted);
+            assert!(allowed.escalation_id.is_none());
+        }
+        assert!(!format!("{audit:?}").contains("secret-value"));
+
+        // Extended protocol: a routine Execute is forwarded without waiting.
+        if !freeze_writes {
+            let mut pipeline = build_parse_frame("", "UPDATE users SET a = $1 WHERE id = $2");
+            pipeline.extend_from_slice(&[b'B', 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0]);
+            pipeline.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+            pipeline.extend_from_slice(&build_sync_frame());
+            client.write_all(&pipeline).await.expect("write pipeline");
+            let frames = read_frames_until_ready(&mut client).await;
+            assert!(!frames.iter().any(|(tag, _)| *tag == b'E'), "{frames:?}");
+            let audit = ledger.list_audit_events(10).expect("audit");
+            assert!(
+                audit
+                    .iter()
+                    .any(|e| e.path == format!("/{PG_DATABASE}/update")
+                        && e.action == hyperion_core::PolicyAction::Allow)
+            );
+        }
+
+        pg_proxy.shutdown().await;
+        mock_pg.shutdown().await;
+    }
 }

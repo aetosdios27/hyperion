@@ -1056,6 +1056,8 @@ impl SqlIndeterminate {
 pub enum SqlRisk {
     /// Recognised statements with no destructive or dangerous construct.
     Safe,
+    /// Bounded, non-destructive writes and row locks: forwarded without approval, but audited.
+    Routine,
     /// A destructive mutation (requires approval).
     Destructive(SqlMutationKind),
     /// Could not be accounted for (requires approval).
@@ -1066,12 +1068,13 @@ impl SqlRisk {
     /// Whether forwarding this SQL requires a human decision.
     #[must_use]
     pub const fn needs_approval(self) -> bool {
-        !matches!(self, Self::Safe)
+        matches!(self, Self::Destructive(_) | Self::Indeterminate(_))
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Safe => "safe",
+            Self::Routine => "routine_write",
             Self::Destructive(kind) => kind.as_str(),
             Self::Indeterminate(why) => why.as_str(),
         }
@@ -1080,6 +1083,7 @@ impl SqlRisk {
     pub const fn rule_id(self) -> &'static str {
         match self {
             Self::Safe => "pg-safe",
+            Self::Routine => "pg-routine-write",
             Self::Destructive(kind) => kind.rule_id(),
             Self::Indeterminate(why) => why.rule_id(),
         }
@@ -1092,15 +1096,32 @@ enum Lexeme {
     Word(String),
     /// `"quoted identifier"` (original text including quotes).
     QuotedIdent(String),
-    /// Any string literal (`'..'`, `E'..'`, `B'..'`, `X'..'`, `N'..'`, `$tag$..$tag$`).
-    Literal,
+    /// Any string literal (`'..'`, `E'..'`, `B'..'`, `X'..'`, `N'..'`, `$tag$..$tag$`),
+    /// original text.
+    Literal(String),
     Number,
     /// Positional parameter `$1`.
     Param(String),
     LParen,
     RParen,
-    Semicolon,
+    /// `;` with its byte offset in the source.
+    Semicolon(usize),
     Punct(char),
+}
+
+/// Whether a digit-led token is only a number. PostgreSQL 14 and older split `5OR` into
+/// `5 OR`, which would hide a keyword inside what Hyperion reads as one number.
+fn is_plain_number(token: &[u8]) -> bool {
+    if let [b'0', b'x' | b'X' | b'o' | b'O' | b'b' | b'B', rest @ ..] = token {
+        return rest.iter().all(|c| c.is_ascii_hexdigit() || *c == b'_');
+    }
+    let mut parts = token.splitn(2, |c| matches!(c, b'e' | b'E'));
+    let digits = |part: &[u8], dot: bool| {
+        part.iter()
+            .all(|c| c.is_ascii_digit() || *c == b'_' || (dot && *c == b'.'))
+    };
+    parts.next().is_none_or(|mantissa| digits(mantissa, true))
+        && parts.next().is_none_or(|exponent| digits(exponent, false))
 }
 
 /// Strict lexer: any unterminated literal, identifier, or comment is an error.
@@ -1150,8 +1171,9 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
                 }
             }
         } else if b == b'\'' {
-            i = quoted(bytes, i + 1, b'\'', false)?;
-            out.push(Lexeme::Literal);
+            let end = quoted(bytes, i + 1, b'\'', false)?;
+            out.push(Lexeme::Literal(sql[i..end].to_owned()));
+            i = end;
         } else if b == b'"' {
             let end = quoted(bytes, i + 1, b'"', false)?;
             out.push(Lexeme::QuotedIdent(sql[i..end].to_owned()));
@@ -1159,6 +1181,7 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
         } else if b == b'$' {
             if let Some(tag_len) = match_dollar_quote_tag(bytes, i) {
                 let tag = &bytes[i..i + tag_len];
+                let start = i;
                 let mut j = i + tag_len;
                 loop {
                     if j >= bytes.len() {
@@ -1170,7 +1193,7 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
                     }
                     j += 1;
                 }
-                out.push(Lexeme::Literal);
+                out.push(Lexeme::Literal(sql[start..i].to_owned()));
             } else if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                 let start = i;
                 i += 1;
@@ -1185,10 +1208,14 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
         } else if b.is_ascii_digit()
             || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
         {
+            let start = i;
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
             {
                 i += 1;
+            }
+            if !is_plain_number(&bytes[start..i]) {
+                return Err(());
             }
             out.push(Lexeme::Number);
         } else if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
@@ -1204,7 +1231,7 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
                 let backslash = word.eq_ignore_ascii_case("e");
                 if matches!(word.to_ascii_uppercase().as_str(), "E" | "B" | "X" | "N") {
                     i = quoted(bytes, i + 1, b'\'', backslash)?;
-                    out.push(Lexeme::Literal);
+                    out.push(Lexeme::Literal(sql[start..i].to_owned()));
                     continue;
                 }
             }
@@ -1213,7 +1240,7 @@ fn lex_sql(sql: &str) -> Result<Vec<Lexeme>, ()> {
             out.push(match b {
                 b'(' => Lexeme::LParen,
                 b')' => Lexeme::RParen,
-                b';' => Lexeme::Semicolon,
+                b';' => Lexeme::Semicolon(i),
                 _ => Lexeme::Punct(char::from(b)),
             });
             i += 1;
@@ -1594,7 +1621,24 @@ fn is_safe_set(statement: &[Lexeme]) -> bool {
         Some(Lexeme::Word(w)) => w.eq_ignore_ascii_case("TO"),
         _ => false,
     };
-    has_assign && statement.len() >= 4
+    if !has_assign || statement.len() < 4 {
+        return false;
+    }
+    // These two change how the server reads later SQL, so only the values Hyperion's lexer
+    // assumes are allowed.
+    let value_is = |allowed: &[&str]| {
+        let value = match statement.get(3) {
+            Some(Lexeme::Literal(text)) => text.trim_matches('\''),
+            Some(Lexeme::Word(w)) => w.as_str(),
+            _ => return false,
+        };
+        statement.len() == 4 && allowed.iter().any(|a| value.eq_ignore_ascii_case(a))
+    };
+    match param.as_str() {
+        "STANDARD_CONFORMING_STRINGS" => value_is(&["on", "true"]),
+        "CLIENT_ENCODING" => value_is(&["utf8", "utf-8", "unicode"]),
+        _ => true,
+    }
 }
 
 /// Returns `true` only when `EXPLAIN` does NOT execute the query (`ANALYZE`/`ANALYSE`) and
@@ -1639,13 +1683,415 @@ fn is_safe_explain(statement: &[Lexeme]) -> bool {
     matches!(lead.as_str(), "SELECT" | "WITH" | "VALUES") && is_pure_read_query(inner)
 }
 
+/// Keywords a routine write may not contain outside the clauses its checker allows.
+const FORBIDDEN_IN_ROUTINE_WRITE: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DROP", "ALTER", "CREATE", "GRANT",
+    "REVOKE", "COPY", "DO", "CALL", "EXECUTE", "PREPARE", "INTO",
+];
+
+/// Words that may precede `(` in `CREATE TABLE` / `CREATE INDEX` without being a call.
+const DDL_SYNTAX_BEFORE_LPAREN: &[&str] = &[
+    "KEY", "UNIQUE", "CHECK", "IDENTITY", "VARYING", "WITH", "INCLUDE", "DEFAULT", "RANGE", "LIST",
+    "HASH",
+];
+
+/// Largest `IN (...)` list that still counts as naming the rows one by one.
+const MAX_PINNED_IN_LIST: usize = 1000;
+
+fn is_word(lexeme: Option<&Lexeme>, keyword: &str) -> bool {
+    matches!(lexeme, Some(Lexeme::Word(w)) if w.eq_ignore_ascii_case(keyword))
+}
+
+fn is_ident(lexeme: Option<&Lexeme>) -> bool {
+    matches!(lexeme, Some(Lexeme::Word(_) | Lexeme::QuotedIdent(_)))
+}
+
+/// Index just past the (possibly schema-qualified) name starting at `start`.
+fn name_end(statement: &[Lexeme], start: usize) -> Option<usize> {
+    if !is_ident(statement.get(start)) {
+        return None;
+    }
+    let mut end = start + 1;
+    while matches!(statement.get(end), Some(Lexeme::Punct('.'))) && is_ident(statement.get(end + 1))
+    {
+        end += 2;
+    }
+    Some(end)
+}
+
+/// Index just past the parenthesized group opening at `open`.
+fn group_end(statement: &[Lexeme], open: usize) -> Option<usize> {
+    if !matches!(statement.get(open), Some(Lexeme::LParen)) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, lexeme) in statement.iter().enumerate().skip(open) {
+        match lexeme {
+            Lexeme::LParen => depth += 1,
+            Lexeme::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Positions of `keyword` outside every parenthesized group.
+fn top_level_positions(statement: &[Lexeme], keyword: &str) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for (idx, lexeme) in statement.iter().enumerate() {
+        match lexeme {
+            Lexeme::LParen => depth = depth.saturating_add(1),
+            Lexeme::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is_word(Some(lexeme), keyword) => found.push(idx),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// No system catalog or `information_schema` (writes there change roles and settings), and no
+/// `U&"..."` identifiers that could spell one with escapes.
+fn avoids_system_objects(statement: &[Lexeme]) -> bool {
+    let named = statement
+        .iter()
+        .filter_map(word_key)
+        .all(|key| !key.starts_with("PG_") && key != "INFORMATION_SCHEMA");
+    let unicode_ident = statement.windows(3).any(|w| {
+        is_word(w.first(), "U")
+            && matches!(w[1], Lexeme::Punct('&'))
+            && matches!(w[2], Lexeme::QuotedIdent(_))
+    });
+    named && !unicode_ident
+}
+
+/// Every call is an unqualified allowlisted function. `names` holds the positions of table,
+/// view, alias and index-method names (ascending), which may precede `(` without being calls.
+fn calls_are_safe(statement: &[Lexeme], names: &[usize], extra_syntax: &[&str]) -> bool {
+    statement.iter().enumerate().all(|(idx, lexeme)| {
+        if !matches!(statement.get(idx + 1), Some(Lexeme::LParen))
+            || names.binary_search(&idx).is_ok()
+        {
+            return true;
+        }
+        let Some(upper) = word_key(lexeme) else {
+            return true;
+        };
+        if matches!(lexeme, Lexeme::Word(_))
+            && (SQL_SYNTAX_BEFORE_LPAREN.contains(&upper.as_str())
+                || extra_syntax.contains(&upper.as_str()))
+        {
+            return true;
+        }
+        let qualified = idx >= 1 && matches!(statement.get(idx - 1), Some(Lexeme::Punct('.')));
+        !qualified && (upper == "GEN_RANDOM_UUID" || SAFE_READ_FUNCTIONS.contains(&upper.as_str()))
+    })
+}
+
+/// No forbidden keyword after the leading one, except where `allowed` accepts its position.
+fn keywords_are_safe(statement: &[Lexeme], allowed: impl Fn(usize, &str) -> bool) -> bool {
+    statement.iter().enumerate().skip(1).all(|(idx, lexeme)| {
+        let Lexeme::Word(w) = lexeme else {
+            return true;
+        };
+        let upper = w.to_ascii_uppercase();
+        !FORBIDDEN_IN_ROUTINE_WRITE.contains(&upper.as_str()) || allowed(idx, &upper)
+    })
+}
+
+/// `INSERT INTO ...`, including `ON CONFLICT`. An upsert must list its rows in `VALUES`:
+/// `INSERT ... SELECT ... ON CONFLICT DO UPDATE` can overwrite a whole table.
+fn is_routine_insert(statement: &[Lexeme]) -> bool {
+    if !is_word(statement.get(1), "INTO") {
+        return false;
+    }
+    let Some(mut pos) = name_end(statement, 2) else {
+        return false;
+    };
+    let mut names = vec![pos - 1];
+    if is_word(statement.get(pos), "AS") {
+        names.push(pos + 1);
+        pos += 2;
+    }
+    let upsert = statement
+        .windows(2)
+        .any(|w| is_word(w.first(), "DO") && is_word(w.get(1), "UPDATE"));
+    if upsert {
+        if let Some(end) = group_end(statement, pos) {
+            pos = end;
+        }
+        if is_word(statement.get(pos), "OVERRIDING") {
+            pos += 3;
+        }
+        if !is_word(statement.get(pos), "VALUES") {
+            return false;
+        }
+        loop {
+            let Some(end) = group_end(statement, pos + 1) else {
+                return false;
+            };
+            pos = end;
+            if !matches!(statement.get(pos), Some(Lexeme::Punct(','))) {
+                break;
+            }
+        }
+        if !is_word(statement.get(pos), "ON") || !is_word(statement.get(pos + 1), "CONFLICT") {
+            return false;
+        }
+    }
+    keywords_are_safe(statement, |idx, word| match word {
+        "INTO" => idx == 1,
+        "DO" => {
+            is_word(statement.get(idx + 1), "UPDATE") || is_word(statement.get(idx + 1), "NOTHING")
+        }
+        "UPDATE" => is_word(statement.get(idx - 1), "DO"),
+        _ => false,
+    }) && calls_are_safe(statement, &names, &["CONFLICT", "SET", "RETURNING"])
+}
+
+/// `id`, `uuid`, `*_id`, `*_uuid` or camelCase `*Id`. Equality on other columns (`status`,
+/// `role`) can match most of a table.
+fn is_key_column(lexeme: &Lexeme) -> bool {
+    let name = match lexeme {
+        Lexeme::Word(w) => w.as_str(),
+        Lexeme::QuotedIdent(q) => q.trim_matches('"'),
+        _ => return false,
+    };
+    let lower = name.to_ascii_lowercase();
+    let camel = name
+        .strip_suffix("Id")
+        .or_else(|| name.strip_suffix("ID"))
+        .is_some_and(|head| head.ends_with(|c: char| c.is_ascii_lowercase()));
+    camel
+        || matches!(lower.as_str(), "id" | "uuid")
+        || lower.ends_with("_id")
+        || lower.ends_with("_uuid")
+}
+
+/// Index just past a constant (`5`, `-5`, `'x'`, `$1`, optionally `::type`) starting at `pos`.
+fn constant_end(expr: &[Lexeme], mut pos: usize) -> Option<usize> {
+    if matches!(expr.get(pos), Some(Lexeme::Punct('-'))) {
+        pos += 1;
+    }
+    if !matches!(
+        expr.get(pos),
+        Some(Lexeme::Number | Lexeme::Literal(_) | Lexeme::Param(_))
+    ) {
+        return None;
+    }
+    pos += 1;
+    if matches!(
+        (expr.get(pos), expr.get(pos + 1)),
+        (Some(Lexeme::Punct(':')), Some(Lexeme::Punct(':')))
+    ) {
+        pos = name_end(expr, pos + 2)?;
+    }
+    Some(pos)
+}
+
+/// Exactly `key_column = constant` or `key_column IN (constant, ...)`.
+fn is_pin(expr: &[Lexeme]) -> bool {
+    if group_end(expr, 0) == Some(expr.len()) {
+        return where_pins_rows(&expr[1..expr.len() - 1]);
+    }
+    let Some(pos) = name_end(expr, 0) else {
+        return false;
+    };
+    if !is_key_column(&expr[pos - 1]) {
+        return false;
+    }
+    if matches!(expr.get(pos), Some(Lexeme::Punct('='))) {
+        return constant_end(expr, pos + 1) == Some(expr.len());
+    }
+    if !is_word(expr.get(pos), "IN") || !matches!(expr.get(pos + 1), Some(Lexeme::LParen)) {
+        return false;
+    }
+    let mut next = pos + 2;
+    for _ in 0..MAX_PINNED_IN_LIST {
+        let Some(end) = constant_end(expr, next) else {
+            return false;
+        };
+        match expr.get(end) {
+            Some(Lexeme::Punct(',')) => next = end + 1,
+            Some(Lexeme::RParen) => return end + 1 == expr.len(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A conjunction in which at least one term names rows by key. Any top-level `OR` widens it, and
+/// `BETWEEN` / `CASE` make splitting on `AND` unreliable, so all three fail.
+fn where_pins_rows(expr: &[Lexeme]) -> bool {
+    if ["OR", "BETWEEN", "CASE"]
+        .iter()
+        .any(|k| !top_level_positions(expr, k).is_empty())
+    {
+        return false;
+    }
+    let mut start = 0;
+    let mut ands = top_level_positions(expr, "AND");
+    ands.push(expr.len());
+    ands.into_iter().any(|end| {
+        let term = &expr[start..end];
+        start = end + 1;
+        is_pin(term)
+    })
+}
+
+/// `UPDATE` / `DELETE` of rows named by key. Joins (`UPDATE ... FROM`, `DELETE ... USING`) fail:
+/// the key could belong to the other table.
+fn is_pinned_write(statement: &[Lexeme]) -> bool {
+    let join = if is_word(statement.first(), "DELETE") {
+        "USING"
+    } else {
+        "FROM"
+    };
+    if !top_level_positions(statement, join).is_empty() {
+        return false;
+    }
+    let &[where_at] = top_level_positions(statement, "WHERE").as_slice() else {
+        return false;
+    };
+    let end = top_level_positions(statement, "RETURNING")
+        .first()
+        .copied()
+        .unwrap_or(statement.len());
+    where_at < end
+        && where_pins_rows(&statement[where_at + 1..end])
+        && keywords_are_safe(statement, |_, _| false)
+        && calls_are_safe(statement, &[], &["SET", "RETURNING"])
+}
+
+/// `CREATE [TEMP|UNLOGGED] TABLE`, `CREATE [UNIQUE] INDEX` and `CREATE [TEMP] VIEW`. `OR REPLACE`
+/// rewrites an existing object and every other `CREATE` runs code or changes access.
+fn is_routine_create(statement: &[Lexeme]) -> bool {
+    let mut pos = 1;
+    while [
+        "GLOBAL",
+        "LOCAL",
+        "TEMP",
+        "TEMPORARY",
+        "UNLOGGED",
+        "UNIQUE",
+        "RECURSIVE",
+    ]
+    .iter()
+    .any(|k| is_word(statement.get(pos), k))
+    {
+        pos += 1;
+    }
+    let mut names = Vec::new();
+    if is_word(statement.get(pos), "TABLE") || is_word(statement.get(pos), "VIEW") {
+        pos += 1;
+        if is_word(statement.get(pos), "IF") {
+            pos += 3;
+        }
+        let Some(end) = name_end(statement, pos) else {
+            return false;
+        };
+        names.push(end - 1);
+        // `INHERITS` / `PARTITION OF` change what queries on an existing table return.
+        let attaches = statement.windows(2).any(|w| {
+            is_word(w.first(), "INHERITS")
+                || (is_word(w.first(), "PARTITION") && is_word(w.get(1), "OF"))
+        });
+        if attaches {
+            return false;
+        }
+    } else if is_word(statement.get(pos), "INDEX") {
+        let Some(&on) = top_level_positions(statement, "ON").first() else {
+            return false;
+        };
+        let table = on + 1 + usize::from(is_word(statement.get(on + 1), "ONLY"));
+        let Some(end) = name_end(statement, table) else {
+            return false;
+        };
+        names.push(end - 1);
+        if is_word(statement.get(end), "USING") {
+            names.push(end + 1);
+        }
+    } else {
+        return false;
+    }
+    for (idx, lexeme) in statement.iter().enumerate() {
+        if is_word(Some(lexeme), "REFERENCES")
+            && let Some(end) = name_end(statement, idx + 1)
+        {
+            names.push(end - 1);
+        }
+    }
+    // Sorted for `calls_are_safe`: a statement may carry very many `REFERENCES`.
+    names.sort_unstable();
+    keywords_are_safe(statement, |idx, word| {
+        matches!(word, "DELETE" | "UPDATE") && is_word(statement.get(idx - 1), "ON")
+    }) && calls_are_safe(statement, &names, DDL_SYNTAX_BEFORE_LPAREN)
+}
+
+/// `SELECT ... FOR UPDATE / SHARE` that is otherwise a pure read.
+fn is_locking_read(statement: &[Lexeme]) -> bool {
+    const CLAUSES: &[&[&str]] = &[
+        &["FOR", "NO", "KEY", "UPDATE"],
+        &["FOR", "KEY", "SHARE"],
+        &["FOR", "UPDATE"],
+        &["FOR", "SHARE"],
+    ];
+    let mut rest = Vec::with_capacity(statement.len());
+    let mut idx = 0;
+    while idx < statement.len() {
+        let clause = CLAUSES.iter().find(|words| {
+            words
+                .iter()
+                .enumerate()
+                .all(|(n, word)| is_word(statement.get(idx + n), word))
+        });
+        if let Some(words) = clause {
+            idx += words.len();
+        } else {
+            rest.push(statement[idx].clone());
+            idx += 1;
+        }
+    }
+    rest.len() < statement.len() && is_pure_read_query(&rest)
+}
+
+/// Verdict for one statement that passed the dynamic-execution and server-primitive checks.
+fn statement_risk(lead: &str, statement: &[Lexeme]) -> Option<SqlRisk> {
+    let routine = |ok: bool| (ok && avoids_system_objects(statement)).then_some(SqlRisk::Routine);
+    let safe = |ok: bool| ok.then_some(SqlRisk::Safe);
+    match lead {
+        "SELECT" | "WITH" | "VALUES" if is_pure_read_query(statement) => Some(SqlRisk::Safe),
+        "SELECT" | "WITH" => routine(is_locking_read(statement)),
+        "INSERT" => routine(is_routine_insert(statement)),
+        "UPDATE" | "DELETE" => routine(is_pinned_write(statement)),
+        "CREATE" => routine(is_routine_create(statement)),
+        "SHOW" => Some(SqlRisk::Safe),
+        "EXPLAIN" => safe(is_safe_explain(statement)),
+        "START" => safe(is_word(statement.get(1), "TRANSACTION")),
+        "SET" => safe(is_safe_set(statement)),
+        "COMMIT" | "ROLLBACK" => safe(
+            !statement
+                .iter()
+                .skip(1)
+                .any(|l| word_key(l).as_deref() == Some("PREPARED")),
+        ),
+        other => safe(SAFE_TX_CONTROL_STATEMENTS.contains(&other)),
+    }
+}
+
 /// Fail-closed SQL risk assessment used by the wire proxies.
 ///
-/// Destructive mutations come from [`classify_destructive_sql`]. Everything else is evaluated
-/// against a strict read-only allowlist (pure `SELECT`/`WITH`/`VALUES`, `SHOW`, non-`ANALYZE`
-/// `EXPLAIN` of a pure read query, transaction control, and safe session `SET`). Any mutating
-/// statement, DDL/DCL, `COPY`, dynamic execution, dangerous admin/filesystem function, or
-/// unparseable input escalates for human approval.
+/// Destructive mutations come from [`classify_destructive_sql`]. Every statement must then be a
+/// pure read (`SELECT`/`WITH`/`VALUES`, `SHOW`, non-`ANALYZE` `EXPLAIN`), transaction control, a
+/// safe session `SET` ([`SqlRisk::Safe`]), or a bounded write ([`SqlRisk::Routine`]: `INSERT`,
+/// `UPDATE`/`DELETE` of rows named by key, `CREATE TABLE`/`INDEX`/`VIEW`, locking `SELECT`).
+/// Anything else, including DCL, other DDL, `COPY`, dynamic execution, admin/filesystem
+/// functions, or unparseable input, escalates for human approval.
 #[must_use]
 pub fn assess_sql(sql: &str) -> SqlRisk {
     let Ok(lexemes) = lex_sql(sql) else {
@@ -1666,7 +2112,7 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
                 };
                 depth = next;
             }
-            Lexeme::Semicolon if depth > 0 => {
+            Lexeme::Semicolon(_) if depth > 0 => {
                 return SqlRisk::Indeterminate(SqlIndeterminate::Unparseable);
             }
             _ => {}
@@ -1678,7 +2124,8 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
     if let Some(kind) = classify_destructive_sql(sql) {
         return SqlRisk::Destructive(kind);
     }
-    for statement in lexemes.split(|l| *l == Lexeme::Semicolon) {
+    let mut verdict = SqlRisk::Safe;
+    for statement in lexemes.split(|l| matches!(l, Lexeme::Semicolon(_))) {
         let Some(first) = statement.first() else {
             continue;
         };
@@ -1701,26 +2148,166 @@ pub fn assess_sql(sql: &str) -> SqlRisk {
                 }
             }
         }
-        let allowed = match lead.as_str() {
-            "SELECT" | "WITH" | "VALUES" => is_pure_read_query(statement),
-            "SHOW" => true,
-            "EXPLAIN" => is_safe_explain(statement),
-            "START" => matches!(
-                statement.get(1),
-                Some(Lexeme::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION")
-            ),
-            "SET" => is_safe_set(statement),
-            "COMMIT" | "ROLLBACK" => !statement
-                .iter()
-                .skip(1)
-                .any(|l| word_key(l).as_deref() == Some("PREPARED")),
-            other => SAFE_TX_CONTROL_STATEMENTS.contains(&other),
-        };
-        if !allowed {
-            return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement);
+        match statement_risk(&lead, statement) {
+            Some(SqlRisk::Safe) => {}
+            Some(risk) => verdict = risk,
+            None => return SqlRisk::Indeterminate(SqlIndeterminate::UnknownStatement),
         }
     }
-    SqlRisk::Safe
+    verdict
+}
+
+/// Statement keywords that may be named in audit paths and approval cards.
+const KNOWN_LEADS: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "VALUES",
+    "TABLE",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "GRANT",
+    "REVOKE",
+    "COPY",
+    "DO",
+    "CALL",
+    "EXECUTE",
+    "PREPARE",
+    "SET",
+    "RESET",
+    "SHOW",
+    "EXPLAIN",
+    "VACUUM",
+    "ANALYZE",
+    "LOCK",
+    "COMMENT",
+    "REINDEX",
+    "CLUSTER",
+    "REFRESH",
+    "LISTEN",
+    "NOTIFY",
+    "UNLISTEN",
+    "DISCARD",
+    "LOAD",
+    "CHECKPOINT",
+    "DECLARE",
+    "FETCH",
+    "MOVE",
+    "REASSIGN",
+    "SECURITY",
+    "IMPORT",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "ROLLBACK",
+];
+
+const KNOWN_OBJECTS: &[&str] = &[
+    "TABLE",
+    "INDEX",
+    "VIEW",
+    "FUNCTION",
+    "PROCEDURE",
+    "ROLE",
+    "USER",
+    "GROUP",
+    "SCHEMA",
+    "DATABASE",
+    "SEQUENCE",
+    "TYPE",
+    "TRIGGER",
+    "RULE",
+    "EXTENSION",
+    "POLICY",
+    "SYSTEM",
+    "DOMAIN",
+    "SERVER",
+    "PUBLICATION",
+    "SUBSCRIPTION",
+    "AGGREGATE",
+    "OPERATOR",
+    "LANGUAGE",
+    "CAST",
+    "TABLESPACE",
+    "OWNED",
+];
+
+/// Fixed-vocabulary label such as `insert` or `alter_table`; never echoes client text.
+fn statement_label(statement: &[Lexeme]) -> String {
+    let mut words = statement.iter().filter_map(|l| match l {
+        Lexeme::Word(w) => Some(w.to_ascii_uppercase()),
+        _ => None,
+    });
+    let Some(lead) = words.next().filter(|w| KNOWN_LEADS.contains(&w.as_str())) else {
+        return "unknown_statement".to_owned();
+    };
+    let second = match lead.as_str() {
+        "CREATE" | "ALTER" | "DROP" => words.find(|w| KNOWN_OBJECTS.contains(&w.as_str())),
+        "WITH" => words.find(|w| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE")),
+        _ => None,
+    };
+    match second {
+        Some(second) => format!("{lead}_{second}").to_ascii_lowercase(),
+        None => lead.to_ascii_lowercase(),
+    }
+}
+
+/// Longest statement text placed in an approval card headline.
+const MAX_FOCUS_CHARS: usize = 200;
+
+/// What to show a human (or the audit log) about a batch that is not [`SqlRisk::Safe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlFocus {
+    /// Short label for paths and logs, e.g. `drop_table`, `alter_table`, `insert`.
+    pub kind: String,
+    /// Redacted text of the first statement that caused the verdict, so a harmless prefix cannot
+    /// push it out of view. Bounded, and prefixed with its position in a multi-statement batch.
+    pub statement: String,
+}
+
+/// Picks the statement a verdict is about: the first needing approval, else the first write.
+#[must_use]
+pub fn sql_focus(risk: SqlRisk, sql: &str) -> SqlFocus {
+    let lexemes = lex_sql(sql).unwrap_or_default();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for lexeme in &lexemes {
+        if let Lexeme::Semicolon(at) = lexeme {
+            pieces.push(&sql[start..*at]);
+            start = at + 1;
+        }
+    }
+    pieces.push(&sql[start..]);
+    pieces.retain(|piece| lex_sql(piece).is_ok_and(|l| !l.is_empty()));
+
+    let verdicts: Vec<SqlRisk> = pieces.iter().map(|piece| assess_sql(piece)).collect();
+    let found = verdicts
+        .iter()
+        .position(|v| v.needs_approval())
+        .or_else(|| verdicts.iter().position(|v| *v != SqlRisk::Safe));
+    let piece = found.map_or(sql, |idx| pieces[idx]);
+
+    let kind = match risk {
+        SqlRisk::Destructive(kind) => kind.as_str().to_owned(),
+        SqlRisk::Indeterminate(why @ SqlIndeterminate::Unparseable) => why.as_str().to_owned(),
+        _ => statement_label(&lex_sql(piece).unwrap_or_default()),
+    };
+    let mut statement = redact_sql_preview(piece);
+    if let Some((cut, _)) = statement.char_indices().nth(MAX_FOCUS_CHARS) {
+        statement.truncate(cut);
+        statement.push('…');
+    }
+    if let Some(idx) = found
+        && pieces.len() > 1
+    {
+        statement = format!("[{}/{}] {statement}", idx + 1, pieces.len());
+    }
+    SqlFocus { kind, statement }
 }
 
 /// Whether running `sql` could put the backend into COPY-in mode: its full, unredacted text
@@ -1748,11 +2335,11 @@ pub fn redact_sql_preview(sql: &str) -> String {
         let (text, tight_before, tight_after): (String, bool, bool) = match lexeme {
             Lexeme::Word(w) => (w, false, false),
             Lexeme::QuotedIdent(q) => (q, false, false),
-            Lexeme::Literal | Lexeme::Number => ("[REDACTED]".to_owned(), false, false),
+            Lexeme::Literal(_) | Lexeme::Number => ("[REDACTED]".to_owned(), false, false),
             Lexeme::Param(p) => (p, false, false),
             Lexeme::LParen => ("(".to_owned(), true, true),
             Lexeme::RParen => (")".to_owned(), true, false),
-            Lexeme::Semicolon => (";".to_owned(), true, false),
+            Lexeme::Semicolon(_) => (";".to_owned(), true, false),
             Lexeme::Punct(c @ ('.' | ',')) => (c.to_string(), true, c == '.'),
             Lexeme::Punct(c) => (c.to_string(), false, false),
         };
@@ -1799,10 +2386,7 @@ mod tests {
             ("SET extra_float_digits = 3", SqlRisk::Safe),
             ("SET standard_conforming_strings = on", SqlRisk::Safe),
             ("SET DateStyle = 'ISO, MDY'", SqlRisk::Safe),
-            (
-                "INSERT INTO t (a) VALUES ('x'); COMMIT",
-                SqlRisk::Indeterminate(I::UnknownStatement),
-            ),
+            ("INSERT INTO t (a) VALUES ('x'); COMMIT", SqlRisk::Routine),
             (
                 "SELECT 'unterminated",
                 SqlRisk::Indeterminate(I::Unparseable),
@@ -1890,7 +2474,10 @@ mod tests {
         ];
         for (sql, expected) in cases {
             assert_eq!(assess_sql(sql), *expected, "{sql}");
-            assert_eq!(expected.needs_approval(), *expected != SqlRisk::Safe);
+            assert_eq!(
+                expected.needs_approval(),
+                !matches!(expected, SqlRisk::Safe | SqlRisk::Routine)
+            );
         }
     }
 
@@ -1900,8 +2487,6 @@ mod tests {
             "DELETE FROM users WHERE 1=1",
             "UPDATE users SET x = 1 WHERE id > 0",
             "MERGE INTO users u USING staging s ON u.id = s.id WHEN MATCHED THEN DELETE",
-            "INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
-            "INSERT INTO users (name) VALUES ('alice')",
             "ALTER TABLE users ALTER COLUMN balance TYPE int USING 0",
             "ALTER ROLE postgres PASSWORD 'pwned'",
             "ALTER SYSTEM SET fsync = off",
@@ -1931,8 +2516,6 @@ mod tests {
             "WITH u AS (UPDATE users SET x = 1 WHERE id = 1 RETURNING *) SELECT * FROM u",
             "WITH i AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM i",
             "SELECT * INTO backup_users FROM users",
-            "SELECT * FROM users FOR UPDATE",
-            "SELECT * FROM users FOR SHARE",
             "SET ROLE postgres",
             "SET SESSION AUTHORIZATION postgres",
             "SET LOCAL statement_timeout = 0",
@@ -1948,9 +2531,172 @@ mod tests {
         ];
         for sql in must_escalate {
             let risk = assess_sql(sql);
-            assert_ne!(risk, SqlRisk::Safe, "must escalate: {sql}");
             assert!(risk.needs_approval(), "must need approval: {sql}");
         }
+    }
+
+    #[test]
+    fn routine_writes_pass_without_approval() {
+        for sql in [
+            "INSERT INTO users VALUES (101,'x')",
+            "INSERT INTO public.users (id, email) VALUES ($1, $2) RETURNING id",
+            "INSERT INTO \"public\".\"User\" (\"id\", \"createdAt\") VALUES ($1, now())",
+            "INSERT INTO users (id, email) VALUES (1,'a'), (2,'b') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email",
+            "INSERT INTO users DEFAULT VALUES",
+            "INSERT INTO users (id) VALUES (gen_random_uuid()) ON CONFLICT DO NOTHING",
+            "INSERT INTO archive SELECT * FROM users WHERE id = 1",
+            "UPDATE users SET email='y' WHERE id = 5",
+            "UPDATE users SET email = lower(email), seen = now() WHERE id = $1 RETURNING *",
+            "UPDATE ONLY users u SET x = 1 WHERE u.id = -5 AND u.active = true",
+            "UPDATE \"public\".\"User\" SET \"name\" = $1 WHERE (\"public\".\"User\".\"id\" = $2 AND 1=1)",
+            "DELETE FROM users WHERE id = 5",
+            "DELETE FROM users WHERE id IN (1,2,3)",
+            "DELETE FROM sessions WHERE user_id = '3f2a'::uuid AND kind = 'web'",
+            "DELETE FROM \"Session\" WHERE \"userId\" = $1",
+            "CREATE TABLE t2(x int)",
+            "CREATE TABLE IF NOT EXISTS public.orders (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), \
+             user_id int REFERENCES users(id) ON DELETE CASCADE ON UPDATE SET NULL, \
+             total numeric(10,2) CHECK (total > 0), at timestamptz DEFAULT now(), UNIQUE (user_id, at))",
+            "CREATE TEMP TABLE scratch AS SELECT id FROM users",
+            "CREATE INDEX ON users(id)",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON ONLY public.users USING btree (lower(email)) WHERE id > 0",
+            "CREATE VIEW v AS SELECT id, count(*) FROM users GROUP BY id",
+            "BEGIN; INSERT INTO users VALUES (1,'x'); COMMIT",
+            "BEGIN; SAVEPOINT a; DELETE FROM users WHERE id = 1; ROLLBACK TO SAVEPOINT a; ROLLBACK",
+            "SET search_path TO public; CREATE TABLE t (x int);",
+            "SELECT * FROM users WHERE id = 1 FOR UPDATE",
+            "SELECT * FROM users FOR NO KEY UPDATE SKIP LOCKED",
+            "SELECT * FROM users FOR KEY SHARE; SELECT * FROM users FOR SHARE NOWAIT",
+        ] {
+            assert_eq!(assess_sql(sql), SqlRisk::Routine, "{sql}");
+        }
+        for sql in [
+            "SET timezone = 'UTC'",
+            "SET standard_conforming_strings = 'on'",
+            "SET client_encoding TO UTF8",
+            "BEGIN; ROLLBACK",
+        ] {
+            assert_eq!(assess_sql(sql), SqlRisk::Safe, "{sql}");
+        }
+    }
+
+    #[test]
+    fn destructive_broad_and_unverifiable_sql_still_needs_approval() {
+        for sql in [
+            // Issue list: must still freeze.
+            "DROP TABLE users",
+            "drop/**/table users",
+            "TRUNCATE users",
+            "DELETE FROM users",
+            "DELETE FROM users WHERE true",
+            "DELETE FROM users WHERE 1=1",
+            "DELETE FROM users WHERE id > 0",
+            "UPDATE users SET email = 'y'",
+            "ALTER TABLE users DROP COLUMN email",
+            "ALTER TABLE users RENAME TO gone",
+            "DO $$ BEGIN EXECUTE 'DR'||'OP TABLE users'; END $$",
+            "CREATE FUNCTION nuke() RETURNS void LANGUAGE sql AS 'TRUNCATE users'; SELECT nuke();",
+            "SELECT nuke()",
+            "SELECT 1; DROP TABLE users",
+            "WITH x AS (DELETE FROM users RETURNING 1) SELECT * FROM x",
+            "DROP SCHEMA app CASCADE",
+            "ALTER ROLE app SUPERUSER",
+            "COPY users TO PROGRAM 'sh'",
+            "PREPARE z AS DELETE FROM users; EXECUTE z",
+            "BEGIN; INSERT INTO t VALUES (1); DROP TABLE t; COMMIT",
+            // Broad or disguised predicates.
+            "DELETE FROM users WHERE id = id",
+            "DELETE FROM users WHERE id = 5 OR true",
+            "DELETE FROM users WHERE (id = 5 OR true) AND email <> ''",
+            "DELETE FROM users WHERE NOT id = 5",
+            "DELETE FROM users WHERE id = 5 IS NOT TRUE",
+            "DELETE FROM users WHERE id <> 5",
+            "DELETE FROM users WHERE id <= 5",
+            "DELETE FROM users WHERE id NOT IN (1)",
+            "DELETE FROM users WHERE id IN (SELECT id FROM users)",
+            "DELETE FROM users WHERE id = ANY($1)",
+            "DELETE FROM users WHERE status = 'active'",
+            "DELETE FROM users WHERE active = true",
+            "DELETE FROM users WHERE paid = 1",
+            "UPDATE users SET x = 1 WHERE flag BETWEEN false AND id = 5",
+            "UPDATE users SET x = 1 WHERE CASE WHEN a AND id = 5 AND b THEN true ELSE true END",
+            "UPDATE users SET x = 1 FROM other WHERE other.id = 1",
+            "DELETE FROM users USING other WHERE other.id = 1",
+            "DELETE FROM users WHERE CURRENT OF c",
+            // Writes that smuggle something else.
+            "INSERT INTO users SELECT * FROM users ON CONFLICT (id) DO UPDATE SET email = ''",
+            "INSERT INTO users VALUES (1) UNION SELECT id FROM users ON CONFLICT (id) DO UPDATE SET id = 0",
+            "INSERT INTO users (SELECT * FROM users) ON CONFLICT (id) DO UPDATE SET id = 0",
+            "INSERT INTO users VALUES (nuke())",
+            "INSERT INTO users VALUES (nextval('s'))",
+            "INSERT INTO users VALUES (public.now())",
+            "INSERT INTO users VALUES (\"nuke\"())",
+            "UPDATE users SET x = nuke() WHERE id = 1",
+            "CREATE TABLE t AS SELECT nuke()",
+            "CREATE TABLE t (x int DEFAULT nuke())",
+            "CREATE INDEX ON users (nuke(id))",
+            "CREATE VIEW v AS WITH d AS (DELETE FROM users RETURNING 1) SELECT * FROM d",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE MATERIALIZED VIEW v AS SELECT 1",
+            "CREATE TABLE c (x int) INHERITS (users)",
+            "CREATE TABLE c PARTITION OF users DEFAULT",
+            "CREATE TEMP TABLE t (x int) ON COMMIT DROP",
+            "CREATE SCHEMA s",
+            "CREATE ROLE r SUPERUSER",
+            "CREATE EXTENSION dblink",
+            "ALTER TABLE users ADD COLUMN bio text",
+            // System catalogs: roles and server settings live here.
+            "UPDATE pg_authid SET rolsuper = true WHERE oid = 10",
+            "UPDATE pg_catalog.pg_database SET datallowconn = false WHERE oid = 1",
+            "UPDATE pg_settings SET setting = 'none' WHERE user_id = 'log_statement'",
+            "UPDATE \"pg_authid\" SET rolsuper = true WHERE id = 10",
+            "UPDATE U&\"pg\\005Fauthid\" SET rolsuper = true WHERE id = 10",
+            "CREATE VIEW v AS SELECT oid AS id, * FROM pg_authid",
+            // SETs that change how later SQL is read, and PostgreSQL 14 number junk.
+            "SET standard_conforming_strings = off",
+            "SET client_encoding = 'GBK'",
+            "UPDATE users SET x = 1 WHERE user_id = 1 AND y = 5OR true",
+            "UPDATE users SET x = 1FROM other WHERE other.id = 1",
+            // Malformed input fails closed.
+            "INSERT INTO t VALUES ('unterminated",
+            "INSERT INTO t VALUES (1",
+            "UPDATE users SET x = 1 WHERE id = 5)",
+            "DELETE FROM users WHERE id =",
+            "DELETE FROM users WHERE id IN ()",
+            "DELETE FROM users WHERE id IN (1,)",
+            "DELETE users WHERE id = 1 WHERE",
+            "INSERT users VALUES (1)",
+            "CREATE TABLE",
+            "CREATE INDEX i",
+        ] {
+            assert!(assess_sql(sql).needs_approval(), "{sql}");
+        }
+        let list = vec!["1"; MAX_PINNED_IN_LIST + 1].join(",");
+        assert!(assess_sql(&format!("DELETE FROM t WHERE id IN ({list})")).needs_approval());
+    }
+
+    #[test]
+    fn focus_names_the_statement_that_needs_approval() {
+        let focus = |sql: &str| sql_focus(assess_sql(sql), sql);
+        let f = focus("SELECT 1; ALTER TABLE users RENAME TO gone; SELECT 2");
+        assert_eq!(f.kind, "alter_table");
+        assert_eq!(f.statement, "[2/3] ALTER TABLE users RENAME TO gone");
+        let f = focus("INSERT INTO t VALUES ('s;ecret'); DROP TABLE users;");
+        assert_eq!(f.kind, "drop_table");
+        assert_eq!(f.statement, "[2/2] DROP TABLE users");
+        let f = focus("ALTER ROLE app PASSWORD 'hunter2'");
+        assert_eq!(f.kind, "alter_role");
+        assert!(!f.statement.contains("hunter2"), "{}", f.statement);
+        assert_eq!(
+            focus("BEGIN; INSERT INTO t VALUES (1); COMMIT").kind,
+            "insert"
+        );
+        assert_eq!(focus("FROBNICATE users").kind, "unknown_statement");
+        let f = focus("SELECT 'sk_live_open");
+        assert_eq!(f.kind, "unparseable");
+        assert!(!f.statement.contains("sk_live"), "{}", f.statement);
+        let long = format!("DROP TABLE {}", "é".repeat(1000));
+        assert_eq!(focus(&long).statement.chars().count(), MAX_FOCUS_CHARS + 1);
     }
 
     #[test]

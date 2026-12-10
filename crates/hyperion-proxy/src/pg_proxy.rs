@@ -10,10 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{Hmac, Mac};
 use hyperion_core::pg_sql::{
-    MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES, PgDsn, PgFrontendFrame, PgStartupPacket,
+    MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES, PgDsn, PgFrontendFrame, PgStartupPacket, SqlFocus,
     SqlIndeterminate, SqlRisk, assess_sql, build_error_response, build_ready_for_query,
     build_startup_message, parse_frontend_frame, parse_postgres_dsn, parse_startup_packet,
-    redact_sql_preview, sql_may_start_copy,
+    redact_sql_preview, sql_focus, sql_may_start_copy,
 };
 use hyperion_core::{AuditEvent, AuditLedger, EscalationStatus, PolicyAction, SecretVault};
 use rand::RngCore;
@@ -37,6 +37,9 @@ use crate::escalate::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Escalation header carrying the redacted statement an approval card leads with.
+pub const SQL_STATEMENT_HEADER: &str = "x-hyperion-sql-statement";
 
 const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 const SERVER_SCRAM_ITERATIONS: u32 = 4096;
@@ -75,6 +78,8 @@ pub struct PgProxyConfig {
     /// signed lease bundles). When set, the DSN's upstream host must match it or the client is
     /// refused before Hyperion dials anything.
     pub upstream_host_scope: Option<Vec<String>>,
+    /// `[defaults] pg_freeze_writes`: also hold routine writes and row locks for approval.
+    pub freeze_writes: bool,
 }
 
 /// Running handle for a started Ghost Postgres loopback listener.
@@ -1346,8 +1351,7 @@ async fn handle_pg_connection(
                         FrameInspection::SimpleQuery(sql) => {
                             // A simple Query destroys the unnamed statement and portal.
                             prepared.forget_unnamed();
-                            let risk = assess_sql(sql);
-                            Some((risk, redact_sql_preview(sql), sql_may_start_copy(risk, sql)))
+                            Some(Verdict::of(sql, redact_sql_preview(sql)))
                         }
                         FrameInspection::Parse { statement, sql } => {
                             if !prepared.record_statement(statement, sql) {
@@ -1368,16 +1372,17 @@ async fn handle_pg_connection(
                             prepared.close(*kind, name);
                             None
                         }
-                        FrameInspection::FunctionCall => Some((
-                            SqlRisk::Indeterminate(SqlIndeterminate::DynamicExecution),
-                            "[fast-path function call]".to_owned(),
+                        FrameInspection::FunctionCall => Some(Verdict::unseen(
+                            SqlIndeterminate::DynamicExecution,
+                            "fast_path_function_call",
+                            "[fast-path function call]",
                             false,
                         )),
                         FrameInspection::Other(_) => None,
                     };
 
                     let executes = gate.is_some();
-                    let may_start_copy = gate.as_ref().is_some_and(|(_, _, may_copy)| *may_copy);
+                    let may_start_copy = gate.as_ref().is_some_and(|v| v.may_copy);
                     if executes && session.credential_expired() {
                         send_pg_error_and_flush(&mut client_w, "28000", CREDENTIAL_EXPIRED_MSG).await;
                         let _ = client_w.shutdown().await;
@@ -1385,10 +1390,15 @@ async fn handle_pg_connection(
                         return Err("database credential expired".to_owned());
                     }
 
-                    if let Some((risk, preview, _)) = gate
-                        && risk.needs_approval()
+                    if let Some(verdict) = &gate
+                        && verdict.risk == SqlRisk::Routine
+                        && !config.freeze_writes
                     {
-                        let allowed = session.escalate(risk, &preview).await;
+                        session.audit_routine(verdict);
+                    } else if let Some(verdict) = gate
+                        && verdict.risk != SqlRisk::Safe
+                    {
+                        let allowed = session.escalate(&verdict).await;
                         if !allowed {
                             let err_frame = build_error_response(
                                 "42501",
@@ -1518,10 +1528,58 @@ const MAX_TRACKED_NAME_BYTES: usize = 256;
 /// Longest redacted SQL preview kept per prepared statement or portal.
 const MAX_TRACKED_PREVIEW_BYTES: usize = 1024;
 
-fn uncertain_prepared() -> (SqlRisk, String) {
-    (
-        SqlRisk::Indeterminate(SqlIndeterminate::UnknownPreparedStatement),
-        "[execution of an unknown prepared statement]".to_owned(),
+/// What one execution would do, as far as Hyperion can tell.
+#[derive(Clone)]
+struct Verdict {
+    risk: SqlRisk,
+    /// Redacted structural preview of the whole SQL text.
+    preview: String,
+    /// Statement kind and text for the card and audit path; empty for [`SqlRisk::Safe`].
+    focus: SqlFocus,
+    /// Decided from the full SQL text by [`sql_may_start_copy`].
+    may_copy: bool,
+}
+
+impl Verdict {
+    fn of(sql: &str, preview: String) -> Self {
+        let risk = assess_sql(sql);
+        let focus = if risk == SqlRisk::Safe {
+            SqlFocus {
+                kind: String::new(),
+                statement: String::new(),
+            }
+        } else {
+            sql_focus(risk, sql)
+        };
+        Self {
+            risk,
+            preview,
+            focus,
+            may_copy: sql_may_start_copy(risk, sql),
+        }
+    }
+
+    /// Something Hyperion has no trustworthy SQL text for.
+    fn unseen(why: SqlIndeterminate, kind: &str, text: &str, may_copy: bool) -> Self {
+        Self {
+            risk: SqlRisk::Indeterminate(why),
+            preview: text.to_owned(),
+            focus: SqlFocus {
+                kind: kind.to_owned(),
+                statement: text.to_owned(),
+            },
+            may_copy,
+        }
+    }
+}
+
+fn uncertain_prepared() -> Verdict {
+    let why = SqlIndeterminate::UnknownPreparedStatement;
+    Verdict::unseen(
+        why,
+        why.as_str(),
+        "[execution of an unknown prepared statement]",
+        true,
     )
 }
 
@@ -1548,10 +1606,7 @@ fn bounded_preview(sql: &str) -> String {
 /// (Sync/Query/FunctionCall rounds) it was defined in: `[statement cycle, portal cycle]`.
 #[derive(Clone)]
 struct Tracked {
-    risk: SqlRisk,
-    preview: String,
-    /// Decided from the full SQL text by [`sql_may_start_copy`].
-    may_copy: bool,
+    verdict: Verdict,
     cycles: [u64; 2],
 }
 
@@ -1575,11 +1630,8 @@ struct PreparedState {
 
 impl PreparedState {
     fn uncertain(&self) -> Tracked {
-        let (risk, preview) = uncertain_prepared();
         Tracked {
-            risk,
-            preview,
-            may_copy: true,
+            verdict: uncertain_prepared(),
             cycles: [self.client_cycle; 2],
         }
     }
@@ -1588,16 +1640,14 @@ impl PreparedState {
     /// bound from something defined in it, may not exist as recorded.
     fn invalidate_cycle(&mut self, cycle: u64) {
         self.failed_cycle = Some(self.failed_cycle.map_or(cycle, |c| c.max(cycle)));
-        let (risk, preview) = uncertain_prepared();
+        let uncertain = uncertain_prepared();
         for entry in self
             .statements
             .values_mut()
             .chain(self.portals.values_mut())
         {
             if entry.cycles.contains(&cycle) {
-                entry.risk = risk;
-                entry.preview.clone_from(&preview);
-                entry.may_copy = true;
+                entry.verdict.clone_from(&uncertain);
             }
         }
     }
@@ -1632,11 +1682,8 @@ impl PreparedState {
             if self.in_failed_cycle() || (!name.is_empty() && self.statements.contains_key(name)) {
                 self.uncertain()
             } else {
-                let risk = assess_sql(sql);
                 Tracked {
-                    risk,
-                    preview: bounded_preview(sql),
-                    may_copy: sql_may_start_copy(risk, sql),
+                    verdict: Verdict::of(sql, bounded_preview(sql)),
                     cycles: [self.client_cycle; 2],
                 }
             };
@@ -1658,9 +1705,7 @@ impl PreparedState {
         } else {
             match self.statements.get(statement) {
                 Some(stmt) => Tracked {
-                    risk: stmt.risk,
-                    preview: stmt.preview.clone(),
-                    may_copy: stmt.may_copy,
+                    verdict: stmt.verdict.clone(),
                     cycles: [stmt.cycles[0], self.client_cycle],
                 },
                 None => self.uncertain(),
@@ -1674,9 +1719,9 @@ impl PreparedState {
     /// in the current cycle (if that failed, PostgreSQL discards this Execute too) or in a cycle
     /// the backend has completed. A portal Hyperion never saw bound (e.g. SQL `DECLARE`) or one
     /// depending on a still-unconfirmed earlier cycle is indeterminate and needs approval.
-    /// The third value is whether executing it may start COPY-in. It comes from the recorded
-    /// SQL only when the verdict is trusted; otherwise it is always true.
-    fn risk_for_portal(&self, portal: &str) -> (SqlRisk, String, bool) {
+    /// `may_copy` comes from the recorded SQL only when the verdict is trusted; otherwise it is
+    /// always true.
+    fn risk_for_portal(&self, portal: &str) -> Verdict {
         match self.portals.get(portal) {
             Some(entry)
                 if !self.desynced
@@ -1685,13 +1730,10 @@ impl PreparedState {
                         .iter()
                         .all(|&c| c == self.client_cycle || c < self.confirmed) =>
             {
-                (entry.risk, entry.preview.clone(), entry.may_copy)
+                entry.verdict.clone()
             }
             // Untrusted: the backend may be running different SQL than recorded.
-            _ => {
-                let (risk, preview) = uncertain_prepared();
-                (risk, preview, true)
-            }
+            _ => uncertain_prepared(),
         }
     }
 
@@ -1781,33 +1823,69 @@ impl RelaySession<'_> {
         .is_err()
     }
 
-    /// Freezes one execution for a human decision. Only the redacted structural preview is
+    fn audit_event(&self, verdict: &Verdict, action: PolicyAction) -> AuditEvent {
+        AuditEvent {
+            id: generate_id("pg"),
+            ts_ms: current_time_ms(),
+            method: "SQL".to_owned(),
+            host: self.upstream_host_port.clone(),
+            path: format!("/{}/{}", self.upstream_database, verdict.focus.kind),
+            action,
+            rule_id: Some(verdict.risk.rule_id().to_owned()),
+            ghost_placeholders: vec![self.placeholder.clone()],
+            status_code: None,
+            escalation_id: None,
+            escalation_status: None,
+            latency_ms: None,
+            error: None,
+            lease_id: None,
+        }
+    }
+
+    fn record(&self, event: AuditEvent) {
+        if let Err(err) = self.config.ledger.record_audit_event(&event) {
+            error!(error = %err, "failed to record postgres SQL audit event");
+        }
+        self.config.coordinator.publish_audit_event(event);
+    }
+
+    /// Records a routine write that is forwarded without approval.
+    fn audit_routine(&self, verdict: &Verdict) {
+        self.record(self.audit_event(verdict, PolicyAction::Allow));
+    }
+
+    /// Freezes one execution for a human decision. Only redacted structural previews are
     /// sent to the coordinator (and so to SQLite and every approval surface).
-    async fn escalate(&self, risk: SqlRisk, redacted_preview: &str) -> bool {
+    async fn escalate(&self, verdict: &Verdict) -> bool {
         let config = self.config;
         let started_at = Instant::now();
-        let ts_ms = current_time_ms();
-        let request_id = generate_id("pg");
-        let path = format!("/{}/{}", self.upstream_database, risk.as_str());
+        let risk = verdict.risk;
+        let mut event = self.audit_event(verdict, PolicyAction::Freeze);
+        let kind = verdict.focus.kind.replace('_', " ");
 
         let freeze_req = FreezeRequest {
             approval: Default::default(),
             method: "SQL".to_owned(),
             host: self.upstream_host_port.clone(),
-            path: path.clone(),
-            rule_id: Some(risk.rule_id().to_owned()),
+            path: event.path.clone(),
+            rule_id: event.rule_id.clone(),
             rule_description: Some(match risk {
-                SqlRisk::Destructive(kind) => {
-                    format!("Destructive SQL mutation: {}", kind.as_str())
+                SqlRisk::Destructive(mutation) => {
+                    format!("Destructive SQL mutation: {}", mutation.as_str())
                 }
-                _ => format!("SQL Hyperion cannot verify as safe: {}", risk.as_str()),
+                SqlRisk::Routine => format!("SQL write held by pg_freeze_writes: {kind}"),
+                _ => format!("SQL Hyperion cannot verify as safe: {kind}"),
             }),
             ghost_placeholders: vec![self.placeholder.clone()],
             headers: BTreeMap::from([
                 (PROTOCOL_HEADER.to_owned(), "postgres".to_owned()),
                 ("x-hyperion-sql-kind".to_owned(), risk.as_str().to_owned()),
+                (
+                    SQL_STATEMENT_HEADER.to_owned(),
+                    verdict.focus.statement.clone(),
+                ),
             ]),
-            body: redacted_preview.as_bytes().to_vec(),
+            body: verdict.preview.as_bytes().to_vec(),
             timeout_secs: config.escalation_timeout_secs,
         };
 
@@ -1848,26 +1926,11 @@ impl RelaySession<'_> {
                 ),
             };
 
-        let event = AuditEvent {
-            id: request_id,
-            ts_ms,
-            method: "SQL".to_owned(),
-            host: self.upstream_host_port.clone(),
-            path,
-            action: PolicyAction::Freeze,
-            rule_id: Some(risk.rule_id().to_owned()),
-            ghost_placeholders: vec![self.placeholder.clone()],
-            status_code: None,
-            escalation_id,
-            escalation_status,
-            latency_ms: Some(elapsed_ms(started_at)),
-            error: audit_error,
-            lease_id: None,
-        };
-        if let Err(err) = config.ledger.record_audit_event(&event) {
-            error!(error = %err, "failed to record postgres SQL audit event");
-        }
-        config.coordinator.publish_audit_event(event);
+        event.escalation_id = escalation_id;
+        event.escalation_status = escalation_status;
+        event.latency_ms = Some(elapsed_ms(started_at));
+        event.error = audit_error;
+        self.record(event);
         allowed
     }
 }
@@ -2087,6 +2150,7 @@ mod tests {
             placeholder: placeholder.to_owned(),
             ghost_user: user.clone(),
             upstream_host_scope: None,
+            freeze_writes: false,
         })
         .await
         .expect("start proxy");
@@ -2329,20 +2393,20 @@ mod tests {
         assert!(state.record_portal("p", ""));
         // Replacing the unnamed statement must not relabel the already-bound portal.
         assert!(state.record_statement("", "SELECT 1"));
-        assert!(state.risk_for_portal("p").0.needs_approval());
+        assert!(state.risk_for_portal("p").risk.needs_approval());
 
         // PostgreSQL rejects re-Parse of an existing named statement and keeps the old one.
         assert!(state.record_statement("s1", "DROP TABLE users"));
         assert!(state.record_statement("s1", "SELECT 1"));
         assert!(state.record_portal("", "s1"));
-        assert!(state.risk_for_portal("").0.needs_approval());
+        assert!(state.risk_for_portal("").risk.needs_approval());
 
         // Same for re-Bind of an existing named portal.
         assert!(state.record_statement("safe", "SELECT 1"));
         assert!(state.record_portal("q", "safe"));
-        assert_eq!(state.risk_for_portal("q").0, SqlRisk::Safe);
+        assert_eq!(state.risk_for_portal("q").risk, SqlRisk::Safe);
         assert!(state.record_portal("q", "safe"));
-        assert!(state.risk_for_portal("q").0.needs_approval());
+        assert!(state.risk_for_portal("q").risk.needs_approval());
 
         // A cycle the backend failed: the re-Parse of the unnamed statement was discarded, so
         // the backend still holds the earlier DROP. Hyperion must not trust "SELECT 1".
@@ -2355,7 +2419,7 @@ mod tests {
         failed.client_cycle += 1;
         failed.confirm_through(2);
         assert!(failed.record_portal("", ""));
-        assert!(failed.risk_for_portal("").0.needs_approval());
+        assert!(failed.risk_for_portal("").risk.needs_approval());
 
         // Pipelined: Execute in cycle 2 of a portal bound from a statement parsed in cycle 1,
         // before the backend has answered cycle 1. Not trusted until cycle 1 completes.
@@ -2363,9 +2427,9 @@ mod tests {
         assert!(piped.record_statement("", "SELECT 1")); // cycle 0
         piped.client_cycle += 1; // Sync
         assert!(piped.record_portal("", "")); // cycle 1
-        assert!(piped.risk_for_portal("").0.needs_approval());
+        assert!(piped.risk_for_portal("").risk.needs_approval());
         piped.confirm_through(1);
-        assert_eq!(piped.risk_for_portal("").0, SqlRisk::Safe);
+        assert_eq!(piped.risk_for_portal("").risk, SqlRisk::Safe);
 
         // A Sync sent while a COPY may be running (PostgreSQL ignores it in COPY-in mode) ends
         // trust in prepared verdicts for the connection.
@@ -2374,7 +2438,7 @@ mod tests {
         copying.client_cycle += 1;
         copying.confirm_through(1);
         assert!(copying.record_portal("", "s"));
-        assert_eq!(copying.risk_for_portal("").0, SqlRisk::Safe);
+        assert_eq!(copying.risk_for_portal("").risk, SqlRisk::Safe);
         assert!(sql_may_start_copy(SqlRisk::Safe, "COPY t FROM STDIN"));
         assert!(!sql_may_start_copy(
             SqlRisk::Safe,
@@ -2382,7 +2446,7 @@ mod tests {
         ));
         copying.note_possible_copy();
         copying.note_sync();
-        assert!(copying.risk_for_portal("").0.needs_approval());
+        assert!(copying.risk_for_portal("").risk.needs_approval());
 
         // Definitions arriving after the backend reported an error in the same cycle are
         // discarded by PostgreSQL, so they are never trusted.
@@ -2390,12 +2454,12 @@ mod tests {
         late.invalidate_cycle(0);
         assert!(late.record_statement("", "SELECT 1"));
         assert!(late.record_portal("", ""));
-        assert!(late.risk_for_portal("").0.needs_approval());
+        assert!(late.risk_for_portal("").risk.needs_approval());
 
         assert!(!state.record_statement(&"n".repeat(MAX_TRACKED_NAME_BYTES + 1), "SELECT 1"));
         let long = format!("SELECT '{}'", "x".repeat(10_000));
         assert!(state.record_statement("big", &long));
-        assert!(state.statements["big"].preview.len() <= MAX_TRACKED_PREVIEW_BYTES + 16);
+        assert!(state.statements["big"].verdict.preview.len() <= MAX_TRACKED_PREVIEW_BYTES + 16);
 
         // R7-1: PostgreSQL skips leading empty statements, so a COPY can sit past the preview
         // cutoff. COPY-in detection must still see it.
@@ -2405,10 +2469,10 @@ mod tests {
         );
         let mut hidden = PreparedState::default();
         assert!(hidden.record_statement("h", &hidden_copy));
-        assert!(!hidden.statements["h"].preview.contains("COPY"));
+        assert!(!hidden.statements["h"].verdict.preview.contains("COPY"));
         assert!(hidden.record_portal("", "h"));
-        assert!(hidden.risk_for_portal("").2);
-        assert!(hidden.risk_for_portal("missing").2);
+        assert!(hidden.risk_for_portal("").may_copy);
+        assert!(hidden.risk_for_portal("missing").may_copy);
 
         // R9-2: SQL Hyperion cannot classify may start COPY even without the word, so an
         // approved Execute of it followed by Sync ends trust in later prepared verdicts.
@@ -2419,21 +2483,21 @@ mod tests {
         opaque.confirm_through(1);
         assert!(opaque.record_portal("pd", "d"));
         assert!(opaque.record_portal("ps", "s"));
-        let (risk, _, may_copy) = opaque.risk_for_portal("pd");
+        let Verdict { risk, may_copy, .. } = opaque.risk_for_portal("pd");
         assert!(matches!(risk, SqlRisk::Indeterminate(_)) && may_copy);
-        assert_eq!(opaque.risk_for_portal("ps").0, SqlRisk::Safe);
+        assert_eq!(opaque.risk_for_portal("ps").risk, SqlRisk::Safe);
         opaque.note_possible_copy();
         opaque.note_sync();
-        assert!(opaque.risk_for_portal("ps").0.needs_approval());
+        assert!(opaque.risk_for_portal("ps").risk.needs_approval());
 
         // R8-1: an untrusted portal (depends on an unconfirmed earlier cycle) may run different
         // SQL than recorded, so it may start COPY even if the recorded SQL has none.
         let mut stale = PreparedState::default();
         assert!(stale.record_statement("s", "SELECT 1"));
-        assert!(!stale.statements["s"].may_copy);
+        assert!(!stale.statements["s"].verdict.may_copy);
         stale.client_cycle += 1;
         assert!(stale.record_portal("", "s"));
-        let (risk, _, may_copy) = stale.risk_for_portal("");
+        let Verdict { risk, may_copy, .. } = stale.risk_for_portal("");
         assert!(risk.needs_approval());
         assert!(may_copy);
     }

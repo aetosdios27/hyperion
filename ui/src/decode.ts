@@ -3,6 +3,7 @@ export interface RequestIntentInput {
   readonly host: string;
   readonly path: string;
   readonly body_preview: string | null;
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 export interface RequestIntent {
@@ -360,6 +361,13 @@ function decodeEmail(body: Record<string, unknown> | null): RequestIntent {
  * headline and optional detail line. Pure and total (never throws).
  */
 export function decodeRequestIntent(detail: RequestIntentInput): RequestIntent {
+  // Postgres cards lead with the statement itself. The HTTP proxy strips the protocol marker
+  // from agent requests, so a request cannot pose as SQL to hide its host.
+  const sql = detail.headers?.["x-hyperion-sql-statement"];
+  if (detail.headers?.["x-hyperion-protocol"] === "postgres" && sql) {
+    return { headline: sql, detailLine: null };
+  }
+
   const method = (detail.method || "REQUEST").trim().toUpperCase();
   const host = cleanHost(detail.host || "unknown");
   const path = stripQuery(detail.path || "/");
