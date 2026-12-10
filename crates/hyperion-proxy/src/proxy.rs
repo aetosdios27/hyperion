@@ -20,11 +20,12 @@ use hudsucker::{
     is_websocket_upgrade_request, websocket_hop_headers,
 };
 use hyperion_core::ghost::{GhostPushScope, is_placeholder_host_pinned};
+use hyperion_core::ledger::{sanitize_audit_path, sanitize_card_path};
 use hyperion_core::protocol::PUSH_UNPINNED_SECRET_RULE_ID;
 use hyperion_core::{
     ApprovalMetadata, AuditEvent, AuditLedger, EscalationStatus, GhostEngine, InjectedSecret,
     LlmUsageInspector, MAX_REQUEST_BODY_BYTES, NOTIFY_SIGNING_SECRET_KEY, PolicyAction,
-    PolicyEngine, RequestMeta, SecretVault, SniDecision, StreamScrubber, VaultError,
+    PolicyEngine, PriceTable, RequestMeta, SecretVault, SniDecision, StreamScrubber, VaultError,
     default_allowed_hosts_for_placeholder, host_matches_pattern, is_destructive_rule,
     is_hop_by_hop_header, is_llm_api_host, is_metered_llm_host, is_unscoped_custom_placeholder,
     normalize_host, validate_response_encoding,
@@ -46,7 +47,7 @@ use crate::gateway::{
 };
 use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
 use crate::notify::EscalationNotifier;
-use crate::spend::{ResponseMeter, enable_openai_stream_usage};
+use crate::spend::{LeaseAccount, ResponseMeter, enable_openai_stream_usage};
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
 /// via an operator's session-scoped approval.
@@ -85,8 +86,14 @@ impl ProxyShared {
         coordinator: Arc<EscalationCoordinator>,
         ledger: Arc<AuditLedger>,
     ) -> Self {
-        let lease_gate =
-            LeaseGate::new(Arc::clone(&ledger)).with_custom_scopes(policy.lease_scopes().clone());
+        let lease_gate = LeaseGate::new(Arc::clone(&ledger))
+            .with_custom_scopes(policy.lease_scopes().clone())
+            .with_prices(PriceTable::new(policy.lease_prices().clone()));
+        // Charge holds left by a proxy that died mid-request. Admission repeats this, so
+        // a failure here cannot let one slip through.
+        if let Err(err) = ledger.recover_lease_holds(current_time_ms()) {
+            error!(error = %err, "failed to recover abandoned lease holds");
+        }
         Self {
             policy,
             vault,
@@ -256,7 +263,7 @@ struct InFlightRequest {
     lease_id: Option<String>,
     injected: Vec<InjectedSecret>,
     metered_host: Option<String>,
-    metered_lease_ids: Vec<String>,
+    account: Option<LeaseAccount>,
     /// v0.4: re-signed by the AWS broker (error bodies are sanitized).
     aws_brokered: bool,
 }
@@ -351,6 +358,7 @@ impl HyperionProxyHandler {
                 return Err(IngressDenial::Lease(LeaseRejection {
                     lease_id: None,
                     reason: crate::lease::LeaseRejectReason::Malformed,
+                    detail: None,
                 }));
             }
         };
@@ -694,14 +702,7 @@ impl HttpHandler for HyperionProxyHandler {
     ) -> Response<Body> {
         let msg = format!("upstream request failed: {err}");
         error!(error = %err, "failed to forward upstream request");
-
-        if let Some(in_flight) = self.take_in_flight() {
-            self.record_and_publish(
-                in_flight.into_audit(StatusCode::BAD_GATEWAY, Some(msg.clone())),
-            );
-        }
-
-        plain_error_response(StatusCode::BAD_GATEWAY, &msg)
+        self.process_upstream_error(err.is_connect(), &msg).await
     }
 }
 
@@ -890,10 +891,14 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
-        let (audit_path, audit_host) = {
+        // Audit rows keep query keys only; the approval card keeps ordinary query values
+        // (a human decides from what is on the wire) and hides credential-looking ones.
+        let (audit_path, card_path, audit_host) = {
             let scrubber = self.shared.load_approval_scrubber().await;
+            let scrubbed = scrub_preview_text(scrubber.as_ref(), &path);
             (
-                scrub_preview_text(scrubber.as_ref(), &path),
+                sanitize_audit_path(&scrubbed),
+                sanitize_card_path(&scrubbed),
                 scrub_audit_host(scrubber.as_ref(), &host),
             )
         };
@@ -985,6 +990,9 @@ impl HyperionProxyHandler {
         let body_text = std::str::from_utf8(&body_bytes).ok().map(ToOwned::to_owned);
 
         let (scheme, port) = extract_request_scheme_and_port(&parts.uri, &host);
+        // Hudsucker forwards WSS upgrade requests using HTTPS.
+        let is_https = scheme.as_deref() == Some("https")
+            || (is_websocket && parts.uri.scheme_str() == Some("wss"));
         let meta = RequestMeta {
             method: method.clone(),
             host: host.clone(),
@@ -1220,7 +1228,7 @@ impl HyperionProxyHandler {
                     },
                     method: method.clone(),
                     host: audit_host.clone(),
-                    path: audit_path.clone(),
+                    path: card_path.clone(),
                     rule_id: effective_rule_id.clone(),
                     rule_description: effective_rule_description.clone(),
                     ghost_placeholders: placeholders.clone(),
@@ -1501,6 +1509,7 @@ impl HyperionProxyHandler {
         let vault = self.shared.vault.as_ref();
         let push_scope = self.shared.allow_push.then(|| GhostPushScope {
             host: &host,
+            is_https,
             secret_scopes,
             approved: if escalation_status == Some(EscalationStatus::Approved) {
                 &push_placeholders
@@ -1518,6 +1527,7 @@ impl HyperionProxyHandler {
             ),
             None => ghost.substitute_request_for_host(
                 &host,
+                is_https,
                 &headers_vec,
                 &body_bytes,
                 max_request_body_bytes,
@@ -1618,7 +1628,9 @@ impl HyperionProxyHandler {
         if let Some(orig_pq) = parts.uri.path_and_query().map(|pq| pq.as_str().to_owned()) {
             let substitution = match &push_scope {
                 Some(scope) => ghost.substitute_push_path_and_query(&orig_pq, vault, scope),
-                None => ghost.substitute_path_and_query(&orig_pq, &host, vault, secret_scopes),
+                None => {
+                    ghost.substitute_path_and_query(&orig_pq, &host, is_https, vault, secret_scopes)
+                }
             };
             match substitution {
                 Ok((new_pq, uri_injected)) if !uri_injected.is_empty() => {
@@ -1780,6 +1792,66 @@ impl HyperionProxyHandler {
                 .insert(Arc::new(StreamScrubber::new(&all_injected)));
         }
 
+        // CRITICAL BUDGET INVARIANT: a capped lease admits a metered request only after a
+        // hold for its worst-case cost is in the ledger. This is the last local veto, so a
+        // hold exists only for requests that are actually forwarded.
+        let mut account = None;
+        if let (Some(metered_host), Some(grants)) = (metered_host.as_deref(), &authorized_leases) {
+            let gate = self.shared.lease_gate();
+            let reserved = if grants.limited {
+                gate.reserve(
+                    &grants.ids,
+                    (metered_host, &method, parts.uri.path()),
+                    &substituted.body,
+                    current_time_ms(),
+                )
+            } else {
+                Ok(None)
+            };
+            let reserved = match reserved {
+                Ok(reserved) => reserved,
+                Err(mut rejection) => {
+                    if let Some(detail) = rejection.detail.take() {
+                        let scrubber = self.shared.load_approval_scrubber().await;
+                        rejection.detail = Some(scrub_preview_text(scrubber.as_ref(), &detail));
+                    }
+                    self.record_and_publish(AuditEvent {
+                        id: request_id,
+                        ts_ms,
+                        method,
+                        host: audit_host,
+                        path: audit_path,
+                        action: PolicyAction::Deny,
+                        rule_id: Some(LEASE_AUDIT_RULE_ID.to_owned()),
+                        ghost_placeholders: placeholders,
+                        status_code: Some(rejection.status().as_u16()),
+                        escalation_id,
+                        escalation_status,
+                        latency_ms: Some(elapsed_ms(started_at)),
+                        error: Some(rejection.audit_message()),
+                        lease_id: rejection.lease_id.clone(),
+                    });
+                    return lease_denied_response(&rejection).into();
+                }
+            };
+            let reserved = reserved.map(|(reserved, rewritten)| {
+                if let Some(body) = rewritten {
+                    new_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+                    substituted.body = body;
+                }
+                reserved
+            });
+            account = Some(LeaseAccount::new(
+                gate.clone(),
+                Arc::clone(&self.shared.coordinator),
+                grants.ids.clone(),
+                reserved,
+                &request_id,
+                ts_ms,
+                (&method, &audit_host, &audit_path),
+            ));
+        }
+
         self.set_in_flight(InFlightRequest {
             request_id,
             started_at,
@@ -1799,7 +1871,7 @@ impl HyperionProxyHandler {
             lease_id: active_lease_id,
             injected: all_injected,
             metered_host,
-            metered_lease_ids: authorized_leases.map_or_else(Vec::new, |grants| grants.ids),
+            account,
             aws_brokered: aws_was_brokered,
         });
 
@@ -1814,14 +1886,53 @@ impl HyperionProxyHandler {
         self.process_response_inner(res, false).await
     }
 
+    /// Answers a request whose upstream exchange failed. A connect error means the
+    /// provider never saw it, so its hold is released; any other failure is charged.
+    pub async fn process_upstream_error(&mut self, connect: bool, msg: &str) -> Response<Body> {
+        if let Some(mut in_flight) = self.take_in_flight() {
+            if let Some(account) = in_flight.account.take()
+                && let Some(write) = account.close(None, false, connect)
+            {
+                // A failed write is logged by the gate and the hold stays in place.
+                let _ = write.await;
+            }
+            self.record_and_publish(
+                in_flight.into_audit(StatusCode::BAD_GATEWAY, Some(msg.to_owned())),
+            );
+        }
+
+        plain_error_response(StatusCode::BAD_GATEWAY, msg)
+    }
+
     async fn process_response_inner(
         &mut self,
         res: Response<Body>,
         websocket_rejection: bool,
     ) -> Response<Body> {
-        let Some(mut in_flight) = self.take_in_flight() else {
+        let Some(in_flight) = self.take_in_flight() else {
             return res;
         };
+        let clamped = in_flight
+            .account
+            .as_ref()
+            .and_then(LeaseAccount::output_limit);
+        let mut response = self
+            .finish_response(in_flight, res, websocket_rejection)
+            .await;
+        if let Some(limit) = clamped {
+            response
+                .headers_mut()
+                .insert(OUTPUT_CLAMPED_HEADER, HeaderValue::from(limit));
+        }
+        response
+    }
+
+    async fn finish_response(
+        &self,
+        mut in_flight: InFlightRequest,
+        res: Response<Body>,
+        websocket_rejection: bool,
+    ) -> Response<Body> {
         let res = if in_flight.aws_brokered && !res.status().is_success() {
             let max = self.shared.policy.defaults().max_response_body_bytes;
             let secrets: Vec<&str> = in_flight
@@ -1836,7 +1947,7 @@ impl HyperionProxyHandler {
 
         let status_code = res.status().as_u16();
         let max_response_body_bytes = self.shared.policy.defaults().max_response_body_bytes;
-        let mut meter = in_flight
+        let inspector = in_flight
             .metered_host
             .as_deref()
             .zip(
@@ -1846,14 +1957,13 @@ impl HyperionProxyHandler {
             )
             .and_then(|(host, content_type)| {
                 LlmUsageInspector::new(host, content_type, max_response_body_bytes)
-            })
-            .map(|inspector| {
-                ResponseMeter::new(
-                    inspector,
-                    self.shared.lease_gate().clone(),
-                    std::mem::take(&mut in_flight.metered_lease_ids),
-                )
             });
+        // Every account gets a meter, even for an unreadable content type: it decides
+        // between charging and releasing the hold, and charges if dropped early.
+        let mut meter = in_flight
+            .account
+            .take()
+            .map(|account| ResponseMeter::new(inspector, account, res.status()));
         let has_injected = !in_flight.injected.is_empty();
         if !has_injected && meter.is_none() {
             self.record_and_publish(in_flight.into_audit(res.status(), None));
@@ -2676,6 +2786,9 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Vec<u8>, 
     }
     Ok(buf)
 }
+
+/// Set on a response whose request had its output limit lowered to fit a lease budget.
+pub const OUTPUT_CLAMPED_HEADER: &str = "x-hyperion-output-clamped";
 
 /// JSON body describing a lease veto (never the token itself).
 fn lease_denied_response(rejection: &LeaseRejection) -> Response<Body> {

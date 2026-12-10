@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::hold::Amount;
 use crate::policy::normalize_host;
+use crate::pricing::{ModelPrice, PriceTable};
 
-const MICROS_PER_DOLLAR: u128 = 1_000_000;
 const TOKENS_PER_MILLION: u128 = 1_000_000;
 const MAX_TRACKED_LEASE_ID_BYTES: usize = 128;
 
@@ -72,10 +73,12 @@ impl LeaseBudget {
     }
 
     pub fn record(&mut self, usage: &LlmUsage) -> BudgetDecision {
-        self.spent_usd_micros = self
-            .spent_usd_micros
-            .saturating_add(usage.spend_usd_micros());
-        self.spent_tokens = self.spent_tokens.saturating_add(usage.total_tokens());
+        self.charge(usage.amount())
+    }
+
+    pub fn charge(&mut self, amount: Amount) -> BudgetDecision {
+        self.spent_usd_micros = self.spent_usd_micros.saturating_add(amount.usd_micros);
+        self.spent_tokens = self.spent_tokens.saturating_add(amount.tokens);
         self.decision()
     }
 }
@@ -154,14 +157,14 @@ impl SpendTracker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Provider {
+pub(crate) enum Provider {
     Anthropic,
     OpenAi,
     Gemini,
 }
 
 impl Provider {
-    fn from_host(host: &str) -> Option<Self> {
+    pub(crate) fn from_host(host: &str) -> Option<Self> {
         match normalize_host(host).as_str() {
             "api.anthropic.com" => Some(Self::Anthropic),
             "api.openai.com" => Some(Self::OpenAi),
@@ -195,100 +198,33 @@ impl LlmUsage {
 
     /// Estimated charge in micro-dollars, rounded up once per response.
     pub fn spend_usd_micros(&self) -> u64 {
-        let Pricing { input, output } = model_pricing(self.provider, self.model.as_deref());
+        self.amount().usd_micros
+    }
+
+    /// This response's charge at built-in prices.
+    pub fn amount(&self) -> Amount {
+        let price = PriceTable::default().lookup(self.provider, self.model.as_deref());
+        self.amount_at(price.unwrap_or(ModelPrice::FALLBACK))
+    }
+
+    /// This response's charge at `prices`.
+    pub fn amount_with(&self, prices: &PriceTable) -> Amount {
+        let price = prices.lookup(self.provider, self.model.as_deref());
+        self.amount_at(price.unwrap_or(ModelPrice::FALLBACK))
+    }
+
+    pub(crate) fn amount_at(&self, price: ModelPrice) -> Amount {
+        let (input, output) = (u128::from(price.input), u128::from(price.output));
         // Anthropic cache writes can cost up to 2x input, depending on TTL. Use the
         // higher rate when only the aggregate count is available.
         let numerator = u128::from(self.input_tokens) * input
             + u128::from(self.cache_read_input_tokens) * (input / 10)
             + u128::from(self.cache_creation_input_tokens) * (2 * input)
             + u128::from(self.output_tokens) * output;
-        u64::try_from(numerator.div_ceil(TOKENS_PER_MILLION)).unwrap_or(u64::MAX)
-    }
-}
-
-struct Pricing {
-    input: u128,
-    output: u128,
-}
-
-impl Pricing {
-    const fn dollars(input: u128, output: u128) -> Self {
-        Self::micros(input * MICROS_PER_DOLLAR, output * MICROS_PER_DOLLAR)
-    }
-
-    const fn micros(input: u128, output: u128) -> Self {
-        Self { input, output }
-    }
-}
-
-// Standard text rates. Prefer the higher bracket for models with context tiers.
-// Match specific IDs and dated snapshots, so variants such as -pro or -audio
-// with different prices use the fallback until they have an explicit entry.
-fn model_pricing(provider: Provider, model: Option<&str>) -> Pricing {
-    let model = model.unwrap_or_default();
-    let is = |name: &str| model == name || model.strip_prefix(name).is_some_and(is_snapshot_suffix);
-    match provider {
-        Provider::Anthropic
-            if [
-                "claude-opus-4-5",
-                "claude-opus-4-6",
-                "claude-opus-4-7",
-                "claude-opus-4-8",
-            ]
-            .into_iter()
-            .any(is) =>
-        {
-            Pricing::dollars(5, 25)
+        Amount {
+            usd_micros: u64::try_from(numerator.div_ceil(TOKENS_PER_MILLION)).unwrap_or(u64::MAX),
+            tokens: self.total_tokens(),
         }
-        Provider::Anthropic
-            if ["claude-opus-4", "claude-opus-4-1", "claude-3-opus"]
-                .into_iter()
-                .any(is) =>
-        {
-            Pricing::dollars(15, 75)
-        }
-        Provider::Anthropic if is("claude-sonnet-4") || is("claude-sonnet-4-5") => {
-            Pricing::micros(6_000_000, 22_500_000)
-        }
-        Provider::Anthropic
-            if [
-                "claude-sonnet-4-6",
-                "claude-3-7-sonnet",
-                "claude-3-5-sonnet",
-            ]
-            .into_iter()
-            .any(is) =>
-        {
-            Pricing::dollars(3, 15)
-        }
-        Provider::Anthropic if is("claude-haiku-4-5") => Pricing::dollars(1, 5),
-        Provider::Anthropic if is("claude-3-5-haiku") => Pricing::micros(800_000, 4_000_000),
-        Provider::OpenAi if is("gpt-5.2") => Pricing::micros(1_750_000, 14_000_000),
-        Provider::OpenAi if is("gpt-5") || is("gpt-5.1") => Pricing::micros(1_250_000, 10_000_000),
-        Provider::OpenAi if is("gpt-5-mini") => Pricing::micros(250_000, 2_000_000),
-        Provider::OpenAi if is("gpt-5-nano") => Pricing::micros(50_000, 400_000),
-        Provider::OpenAi if is("gpt-4.1") => Pricing::dollars(2, 8),
-        Provider::OpenAi if is("gpt-4o") => Pricing::micros(2_500_000, 10_000_000),
-        Provider::OpenAi if is("gpt-5.5") => Pricing::micros(2_500_000, 15_000_000),
-        Provider::OpenAi if is("gpt-6.2-astra") => Pricing::dollars(4, 20),
-        Provider::OpenAi if is("gpt-6.2-sol") => Pricing::dollars(1, 5),
-        Provider::OpenAi if is("gpt-4.1-mini") => Pricing::micros(400_000, 1_600_000),
-        Provider::OpenAi if is("gpt-4o-mini") => Pricing::micros(150_000, 600_000),
-        Provider::Gemini if is("gemini-2.5-pro") => Pricing::dollars(3, 15),
-        Provider::Gemini if is("gemini-2.5-flash") => Pricing::micros(1_000_000, 2_500_000),
-        Provider::Gemini if is("gemini-2.5-flash-lite") => Pricing::micros(300_000, 400_000),
-        _ => Pricing::dollars(60, 300),
-    }
-}
-
-fn is_snapshot_suffix(suffix: &str) -> bool {
-    let bytes = suffix.as_bytes();
-    match bytes {
-        [b'-', date @ ..] if date.len() == 8 => date.iter().all(u8::is_ascii_digit),
-        [b'-', year @ .., b'-', m1, m2, b'-', d1, d2] if year.len() == 4 => {
-            year.iter().chain([m1, m2, d1, d2]).all(u8::is_ascii_digit)
-        }
-        _ => false,
     }
 }
 
@@ -299,10 +235,43 @@ struct UsageSnapshot {
     output: Option<u64>,
     cache_read: Option<u64>,
     cache_creation: Option<u64>,
+    /// The provider's closing usage report was seen, not just a running snapshot.
+    terminal: bool,
+}
+
+/// True for the event that carries a response's final token counts.
+fn closes_usage(provider: Provider, value: &Value) -> bool {
+    match provider {
+        Provider::Anthropic => {
+            value["delta"]["stop_reason"].is_string()
+                && token_count(&value["usage"]["output_tokens"]).is_some()
+        }
+        // Chat Completions sends usage after the last choice; Responses sends it only on
+        // the closing event.
+        Provider::OpenAi => {
+            let payload = if value["response"].is_object() {
+                &value["response"]
+            } else {
+                value
+            };
+            payload["usage"].is_object()
+                && payload["choices"].as_array().is_none_or(|choices| {
+                    choices.is_empty() || choices.iter().any(|c| c["finish_reason"].is_string())
+                })
+        }
+        Provider::Gemini => {
+            value["usageMetadata"].is_object()
+                && (value["promptFeedback"]["blockReason"].is_string()
+                    || value["candidates"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|c| c["finishReason"].is_string())))
+        }
+    }
 }
 
 impl UsageSnapshot {
     fn observe(&mut self, provider: Provider, value: &Value) {
+        self.terminal |= closes_usage(provider, value);
         let payload = match provider {
             Provider::Anthropic if value["message"].is_object() => &value["message"],
             Provider::OpenAi if value["response"].is_object() => &value["response"],
@@ -514,12 +483,22 @@ impl LlmUsageInspector {
 
     /// A partial stream can contribute complete SSE events. Partial JSON documents
     /// and SSE events without their terminating blank line are discarded.
-    pub fn finish(mut self, complete: bool) -> Option<LlmUsage> {
+    pub fn finish(self, complete: bool) -> Option<LlmUsage> {
+        self.finish_report(complete).0
+    }
+
+    /// Like [`Self::finish`], also reporting whether the usage is the response's final
+    /// count: a whole JSON document, or an SSE stream whose closing report arrived.
+    pub fn finish_report(mut self, complete: bool) -> (Option<LlmUsage>, bool) {
+        let mut whole_document = false;
         if let Format::Json { body, oversized } = self.format {
             if !complete || oversized {
-                return None;
+                return (None, false);
             }
-            let value = serde_json::from_slice(&body).ok()?;
+            let Ok(value) = serde_json::from_slice(&body) else {
+                return (None, false);
+            };
+            whole_document = true;
             if let (Provider::Gemini, Value::Array(chunks)) = (self.provider, &value) {
                 for chunk in chunks {
                     self.snapshot.observe(self.provider, chunk);
@@ -528,7 +507,10 @@ impl LlmUsageInspector {
                 self.snapshot.observe(self.provider, &value);
             }
         }
-        self.snapshot.into_usage(self.provider)
+        let terminal = whole_document || self.snapshot.terminal;
+        let usage = self.snapshot.into_usage(self.provider);
+        let is_final = terminal && usage.is_some();
+        (usage, is_final)
     }
 }
 
@@ -707,6 +689,35 @@ mod tests {
             }
         );
         assert_eq!(budget.record(&huge), budget.decision());
+    }
+
+    #[test]
+    fn only_a_closing_report_makes_streamed_usage_final() {
+        let report = |host, events: &str| {
+            let mut inspector = LlmUsageInspector::new(host, SSE, 4096).expect("inspector");
+            inspector.push(events.as_bytes());
+            inspector.finish_report(false).1
+        };
+        let start = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}\n\n";
+        let delta = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n";
+        assert!(!report(ANTHROPIC, start));
+        assert!(report(ANTHROPIC, &format!("{start}{delta}")));
+
+        let chunk =
+            "data: {\"choices\":[{\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":4}}\n\n";
+        let last =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n";
+        assert!(!report(OPENAI, chunk));
+        assert!(report(OPENAI, last));
+        assert!(!report(
+            OPENAI,
+            "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n"
+        ));
+
+        let running = "data: {\"candidates\":[{}],\"usageMetadata\":{\"promptTokenCount\":8}}\n\n";
+        let done = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8}}\n\n";
+        assert!(!report(GEMINI, running));
+        assert!(report(GEMINI, done));
     }
 
     #[test]

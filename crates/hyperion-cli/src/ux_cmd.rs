@@ -850,7 +850,7 @@ fn sanitize_ledger_error(err: &LedgerError) -> &'static str {
         LedgerError::Sqlite(_) => "could not query SQLite audit ledger",
         LedgerError::CorruptedData(_) => "corrupted audit ledger record",
         LedgerError::Serialization(_) => "audit ledger serialization error",
-        LedgerError::LockPoisoned => "audit ledger lock error",
+        LedgerError::LockPoisoned | LedgerError::HoldOwner(_) => "audit ledger lock error",
         LedgerError::EscalationNotFound(_) | LedgerError::InvalidTransition { .. } => {
             "audit ledger state error"
         }

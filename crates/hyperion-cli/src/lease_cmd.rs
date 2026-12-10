@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hyperion_core::{
-    AuditLedger, CapabilityScope, Lease, LeaseBudget, LeaseStatus, MAX_SUBJECT_LEN,
+    Amount, AuditLedger, CapabilityScope, Lease, LeaseBudget, LeaseStatus, MAX_SUBJECT_LEN,
     SpendLimitConfig, mint_lease,
 };
 use serde::Serialize;
@@ -182,18 +182,21 @@ struct BudgetView {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_spend_usd_micros: Option<u64>,
     spent_usd_micros: u64,
+    /// Reserved by requests still in flight; it counts against the limit.
+    held_usd_micros: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     remaining_usd_micros: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_total_tokens: Option<u64>,
     spent_tokens: u64,
+    held_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     remaining_tokens: Option<u64>,
 }
 
 impl BudgetView {
-    fn new(budget: LeaseBudget) -> Option<Self> {
-        if budget == LeaseBudget::default() {
+    fn new(budget: LeaseBudget, held: Amount) -> Option<Self> {
+        if budget == LeaseBudget::default() && held == Amount::default() {
             return None;
         }
         let max_spend = budget.limits.max_spend_usd_micros;
@@ -201,21 +204,36 @@ impl BudgetView {
         Some(Self {
             max_spend_usd_micros: max_spend,
             spent_usd_micros: budget.spent_usd_micros,
-            remaining_usd_micros: max_spend
-                .map(|limit| limit.saturating_sub(budget.spent_usd_micros)),
+            held_usd_micros: held.usd_micros,
+            remaining_usd_micros: max_spend.map(|limit| {
+                limit
+                    .saturating_sub(budget.spent_usd_micros)
+                    .saturating_sub(held.usd_micros)
+            }),
             max_total_tokens: max_tokens,
             spent_tokens: budget.spent_tokens,
-            remaining_tokens: max_tokens.map(|limit| limit.saturating_sub(budget.spent_tokens)),
+            held_tokens: held.tokens,
+            remaining_tokens: max_tokens.map(|limit| {
+                limit
+                    .saturating_sub(budget.spent_tokens)
+                    .saturating_sub(held.tokens)
+            }),
         })
     }
 
     fn summary(&self) -> String {
         let usd = |micros: u64| format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000);
         let mut spend = format!("{} spent", usd(self.spent_usd_micros));
+        if self.held_usd_micros > 0 {
+            spend.push_str(&format!(", {} held", usd(self.held_usd_micros)));
+        }
         if let Some(remaining) = self.remaining_usd_micros {
             spend.push_str(&format!(", {} left", usd(remaining)));
         }
         let mut tokens = format!("{} tokens used", self.spent_tokens);
+        if self.held_tokens > 0 {
+            tokens.push_str(&format!(", {} held", self.held_tokens));
+        }
         if let Some(remaining) = self.remaining_tokens {
             tokens.push_str(&format!(", {remaining} left"));
         }
@@ -224,7 +242,7 @@ impl BudgetView {
 }
 
 impl<'a> LeaseView<'a> {
-    fn new(lease: &'a Lease, now_ms: u64) -> Self {
+    fn new(lease: &'a Lease, held: Amount, now_ms: u64) -> Self {
         Self {
             id: &lease.id,
             subject: &lease.subject,
@@ -234,7 +252,7 @@ impl<'a> LeaseView<'a> {
             expires_at_ms: lease.expires_at_ms,
             revoked_at_ms: lease.revoked_at_ms,
             token: None,
-            budget: BudgetView::new(lease.budget),
+            budget: BudgetView::new(lease.budget, held),
         }
     }
 }
@@ -281,7 +299,7 @@ fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
     if args.json {
         let view = LeaseView {
             token: Some(token),
-            ..LeaseView::new(lease, now)
+            ..LeaseView::new(lease, Amount::default(), now)
         };
         let json = serde_json::to_string_pretty(&view).context("failed to serialize lease")?;
         println!("{json}");
@@ -315,7 +333,7 @@ fn cmd_lease_mint(data_dir: &Path, args: LeaseMintArgs) -> Result<()> {
             )
         )
     );
-    if let Some(budget) = BudgetView::new(lease.budget) {
+    if let Some(budget) = BudgetView::new(lease.budget, Amount::default()) {
         anstream::eprintln!("{}", term::kv("budget", budget.summary()));
     }
     anstream::eprintln!(
@@ -343,8 +361,16 @@ fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
             .context("failed to query active leases")?
     };
 
+    let held = ledger
+        .held_lease_amounts()
+        .context("failed to query lease holds")?;
+    let held_by = |id: &str| held.get(id).copied().unwrap_or_default();
+
     if args.json {
-        let views: Vec<LeaseView<'_>> = leases.iter().map(|l| LeaseView::new(l, now)).collect();
+        let views: Vec<LeaseView<'_>> = leases
+            .iter()
+            .map(|l| LeaseView::new(l, held_by(&l.id), now))
+            .collect();
         let json = serde_json::to_string_pretty(&views).context("failed to serialize leases")?;
         println!("{json}");
         return Ok(());
@@ -406,7 +432,7 @@ fn cmd_lease_list(data_dir: &Path, args: LeaseListArgs) -> Result<()> {
             paint(status_style, format!("{:<7}", status.as_str())),
             paint(DIM, relative_to(lease.expires_at_ms, now))
         );
-        if let Some(budget) = BudgetView::new(lease.budget) {
+        if let Some(budget) = BudgetView::new(lease.budget, held_by(&lease.id)) {
             anstream::println!("    {}", paint(DIM, budget.summary()));
         }
     }
@@ -452,7 +478,8 @@ fn checked_lease_id(raw: &str) -> Result<&str> {
 
 fn cmd_lease_inspect(data_dir: &Path, args: LeaseInspectArgs) -> Result<()> {
     let id = checked_lease_id(&args.lease_id)?;
-    let lease = open_ledger(data_dir)?
+    let ledger = open_ledger(data_dir)?;
+    let lease = ledger
         .get_lease(id)
         .context("failed to look up lease")?
         .ok_or_else(|| {
@@ -461,7 +488,12 @@ fn cmd_lease_inspect(data_dir: &Path, args: LeaseInspectArgs) -> Result<()> {
                 "list every lease with: hyp lease list --all",
             )
         })?;
-    let view = LeaseView::new(&lease, term::now_ms());
+    let held = ledger
+        .held_lease_amounts()
+        .context("failed to query lease holds")?
+        .remove(&lease.id)
+        .unwrap_or_default();
+    let view = LeaseView::new(&lease, held, term::now_ms());
     if args.json {
         println!(
             "{}",

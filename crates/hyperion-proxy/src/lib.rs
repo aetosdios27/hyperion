@@ -55,8 +55,8 @@ pub use notify::{
 };
 pub use pg_proxy::{PgProxyConfig, PgProxyHandle, start_pg_proxy};
 pub use proxy::{
-    DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
-    build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
+    DaemonConfig, HyperionDaemon, HyperionProxyHandler, OUTPUT_CLAMPED_HEADER, ProxyShared,
+    StreamingRedactorBody, build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
     start_proxy_with_connector, start_proxy_with_tls_config,
 };
 pub use redis_proxy::{RedisProxyConfig, RedisProxyHandle, start_redis_proxy};
