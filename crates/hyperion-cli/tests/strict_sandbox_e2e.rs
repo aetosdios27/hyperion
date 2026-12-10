@@ -20,6 +20,7 @@ use hyperion_cli::sandbox_net::{
     PROBE_NETNS_SUBCOMMAND, SIMULATE_NO_USERNS_ENV, forward_socket_path,
 };
 use hyperion_cli::storage::{DISABLE_KEYRING_ENV, NO_ENV_FILE_ENV};
+use hyperion_core::{TRUSTED_POLICIES_FILENAME, TrustedPolicies, policy_digest};
 use tempfile::tempdir;
 
 const PROBE_ENV: &str = "HYP_STRICT_PROBE";
@@ -531,7 +532,7 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
     assert_eq!(probe_result(&out, "connect_denied"), "denied");
     assert_eq!(probe_result(&out, "read_secret"), "denied");
     assert_eq!(probe_result(&out, "read_ca"), "ok");
-    assert_eq!(probe_result(&out, "read_policy"), "ok");
+    assert_eq!(probe_result(&out, "read_policy"), "denied");
     assert_eq!(probe_result(&out, "write_policy"), "denied");
     assert_eq!(probe_result(&out, "write_workdir"), "ok");
     assert_eq!(probe_result(&out, "list_home"), "denied");
@@ -543,6 +544,57 @@ fn run_strict_allows_proxy_only_and_protects_hyperion_home() {
         "leftover sandbox processes: {:?}",
         sandbox_processes_for(home.path())
     );
+}
+
+#[test]
+fn run_strict_masks_the_loaded_repo_policy() {
+    if !strict_or_skip("run_strict_masks_the_loaded_repo_policy") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    let policy = work.path().join("hyperion.toml");
+    let contents = b"version = 1\n";
+    fs::write(&policy, contents).expect("policy");
+    let mut trusted = TrustedPolicies::default();
+    trusted.pin(
+        &policy
+            .canonicalize()
+            .expect("policy path")
+            .to_string_lossy(),
+        &policy_digest(contents),
+    );
+    fs::write(
+        home.path().join(TRUSTED_POLICIES_FILENAME),
+        serde_json::to_vec(&trusted).expect("trust store"),
+    )
+    .expect("pin policy");
+
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("HYP_PROBE_MASKED_FILE", &policy)
+        .env(
+            "HYP_PROBE_WRITE_OK_FILE",
+            work.path().join("agent-output.txt"),
+        )
+        .output()
+        .expect("run --strict");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(matches!(
+        probe_result(&out, "masked_read").as_str(),
+        "empty" | "denied"
+    ));
+    assert_eq!(
+        fs::read(&policy).expect("policy after attempted write"),
+        contents
+    );
+    assert_eq!(probe_result(&out, "write_workdir"), "ok");
 }
 
 #[test]
