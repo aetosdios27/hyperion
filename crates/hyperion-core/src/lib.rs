@@ -62,7 +62,7 @@ pub use git_push::{
 };
 pub use hold::{
     Amount, BudgetState, Generation, HOLD_TTL_MS, HoldDenial, MAX_ACTIVE_HOLDS_PER_LEASE,
-    RequestClass, classify_request,
+    RequestClass, Settlement, classify_request, settlement,
 };
 pub use lease::{
     CapabilityScope, CustomLeaseScope, LEASE_ID_PREFIX, LEASE_TOKEN_PREFIX, Lease, LeaseDecision,

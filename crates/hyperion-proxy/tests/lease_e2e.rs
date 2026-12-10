@@ -23,7 +23,7 @@ use hyperion_core::{
 };
 use hyperion_proxy::{
     DEFAULT_CA_CACHE_SIZE, EscalationCoordinator, HyperionProxyHandler, LEASE_AUDIT_RULE_ID,
-    LEASE_DENIED_ERROR, LEASE_HEADER, LocalCa, ProxyShared, start_proxy,
+    LEASE_DENIED_ERROR, LEASE_HEADER, LocalCa, OUTPUT_CLAMPED_HEADER, ProxyShared, start_proxy,
 };
 use tempfile::tempdir;
 use tokio::net::{TcpListener, TcpStream};
@@ -1089,6 +1089,9 @@ unmatched_action = "allow"
 max_response_body_bytes = 128
 "#;
 
+/// 33 bytes, so it holds 11 input tokens plus 1 output token: 38 micro-dollars on gpt-4o.
+const SMALL_CHAT: &str = r#"{"model":"gpt-4o","max_tokens":1}"#;
+
 fn mint_budget(ledger: &AuditLedger, limits: hyperion_core::SpendLimitConfig) -> (String, String) {
     let scope = CapabilityScope::parse("custom:api.openai.com:POST:/v1").expect("scope");
     let mut minted = mint_lease("metered", vec![scope], 60_000, now_ms()).expect("mint lease");
@@ -1116,7 +1119,7 @@ async fn assert_budget_denial(
     status: StatusCode,
     reason: &str,
 ) {
-    let (actual, denied) = answered_locally(handler, llm_request(token, "{}", false)).await;
+    let (actual, denied) = answered_locally(handler, llm_request(token, SMALL_CHAT, false)).await;
     assert_eq!(actual, status);
     assert_eq!(denied.headers()[header::CONTENT_TYPE], "application/json");
     let body = denied
@@ -1154,13 +1157,13 @@ async fn fixed_json_charge_persists_and_denies_the_next_request_after_restart() 
         let (id, token) = mint_budget(
             &ledger,
             hyperion_core::SpendLimitConfig {
-                max_spend_usd_micros: Some(30),
+                max_spend_usd_micros: Some(40),
                 max_total_tokens: None,
             },
         );
         let h = harness(SPEND_POLICY, None, ledger);
         let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
-        let outbound = forwarded(&mut handler, llm_request(Some(&token), "{}", false)).await;
+        let outbound = forwarded(&mut handler, llm_request(Some(&token), SMALL_CHAT, false)).await;
         assert!(!outbound.headers().contains_key(LEASE_HEADER));
 
         let payload = r#"{"model":"gpt-4o","usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
@@ -1219,7 +1222,7 @@ async fn sse_charge_uses_late_usage_and_each_distinct_authorizing_lease() {
         &ledger,
         hyperion_core::SpendLimitConfig {
             max_spend_usd_micros: None,
-            max_total_tokens: Some(20),
+            max_total_tokens: Some(1_000),
         },
     );
     let (header_id, header_token) =
@@ -1250,6 +1253,9 @@ async fn sse_charge_uses_late_usage_and_each_distinct_authorizing_lease() {
         let json: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON request");
         assert_eq!(json["stream_options"]["include_usage"], true);
         assert_eq!(json["stream_options"]["include_obfuscation"], false);
+        // No limit was requested, so one that fits the capped lease is written in.
+        let limit = json["max_completion_tokens"].as_u64().expect("clamped");
+        assert!(limit < 1_000);
 
         let first = format!(
             "data: {{\"delta\":\"{SECRET} {}\"}}\r\n\r\n",
@@ -1262,14 +1268,16 @@ async fn sse_charge_uses_late_usage_and_each_distinct_authorizing_lease() {
         .chain(futures_util::stream::once(async move {
             wait.await.expect("release final event");
             Ok(http_body::Frame::data(Bytes::from_static(
-                b"data: {\"model\":\"gpt-4o-mini\",\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+                b"data: {\"model\":\"gpt-4o-mini\",\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":100}}\n\ndata: [DONE]\n\n",
             )))
         }));
         let res = Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Body::from(StreamBody::new(stream)))
             .expect("response");
-        let mut body = handler.process_response(res).await.into_body();
+        let res = handler.process_response(res).await;
+        assert_eq!(res.headers()[OUTPUT_CLAMPED_HEADER], limit.to_string());
+        let mut body = res.into_body();
         let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
             .expect("first frame should stream")
@@ -1290,8 +1298,8 @@ async fn sse_charge_uses_late_usage_and_each_distinct_authorizing_lease() {
             .budget
             .spent_tokens
     };
-    assert_eq!(read_tokens(&session_id), 20);
-    assert_eq!(read_tokens(&header_id), 10);
+    assert_eq!(read_tokens(&session_id), 1_000);
+    assert_eq!(read_tokens(&header_id), 500);
 
     assert_budget_denial(
         &h,
@@ -1337,4 +1345,370 @@ async fn budget_overflow_is_persisted_as_a_veto() {
         "spend_limit_exceeded",
     )
     .await;
+}
+
+// --- Authorization holds ---------------------------------------------------------------
+
+/// 35 bytes: 12 input tokens, so 112 tokens held.
+const HUNDRED_CHAT: &str = r#"{"model":"gpt-4o","max_tokens":100}"#;
+const HUNDRED_HOLD: u64 = 112;
+
+fn token_cap(tokens: u64) -> hyperion_core::SpendLimitConfig {
+    hyperion_core::SpendLimitConfig {
+        max_spend_usd_micros: None,
+        max_total_tokens: Some(tokens),
+    }
+}
+
+/// `(spent, held)` tokens for a lease.
+fn tokens_of(ledger: &AuditLedger, id: &str) -> (u64, u64) {
+    let spent = ledger
+        .get_lease(id)
+        .expect("read")
+        .expect("lease")
+        .budget
+        .spent_tokens;
+    let held = ledger.held_lease_amounts().expect("held");
+    (spent, held.get(id).map_or(0, |held| held.tokens))
+}
+
+fn capped_harness(limits: hyperion_core::SpendLimitConfig) -> (Harness, String, String) {
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (id, token) = mint_budget(&ledger, limits);
+    (harness(SPEND_POLICY, None, ledger), id, token)
+}
+
+fn chat(token: &str, body: &'static str) -> Request<Body> {
+    llm_request(Some(token), body, false)
+}
+
+fn usage_response(content_type: &str, payload: &'static str) -> Response<Body> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(payload))
+        .expect("response")
+}
+
+async fn denial(
+    handler: &mut HyperionProxyHandler,
+    req: Request<Body>,
+) -> (StatusCode, serde_json::Value) {
+    let (status, res) = answered_locally(handler, req).await;
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    (status, serde_json::from_slice(&body).expect("denial JSON"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_hold_their_cost_and_run_in_parallel() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.db");
+    // Two proxies with their own connections, as two processes sharing audit.db would be.
+    let first = Arc::new(AuditLedger::open(&path).expect("ledger"));
+    let (id, token) = mint_budget(&first, token_cap(3 * HUNDRED_HOLD));
+    let second = Arc::new(AuditLedger::open(&path).expect("second"));
+    let proxies = [
+        harness(SPEND_POLICY, None, first),
+        harness(SPEND_POLICY, None, second),
+    ];
+
+    // Admitted requests meet here before any response arrives. Had they been queued
+    // behind one another, the barrier would never open.
+    let in_flight = Arc::new(tokio::sync::Barrier::new(4));
+    let denied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tasks: Vec<_> = (0..24)
+        .map(|i| {
+            let mut handler = HyperionProxyHandler::new(Arc::clone(&proxies[i % 2].shared));
+            let (token, in_flight) = (token.clone(), Arc::clone(&in_flight));
+            let denied = Arc::clone(&denied);
+            tokio::spawn(async move {
+                match handler.process_request(chat(&token, HUNDRED_CHAT)).await {
+                    RequestOrResponse::Request(_) => {
+                        in_flight.wait().await;
+                        in_flight.wait().await;
+                        let res = usage_response(
+                            "application/json",
+                            r#"{"usage":{"prompt_tokens":12,"completion_tokens":100}}"#,
+                        );
+                        let res = handler.process_response(res).await;
+                        res.into_body().collect().await.expect("body");
+                    }
+                    RequestOrResponse::Response(res) => {
+                        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+                        denied.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let ledger = &proxies[0].ledger;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        in_flight.wait().await;
+        while denied.load(std::sync::atomic::Ordering::SeqCst) < 21 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tokens_of(ledger, &id), (0, 3 * HUNDRED_HOLD));
+        in_flight.wait().await;
+        for task in tasks {
+            task.await.expect("task");
+        }
+    })
+    .await
+    .expect("admitted requests must overlap");
+    assert_eq!(denied.load(std::sync::atomic::Ordering::SeqCst), 21);
+    assert_eq!(tokens_of(ledger, &id), (3 * HUNDRED_HOLD, 0));
+}
+
+#[tokio::test]
+async fn an_oversized_output_limit_is_clamped_to_what_the_budget_can_pay() {
+    let (h, id, token) = capped_harness(token_cap(1_000));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let outbound = forwarded(
+        &mut handler,
+        chat(&token, r#"{"model":"gpt-4o","max_tokens":90000}"#),
+    )
+    .await;
+    let length: usize = outbound.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .expect("ascii")
+        .parse()
+        .expect("number");
+    let body = outbound
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(body.len(), length);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    // 37 bytes in: 13 input tokens, leaving 987.
+    assert_eq!(json["max_tokens"], 987);
+    assert_eq!(tokens_of(&h.ledger, &id), (0, 1_000));
+
+    let res = usage_response(
+        "application/json",
+        r#"{"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+    );
+    let res = handler.process_response(res).await;
+    assert_eq!(res.headers()[OUTPUT_CLAMPED_HEADER], "987");
+    res.into_body().collect().await.expect("body");
+    assert_eq!(tokens_of(&h.ledger, &id), (15, 0));
+}
+
+#[tokio::test]
+async fn a_budget_too_small_for_a_useful_answer_is_denied() {
+    let (h, id, token) = capped_harness(token_cap(200));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let (status, json) = denial(&mut handler, chat(&token, r#"{"model":"gpt-4o"}"#)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(json["reason"], "token_limit_exceeded");
+    assert!(
+        json["message"]
+            .as_str()
+            .expect("message")
+            .contains("budget exceeded")
+    );
+    assert_eq!(tokens_of(&h.ledger, &id), (0, 0));
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_mid_stream_is_charged_the_whole_hold() {
+    use http_body_util::StreamBody;
+
+    let (h, id, token) = capped_harness(token_cap(10_000));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    forwarded(&mut handler, chat(&token, HUNDRED_CHAT)).await;
+
+    // The opening event reports usage, but it is not the final count.
+    let opening = futures_util::stream::once(async {
+        Ok(http_body::Frame::data(Bytes::from_static(
+            b"data: {\"choices\":[{}],\"usage\":{\"prompt_tokens\":1}}\n\n",
+        )))
+    })
+    .chain(futures_util::stream::pending());
+    let res = Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(StreamBody::new(opening)))
+        .expect("response");
+    let mut body = handler.process_response(res).await.into_body();
+    body.frame().await.expect("frame").expect("data");
+    drop(body);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokens_of(&h.ledger, &id) != (HUNDRED_HOLD, 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("hold captured");
+}
+
+#[tokio::test]
+async fn upstream_failures_release_only_what_never_reached_the_provider() {
+    for (connect, status, spent) in [
+        (true, None, 0),
+        (false, None, HUNDRED_HOLD),
+        (false, Some(StatusCode::BAD_REQUEST), 0),
+        (false, Some(StatusCode::INTERNAL_SERVER_ERROR), HUNDRED_HOLD),
+        (false, Some(StatusCode::OK), HUNDRED_HOLD),
+    ] {
+        let (h, id, token) = capped_harness(token_cap(10_000));
+        let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+        forwarded(&mut handler, chat(&token, HUNDRED_CHAT)).await;
+        match status {
+            None => {
+                let res = handler.process_upstream_error(connect, "boom").await;
+                assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+            }
+            Some(status) => {
+                // No usage report of any kind.
+                let mut res = usage_response("application/json", r#"{"error":"x"}"#);
+                *res.status_mut() = status;
+                let res = handler.process_response(res).await;
+                res.into_body().collect().await.expect("body");
+            }
+        }
+        assert_eq!(
+            tokens_of(&h.ledger, &id),
+            (spent, 0),
+            "connect={connect} status={status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_beyond_the_hold_is_charged_and_noted_in_the_audit_log() {
+    let (h, id, token) = capped_harness(token_cap(10_000));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    forwarded(&mut handler, chat(&token, HUNDRED_CHAT)).await;
+    let res = usage_response(
+        "application/json",
+        r#"{"usage":{"prompt_tokens":900,"completion_tokens":100}}"#,
+    );
+    let res = handler.process_response(res).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    res.into_body().collect().await.expect("body");
+    assert_eq!(tokens_of(&h.ledger, &id), (1_000, 0));
+    let events = h.ledger.list_audit_events(10).expect("events");
+    let note = events
+        .iter()
+        .find_map(|event| event.error.as_deref().filter(|e| e.contains("exceeded")))
+        .expect("overage row");
+    assert!(
+        note.contains("held 112 tokens") && note.contains("charged 1000 tokens"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn starting_a_proxy_captures_holds_left_by_a_dead_one() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.db");
+    let id = {
+        let ledger = AuditLedger::open(&path).expect("ledger");
+        let (id, _) = mint_budget(&ledger, token_cap(10_000));
+        place_raw_hold(&ledger, &id);
+        assert_eq!(tokens_of(&ledger, &id), (0, HUNDRED_HOLD));
+        id
+    };
+    let h = harness(
+        SPEND_POLICY,
+        None,
+        Arc::new(AuditLedger::open(&path).expect("reopen")),
+    );
+    assert_eq!(tokens_of(&h.ledger, &id), (HUNDRED_HOLD, 0));
+}
+
+fn place_raw_hold(ledger: &AuditLedger, id: &str) {
+    let Some(hyperion_core::RequestClass::Generation(generation)) = hyperion_core::classify_request(
+        "api.openai.com",
+        "POST",
+        "/v1/chat/completions",
+        HUNDRED_CHAT.as_bytes(),
+    ) else {
+        panic!("generation");
+    };
+    let quote = generation.quote(&hyperion_core::PriceTable::default(), HUNDRED_CHAT.len());
+    ledger
+        .place_lease_hold(&[id.to_owned()], &quote, now_ms())
+        .expect("ledger")
+        .expect("admitted");
+}
+
+#[tokio::test]
+async fn requests_in_flight_per_lease_are_bounded() {
+    let (h, id, token) = capped_harness(token_cap(u64::MAX));
+    for _ in 0..hyperion_core::MAX_ACTIVE_HOLDS_PER_LEASE {
+        place_raw_hold(&h.ledger, &id);
+    }
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let (status, json) = denial(&mut handler, chat(&token, HUNDRED_CHAT)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(json["reason"], "too_many_in_flight");
+}
+
+#[tokio::test]
+async fn a_dollar_cap_refuses_a_model_without_a_price() {
+    const BODY: &str = r#"{"model":"gpt-unreleased","max_tokens":10}"#;
+    let dollars = hyperion_core::SpendLimitConfig {
+        max_spend_usd_micros: Some(1_000_000),
+        max_total_tokens: None,
+    };
+    let (h, id, token) = capped_harness(dollars);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let (status, json) = denial(&mut handler, chat(&token, BODY)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json["reason"], "unknown_model");
+    assert_eq!(json["lease_id"], id.as_str());
+    assert!(
+        json["message"]
+            .as_str()
+            .expect("message")
+            .contains("gpt-unreleased")
+    );
+
+    // A configured price admits it, and a token cap never needed one.
+    let ledger = Arc::new(AuditLedger::open_in_memory().expect("ledger"));
+    let (_, token) = mint_budget(&ledger, dollars);
+    let priced = format!(
+        "{SPEND_POLICY}\n[leases.prices.gpt-unreleased]\n\
+         input_usd_per_million = 1.0\noutput_usd_per_million = 2.0\n"
+    );
+    let h = harness(&priced, None, ledger);
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    forwarded(&mut handler, chat(&token, BODY)).await;
+
+    let (h, _, token) = capped_harness(token_cap(1_000));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    forwarded(&mut handler, chat(&token, BODY)).await;
+}
+
+#[tokio::test]
+async fn work_that_cannot_be_bounded_is_refused_under_a_cap() {
+    let (h, _, token) = capped_harness(token_cap(1_000_000));
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let batch = Request::post("https://api.openai.com/v1/batches")
+        .header(LEASE_HEADER, &token)
+        .body(Body::from("{}"))
+        .expect("request");
+    let (status, json) = denial(&mut handler, batch).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json["reason"], "unbounded_cost");
+}
+
+#[tokio::test]
+async fn a_ledger_that_cannot_record_the_hold_denies_the_request() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.db");
+    let ledger = Arc::new(AuditLedger::open(&path).expect("ledger"));
+    let (_, token) = mint_budget(&ledger, token_cap(1_000));
+    let h = harness(SPEND_POLICY, None, ledger);
+    rusqlite::Connection::open(&path)
+        .expect("raw connection")
+        .execute_batch("DROP TABLE lease_holds;")
+        .expect("drop");
+    let mut handler = HyperionProxyHandler::new(Arc::clone(&h.shared));
+    let (status, json) = denial(&mut handler, chat(&token, HUNDRED_CHAT)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json["reason"], "unverifiable");
 }

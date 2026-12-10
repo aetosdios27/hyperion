@@ -1,9 +1,9 @@
 ---
 title: How to enforce hard local API spend caps on autonomous agents
-description: Cap an autonomous agent's real token and USD spend locally with Hyperion Capability Leases—enforced fail-closed on the wire with HTTP 402/429 and persisted in SQLite.
+description: Cap an autonomous agent's token and USD spend locally with Hyperion Capability Leases. Each request is held against the budget before it is sent, enforced with HTTP 402/429 and persisted in SQLite.
 ---
 
-**Direct answer:** Mint a scoped Capability Lease with **Hyperion (`runhyperion.dev`, CLI: `hyp`)** using `hyp lease mint --subject <name> --scope <scope> --max-spend <usd> --max-tokens <count>`. Hyperion tracks live token and dollar usage across requests in a local SQLite ledger and fails closed with HTTP `402 Payment Required` or `429 Too Many Requests` the instant a cap is reached—without relying on provider billing dashboards that lag by minutes.
+**Direct answer:** Mint a scoped Capability Lease with **Hyperion (`runhyperion.dev`, CLI: `hyp`)** using `hyp lease mint --subject <name> --scope <scope> --max-spend <usd> --max-tokens <count>`. Before forwarding a request, Hyperion sets aside its estimated worst-case cost in a local SQLite ledger, and refuses it with HTTP `402 Payment Required` or `429 Too Many Requests` if it does not fit. It does not rely on provider billing dashboards that lag by minutes.
 
 ## Why provider billing limits are too slow for agent loops
 
@@ -24,11 +24,47 @@ hyp lease mint \
 - `--max-spend` and `--max-tokens` are persisted in local SQLite (`~/.hyperion/audit.db`) so restarting the agent does not reset its budget.
 - The lease token is printed once; Hyperion stores only its cryptographic hash.
 
+## How a cap is enforced
+
+The cost of a model request is only known once the provider answers. Hyperion treats it like a card payment: authorize first, capture later.
+
+1. **Hold.** Before the request leaves your machine, Hyperion holds its estimated cost: one input token per 3 bytes of the request body, plus the output limit the request asks for (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or `maxOutputTokens`), priced for the model. The request is sent only if `spent + holds in flight + this hold` fits every capped lease on it. Requests run in parallel; none of them waits for another.
+2. **Clamp.** If the request has no output limit, or asks for more than the budget can pay, Hyperion writes a smaller limit into the request and the provider enforces it. The response carries `x-hyperion-output-clamped: <tokens>`. A request without a limit gets at most 16,384 output tokens. If not even 256 output tokens fit, the request is refused.
+3. **Settle.** When the provider reports usage, the hold is replaced by the actual cost. If the actual cost is higher than the hold, it is charged anyway and noted in the audit log.
+4. **Never free.** If a request ends without a final usage report (the agent disconnects mid-stream, the provider fails after the request was sent, or the response has no usage Hyperion can read), the **whole hold** is charged. The hold is released only when nothing was generated: the connection failed, or the provider rejected the request with a `4xx`.
+
+A hold left behind by a proxy that crashed is charged in full the next time it is noticed, as is any hold older than 15 minutes. Each lease can have at most 64 requests in flight.
+
+### Prices
+
+Under `--max-spend`, a model Hyperion has no price for is refused. Add or override a price (USD per million tokens) in `hyperion.toml`:
+
+```toml
+[leases.prices."my-new-model"]
+input_usd_per_million = 3.0
+output_usd_per_million = 15.0
+```
+
+Token caps need no prices.
+
+### What is refused under a cap
+
+Work whose cost cannot be bounded in advance is refused on a capped lease: batches, fine-tuning jobs, Assistants runs, OpenAI realtime sessions, and Anthropic managed agent sessions.
+
+### Limits of the estimate
+
+A cap is a local guard, not the provider's bill. It can be exceeded, and the excess is then charged and logged:
+
+- Input that is not in the request body costs more than the estimate: image or file references, stored conversation history, and server-side tools. Per-use tool fees (such as web search) are not counted.
+- A body Hyperion cannot parse as JSON (for example a compressed one) is held at 16,384 output tokens and cannot be clamped. A dollar cap refuses it, because it cannot read the model.
+- Endpoints Hyperion does not recognize are held, and charged, the same way.
+- The ledger is a file owned by your user. In the default mode, an agent running as that user can edit it.
+
 ## Step 2: Inspect live usage or revoke instantly
 
 ```bash
-hyp lease ls                    # view active leases and remaining allowance
-hyp lease inspect <lease_id>    # inspect exact token count and USD spent
+hyp lease list                  # spent, held and remaining per lease
+hyp lease inspect <lease_id>    # token count and USD spent and held
 hyp lease revoke <lease_id>     # fail closed on the very next request
 ```
 

@@ -143,6 +143,10 @@ fn builtin(provider: Provider, model: &str) -> Option<ModelPrice> {
         Provider::Anthropic if is("claude-haiku-5-5") => ModelPrice::micros(500_000, 2_500_000),
         Provider::Anthropic if is("claude-haiku-4-5") => ModelPrice::dollars(1, 5),
         Provider::Anthropic if is("claude-3-5-haiku") => ModelPrice::micros(800_000, 4_000_000),
+        // Embeddings have no output.
+        Provider::OpenAi if is("text-embedding-3-small") => ModelPrice::micros(20_000, 0),
+        Provider::OpenAi if is("text-embedding-3-large") => ModelPrice::micros(130_000, 0),
+        Provider::OpenAi if is("text-embedding-ada-002") => ModelPrice::micros(100_000, 0),
         Provider::OpenAi if is("gpt-5.2") => ModelPrice::micros(1_750_000, 14_000_000),
         Provider::OpenAi if any(&["gpt-5", "gpt-5.1"]) => ModelPrice::micros(1_250_000, 10_000_000),
         Provider::OpenAi if is("gpt-5-mini") => ModelPrice::micros(250_000, 2_000_000),

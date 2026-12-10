@@ -127,16 +127,37 @@ pub fn classify_request(host: &str, method: &str, path: &str, body: &[u8]) -> Op
         .split('/')
         .filter(|segment| !segment.is_empty())
         .fold(String::new(), |path, segment| path + "/" + segment);
-    if ["/count_tokens", ":countTokens", "/input_tokens", "/cancel"]
-        .iter()
-        .any(|free| path.ends_with(free))
+    if [
+        "/count_tokens",
+        ":countTokens",
+        "/input_tokens",
+        "/cancel",
+        "/moderations",
+    ]
+    .iter()
+    .any(|free| path.ends_with(free))
     {
         return Some(RequestClass::Free);
     }
-    if ["/batches", "/fine_tuning/jobs", ":batchGenerateContent"]
-        .iter()
-        .any(|unbounded| path.ends_with(unbounded))
-    {
+    // Work that runs on after the response: batches, tuning jobs, agent runs, and
+    // credentials for sessions that talk to the provider directly.
+    let unbounded = [
+        "/batches",
+        "/fine_tuning/jobs",
+        ":batchGenerateContent",
+        "/runs",
+        "/submit_tool_outputs",
+    ]
+    .iter()
+    .any(|suffix| path.ends_with(suffix))
+        || match provider {
+            Provider::OpenAi => path.starts_with("/v1/realtime"),
+            Provider::Anthropic => {
+                path.starts_with("/v1/sessions") || path.starts_with("/v1/deployments")
+            }
+            Provider::Gemini => false,
+        };
+    if unbounded {
         return Some(RequestClass::Unbounded);
     }
 
@@ -155,11 +176,11 @@ pub fn classify_request(host: &str, method: &str, path: &str, body: &[u8]) -> Op
         Some(LimitField::ChatCompletions)
     } else if path.ends_with("/completions") {
         Some(LimitField::MaxTokens)
-    } else if path.ends_with("/complete") {
+    } else if provider == Provider::Anthropic && path.ends_with("/complete") {
         Some(LimitField::MaxTokensToSample)
-    } else if path.ends_with("/responses") {
+    } else if provider == Provider::OpenAi && path.ends_with("/responses") {
         Some(LimitField::Responses)
-    } else if path.ends_with("/messages") {
+    } else if provider == Provider::Anthropic && path.ends_with("/messages") {
         Some(LimitField::MaxTokens)
     } else {
         None
@@ -204,7 +225,14 @@ pub fn classify_request(host: &str, method: &str, path: &str, body: &[u8]) -> Op
 
 impl Generation {
     fn read_limits(&mut self, json: &Map<String, Value>, field: Option<LimitField>) {
-        let count = |object: &Map<String, Value>, key: &str| object.get(key)?.as_u64();
+        // Providers also accept `2.0`, and Gemini accepts `"2"`.
+        let count = |object: &Map<String, Value>, key: &str| match object.get(key)? {
+            Value::String(text) => text.trim().parse::<u64>().ok(),
+            value => value.as_u64().or_else(|| {
+                let number = value.as_f64().filter(|number| *number >= 0.0)?;
+                Some(number.ceil() as u64)
+            }),
+        };
         let largest = |object: &Map<String, Value>, keys: &[&str]| {
             keys.iter().filter_map(|key| count(object, key)).max()
         };
@@ -230,7 +258,11 @@ impl Generation {
         // OpenAI and Gemini may read a zero limit as unset. Anthropic uses it to pre-warm.
         self.requested =
             requested.filter(|limit| *limit > 0 || self.provider == Provider::Anthropic);
-        if self.provider == Provider::OpenAi {
+        if matches!(
+            field,
+            Some(LimitField::ChatCompletions | LimitField::MaxTokens)
+        ) && self.provider != Provider::Anthropic
+        {
             self.choices = largest(json, &["n", "best_of"]).unwrap_or(1).max(1);
             // Legacy completions generate once per prompt in a batch.
             if field == Some(LimitField::MaxTokens)
@@ -323,9 +355,11 @@ impl Generation {
                         *config = Value::Object(Map::new());
                     }
                     let config = config.as_object_mut()?;
-                    if config.contains_key("max_output_tokens") {
+                    let snake = config.contains_key("max_output_tokens");
+                    if snake {
                         set(config, "max_output_tokens");
-                    } else {
+                    }
+                    if !snake || config.contains_key("maxOutputTokens") {
                         set(config, "maxOutputTokens");
                     }
                 }
@@ -427,6 +461,31 @@ pub fn admit(budgets: &[BudgetState], quote: &Quote) -> Result<Approval, (usize,
         hold: cost(quote, output.saturating_mul(choices)),
         rewrite: rewrite.then_some(output),
     })
+}
+
+/// How a hold ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settlement {
+    Release,
+    Charge(Amount),
+}
+
+/// Settles `hold` once its request ends. `observed` is the cost of whatever usage was
+/// reported, `is_final` whether that was the closing report, and `rejected` whether the
+/// provider refused the request before generating (connect error or `4xx`).
+/// Without a final report the hold is never discounted.
+pub fn settlement(
+    hold: Amount,
+    observed: Option<Amount>,
+    is_final: bool,
+    rejected: bool,
+) -> Settlement {
+    match observed {
+        Some(actual) if is_final || rejected => Settlement::Charge(actual),
+        Some(partial) => Settlement::Charge(partial.max(hold)),
+        None if rejected => Settlement::Release,
+        None => Settlement::Charge(hold),
+    }
 }
 
 /// A JSON value in which no object repeats a key.
@@ -543,6 +602,7 @@ mod tests {
             "/v1/responses/input_tokens",
             "/v1/responses/resp_1/cancel",
             "/v1beta/models/gemini-2.5-pro:countTokens",
+            "/v1/moderations",
         ] {
             assert_eq!(class("POST", free), Some(RequestClass::Free), "{free}");
         }
@@ -551,6 +611,8 @@ mod tests {
             "//v1//messages/batches/",
             "/v1/fine_tuning/jobs",
             "/v1beta/models/gemini-2.5-pro:batchGenerateContent",
+            "/v1/threads/runs",
+            "/v1/realtime/client_secrets",
         ] {
             assert_eq!(
                 class("POST", unbounded),
@@ -611,6 +673,14 @@ mod tests {
                 Some(9),
                 2,
                 r#"{"generation_config":{"candidate_count":2,"max_output_tokens":7}}"#,
+            ),
+            (
+                GEMINI,
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                r#"{"generationConfig":{"candidateCount":"2","maxOutputTokens":"9"}}"#,
+                Some(9),
+                2,
+                r#"{"generationConfig":{"candidateCount":"2","maxOutputTokens":7}}"#,
             ),
             (
                 GEMINI,
@@ -680,6 +750,29 @@ mod tests {
                 output: 40_000_000
             }
         );
+    }
+
+    #[test]
+    fn settlement_table() {
+        let amount = |tokens| Amount {
+            usd_micros: tokens,
+            tokens,
+        };
+        for (observed, is_final, rejected, expected) in [
+            (Some(40), true, false, Settlement::Charge(amount(40))),
+            (Some(140), true, false, Settlement::Charge(amount(140))),
+            (Some(40), false, false, Settlement::Charge(amount(100))),
+            (Some(140), false, false, Settlement::Charge(amount(140))),
+            (None, false, false, Settlement::Charge(amount(100))),
+            (None, false, true, Settlement::Release),
+            (Some(4), false, true, Settlement::Charge(amount(4))),
+        ] {
+            assert_eq!(
+                settlement(amount(100), observed.map(amount), is_final, rejected),
+                expected,
+                "{observed:?} final={is_final} rejected={rejected}"
+            );
+        }
     }
 
     #[test]

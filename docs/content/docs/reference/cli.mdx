@@ -64,6 +64,6 @@ hyp lease mint \
 hyp lease inspect <lease_id>
 ```
 
-- **`--max-spend <USD>`:** Cap estimated USD spend for the lease across Anthropic Messages, OpenAI Chat/Responses, and Gemini API responses (JSON and SSE). Exceeded leases fail closed with `HTTP 402`.
-- **`--max-tokens <N>`:** Cap total input + output tokens for the lease. Exceeded leases fail closed with `HTTP 429`.
+- **`--max-spend <USD>`:** Cap estimated USD spend for the lease across Anthropic Messages, OpenAI Chat/Responses, and Gemini API requests. A request that does not fit is refused with `HTTP 402`; a model without a price is refused. See [how a cap is enforced](/docs/guides/local-api-spend-caps#how-a-cap-is-enforced).
+- **`--max-tokens <N>`:** Cap total input + output tokens for the lease. A request that does not fit is refused with `HTTP 429`.
 - Running totals persist in SQLite across restarts.
