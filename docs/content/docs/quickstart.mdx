@@ -68,7 +68,7 @@ Replace `OWNER/REPO` with your repository. The `github:read` scope permits GET, 
 
 On first run, Hyperion:
 1. Initializes `~/.hyperion` (local CA, encrypted vault, starter `hyperion.toml`, SQLite WAL audit ledger).
-2. Loads `./.env` into an in-memory session vault: secret-looking values become `HYP_GHOST_*` placeholders, while non-secrets like `PORT=3000` pass through untouched.
+2. Loads `./.env` into an in-memory session vault: values become `HYP_GHOST_*` placeholders, while unambiguous config like `PORT=3000` passes through. For values that only look like config (`FEATURE_FLAG=false`), it [asks you once](/docs/guides/hide-env-secrets-from-ai-agents#confirming-config).
 3. Applies the `default` policy preset (freezes destructive GitHub, Stripe, Vercel/Fly/Cloudflare, and Slack/Resend/SendGrid calls).
 
 ## 3. Try the 15-second safe demo (no real keys)

@@ -14,7 +14,7 @@ use crate::commands::{
     report_unresolved_secrets, start_daemon,
 };
 use crate::popup::{SurfaceContext, resolve_surface};
-use crate::storage::{load_env_file_vault_with_auto, open_vault};
+use crate::storage::{PlainPolicy, load_env_file_vault_with_auto, open_vault};
 use crate::term::{self, BOLD, DIM, LINK, OK, paint};
 
 const TAILSCALE_IPV4_CIDR: &str = "100.64.0.0/10";
@@ -91,7 +91,15 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
     ensure_initialized(data_dir, false)?;
 
     let base_vault = open_vault(data_dir)?;
-    let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    let loaded_env = load_env_file_vault_with_auto(
+        &args.env_files,
+        args.no_env_file,
+        base_vault,
+        PlainPolicy {
+            data_dir,
+            may_ask: false,
+        },
+    )?;
     report_env_load(&loaded_env);
     report_unresolved_secrets(
         loaded_env.vault.as_ref(),
