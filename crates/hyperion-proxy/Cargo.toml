@@ -51,4 +51,5 @@ differential-sigv4 = ["dep:aws-sigv4", "dep:aws-credential-types", "dep:aws-smit
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true

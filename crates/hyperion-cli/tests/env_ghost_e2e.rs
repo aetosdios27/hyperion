@@ -651,7 +651,7 @@ REDIS_URL=redis://localhost:6379/0
             .to_owned()
     };
     assert!(row("PORT").contains("config (non-secret)"));
-    assert!(row("REDIS_URL").contains("config (non-secret)"));
+    assert!(row("REDIS_URL").contains("unrecognized"));
     assert!(row("OPENAI_API_KEY").contains("ghosted (ready)"));
     assert!(row("DATABASE_URL").contains("ghosted (ready)"));
     assert!(!status_stdout.contains("plaintext (secret — exposed)"));
@@ -1404,4 +1404,29 @@ fn run_hands_the_child_a_per_run_postgres_dsn_never_the_placeholder_or_real_pass
         !stderr.contains(password),
         "per-run password must not be printed"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_reads_env_file_from_process_substitution_and_stdin() {
+    let home = tempdir().expect("home");
+    let project = tempdir().expect("project");
+    // The writer is slow, as `op inject` and `sops` are: the read has to wait for it.
+    for script in [
+        r#"exec "$HYP" run --no-pty --env-file <(sleep 1; echo PORT=4321) -- sh -c 'printf %s "$PORT"'"#,
+        r#"(sleep 1; echo PORT=4321) | "$HYP" run --no-pty --env-file /dev/stdin -- sh -c 'printf %s "$PORT"'"#,
+    ] {
+        let out = Command::new("bash")
+            .args(["-c", script])
+            .current_dir(project.path())
+            .env("HYP", hyperion_bin())
+            .env("HYPERION_HOME", home.path())
+            .env(DISABLE_KEYRING_ENV, "1")
+            .env(NO_POPUP_ENV, "1")
+            .output()
+            .expect("run bash");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "4321", "{stderr}");
+    }
 }

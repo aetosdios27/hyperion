@@ -1,20 +1,23 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    CompositeVault, DefaultsConfig, EncryptedFileVault, ExpiryCheckingVault, FallbackVault,
-    GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine,
-    PolicyPreset, SecretExpiryStore, SecretValue, SecretVault, env_key_to_ghost_placeholder,
-    extract_ghost_pg_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv,
+    CompositeVault, DefaultsConfig, DotenvEntry, EncryptedFileVault, ExpiryCheckingVault,
+    FallbackVault, GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault,
+    PolicyEngine, PolicyPreset, SecretExpiryStore, SecretValue, SecretVault,
+    env_key_to_ghost_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv_entries,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
-use crate::env_cmd::classify;
+use crate::dotenv::{SourceLine, describe_parse_error, ghost_reference};
+use crate::env_cmd::{Classification, classify};
+use crate::plain::{Candidate, ValueShape};
+use crate::reveal::controlling_terminal;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
@@ -269,8 +272,6 @@ pub fn is_daemon_lock_held(dir: &Path, port: u16) -> bool {
 
 /// Reads `<dir>/control-<port>.token` (bounded to 256 bytes, trimmed, zeroized).
 pub fn read_control_token(dir: &Path, port: u16) -> Result<Option<Zeroizing<String>>> {
-    use std::io::Read as _;
-
     let path = control_token_path(dir, port);
     let file = match fs::File::open(&path) {
         Ok(f) => f,
@@ -578,8 +579,8 @@ fn enforce_file_0600(path: &Path) -> Result<()> {
 pub type GhostEnvBindings = Vec<(String, String)>;
 
 /// Environment variable name to plaintext value, for `.env` assignments that
-/// [`crate::env_cmd::classify`] calls non-secret config (`PORT=3000`). `hyperion run` passes
-/// these to the child as-is so config keeps working.
+/// [`crate::env_cmd::classify`] calls unambiguous config (`PORT=3000`) or a human confirmed
+/// (see [`crate::plain`]). `hyperion run` passes these to the child as-is.
 pub type ConfigEnvVars = Vec<(String, SecretValue)>;
 
 /// Outcome of loading `.env` secrets (explicit `--env-file` or auto-detected `./.env` / `./.env.local`).
@@ -591,14 +592,39 @@ pub struct LoadedEnvVault {
     /// Path of the auto-loaded dotenv file (`./.env` or `./.env.local`) when loaded without `--env-file`.
     pub auto_loaded_dotenv: Option<PathBuf>,
     /// Non-fatal single-line warning when an auto-detected dotenv file could not be loaded.
-    pub auto_dotenv_warning: Option<String>,
+    pub auto_dotenv_warning: Option<AutoDotenvWarning>,
+    /// Where each binding that came from a dotenv file was assigned, by env var name.
+    pub sources: EnvSources,
+    /// `.env.<name>` files left out because there was nothing to auto-load and no `--env-file`.
+    pub unloaded_variants: Vec<String>,
+}
+
+/// Env var name to the dotenv line that bound it.
+pub type EnvSources = std::collections::HashMap<String, SourceLine>;
+
+/// Why an auto-detected dotenv file was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDotenvWarning {
+    pub file: PathBuf,
+    /// `file:line: ...` where known; never a value or raw line.
+    pub reason: String,
+}
+
+/// How a load treats values that are plain only if a human says so.
+#[derive(Debug, Clone, Copy)]
+pub struct PlainPolicy<'a> {
+    /// Where earlier answers are kept.
+    pub data_dir: &'a Path,
+    /// Ask about the undecided ones. Off for commands that never hand plain values to anyone.
+    pub may_ask: bool,
 }
 
 /// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
 ///
 /// Each plaintext value goes through [`crate::env_cmd::classify`]: secrets stay strictly in
 /// zeroized RAM for the session behind `HYP_GHOST_*` placeholders and are never written to
-/// disk, while non-secret config is returned as plaintext. Returns
+/// disk, while unambiguous config is returned as plaintext. Anything a human would have to
+/// confirm is ghosted. Returns
 /// `(composite_vault, env_var_to_placeholder_bindings, config_env_vars)`.
 pub fn load_env_file_vault(
     env_files: &[PathBuf],
@@ -612,9 +638,13 @@ pub fn load_env_file_vault(
         return Ok((std::sync::Arc::from(base_vault), Vec::new(), Vec::new()));
     }
 
-    let (ephemeral, bindings, config_env) = stage_env_files(env_files)?;
-    let composite = CompositeVault::new(ephemeral, base_vault);
-    Ok((std::sync::Arc::new(composite), bindings, config_env))
+    let staged = stage_env_files(env_files, DotenvSource::Explicit, None)?;
+    let composite = CompositeVault::new(staged.vault, base_vault);
+    Ok((
+        std::sync::Arc::new(composite),
+        staged.bindings,
+        staged.config_env,
+    ))
 }
 
 /// Like [`load_env_file_vault`], but when `env_files` is empty and `no_env_file` is `false`,
@@ -627,60 +657,67 @@ pub fn load_env_file_vault_with_auto(
     env_files: &[PathBuf],
     no_env_file: bool,
     base_vault: Box<dyn SecretVault>,
+    plain: PlainPolicy<'_>,
 ) -> Result<LoadedEnvVault> {
-    if !env_files.is_empty() {
-        let (vault, bindings, config_env) = load_env_file_vault(env_files, base_vault)?;
-        return Ok(LoadedEnvVault {
-            vault,
-            bindings,
-            config_env,
-            auto_loaded_dotenv: None,
-            auto_dotenv_warning: None,
-        });
-    }
-
-    if !no_env_file {
-        let candidate = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|path| path.is_file());
-        if let Some(auto_path) = candidate {
-            match stage_env_files(std::slice::from_ref(&auto_path)) {
-                Ok((ephemeral, bindings, config_env)) => {
-                    if !bindings.is_empty() || !config_env.is_empty() {
-                        let composite = CompositeVault::new(ephemeral, base_vault);
-                        return Ok(LoadedEnvVault {
-                            vault: std::sync::Arc::new(composite),
-                            bindings,
-                            config_env,
-                            auto_loaded_dotenv: Some(auto_path),
-                            auto_dotenv_warning: None,
-                        });
-                    }
-                }
-                Err(err) => {
-                    // Use the root cause (e.g. EnvFileError or io::Error), which never contains
-                    // secret values or raw line contents.
-                    let reason = err.root_cause().to_string().replace(['\r', '\n'], " ");
-                    return Ok(LoadedEnvVault {
-                        vault: std::sync::Arc::from(base_vault),
-                        bindings: Vec::new(),
-                        config_env: Vec::new(),
-                        auto_loaded_dotenv: None,
-                        auto_dotenv_warning: Some(reason),
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(LoadedEnvVault {
+    let nothing_loaded = |base_vault: Box<dyn SecretVault>| LoadedEnvVault {
         vault: std::sync::Arc::from(base_vault),
         bindings: Vec::new(),
         config_env: Vec::new(),
         auto_loaded_dotenv: None,
         auto_dotenv_warning: None,
-    })
+        sources: EnvSources::new(),
+        unloaded_variants: Vec::new(),
+    };
+    let loaded = |staged: StagedEnv, base_vault: Box<dyn SecretVault>, auto: Option<PathBuf>| {
+        LoadedEnvVault {
+            vault: std::sync::Arc::new(CompositeVault::new(staged.vault, base_vault)),
+            bindings: staged.bindings,
+            config_env: staged.config_env,
+            auto_loaded_dotenv: auto,
+            auto_dotenv_warning: None,
+            sources: staged.sources,
+            unloaded_variants: Vec::new(),
+        }
+    };
+
+    if !env_files.is_empty() {
+        let staged = stage_env_files(env_files, DotenvSource::Explicit, Some(plain))?;
+        return Ok(loaded(staged, base_vault, None));
+    }
+    if no_env_file {
+        return Ok(nothing_loaded(base_vault));
+    }
+
+    let cwd = Path::new(".");
+    let Some(auto_path) = crate::dotenv::auto_dotenv(cwd).map(PathBuf::from) else {
+        // Never guess an environment; say which files were left out instead.
+        return Ok(LoadedEnvVault {
+            unloaded_variants: crate::dotenv::variant_dotenvs(cwd),
+            ..nothing_loaded(base_vault)
+        });
+    };
+    match stage_env_files(
+        std::slice::from_ref(&auto_path),
+        DotenvSource::RegularFile,
+        Some(plain),
+    ) {
+        Ok(staged) if staged.bindings.is_empty() && staged.config_env.is_empty() => {
+            Ok(nothing_loaded(base_vault))
+        }
+        Ok(staged) => Ok(loaded(staged, base_vault, Some(auto_path))),
+        Err(err) => {
+            // The root cause is an io::Error or a located message from `stage_env_files`,
+            // neither of which contains secret values or raw line contents.
+            let reason = err.root_cause().to_string().replace(['\r', '\n'], " ");
+            Ok(LoadedEnvVault {
+                auto_dotenv_warning: Some(AutoDotenvWarning {
+                    file: auto_path,
+                    reason,
+                }),
+                ..nothing_loaded(base_vault)
+            })
+        }
+    }
 }
 
 /// Returns `true` for environment variables managed by Hyperion itself to enforce proxy
@@ -706,14 +743,85 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
     ) || upper.starts_with("HYPERION_")
 }
 
+/// What a dotenv path may point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DotenvSource {
+    /// A regular file: auto-detected dotenv files, and every file `hyp env` inspects or
+    /// rewrites.
+    RegularFile,
+    /// A path the user passed as `--env-file`: also a pipe (`<(op inject ...)`) or a character
+    /// device (`/dev/stdin`).
+    Explicit,
+}
+
+impl DotenvSource {
+    fn accepts(self, kind: fs::FileType) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if self == Self::Explicit && (kind.is_fifo() || kind.is_char_device()) {
+                return true;
+            }
+        }
+        kind.is_file()
+    }
+
+    fn expected(self) -> &'static str {
+        match self {
+            Self::RegularFile => "a regular file",
+            Self::Explicit => "a regular file, pipe or character device",
+        }
+    }
+}
+
+pub(crate) fn read_dotenv_file(
+    file: fs::File,
+    path: &Path,
+    source: DotenvSource,
+) -> Result<Zeroizing<String>> {
+    const MAX_DOTENV_BYTES: usize = 4 * 1024 * 1024;
+
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect dotenv file {}", path.display()))?;
+    if !source.accepts(metadata.file_type()) {
+        bail!(
+            "dotenv file {} must be {}",
+            path.display(),
+            source.expected()
+        );
+    }
+
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_DOTENV_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read dotenv file {}", path.display()))?;
+    if raw.len() > MAX_DOTENV_BYTES {
+        bail!("dotenv file {} exceeds the 4 MiB limit", path.display());
+    }
+    let content = std::str::from_utf8(&raw)
+        .with_context(|| format!("dotenv file {} is not valid UTF-8", path.display()))?;
+    Ok(Zeroizing::new(content.to_owned()))
+}
+
+struct StagedEnv {
+    vault: InMemoryVault,
+    bindings: GhostEnvBindings,
+    config_env: ConfigEnvVars,
+    sources: EnvSources,
+}
+
 fn stage_env_files(
     env_files: &[PathBuf],
-) -> Result<(InMemoryVault, GhostEnvBindings, ConfigEnvVars)> {
+    source_kind: DotenvSource,
+    plain: Option<PlainPolicy<'_>>,
+) -> Result<StagedEnv> {
     enum StagedEntry {
         Ghost(String),
-        Plaintext {
-            placeholder: String,
+        Hidden {
             secret: SecretValue,
+            /// `Some` if a human may make it plain; `true` if it is suggested as config.
+            confirmable: Option<bool>,
         },
         Config(SecretValue),
     }
@@ -721,46 +829,94 @@ fn stage_env_files(
     let mut ordered_keys: Vec<String> = Vec::new();
     let mut final_entries: std::collections::HashMap<String, StagedEntry> =
         std::collections::HashMap::new();
+    let mut sources = EnvSources::new();
 
     for path in env_files {
-        let raw = Zeroizing::new(
-            fs::read_to_string(path)
-                .with_context(|| format!("failed to read --env-file {}", path.display()))?,
-        );
-        let parsed = parse_dotenv(&raw)
-            .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        if source_kind == DotenvSource::RegularFile {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Opening a FIFO without this flag can block before we can check its type. An
+            // explicit pipe must block, so a slow writer is waited for rather than cut off.
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("failed to read --env-file {}", path.display()))?;
+        let raw = read_dotenv_file(file, path, source_kind)?;
+        let parsed = parse_dotenv_entries(&raw).map_err(|err| {
+            anyhow::anyhow!(describe_parse_error(path, &err))
+                .context(format!("failed to parse --env-file {}", path.display()))
+        })?;
 
-        for (env_key, secret) in parsed {
+        for DotenvEntry {
+            key: env_key,
+            value: secret,
+            line,
+        } in parsed
+        {
             if is_hyperion_managed_env_var(&env_key) {
                 // Never allow `.env` to override Hyperion's proxy, NO_PROXY, or CA trust vars.
                 continue;
             }
-            let entry = if is_valid_placeholder(secret.expose()) {
-                StagedEntry::Ghost(secret.expose().to_owned())
-            } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(secret.expose()) {
-                StagedEntry::Ghost(pg_placeholder)
-            } else if classify(&env_key, secret.expose()).is_positive_config() {
-                // Only pass values through as plaintext config when we have positive evidence
-                // (known non-secret setting or safe public prefix without credential signals).
-                // Unrecognized keys stay ghosted (fail-closed) so credentials like `SESSION=<hex>`
-                // are never handed to the child in plaintext.
-                StagedEntry::Config(secret)
+            let source = SourceLine {
+                file: path.clone(),
+                line,
+            };
+            // Only unambiguous config passes through on the classifier's word. Everything else,
+            // including a door code that looks like a small number, is ghosted unless a human
+            // has confirmed it (fail-closed).
+            let entry = if let Some(placeholder) = ghost_reference(secret.expose()) {
+                StagedEntry::Ghost(placeholder)
             } else {
-                let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
-                    format!(
-                        "cannot map env key '{env_key}' from {} to a valid HYP_GHOST_* placeholder",
-                        path.display()
-                    )
-                })?;
-                StagedEntry::Plaintext {
-                    placeholder,
-                    secret,
+                match classify(&env_key, secret.expose()) {
+                    Classification::Config(_) => StagedEntry::Config(secret),
+                    class => StagedEntry::Hidden {
+                        secret,
+                        confirmable: match class {
+                            Classification::Suggested(_) => Some(true),
+                            Classification::Unknown => Some(false),
+                            Classification::Secret(_) | Classification::Config(_) => None,
+                        },
+                    },
                 }
             };
             if !final_entries.contains_key(&env_key) {
                 ordered_keys.push(env_key.clone());
             }
+            sources.insert(env_key.clone(), source);
             final_entries.insert(env_key, entry);
+        }
+    }
+
+    if let Some(policy) = plain {
+        let candidates: Vec<(Candidate, bool)> = ordered_keys
+            .iter()
+            .filter_map(|key| match final_entries.get(key) {
+                Some(StagedEntry::Hidden {
+                    secret,
+                    confirmable: Some(suggested),
+                }) => Some((
+                    Candidate {
+                        file: sources.get(key)?.file.clone(),
+                        key: key.clone(),
+                        shape: ValueShape::of(secret.expose()),
+                    },
+                    *suggested,
+                )),
+                _ => None,
+            })
+            .collect();
+        for key in crate::plain::resolve(
+            policy.data_dir,
+            policy.may_ask,
+            &candidates,
+            controlling_terminal,
+        ) {
+            if let Some(StagedEntry::Hidden { secret, .. }) = final_entries.remove(&key) {
+                final_entries.insert(key, StagedEntry::Config(secret));
+            }
         }
     }
 
@@ -790,19 +946,23 @@ fn stage_env_files(
             StagedEntry::Config(value) => {
                 config_env.push((env_key, value));
             }
-            StagedEntry::Plaintext {
-                placeholder,
-                secret,
-            } => {
+            StagedEntry::Hidden { secret, .. } => {
+                let at = sources
+                    .get(&env_key)
+                    .map(|source| format!("{source}: {env_key}: "))
+                    .unwrap_or_default();
+                let placeholder = env_key_to_ghost_placeholder(&env_key).map_err(|_| {
+                    anyhow::anyhow!("{at}cannot map this key to a valid HYP_GHOST_* placeholder")
+                })?;
                 if ghost_placeholders.contains(&placeholder) {
                     bail!(
-                        "placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"
+                        "{at}placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"
                     );
                 }
                 match ephemeral.get(&placeholder) {
                     Ok(existing) if existing != secret => {
                         bail!(
-                            "placeholder conflict for {placeholder}: multiple env keys map to {placeholder} with different values"
+                            "{at}placeholder conflict for {placeholder}: multiple env keys map to {placeholder} with different values"
                         );
                     }
                     Ok(_) | Err(hyperion_core::VaultError::NotFound { .. }) => {}
@@ -820,7 +980,12 @@ fn stage_env_files(
         }
     }
 
-    Ok((ephemeral, bindings, config_env))
+    Ok(StagedEnv {
+        vault: ephemeral,
+        bindings,
+        config_env,
+        sources,
+    })
 }
 
 /// Loaded policy engine plus metadata about the source config and active presets.
@@ -1000,6 +1165,16 @@ fn merge_lease_host_scopes(config: &mut HyperionConfig, data_dir: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_env_files_rejects_oversized_dotenv() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(4 * 1024 * 1024 + 1).unwrap();
+        let error = stage_env_files(&[file.path().to_path_buf()], DotenvSource::Explicit, None)
+            .map(drop)
+            .expect_err("staging must reject an oversized dotenv file");
+        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
+    }
 
     #[test]
     fn resolve_data_dir_honors_hyperion_home_and_explicit_path() {

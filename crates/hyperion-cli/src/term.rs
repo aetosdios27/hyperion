@@ -5,8 +5,8 @@
 //! stream is not a terminal or `NO_COLOR` is set, so piped output stays plain text.
 
 use std::fmt::{self, Display};
-use std::io::{self, BufRead, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::io::{self, BufRead, IsTerminal as _, Write};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Style};
@@ -14,7 +14,7 @@ use hyperion_core::{
     AuditEvent, EscalationStatus, EscalationSummary, GHOST_PLACEHOLDER_PREFIX, PolicyAction,
     WsServerEvent,
 };
-use hyperion_proxy::{LEASE_AUDIT_RULE_ID, LeaseRejectReason};
+use hyperion_proxy::{LEASE_AUDIT_RULE_ID, LeaseRejectReason, SessionStats};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -242,11 +242,30 @@ pub fn agent_owns_terminal() -> bool {
     }
 }
 
-/// Reads one line from stdin without echoing it when stdin is a terminal.
+/// Refuses a terminal whose echo Hyperion cannot turn off (anything but Unix). Piped input
+/// is never echoed, so it stays allowed. Call this before prompting for a secret.
+pub fn ensure_hidden_input() -> io::Result<()> {
+    check_hidden_input(cfg!(unix), io::stdin().is_terminal())
+}
+
+fn check_hidden_input(can_disable_echo: bool, stdin_is_terminal: bool) -> io::Result<()> {
+    if stdin_is_terminal && !can_disable_echo {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "refusing to read a secret: terminal echo cannot be disabled on this platform \
+             (pipe the value in with --from-stdin)",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads one line from stdin without echoing it when stdin is a terminal, and refuses when
+/// echo cannot be disabled.
 ///
 /// Uses an RAII guard on Unix so original terminal echo settings are restored even on
 /// early errors or unwinds, and stores the secret in `Zeroizing<String>`.
 pub fn read_hidden_line() -> io::Result<Zeroizing<String>> {
+    ensure_hidden_input()?;
     let mut line = Zeroizing::new(String::new());
     #[cfg(unix)]
     {
@@ -285,25 +304,9 @@ fn bell() {
 // Live feed
 // ---------------------------------------------------------------------------------------
 
-/// Running totals for the end-of-session summary.
-#[derive(Debug, Default, Clone)]
-pub struct SessionStats {
-    pub requests: u64,
-    pub passed: u64,
-    pub denied: u64,
-    pub held_approved: u64,
-    pub held_denied: u64,
-    pub timed_out: u64,
-    pub held_cancelled: u64,
-    pub held_pending: u64,
-    pub failed: u64,
-    pub ghost_swaps: u64,
-    pub tunnels_refused: u64,
-}
-
-/// Background task rendering live proxy events and collecting session stats.
+/// Background task rendering live proxy events. Session totals are counted by the proxy, not
+/// here: this subscriber may lag and lose events.
 pub struct Feed {
-    stats: Arc<Mutex<SessionStats>>,
     task: JoinHandle<()>,
 }
 
@@ -347,20 +350,12 @@ impl Feed {
         data_dir: std::path::PathBuf,
         verbose: bool,
     ) -> Self {
-        let stats = Arc::new(Mutex::new(SessionStats::default()));
-        let task_stats = Arc::clone(&stats);
         let task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(event) => handle_event(
-                        &event,
-                        &base_url,
-                        &control_url,
-                        surface,
-                        &data_dir,
-                        verbose,
-                        &task_stats,
-                    ),
+                    Ok(event) => {
+                        handle_event(&event, &base_url, &control_url, surface, &data_dir, verbose)
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         if surface != crate::popup::ResolvedSurface::Terminal
                             && !agent_owns_terminal()
@@ -376,15 +371,14 @@ impl Feed {
                 }
             }
         });
-        Self { stats, task }
+        Self { task }
     }
 
     /// Lets the feed drain events still in flight (bounded), then stops it.
-    pub async fn finish(mut self, drain: Duration) -> SessionStats {
+    pub async fn finish(mut self, drain: Duration) {
         if tokio::time::timeout(drain, &mut self.task).await.is_err() {
             self.task.abort();
         }
-        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
 
@@ -395,13 +389,9 @@ fn handle_event(
     surface: crate::popup::ResolvedSurface,
     data_dir: &std::path::Path,
     verbose: bool,
-    stats: &Mutex<SessionStats>,
 ) {
     let line = match event {
-        WsServerEvent::AuditEvent { event } => {
-            let Ok(mut s) = stats.lock() else { return };
-            render_audit(event, &mut s)
-        }
+        WsServerEvent::AuditEvent { event } => render_audit(event),
         WsServerEvent::EscalationCreated { escalation } => {
             // The PTY owns escalation output even while switching terminal modes.
             if surface == crate::popup::ResolvedSurface::Terminal {
@@ -683,11 +673,11 @@ fn latency_cell(ms: Option<u64>) -> Option<Cell> {
     ms.map(|ms| Cell::new(DIM, duration_ms(ms)).droppable())
 }
 
-fn render_audit(ev: &AuditEvent, s: &mut SessionStats) -> Option<String> {
-    render_audit_with_width(ev, s, term_width())
+fn render_audit(ev: &AuditEvent) -> Option<String> {
+    render_audit_with_width(ev, term_width())
 }
 
-fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -> Option<String> {
+fn render_audit_with_width(ev: &AuditEvent, cols: usize) -> Option<String> {
     let row = |style: Style, symbol: &str, path: &str, cells: Vec<Cell>| {
         let method = if ev.method == "CONNECT" {
             "TUNNEL"
@@ -710,23 +700,16 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         if ev.action != PolicyAction::Deny {
             return None;
         }
-        s.tunnels_refused += 1;
         let refused = Cell::new(ERR, "refused · not TLS or HTTP");
         return row(ERR, SYM_DENY, "", vec![refused]);
     }
 
-    s.requests += 1;
     let tail = latency_cell(ev.latency_ms)
         .into_iter()
         .chain(ghosts_cell(&ev.ghost_placeholders));
 
     // Before the escalation branch: a lease revoked mid-freeze denies an approved request.
     if ev.action == PolicyAction::Deny && ev.rule_id.as_deref() == Some(LEASE_AUDIT_RULE_ID) {
-        if ev.escalation_id.is_some() || ev.escalation_status.is_some() {
-            s.held_denied += 1;
-        } else {
-            s.denied += 1;
-        }
         let reason = ev
             .error
             .as_deref()
@@ -743,8 +726,6 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
     if let Some(esc) = ev.escalation_status {
         let (style, symbol, mut cells) = match esc {
             EscalationStatus::Approved | EscalationStatus::EditedAndApproved => {
-                s.held_approved += 1;
-                s.ghost_swaps += ev.ghost_placeholders.len() as u64;
                 let word = if esc == EscalationStatus::Approved {
                     "approved"
                 } else {
@@ -757,47 +738,26 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
                 ];
                 (OK, SYM_OK, cells)
             }
-            EscalationStatus::Denied => {
-                s.held_denied += 1;
-                (ERR, SYM_DENY, vec![Cell::new(ERR, "denied by reviewer")])
-            }
-            EscalationStatus::TimedOut => {
-                s.timed_out += 1;
-                (
-                    ERR,
-                    SYM_DENY,
-                    vec![Cell::new(ERR, "timed out · no decision")],
-                )
-            }
-            EscalationStatus::Cancelled => {
-                s.held_cancelled += 1;
-                (
-                    ERR,
-                    SYM_DENY,
-                    vec![Cell::new(WARN, "cancelled · agent disconnected")],
-                )
-            }
-            EscalationStatus::Pending => {
-                s.held_pending += 1;
-                (WARN, SYM_FROZEN, vec![Cell::new(WARN, "pending")])
-            }
+            EscalationStatus::Denied => (ERR, SYM_DENY, vec![Cell::new(ERR, "denied by reviewer")]),
+            EscalationStatus::TimedOut => (
+                ERR,
+                SYM_DENY,
+                vec![Cell::new(ERR, "timed out · no decision")],
+            ),
+            EscalationStatus::Cancelled => (
+                ERR,
+                SYM_DENY,
+                vec![Cell::new(WARN, "cancelled · agent disconnected")],
+            ),
+            EscalationStatus::Pending => (WARN, SYM_FROZEN, vec![Cell::new(WARN, "pending")]),
         };
         cells.extend(tail);
         return row(style, symbol, &ev.path, cells);
     }
 
-    if ev.action == PolicyAction::Allow
-        && (ev.error.is_none() || matches!(ev.status_code, Some(502 | 504)))
-    {
-        // An upstream failure can follow a successful substitution, including on a
-        // WebSocket upgrade. Count the injected ghosts from the in-flight audit event.
-        s.ghost_swaps += ev.ghost_placeholders.len() as u64;
-    }
-
     let mut cells = vec![status_cell(ev.status_code)];
     match ev.action {
         PolicyAction::Deny => {
-            s.denied += 1;
             let reason = match (&ev.rule_id, ev.error.as_deref()) {
                 (Some(rule), _) => format!("denied by policy · {rule}"),
                 (None, None | Some(POLICY_DENY_MESSAGE)) => {
@@ -812,7 +772,6 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         }
         PolicyAction::Freeze => {
             // Freeze that failed before an escalation existed (e.g. queue full).
-            s.denied += 1;
             let err = ev.error.as_deref().unwrap_or("escalation failed");
             cells.push(Cell::new(ERR, err));
             cells.extend(tail);
@@ -820,13 +779,11 @@ fn render_audit_with_width(ev: &AuditEvent, s: &mut SessionStats, cols: usize) -
         }
         PolicyAction::Allow => match &ev.error {
             Some(err) => {
-                s.failed += 1;
                 cells.push(Cell::new(WARN, err));
                 cells.extend(tail);
                 row(WARN, SYM_WARN, &ev.path, cells)
             }
             None => {
-                s.passed += 1;
                 cells.extend(tail);
                 row(OK, SYM_OK, &ev.path, cells)
             }
@@ -1048,56 +1005,25 @@ mod tests {
     }
 
     #[test]
-    fn stats_track_each_outcome() {
-        let mut s = SessionStats::default();
-        assert!(render_audit(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s).is_some());
-        assert!(render_audit(&audit(PolicyAction::Deny, "POST", Some(403)), &mut s).is_some());
-
-        let mut approved = audit(PolicyAction::Freeze, "POST", Some(200));
-        approved.escalation_status = Some(EscalationStatus::Approved);
-        assert!(render_audit(&approved, &mut s).is_some());
-
-        let mut cancelled = audit(PolicyAction::Freeze, "POST", None);
-        cancelled.escalation_status = Some(EscalationStatus::Cancelled);
-        assert!(render_audit(&cancelled, &mut s).is_some());
-
-        // Allowed CONNECT tunnels are not rendered or counted; refused ones are.
-        assert!(render_audit(&audit(PolicyAction::Allow, "CONNECT", None), &mut s).is_none());
-        assert!(render_audit(&audit(PolicyAction::Deny, "CONNECT", None), &mut s).is_some());
-
-        assert_eq!(s.requests, 4);
-        assert_eq!(s.passed, 1);
-        assert_eq!(s.held_approved, 1);
-        assert_eq!(s.denied, 1);
-        assert_eq!(s.held_cancelled, 1);
-        assert_eq!(s.ghost_swaps, 2);
-        assert_eq!(s.tunnels_refused, 1);
+    fn a_terminal_with_uncontrollable_echo_is_refused() {
+        let err = check_hidden_input(false, true).expect_err("must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("--from-stdin"), "{err}");
+        for (can_disable_echo, stdin_is_terminal) in [(false, false), (true, true), (true, false)] {
+            check_hidden_input(can_disable_echo, stdin_is_terminal).expect("allowed");
+        }
     }
 
     #[test]
-    fn stats_count_ghost_swaps_on_failed_websocket_handshakes() {
-        let mut stats = SessionStats::default();
-        let mut failed = audit(PolicyAction::Allow, "GET", Some(502));
-        failed.error = Some("WebSocket handshake failed".to_owned());
-        render_audit(&failed, &mut stats);
-        assert_eq!(stats.failed, 1);
-        assert_eq!(stats.ghost_swaps, 1);
-
-        let mut denied = audit(PolicyAction::Allow, "GET", Some(403));
-        denied.error = Some("ghost substitution failed closed".to_owned());
-        render_audit(&denied, &mut stats);
-        assert_eq!(
-            stats.ghost_swaps, 1,
-            "a substitution error never injected the placeholder"
-        );
+    fn only_refused_tunnels_render() {
+        assert!(render_audit(&audit(PolicyAction::Allow, "CONNECT", None)).is_none());
+        assert!(render_audit(&audit(PolicyAction::Deny, "CONNECT", None)).is_some());
     }
 
     #[test]
     fn rendered_lines_never_contain_raw_placeholder_prefix_noise() {
-        let mut s = SessionStats::default();
-        let line =
-            render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), &mut s, 100)
-                .expect("rendered");
+        let line = render_audit_with_width(&audit(PolicyAction::Allow, "GET", Some(200)), 100)
+            .expect("rendered");
         assert!(line.contains("↦ DEMO"));
         assert!(line.contains("api.example.com/v1/things"));
         assert!(!line.contains(":443"));
@@ -1105,28 +1031,25 @@ mod tests {
 
     #[test]
     fn lease_denials_render_as_lease_even_after_an_approved_freeze() {
-        let mut s = SessionStats::default();
         let mut ev = audit(PolicyAction::Deny, "POST", Some(403));
         ev.rule_id = Some(LEASE_AUDIT_RULE_ID.to_owned());
         ev.error = Some(
             hyperion_proxy::LeaseRejection {
                 lease_id: Some("lease_1".to_owned()),
                 reason: LeaseRejectReason::ScopeMismatch,
+                detail: None,
             }
             .audit_message(),
         );
         ev.lease_id = Some("lease_1".to_owned());
-        let line = render_audit_with_width(&ev, &mut s, 200).expect("rendered");
+        let line = render_audit_with_width(&ev, 200).expect("rendered");
         assert!(line.contains("lease · request is outside the capability lease's scopes"));
         assert!(!line.contains("denied by policy"));
 
         ev.escalation_status = Some(EscalationStatus::Approved);
-        let line = render_audit_with_width(&ev, &mut s, 100).expect("rendered");
+        let line = render_audit_with_width(&ev, 100).expect("rendered");
         assert!(line.contains("lease ·"), "{line}");
         assert!(!line.contains("approved"), "{line}");
-        assert_eq!(s.denied, 1);
-        assert_eq!(s.held_denied, 1);
-        assert_eq!(s.held_approved, 0);
     }
 
     #[test]
@@ -1288,8 +1211,7 @@ mod tests {
                 denied.path = "/appdb/drop_table".to_owned();
                 denied.escalation_status = Some(EscalationStatus::Denied);
                 denied.ghost_placeholders = vec!["HYP_GHOST_DATABASE_URL".to_owned()];
-                let line = render_audit_with_width(&denied, &mut SessionStats::default(), cols)
-                    .expect("rendered");
+                let line = render_audit_with_width(&denied, cols).expect("rendered");
                 assert_fits(&line, cols);
                 let text = visible(&line);
                 assert!(text.contains("denied by reviewer"), "{cols}: {text}");
@@ -1306,14 +1228,12 @@ mod tests {
             failed.host = LONG_HOST.to_owned();
             failed.path = format!("/{}", "segment/".repeat(40));
             failed.error = Some(format!("upstream failed:\n\u{1b}[2J{}", "漢".repeat(200)));
-            let line = render_audit_with_width(&failed, &mut SessionStats::default(), cols)
-                .expect("rendered");
+            let line = render_audit_with_width(&failed, cols).expect("rendered");
             assert_fits(&line, cols);
             assert!(!line.contains("\u{1b}[2J"));
 
             let refused = audit(PolicyAction::Deny, "CONNECT", None);
-            let line = render_audit_with_width(&refused, &mut SessionStats::default(), cols)
-                .expect("rendered");
+            let line = render_audit_with_width(&refused, cols).expect("rendered");
             assert_fits(&line, cols);
         }
     }

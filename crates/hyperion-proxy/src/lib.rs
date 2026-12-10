@@ -17,6 +17,7 @@ pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 pub mod redis_proxy;
+mod session;
 mod spend;
 pub mod ssh_agent;
 
@@ -55,11 +56,12 @@ pub use notify::{
 };
 pub use pg_proxy::{PgProxyConfig, PgProxyHandle, start_pg_proxy};
 pub use proxy::{
-    DaemonConfig, HyperionDaemon, HyperionProxyHandler, ProxyShared, StreamingRedactorBody,
-    build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
+    DaemonConfig, HyperionDaemon, HyperionProxyHandler, OUTPUT_CLAMPED_HEADER, ProxyShared,
+    StreamingRedactorBody, build_client_tls_config_for_ca, start_doctor_echo_server, start_proxy,
     start_proxy_with_connector, start_proxy_with_tls_config,
 };
 pub use redis_proxy::{RedisProxyConfig, RedisProxyHandle, start_redis_proxy};
+pub use session::SessionStats;
 pub use ssh_agent::{
     SSH_AGENT_DENIED_RULE_ID, SSH_AGENT_SIGN_RULE_ID, SSH_SIGN_METHOD, SshAgentProxyConfig,
     SshAgentProxyHandle, start_ssh_agent_proxy,

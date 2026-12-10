@@ -9,6 +9,7 @@ use hyperion_proxy::{CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, CA_L
 
 use crate::cli::UninstallArgs;
 use crate::hydrate_cmd::SECRET_EXPIRIES_FILENAME;
+use crate::plain::{PLAIN_DECISIONS_FILENAME, PLAIN_DECISIONS_LOCK_FILENAME};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, CONTROL_TOKEN_PREFIX, CONTROL_TOKEN_SUFFIX,
     DAEMON_LIVENESS_LOCK_FILENAME, DISABLE_KEYRING_ENV, KEYRING_SERVICE_NAME, VAULT_FILE_FILENAME,
@@ -27,6 +28,8 @@ const DATA_FILES: &[&str] = &[
     CA_LOCK_FILENAME,
     TRUSTED_POLICIES_FILENAME,
     DAEMON_LIVENESS_LOCK_FILENAME,
+    PLAIN_DECISIONS_FILENAME,
+    PLAIN_DECISIONS_LOCK_FILENAME,
     "vault.lock",
     "keyring.lock",
 ];
@@ -173,9 +176,10 @@ fn is_data_file(name: &str, keep_vault: bool) -> bool {
     CA_FILES.contains(&name)
         || DATA_FILES.contains(&name)
         || (!keep_vault && (VAULT_FILES.contains(&name) || is_vault_temp_file(name)))
-        || name
-            .strip_prefix(AUDIT_DB_FILENAME)
-            .is_some_and(|suffix| matches!(suffix, "" | "-wal" | "-shm" | "-journal"))
+        || name.strip_prefix(AUDIT_DB_FILENAME).is_some_and(|suffix| {
+            matches!(suffix, "" | "-wal" | "-shm" | "-journal")
+                || (suffix.starts_with(".holder-") && suffix.ends_with(".lock"))
+        })
         || name
             .strip_prefix(CONTROL_TOKEN_PREFIX)
             .is_some_and(|suffix| {
@@ -189,7 +193,10 @@ fn is_data_temp_file(name: &str) -> bool {
         return pid.parse::<u32>().is_ok();
     }
     temp_file_parts(name).is_some_and(|(stem, suffix)| {
-        stem == TRUSTED_POLICIES_FILENAME && suffix.parse::<u32>().is_ok()
+        (stem == TRUSTED_POLICIES_FILENAME && suffix.parse::<u32>().is_ok())
+            || (stem == PLAIN_DECISIONS_FILENAME
+                && suffix.len() == 12
+                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
     })
 }
 
@@ -1064,8 +1071,12 @@ mod tests {
             "audit.db-shm",
             "audit.db-wal",
             "audit.db-journal",
+            "audit.db.holder-42-0a1b.lock",
             "control-8080.lock",
             "control-8080.token",
+            PLAIN_DECISIONS_FILENAME,
+            PLAIN_DECISIONS_LOCK_FILENAME,
+            "plain-env.json.Ab12Cd34Ef56.tmp",
         ] {
             assert!(is_data_file(name, true));
         }

@@ -1858,6 +1858,7 @@ dependencies = [
  "hyperion-core",
  "rand 0.8.8",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",

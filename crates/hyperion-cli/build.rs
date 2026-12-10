@@ -33,11 +33,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=../../ui/dist");
     println!("cargo:rerun-if-changed=../../ui/dist/index.html");
 
-    if ui_dist.join("index.html").is_file() {
+    if fs::metadata(ui_dist.join("index.html")).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         let canonical = fs::canonicalize(&ui_dist)?;
         println!("cargo:rustc-env=HYPERION_UI_DIST={}", canonical.display());
         return Ok(());
     }
+
+    println!(
+        "cargo:warning=ui/dist is missing or empty: this build has no web dashboard, only a placeholder page. Run `cd ui && bun install && bun run build`, then rebuild."
+    );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let fallback_dir = out_dir.join("ui-dist-fallback");

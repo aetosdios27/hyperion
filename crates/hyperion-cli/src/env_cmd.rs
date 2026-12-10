@@ -8,15 +8,16 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::{
     DEFAULT_PG_PROXY_PORT, EnvFileError, SecretValue, SecretVault, VaultError,
     build_ghost_postgres_dsn, env_key_to_ghost_placeholder, extract_ghost_pg_placeholder,
-    is_ghost_postgres_dsn, is_valid_placeholder, parse_postgres_dsn,
+    is_ghost_postgres_dsn, is_valid_placeholder, parse_dotenv_entries, parse_postgres_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
+use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvPlainArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
-use crate::reveal::{confirm_reveal, controlling_terminal};
-use crate::storage::open_vault;
+use crate::plain::{Candidate, Choices, ValueShape};
+use crate::reveal::{ask_yes_no, confirm_reveal, controlling_terminal};
+use crate::storage::{DotenvSource, open_vault, read_dotenv_file};
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
 
 // ---------------------------------------------------------------------------------------
@@ -25,12 +26,22 @@ use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint}
 
 /// Smart-filter verdict for one plaintext `.env` assignment, carrying the one rule that
 /// decided it.
+///
+/// Only [`Classification::Config`] is plaintext on this verdict alone. A launch (`hyp run`)
+/// ghosts everything else unless a human has confirmed it plain (see [`crate::plain`]), and so
+/// does `hyp env ghost` for [`Classification::Suggested`]. `env ghost` leaves
+/// [`Classification::Unknown`] in the file, since it rewrites only what it has a reason to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
     /// Looks like a credential: ghosted by default.
     Secret(SecretSignal),
-    /// Looks like ordinary configuration: left as plaintext by default.
+    /// Unambiguously not a credential, or confirmed by a human: plaintext on disk and in the
+    /// child.
     Config(ConfigSignal),
+    /// Looks like configuration, but a human decides: ghosted until confirmed plain.
+    Suggested(SuggestSignal),
+    /// No rule matched: left alone on disk, ghosted at launch (fail closed).
+    Unknown,
 }
 
 impl Classification {
@@ -38,13 +49,9 @@ impl Classification {
         matches!(self, Self::Secret(_))
     }
 
-    /// True only when the assignment has positive evidence of being non-secret configuration
-    /// (`KnownSetting` or `PublicPrefix`), NOT merely `NoSecretSignal`.
+    /// True only when the assignment may be plaintext without asking anyone.
     pub fn is_positive_config(self) -> bool {
-        matches!(
-            self,
-            Self::Config(ConfigSignal::KnownSetting | ConfigSignal::PublicPrefix)
-        )
+        matches!(self, Self::Config(_))
     }
 }
 
@@ -59,6 +66,9 @@ pub enum SecretSignal {
     HighEntropy,
     /// The key name marks a credential (`*_TOKEN`, `*_SECRET`, `PASSWORD`, ...).
     KeyName,
+    /// Nothing says it is a credential, and no human has said it is not. Only reported for
+    /// ghosted values; [`classify`] never returns it.
+    NotConfirmed,
 }
 
 impl SecretSignal {
@@ -68,6 +78,7 @@ impl SecretSignal {
             Self::UrlCredentials => "URL with password",
             Self::HighEntropy => "random-looking value",
             Self::KeyName => "secret-looking key name",
+            Self::NotConfirmed => "not confirmed plain",
         }
     }
 }
@@ -75,12 +86,13 @@ impl SecretSignal {
 /// Why an assignment was classified as non-secret configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSignal {
-    /// A well-known runtime setting (`PORT`, `NODE_ENV`, `RUST_LOG`, ...).
+    /// A well-known runtime setting (`PORT`, `NODE_ENV`, `RUST_LOG`, ...) with a value that
+    /// setting can take, or an OAuth `*_CLIENT_ID`.
     KnownSetting,
     /// A client-bundled public prefix (`NEXT_PUBLIC_*`, `VITE_*`, `PUBLIC_*`).
     PublicPrefix,
-    /// Neither the key name nor the value carries a secret signal.
-    NoSecretSignal,
+    /// A human confirmed it on the terminal. [`classify`] never returns it.
+    Confirmed,
 }
 
 impl ConfigSignal {
@@ -88,10 +100,23 @@ impl ConfigSignal {
         match self {
             Self::KnownSetting => "known runtime setting",
             Self::PublicPrefix => "public client variable",
-            Self::NoSecretSignal => "no secret signal in key or value",
+            Self::Confirmed => "confirmed plain",
         }
     }
 }
+
+/// Why an assignment is suggested as configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestSignal {
+    /// A common tool setting (`CI`, `NO_COLOR`, `RAILS_ENV`, ...).
+    CommonSetting,
+    /// A boolean or small integer under a key name that hints at no credential. A PIN or door
+    /// code looks the same, hence the question.
+    PlainLiteral,
+}
+
+/// Whether a value is one a named setting can take.
+type ValueCheck = fn(&str) -> bool;
 
 /// What a classification rule inspects. Key matchers see the key uppercased; value matchers
 /// see the parsed value exactly (case-sensitive).
@@ -101,7 +126,12 @@ enum Matcher {
     ValuePrefixWithTail(&'static [(&'static str, usize)]),
     ValueUrlWithPassword,
     ValueLooksRandom,
+    /// A boolean or small integer whose key name hints at no credential (see
+    /// [`is_plain_literal`] and [`key_hints_at_credential`]).
+    PlainLiteralValue,
     KeyExact(&'static [&'static str]),
+    /// `(key, accepts)`: this exact key holding a value `accepts` allows.
+    Setting(&'static [(&'static str, ValueCheck)]),
     KeyPrefix(&'static [&'static str]),
     KeySuffix(&'static [&'static str]),
     KeyContains(&'static [&'static str]),
@@ -118,7 +148,13 @@ impl Matcher {
             }),
             Self::ValueUrlWithPassword => url_has_password(value),
             Self::ValueLooksRandom => looks_random(value),
+            Self::PlainLiteralValue => {
+                is_plain_literal(value) && !key_hints_at_credential(upper_key)
+            }
             Self::KeyExact(keys) => keys.contains(&upper_key),
+            Self::Setting(settings) => settings
+                .iter()
+                .any(|(key, accepts)| *key == upper_key && accepts(value)),
             Self::KeyPrefix(prefixes) => prefixes.iter().any(|p| upper_key.starts_with(p)),
             Self::KeySuffix(suffixes) => suffixes.iter().any(|s| upper_key.ends_with(s)),
             Self::KeyContains(needles) => needles.iter().any(|n| upper_key.contains(n)),
@@ -127,7 +163,7 @@ impl Matcher {
 }
 
 /// Smart classification rules, evaluated top to bottom: the first match decides, and an
-/// assignment no rule matches is [`ConfigSignal::NoSecretSignal`]. Value rules run first so a
+/// assignment no rule matches is [`Classification::Unknown`]. Value rules run first so a
 /// credential pasted into a public or config key (`NEXT_PUBLIC_FOO=sk_live_...`,
 /// `HOST=<random token>`) is still ghosted.
 const RULES: &[(Matcher, Classification)] = &[
@@ -211,16 +247,16 @@ const RULES: &[(Matcher, Classification)] = &[
         Classification::Secret(SecretSignal::KeyName),
     ),
     (
-        Matcher::KeyExact(&[
-            "PORT",
-            "HOST",
-            "NODE_ENV",
-            "APP_ENV",
-            "RUST_LOG",
-            "LOG_LEVEL",
-            "DEBUG",
-            "TZ",
-            "LANG",
+        Matcher::Setting(&[
+            ("PORT", is_port),
+            ("HOST", is_host),
+            ("NODE_ENV", is_environment_name),
+            ("APP_ENV", is_environment_name),
+            ("RUST_LOG", is_log_filter),
+            ("LOG_LEVEL", is_log_level),
+            ("DEBUG", is_log_filter),
+            ("TZ", is_locale_or_zone),
+            ("LANG", is_locale_or_zone),
         ]),
         Classification::Config(ConfigSignal::KnownSetting),
     ),
@@ -228,7 +264,74 @@ const RULES: &[(Matcher, Classification)] = &[
         Matcher::KeyPrefix(&["NEXT_PUBLIC_", "VITE_", "PUBLIC_"]),
         Classification::Config(ConfigSignal::PublicPrefix),
     ),
+    (
+        Matcher::KeyExact(&[
+            "LC_ALL",
+            "LC_CTYPE",
+            "HOSTNAME",
+            "ENVIRONMENT",
+            "RAILS_ENV",
+            "RACK_ENV",
+            "FLASK_ENV",
+            "FLASK_DEBUG",
+            "DJANGO_DEBUG",
+            "DJANGO_SETTINGS_MODULE",
+            "RUST_BACKTRACE",
+            "LOGLEVEL",
+            "LOG_FORMAT",
+            "CI",
+            "NO_COLOR",
+            "FORCE_COLOR",
+        ]),
+        Classification::Suggested(SuggestSignal::CommonSetting),
+    ),
+    (
+        // Last, so every credential rule above has already had its say.
+        Matcher::PlainLiteralValue,
+        Classification::Suggested(SuggestSignal::PlainLiteral),
+    ),
 ];
+
+/// A non-empty value of at most `max` bytes, all alphanumeric or in `punctuation`.
+fn is_made_of(value: &str, max: usize, punctuation: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+}
+
+fn is_port(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u16>().is_ok()
+}
+
+fn is_host(value: &str) -> bool {
+    is_made_of(value, 253, b".-_:[]*")
+}
+
+/// `development`, `staging`, `e2e`: a short name with at least one letter.
+fn is_environment_name(value: &str) -> bool {
+    is_made_of(value, 32, b"-_") && value.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// `RUST_LOG` directives and `DEBUG` namespaces (`info,tower=debug`, `express:*`, `1`).
+fn is_log_filter(value: &str) -> bool {
+    is_made_of(value, 256, b"_-:=,.*/ []{}")
+}
+
+fn is_log_level(value: &str) -> bool {
+    const LEVELS: &[&str] = &[
+        "all", "trace", "silly", "debug", "verbose", "http", "info", "notice", "warn", "warning",
+        "error", "err", "critical", "crit", "fatal", "silent", "off", "none",
+    ];
+    LEVELS.iter().any(|level| value.eq_ignore_ascii_case(level))
+        || matches!(value.as_bytes(), [b'0'..=b'9'])
+}
+
+/// `Europe/Berlin`, `UTC+2`, `en_US.UTF-8`.
+fn is_locale_or_zone(value: &str) -> bool {
+    is_made_of(value, 64, b"_-+/:.@,")
+}
 
 /// Classifies one plaintext `key=value` assignment with the smart default [`RULES`].
 pub fn classify(key: &str, value: &str) -> Classification {
@@ -236,10 +339,49 @@ pub fn classify(key: &str, value: &str) -> Classification {
     RULES
         .iter()
         .find(|(matcher, _)| matcher.matches(&upper_key, value))
-        .map_or(
-            Classification::Config(ConfigSignal::NoSecretSignal),
-            |(_, verdict)| *verdict,
-        )
+        .map_or(Classification::Unknown, |(_, verdict)| *verdict)
+}
+
+/// Most digits a [`is_plain_literal`] integer may have (covers every TCP port).
+const PLAIN_INTEGER_MAX_DIGITS: usize = 5;
+
+/// `true`/`false`/`yes`/`no`/`on`/`off` in any case.
+pub(crate) fn is_boolean_literal(value: &str) -> bool {
+    ["true", "false", "yes", "no", "on", "off"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// A [`is_boolean_literal`] word, or an integer of at most [`PLAIN_INTEGER_MAX_DIGITS`]
+/// digits. A leading zero (`0042`) reads as a code, not a number.
+pub(crate) fn is_plain_literal(value: &str) -> bool {
+    if is_boolean_literal(value) {
+        return true;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty()
+        && digits.len() <= PLAIN_INTEGER_MAX_DIGITS
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+}
+
+/// Words that, anywhere in a key, keep even a boolean or small number hidden.
+const CREDENTIAL_WORDS: &[&str] = &[
+    "ACCOUNT", "AUTH", "CARD", "CERT", "CODE", "COOKIE", "CRED", "DSN", "KEY", "LOGIN", "PASS",
+    "PRIVATE", "PWD", "SALT", "SECRET", "SEED", "SESSION", "SIGN", "TOKEN", "TOTP", "WEBHOOK",
+];
+/// Short words that count only at the end of a `_`-separated part (`ADMIN_PIN`, not `PING`).
+const CREDENTIAL_PART_SUFFIXES: &[&str] = &[
+    "2FA", "CVC", "CVV", "IBAN", "MFA", "OTP", "PIN", "PSK", "PW", "SSN",
+];
+
+/// Deliberately wider than the secret key-name [`RULES`]: it only decides whether a literal
+/// may be offered as config, so a false hit costs nothing but staying ghosted.
+fn key_hints_at_credential(upper_key: &str) -> bool {
+    CREDENTIAL_WORDS.iter().any(|word| upper_key.contains(word))
+        || upper_key
+            .split('_')
+            .any(|part| CREDENTIAL_PART_SUFFIXES.iter().any(|s| part.ends_with(s)))
 }
 
 /// True if `value` is a URL whose authority embeds credentials: either a non-empty password
@@ -420,15 +562,38 @@ impl GhostFilter {
     }
 
     /// Why `key=value` stays plaintext, or `None` to ghost it.
-    fn skip_reason(&self, key: &str, value: &str) -> Option<SkipReason> {
+    fn skip_reason(&self, key: &str, value: &str, choices: &Choices) -> Option<SkipReason> {
         match self {
             Self::All => None,
             Self::Only(keys) => (!keys.contains(key)).then_some(SkipReason::NotInOnly),
             Self::Skip(keys) if keys.contains(key) => Some(SkipReason::Excluded),
-            Self::Smart | Self::Skip(_) => {
-                (!classify(key, value).is_secret()).then_some(SkipReason::NonSecret)
-            }
+            Self::Smart | Self::Skip(_) => match classify(key, value) {
+                Classification::Secret(_) => None,
+                Classification::Config(_) => Some(SkipReason::NonSecret),
+                class @ (Classification::Suggested(_) | Classification::Unknown) => {
+                    match choices.answer(key, value) {
+                        Some(plain) => plain.then_some(SkipReason::ConfirmedPlain),
+                        None => (class == Classification::Unknown && !choices.knows(key))
+                            .then_some(SkipReason::NonSecret),
+                    }
+                }
+            },
         }
+    }
+
+    /// True if this filter would leave `key=value` to a human who has not answered yet.
+    fn needs_answer(&self, key: &str, value: &str, choices: &Choices) -> bool {
+        match self {
+            Self::All | Self::Only(_) => return false,
+            Self::Skip(keys) if keys.contains(key) => return false,
+            Self::Smart | Self::Skip(_) => {}
+        }
+        choices.answer(key, value).is_none()
+            && match classify(key, value) {
+                Classification::Suggested(_) => true,
+                Classification::Unknown => choices.knows(key),
+                Classification::Secret(_) | Classification::Config(_) => false,
+            }
     }
 
     /// The flag and keys the user named explicitly. Every one must be set in the file, so a
@@ -445,8 +610,10 @@ impl GhostFilter {
 /// Why `hyp env ghost` left a plaintext assignment untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
-    /// Smart filtering classified it as non-secret configuration.
+    /// Smart filtering found no reason to ghost it.
     NonSecret,
+    /// A human confirmed it as config.
+    ConfirmedPlain,
     /// Named in `--skip`.
     Excluded,
     /// Not named in `--only`.
@@ -457,6 +624,7 @@ impl SkipReason {
     fn label(self) -> &'static str {
         match self {
             Self::NonSecret => "non-secret",
+            Self::ConfirmedPlain => "confirmed plain",
             Self::Excluded => "--skip",
             Self::NotInOnly => "not in --only",
         }
@@ -569,6 +737,7 @@ pub enum KeepReason {
 impl KeepReason {
     fn label(self) -> String {
         match self {
+            Self::Secret(SecretSignal::NotConfirmed) => SecretSignal::NotConfirmed.label().into(),
             Self::Secret(signal) => format!("secret, {}", signal.label()),
             Self::MissingInVault => "missing in vault".to_owned(),
             Self::NotNamed => "not named".to_owned(),
@@ -664,10 +833,16 @@ pub enum EnvKeyStatus {
     },
     /// Value is `HYP_GHOST_*` but the secret is missing from the vault.
     GhostedMissing { key: String, placeholder: String },
+    /// Value is `HYP_GHOST_*` but the leased secret's TTL has passed.
+    GhostedExpired { key: String, placeholder: String },
     /// Plaintext value that [`classify`] flags as a secret.
     PlaintextExposed { key: String, signal: SecretSignal },
-    /// Plaintext value that [`classify`] treats as non-secret configuration.
+    /// Plaintext value that is unambiguous or confirmed non-secret configuration.
     Config { key: String, signal: ConfigSignal },
+    /// Plaintext value that looks like config but awaits a human; `hyp run` hides it.
+    Suggested { key: String },
+    /// Plaintext value no rule recognizes; `hyp run` hides it from the command.
+    Unknown { key: String },
 }
 
 impl EnvKeyStatus {
@@ -676,8 +851,11 @@ impl EnvKeyStatus {
             Self::GhostedReady { key, .. }
             | Self::GhostedConfig { key, .. }
             | Self::GhostedMissing { key, .. }
+            | Self::GhostedExpired { key, .. }
             | Self::PlaintextExposed { key, .. }
-            | Self::Config { key, .. } => key,
+            | Self::Config { key, .. }
+            | Self::Suggested { key }
+            | Self::Unknown { key } => key,
         }
     }
 
@@ -686,8 +864,11 @@ impl EnvKeyStatus {
             Self::GhostedReady { .. } => "ghosted (ready)",
             Self::GhostedConfig { .. } => "ghosted (non-secret)",
             Self::GhostedMissing { .. } => "missing in vault",
+            Self::GhostedExpired { .. } => "expired in vault",
             Self::PlaintextExposed { .. } => "plaintext (secret — exposed)",
             Self::Config { .. } => "config (non-secret)",
+            Self::Suggested { .. } => "config? (unconfirmed)",
+            Self::Unknown { .. } => "unrecognized",
         }
     }
 }
@@ -718,6 +899,10 @@ pub async fn cmd_env(data_dir: &Path, args: EnvArgs) -> Result<()> {
         EnvCommand::Unghost(mut unghost_args) => {
             unghost_args.path = resolve_default_dotenv_path(unghost_args.path);
             cmd_env_unghost(data_dir, unghost_args)
+        }
+        EnvCommand::Plain(mut plain_args) => {
+            plain_args.file = resolve_default_dotenv_path(plain_args.file);
+            cmd_env_plain(data_dir, plain_args)
         }
         EnvCommand::Status(mut status_args) => {
             status_args.path = resolve_default_dotenv_path(status_args.path);
@@ -750,28 +935,44 @@ fn reject_symlink(path: &Path, command: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
-/// Shared classification for a ghosted `.env` entry (`KEY=HYP_GHOST_...`) used by both
-/// `plan_unghost_dotenv` and `inspect_dotenv_status`.
+/// [`classify`], upgraded to config if a human confirmed this key and value shape.
+fn classify_confirmed(key: &str, value: &str, choices: &Choices) -> Classification {
+    match classify(key, value) {
+        Classification::Suggested(_) | Classification::Unknown
+            if choices.answer(key, value) == Some(true) =>
+        {
+            Classification::Config(ConfigSignal::Confirmed)
+        }
+        class => class,
+    }
+}
+
+/// Shared classification for a ghosted `.env` entry (`KEY=HYP_GHOST_...`) used by
+/// `plan_unghost_dotenv`, `inspect_dotenv_status` and `env plain`.
 ///
-/// Requires positive config evidence (`KnownSetting` or `PublicPrefix`) for BOTH the destination
-/// key AND the vault placeholder's implied key so aliases like `PORT=HYP_GHOST_DB_PASSWORD` or
-/// `PORT=HYP_GHOST_SESSION` can never bypass `--allow-secret`.
-fn classify_ghosted_entry(key: &str, placeholder: &str, real_value: &str) -> Classification {
+/// Requires [`Classification::Config`] for BOTH the destination key AND the vault
+/// placeholder's implied key, so aliases like `PORT=HYP_GHOST_DB_PASSWORD` or
+/// `PORT=HYP_GHOST_DOOR` can never bypass `--allow-secret`. A confirmation covers the
+/// placeholder only when it is named after the confirmed key.
+fn classify_ghosted_entry(
+    key: &str,
+    placeholder: &str,
+    real_value: &str,
+    choices: &Choices,
+) -> Result<ConfigSignal, SecretSignal> {
     let placeholder_key = placeholder
         .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
         .unwrap_or(placeholder);
-    let key_class = classify(key, real_value);
-    let placeholder_class = classify(placeholder_key, real_value);
+    let key_class = classify_confirmed(key, real_value, choices);
+    let placeholder_class = if placeholder_key.eq_ignore_ascii_case(key) {
+        key_class
+    } else {
+        classify(placeholder_key, real_value)
+    };
     match (key_class, placeholder_class) {
-        (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => {
-            Classification::Secret(signal)
-        }
-        (Classification::Config(signal), _)
-            if key_class.is_positive_config() && placeholder_class.is_positive_config() =>
-        {
-            Classification::Config(signal)
-        }
-        _ => Classification::Secret(SecretSignal::KeyName),
+        (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => Err(signal),
+        (Classification::Config(signal), Classification::Config(_)) => Ok(signal),
+        _ => Err(SecretSignal::NotConfirmed),
     }
 }
 
@@ -873,7 +1074,8 @@ fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
 
 #[cfg(not(unix))]
 fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
-    Ok(())
+    // Never rewrite a dotenv file unlocked.
+    anyhow::bail!("atomic cross-process env file locking is only supported on Unix platforms");
 }
 
 /// Ghosts `path` using smart defaults (invoked by both `hyp env ghost` and the Hypi butler).
@@ -906,7 +1108,8 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
             &args.path,
             "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
         )?;
-        let plan = plan_ghost_dotenv(&raw, &filter).with_context(|| {
+        let choices = Choices::load_or_warn(data_dir, &args.path);
+        let plan = plan_ghost_dotenv(&raw, &filter, &choices).with_context(|| {
             format!(
                 "cannot ghost {} (no files or secrets were modified)",
                 args.path.display()
@@ -914,6 +1117,21 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
         })?;
         let counts = GhostCounts::tally(&plan.actions);
         print_ghost_report(&args.path, &plan.actions, counts, true);
+        let undecided = unanswered(&raw, &filter, &choices, &args.path)?;
+        if !undecided.is_empty() {
+            let names: Vec<&str> = undecided.iter().map(|c| c.key.as_str()).collect();
+            anstream::println!(
+                "  {}",
+                paint(
+                    DIM,
+                    format!(
+                        "a real run asks whether to keep these plain: {}",
+                        names.join(" ")
+                    )
+                )
+            );
+            anstream::println!();
+        }
         return Ok(());
     }
 
@@ -927,7 +1145,14 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
         &args.path,
         "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
     )?;
-    let plan = plan_ghost_dotenv(&raw, &filter).with_context(|| {
+    // Asked under the locks, so the file the human answered about is the one rewritten.
+    let mut choices = Choices::load_or_warn(data_dir, &args.path);
+    let undecided = unanswered(&raw, &filter, &choices, &args.path)?;
+    if !undecided.is_empty() {
+        crate::plain::decide(data_dir, &undecided, controlling_terminal);
+        choices = Choices::load_or_warn(data_dir, &args.path);
+    }
+    let plan = plan_ghost_dotenv(&raw, &filter, &choices).with_context(|| {
         format!(
             "cannot ghost {} (no files or secrets were modified)",
             args.path.display()
@@ -1021,12 +1246,14 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         )?;
         // Read-only vault open ensures `--dry-run` never creates data_dir or vault.key.
         let vault = crate::storage::open_vault_readonly(data_dir)?;
-        let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-            format!(
-                "cannot unghost {} (no files were modified)",
-                args.path.display()
-            )
-        })?;
+        let choices = Choices::load_or_warn(data_dir, &args.path);
+        let plan =
+            plan_unghost_dotenv(&raw, &selection, vault.as_ref(), &choices).with_context(|| {
+                format!(
+                    "cannot unghost {} (no files were modified)",
+                    args.path.display()
+                )
+            })?;
         print_unghost_report(&args.path, &plan.actions, true);
         return Ok(());
     }
@@ -1042,12 +1269,14 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     )?;
     // Unghost only reads the vault; the vault keeps every value it restores.
     let vault = crate::storage::open_vault_readonly(data_dir)?;
-    let plan = plan_unghost_dotenv(&raw, &selection, vault.as_ref()).with_context(|| {
-        format!(
-            "cannot unghost {} (no files were modified)",
-            args.path.display()
-        )
-    })?;
+    let choices = Choices::load_or_warn(data_dir, &args.path);
+    let plan =
+        plan_unghost_dotenv(&raw, &selection, vault.as_ref(), &choices).with_context(|| {
+            format!(
+                "cannot unghost {} (no files were modified)",
+                args.path.display()
+            )
+        })?;
 
     let secret_keys: Vec<&str> = plan
         .actions
@@ -1088,10 +1317,145 @@ fn cmd_env_status(data_dir: &Path, args: EnvStatusArgs) -> Result<()> {
         ),
     )?;
     let vault = crate::storage::open_vault_readonly(data_dir)?;
-    let entries = inspect_dotenv_status(&raw, vault.as_ref())
+    let choices = Choices::load_or_warn(data_dir, &args.path);
+    let entries = inspect_dotenv_status(&raw, vault.as_ref(), &choices)
         .with_context(|| format!("failed to inspect {}", args.path.display()))?;
 
     print_status_table(&args.path, &entries);
+    Ok(())
+}
+
+/// `hyp env plain`: records, or with `--reset` forgets, which variables of this project may be
+/// plaintext. Both are confirmed on the controlling terminal.
+fn cmd_env_plain(data_dir: &Path, args: EnvPlainArgs) -> Result<()> {
+    if std::env::var_os("HYPERION_ACTIVE").is_some() {
+        return Err(Hint::new(
+            "refusing `hyp env plain` inside an active Hyperion session",
+            "exit the Hyperion session and run it in your own shell",
+        )
+        .into());
+    }
+    let names: BTreeSet<String> = args.names.into_iter().collect();
+    if args.reset {
+        return reset_plain(data_dir, &args.file, names);
+    }
+
+    let raw = read_env_file(
+        &args.file,
+        "pass the file with --file (e.g. `hyp env plain FLAG --file .env.local`)",
+    )?;
+    let entries = parse_dotenv_entries(&raw)
+        .with_context(|| format!("failed to parse {}", args.file.display()))?;
+    let present: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+    ensure_named_keys_present("named key(s)", &names, &present)?;
+
+    let mut vault = None;
+    let mut candidates = Vec::new();
+    let mut ghosted = Vec::new();
+    for entry in entries.iter().filter(|e| names.contains(&e.key)) {
+        let key = entry.key.as_str();
+        let (value, class) = match ghost_placeholder(entry.value.expose()) {
+            Some(placeholder) => {
+                if vault.is_none() {
+                    vault = Some(crate::storage::open_vault_readonly(data_dir)?);
+                }
+                let Some(vault) = &vault else { continue };
+                let real = vault.get(&placeholder).with_context(|| {
+                    format!("cannot read the value behind {key} ({placeholder})")
+                })?;
+                let class = match classify_ghosted_entry(
+                    key,
+                    &placeholder,
+                    real.expose(),
+                    &Choices::default(),
+                ) {
+                    Ok(signal) => Classification::Config(signal),
+                    Err(SecretSignal::NotConfirmed) => Classification::Unknown,
+                    Err(signal) => Classification::Secret(signal),
+                };
+                ghosted.push(key);
+                (real, class)
+            }
+            None => (entry.value.clone(), classify(key, entry.value.expose())),
+        };
+        if let Classification::Secret(signal) = class {
+            return Err(Hint::new(
+                format!(
+                    "{key} looks like a secret ({}); it stays ghosted",
+                    signal.label()
+                ),
+                "nothing was changed",
+            )
+            .into());
+        }
+        candidates.push(Candidate {
+            file: args.file.clone(),
+            key: key.to_owned(),
+            shape: ValueShape::of(value.expose()),
+        });
+    }
+
+    let list: Vec<&str> = candidates.iter().map(|c| c.key.as_str()).collect();
+    confirm_on_terminal(&format!(
+        "keep these plain, visible to every command run through hyp? {}",
+        list.join(" ")
+    ))?;
+    crate::plain::record(data_dir, &candidates, true)?;
+    anstream::println!(
+        "{}",
+        term::success(format!("plain from the next launch: {}", list.join(" ")))
+    );
+    if !ghosted.is_empty() {
+        let flag = if args.file == Path::new(".env") {
+            String::new()
+        } else {
+            format!(" --file {}", args.file.display())
+        };
+        anstream::println!(
+            "  {}",
+            paint(
+                DIM,
+                format!(
+                    "still ghosted in the file; restore with: hyp env unghost {}{flag}",
+                    ghosted.join(" ")
+                )
+            )
+        );
+    }
+    Ok(())
+}
+
+fn reset_plain(data_dir: &Path, file: &Path, mut names: BTreeSet<String>) -> Result<()> {
+    let choices = Choices::load(data_dir, file)?;
+    if names.is_empty() {
+        names = choices.names().map(str::to_owned).collect();
+    } else {
+        names.retain(|name| choices.knows(name));
+    }
+    if names.is_empty() {
+        anstream::println!("  {}", paint(DIM, "no decisions to forget"));
+        return Ok(());
+    }
+    let list: Vec<&str> = names.iter().map(String::as_str).collect();
+    confirm_on_terminal(&format!(
+        "forget the plain/ghosted answers for: {}",
+        list.join(" ")
+    ))?;
+    crate::plain::forget(data_dir, file, &names)?;
+    anstream::println!(
+        "{}",
+        term::success(format!("forgotten: {}", list.join(" ")))
+    );
+    Ok(())
+}
+
+fn confirm_on_terminal(question: &str) -> Result<()> {
+    let answer = ask_yes_no(controlling_terminal, question).context(
+        "`env plain` requires an interactive controlling terminal to confirm; nothing was changed",
+    )?;
+    if answer != Some(true) {
+        bail!("`env plain` was not confirmed; nothing was changed");
+    }
     Ok(())
 }
 
@@ -1186,15 +1550,16 @@ impl DotenvFingerprint {
 
 fn read_ghost_snapshot(path: &Path, hint: &str) -> Result<(Zeroizing<String>, DotenvFingerprint)> {
     let file = open_env_file(path, hint)?;
+    // Taken before the read, so a save during it is seen as a change.
     let meta = file
         .metadata()
         .with_context(|| format!("failed to inspect {}", path.display()))?;
-    let fingerprint = DotenvFingerprint::from_metadata(path, &meta)?;
-    Ok((read_env_contents(path, file)?, fingerprint))
+    let content = read_dotenv_file(file, path, DotenvSource::RegularFile)?;
+    Ok((content, DotenvFingerprint::from_metadata(path, &meta)?))
 }
 
 fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
-    read_env_contents(path, open_env_file(path, hint)?)
+    read_dotenv_file(open_env_file(path, hint)?, path, DotenvSource::RegularFile)
 }
 
 fn open_env_file(path: &Path, hint: &str) -> Result<fs::File> {
@@ -1203,7 +1568,9 @@ fn open_env_file(path: &Path, hint: &str) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
             .open(path)
         {
             Ok(f) => Ok(f),
@@ -1230,18 +1597,49 @@ fn open_env_file(path: &Path, hint: &str) -> Result<fs::File> {
     }
 }
 
-fn read_env_contents(path: &Path, mut file: fs::File) -> Result<Zeroizing<String>> {
-    let mut content = Zeroizing::new(String::new());
-    std::io::Read::read_to_string(&mut file, &mut content)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(content)
+/// The placeholder a value already refers to, bare or inside a ghost Postgres DSN.
+fn ghost_placeholder(value: &str) -> Option<String> {
+    if is_valid_placeholder(value) {
+        Some(value.to_owned())
+    } else {
+        extract_ghost_pg_placeholder(value)
+    }
+}
+
+/// Assignments `filter` cannot decide without asking, one per key.
+fn unanswered(
+    content: &str,
+    filter: &GhostFilter,
+    choices: &Choices,
+    path: &Path,
+) -> Result<Vec<Candidate>> {
+    let mut undecided: Vec<Candidate> = Vec::new();
+    rewrite_assignments(content, |Assignment { key, value, .. }| {
+        if ghost_placeholder(value.expose()).is_none()
+            && filter.needs_answer(key, value.expose(), choices)
+        {
+            undecided.retain(|c| c.key != key);
+            undecided.push(Candidate {
+                file: path.to_path_buf(),
+                key: key.to_owned(),
+                shape: ValueShape::of(value.expose()),
+            });
+        }
+        Ok(None)
+    })?;
+    Ok(undecided)
 }
 
 /// Builds a [`GhostPlan`] for `filter` without side effects.
 ///
 /// Rewrites through [`rewrite_assignments`], so formatting is preserved byte-for-byte. Fails if
-/// `--only` / `--skip` name a key that has no non-empty assignment in the file.
-pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPlan> {
+/// `--only` / `--skip` name a key that has no non-empty assignment in the file. Under smart
+/// filtering a suggested-config value is ghosted unless `choices` says to keep it plain.
+pub fn plan_ghost_dotenv(
+    content: &str,
+    filter: &GhostFilter,
+    choices: &Choices,
+) -> Result<GhostPlan> {
     let mut secrets_to_store: Vec<(String, SecretValue)> = Vec::new();
     let mut actions: Vec<GhostLineAction> = Vec::new();
     let mut present_keys: HashSet<&str> = HashSet::new();
@@ -1271,7 +1669,7 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
                 return Ok(None);
             }
 
-            if let Some(reason) = filter.skip_reason(key, value.expose()) {
+            if let Some(reason) = filter.skip_reason(key, value.expose(), choices) {
                 actions.push(GhostLineAction::Skipped {
                     key: key.to_owned(),
                     reason,
@@ -1332,6 +1730,7 @@ pub fn plan_unghost_dotenv(
     content: &str,
     selection: &UnghostSelection,
     vault: &dyn SecretVault,
+    choices: &Choices,
 ) -> Result<UnghostPlan> {
     let mut actions: Vec<UnghostLineAction> = Vec::new();
     let mut present_keys: HashSet<&str> = HashSet::new();
@@ -1386,10 +1785,10 @@ pub fn plan_unghost_dotenv(
             }
         };
 
-        let effective_class = classify_ghosted_entry(key, &placeholder, real.expose());
+        let effective_class = classify_ghosted_entry(key, &placeholder, real.expose(), choices);
 
         match (effective_class, selection) {
-            (Classification::Config(signal), _) => {
+            (Ok(signal), _) => {
                 actions.push(UnghostLineAction::Restored {
                     key: key.to_owned(),
                     placeholder,
@@ -1397,7 +1796,7 @@ pub fn plan_unghost_dotenv(
                 });
                 Ok(Some(real))
             }
-            (Classification::Secret(signal), UnghostSelection::Config) => {
+            (Err(signal), UnghostSelection::Config) => {
                 actions.push(UnghostLineAction::Kept {
                     key: key.to_owned(),
                     placeholder,
@@ -1406,7 +1805,7 @@ pub fn plan_unghost_dotenv(
                 Ok(None)
             }
             (
-                Classification::Secret(signal),
+                Err(signal),
                 UnghostSelection::Keys {
                     allow_secret: true, ..
                 },
@@ -1419,7 +1818,7 @@ pub fn plan_unghost_dotenv(
                 Ok(Some(real))
             }
             (
-                Classification::Secret(signal),
+                Err(signal),
                 UnghostSelection::Keys {
                     allow_secret: false,
                     ..
@@ -1455,7 +1854,7 @@ pub fn plan_unghost_dotenv(
                 "refusing to write secret values to disk in plaintext: {}",
                 refused.join(", ")
             ),
-            "keep them ghosted, or pass --allow-secret to restore them anyway",
+            "keep them ghosted; confirm config with `hyp env plain KEY`, or pass --allow-secret to restore anyway",
         )
         .into());
     }
@@ -1497,7 +1896,11 @@ fn ensure_named_keys_present(
 /// Reports every line (including overridden duplicate assignments) so plaintext secrets earlier
 /// in the file are never hidden by a later ghosted line. Reads each ghosted value from the vault
 /// to flag ghosted config (`GhostedConfig`); values are never returned or printed.
-pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<Vec<EnvKeyStatus>> {
+pub fn inspect_dotenv_status(
+    content: &str,
+    vault: &dyn SecretVault,
+    choices: &Choices,
+) -> Result<Vec<EnvKeyStatus>> {
     let mut statuses: Vec<EnvKeyStatus> = Vec::new();
 
     rewrite_assignments(content, |Assignment { key, value, .. }| {
@@ -1508,30 +1911,36 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
         };
         let status = if let Some(placeholder) = ghost_placeholder {
             match vault.get(&placeholder) {
-                Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose()) {
-                    Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
+                Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose(), choices)
+                {
+                    Ok(signal) => EnvKeyStatus::GhostedConfig {
                         key: key.to_owned(),
                         placeholder,
                         signal,
                     },
-                    Classification::Secret(_) => EnvKeyStatus::GhostedReady {
+                    Err(_) => EnvKeyStatus::GhostedReady {
                         key: key.to_owned(),
                         placeholder,
                     },
                 },
-                Err(VaultError::NotFound { .. } | VaultError::Expired { .. }) => {
-                    EnvKeyStatus::GhostedMissing {
-                        key: key.to_owned(),
-                        placeholder,
-                    }
-                }
+                Err(VaultError::NotFound { .. }) => EnvKeyStatus::GhostedMissing {
+                    key: key.to_owned(),
+                    placeholder,
+                },
+                Err(VaultError::Expired { .. }) => EnvKeyStatus::GhostedExpired {
+                    key: key.to_owned(),
+                    placeholder,
+                },
                 Err(err) => {
                     return Err(err)
                         .with_context(|| format!("failed to read {placeholder} from the vault"));
                 }
             }
         } else {
-            match classify(key, value.expose()) {
+            match classify_confirmed(key, value.expose(), choices) {
+                Classification::Suggested(_) => EnvKeyStatus::Suggested {
+                    key: key.to_owned(),
+                },
                 Classification::Secret(signal) => EnvKeyStatus::PlaintextExposed {
                     key: key.to_owned(),
                     signal,
@@ -1539,6 +1948,9 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
                 Classification::Config(signal) => EnvKeyStatus::Config {
                     key: key.to_owned(),
                     signal,
+                },
+                Classification::Unknown => EnvKeyStatus::Unknown {
+                    key: key.to_owned(),
                 },
             }
         };
@@ -1909,11 +2321,14 @@ fn print_ghost_report(
                 )
             )
         );
+        let prefix = crate::dotenv::run_prefix("hyp", Path::new("."), path);
         anstream::println!(
             "  {}",
             paint(
                 DIM,
-                "next: prefix commands with `hyp` (e.g. `hyp npm run dev`), or run `hyp shell init zsh` to auto-route"
+                format!(
+                    "next: prefix commands with `{prefix}` (e.g. `{prefix} npm run dev`), or run `hyp shell init zsh` to auto-route"
+                )
             )
         );
     }
@@ -2104,6 +2519,11 @@ fn print_status_table(path: &Path, entries: &[EnvKeyStatus]) {
     } else {
         format!("hint: hyp env unghost --config --file {}", path.display())
     };
+    let file_flag = if path == Path::new(".env") {
+        String::new()
+    } else {
+        format!(" --file {}", path.display())
+    };
     for entry in entries {
         let (key_style, status_style, detail) = match entry {
             EnvKeyStatus::GhostedReady { placeholder, .. } => (BOLD, OK, paint(GHOST, placeholder)),
@@ -2116,12 +2536,39 @@ fn print_status_table(path: &Path, entries: &[EnvKeyStatus]) {
                     format!("hint: hyp secret set {}", term::ghost_name(placeholder)),
                 ),
             ),
+            EnvKeyStatus::GhostedExpired { placeholder, .. } => (
+                BOLD,
+                WARN,
+                paint(
+                    DIM,
+                    format!(
+                        "hint: re-import the lease, or hyp secret set {}",
+                        term::ghost_name(placeholder)
+                    ),
+                ),
+            ),
             EnvKeyStatus::PlaintextExposed { signal, .. } => (
                 BOLD,
                 ERR,
                 paint(DIM, format!("{} · hint: run hyp env ghost", signal.label())),
             ),
             EnvKeyStatus::Config { signal, .. } => (DIM, DIM, paint(DIM, signal.label())),
+            EnvKeyStatus::Suggested { key } => (
+                BOLD,
+                WARN,
+                paint(
+                    DIM,
+                    format!("`hyp run` hides it · if config: hyp env plain {key}{file_flag}"),
+                ),
+            ),
+            EnvKeyStatus::Unknown { .. } => (
+                DIM,
+                DIM,
+                paint(
+                    DIM,
+                    "stays in the file · `hyp run` hides it from the command",
+                ),
+            ),
         };
         anstream::println!(
             "  {}  {}  {}",
@@ -2183,7 +2630,7 @@ fn parse_assignment_line(line: &str, line_no: usize) -> Result<ParsedAssignmentL
         bail!("{}", EnvFileError::InvalidKey { line: line_no });
     }
 
-    let (value, rel_span, quoting) = parse_value_with_span(raw_value, line_no)?;
+    let (value, rel_span, quoting) = parse_value_with_span(raw_value, key, line_no)?;
     Ok(ParsedAssignmentLine {
         key,
         value,
@@ -2217,6 +2664,7 @@ fn is_valid_env_key(key: &str) -> bool {
 
 fn parse_value_with_span(
     raw_value: &str,
+    key: &str,
     line_no: usize,
 ) -> Result<(Option<SecretValue>, std::ops::Range<usize>, Quoting)> {
     let ws_prefix = raw_value.len() - raw_value.trim_start().len();
@@ -2232,6 +2680,7 @@ fn parse_value_with_span(
                 EnvFileError::UnterminatedQuote {
                     line: line_no,
                     quote: '\'',
+                    key: key.to_owned(),
                 }
             );
         };
@@ -2241,7 +2690,10 @@ fn parse_value_with_span(
         if !trailing.is_empty() && !trailing.starts_with('#') {
             bail!(
                 "{}",
-                EnvFileError::TrailingCharactersAfterQuote { line: line_no }
+                EnvFileError::TrailingCharactersAfterQuote {
+                    line: line_no,
+                    key: key.to_owned(),
+                }
             );
         }
         let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
@@ -2274,6 +2726,7 @@ fn parse_value_with_span(
                             EnvFileError::UnterminatedQuote {
                                 line: line_no,
                                 quote: '"',
+                                key: key.to_owned(),
                             }
                         );
                     }
@@ -2292,6 +2745,7 @@ fn parse_value_with_span(
                 EnvFileError::UnterminatedQuote {
                     line: line_no,
                     quote: '"',
+                    key: key.to_owned(),
                 }
             );
         };
@@ -2301,7 +2755,10 @@ fn parse_value_with_span(
         if !trailing.is_empty() && !trailing.starts_with('#') {
             bail!(
                 "{}",
-                EnvFileError::TrailingCharactersAfterQuote { line: line_no }
+                EnvFileError::TrailingCharactersAfterQuote {
+                    line: line_no,
+                    key: key.to_owned(),
+                }
             );
         }
         let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
@@ -2374,7 +2831,8 @@ mod tests {
         let path = dir.path().join(".env");
         fs::write(&path, "API_TOKEN=original\n").expect("write original .env");
         let (raw, fingerprint) = read_ghost_snapshot(&path, "pass the env file").expect("snapshot");
-        let plan = plan_ghost_dotenv(&raw, &GhostFilter::All).expect("plan ghosting");
+        let plan =
+            plan_ghost_dotenv(&raw, &GhostFilter::All, &Choices::default()).expect("plan ghosting");
         let edited = "API_TOKEN=updated-by-editor\n";
         fs::write(&path, edited).expect("save editor changes");
 
@@ -2420,6 +2878,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).expect("read edited .env"), edited);
     }
 
+    #[test]
+    fn read_env_file_enforces_four_mib_limit() {
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(LIMIT).unwrap();
+        assert_eq!(
+            read_env_file(file.path(), "test hint").unwrap().len() as u64,
+            LIMIT
+        );
+
+        file.as_file().set_len(LIMIT + 1).unwrap();
+        let error = read_env_file(file.path(), "test hint").unwrap_err();
+        assert!(error.to_string().contains("exceeds the 4 MiB limit"));
+    }
+
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|k| (*k).to_owned()).collect()
     }
@@ -2450,7 +2923,8 @@ EMPTY_VAL=
 ALREADY_GHOSTED=HYP_GHOST_ALREADY_GHOSTED
 ";
 
-        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart).expect("plan should succeed");
+        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart, &Choices::default())
+            .expect("plan should succeed");
         assert!(plan.changed);
         assert_eq!(
             plan.rewritten.as_str(),
@@ -2471,7 +2945,8 @@ ALREADY_GHOSTED=HYP_GHOST_ALREADY_GHOSTED
         assert_eq!(plan.secrets_to_store[1].1.expose(), "ghp_secret_456");
 
         // Second pass must be 100% idempotent.
-        let second = plan_ghost_dotenv(&plan.rewritten, &GhostFilter::Smart).expect("second plan");
+        let second = plan_ghost_dotenv(&plan.rewritten, &GhostFilter::Smart, &Choices::default())
+            .expect("second plan");
         assert!(!second.changed);
         assert!(second.secrets_to_store.is_empty());
         assert_eq!(second.rewritten.as_str(), plan.rewritten.as_str());
@@ -2487,7 +2962,8 @@ ALREADY_GHOSTED=HYP_GHOST_ALREADY_GHOSTED
     #[test]
     fn plan_preserves_crlf_and_no_trailing_newline() {
         let input = "# header\r\nAPI_KEY=raw_secret_val";
-        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart).expect("plan should succeed");
+        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart, &Choices::default())
+            .expect("plan should succeed");
         assert_eq!(
             plan.rewritten.as_str(),
             "# header\r\nAPI_KEY=HYP_GHOST_API_KEY"
@@ -2510,7 +2986,8 @@ NEXT_PUBLIC_APP_NAME=Hyperion
 DATABASE_URL=postgres://localhost/db
 NEXT_PUBLIC_LEAK=sk_live_leaked_123
 ";
-        let statuses = inspect_dotenv_status(input, &vault).expect("inspect should succeed");
+        let statuses = inspect_dotenv_status(input, &vault, &Choices::default())
+            .expect("inspect should succeed");
         assert_eq!(
             statuses,
             vec![
@@ -2534,9 +3011,8 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
                     key: "NEXT_PUBLIC_APP_NAME".to_owned(),
                     signal: ConfigSignal::PublicPrefix,
                 },
-                EnvKeyStatus::Config {
+                EnvKeyStatus::Unknown {
                     key: "DATABASE_URL".to_owned(),
-                    signal: ConfigSignal::NoSecretSignal,
                 },
                 EnvKeyStatus::PlaintextExposed {
                     key: "NEXT_PUBLIC_LEAK".to_owned(),
@@ -2549,11 +3025,236 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
     #[test]
     fn syntax_error_never_leaks_secret_value() {
         let input = "API_KEY=\"super_secret_unterminated_value";
-        let err = plan_ghost_dotenv(input, &GhostFilter::Smart)
+        let err = plan_ghost_dotenv(input, &GhostFilter::Smart, &Choices::default())
             .err()
             .expect("should fail on unterminated quote");
         let msg = format!("{err:#}");
         assert!(!msg.contains("super_secret_unterminated_value"));
+    }
+
+    /// What a launch passes to the child in plaintext without asking anyone.
+    #[test]
+    fn launch_keeps_unambiguous_non_secrets_plain() {
+        use ConfigSignal::{KnownSetting, PublicPrefix};
+        for (key, value, signal) in [
+            ("PORT", "3000", KnownSetting),
+            ("HOST", "0.0.0.0", KnownSetting),
+            ("NODE_ENV", "development", KnownSetting),
+            ("APP_ENV", "e2e", KnownSetting),
+            ("DEBUG", "1", KnownSetting),
+            ("DEBUG", "express:*,-express:router", KnownSetting),
+            ("RUST_LOG", "info,tower=debug", KnownSetting),
+            ("log_level", "info", KnownSetting),
+            ("TZ", "Europe/Berlin", KnownSetting),
+            ("LANG", "en_US.UTF-8", KnownSetting),
+            ("GOOGLE_CLIENT_ID", "123-abc.apps.example", KnownSetting),
+            ("NEXT_PUBLIC_SITE_NAME", "Acme", PublicPrefix),
+            ("VITE_FLAG", "false", PublicPrefix),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Config(signal),
+                "{key}={value}"
+            );
+        }
+    }
+
+    /// Looks like config, but a PIN or door code looks the same: a human decides.
+    #[test]
+    fn lookalike_config_is_only_suggested() {
+        use SuggestSignal::{CommonSetting, PlainLiteral};
+        for (key, value, signal) in [
+            ("DOOR", "4821", PlainLiteral),
+            ("FEATURE_FLAG", "false", PlainLiteral),
+            ("ENABLE_CACHE", "TRUE", PlainLiteral),
+            ("USE_SSL", "Yes", PlainLiteral),
+            ("WORKERS", "4", PlainLiteral),
+            ("OFFSET", "-1", PlainLiteral),
+            ("DB_PORT", "5432", PlainLiteral),
+            ("PING_INTERVAL", "30", PlainLiteral),
+            ("MAX_UPLOAD_MB", "65535", PlainLiteral),
+            ("PORT", "99999", PlainLiteral),
+            ("RAILS_ENV", "production", CommonSetting),
+            ("RUST_BACKTRACE", "full", CommonSetting),
+            ("CI", "true", CommonSetting),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Suggested(signal),
+                "{key}={value}"
+            );
+        }
+        // A known name with a value that setting cannot take is not vouched for.
+        for (key, value) in [
+            ("NODE_ENV", "correct horse"),
+            ("LOG_LEVEL", "hunter2"),
+            ("PORT", "hunter2"),
+            ("HOST", "a b"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Unknown,
+                "{key}={value}"
+            );
+        }
+    }
+
+    /// Everything a launch hides: credentials by name or value, and anything unsure.
+    #[test]
+    fn launch_ghosts_secrets_and_anything_unsure() {
+        // Named like a credential: no value makes it plain.
+        for (key, value) in [
+            ("PASSWORD", "false"),
+            ("PASSWORD", "1"),
+            ("PGPASSWORD", "true"),
+            ("DB_PASS", "0"),
+            ("API_KEY", "123"),
+            ("STRIPE_SECRET", "off"),
+            ("GITHUB_TOKEN", "42"),
+            ("SECRET", "yes"),
+            ("BASIC_AUTH", "1"),
+            ("SENTRY_DSN", "7"),
+        ] {
+            assert!(classify(key, value).is_secret(), "{key}={value}");
+        }
+        // Wider hints that stop a boolean / small number even being suggested.
+        for (key, value) in [
+            ("PASS", "false"),
+            ("PWD", "1234"),
+            ("DBPW", "1234"),
+            ("PIN", "4821"),
+            ("ADMINPIN", "4821"),
+            ("CARD_CVV", "123"),
+            ("OTP", "99999"),
+            ("PASSCODE", "1234"),
+            ("RECOVERY_CODE", "12345"),
+            ("AUTHTOKEN", "12345"),
+            ("SECRETKEY", "true"),
+            ("SESSION", "12345"),
+            ("HASH_SALT", "7"),
+            ("WALLET_SEED", "1"),
+            ("PRIVATEKEY", "no"),
+            ("MASTERKEY", "10000"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Unknown,
+                "{key}={value}"
+            );
+        }
+        // Not a boolean or small number, under a name nothing recognizes.
+        for (key, value) in [
+            ("FEATURE_FLAG", "maybe"),
+            ("BUILD_NUMBER", "100000"),
+            ("LUCKY", "0042"),
+            ("LIMIT", "-"),
+            ("RATIO", "1.5"),
+            ("SIZE", "1234567890"),
+            ("FLAG", " true"),
+            ("HANDLE", "hunter2"),
+            ("SOMETHING", "correct horse battery staple"),
+            ("DIGEST", "9f86d081884c7d659a2feaa0c55ad015"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Unknown,
+                "{key}={value}"
+            );
+        }
+        // Credential-shaped values win over a harmless or well-known name.
+        for (key, value) in [
+            ("FEATURE_FLAG", "sk_live_abc123"),
+            ("PORT", "ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA"),
+            ("NODE_ENV", "AKIAIOSFODNN7EXAMPLE"),
+            ("DEBUG", "postgres://u:pw@db/app"),
+            ("DATABASE_URL", "postgresql://app:hunter2@db.internal/app"),
+            ("CACHE", "redis://:hunter2@127.0.0.1:6379"),
+            ("ENABLE_THING", "Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA"),
+        ] {
+            assert!(classify(key, value).is_secret(), "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn unknown_values_stay_in_the_file_but_not_in_the_child() {
+        let verdict = classify("HANDLE", "hunter2");
+        assert!(!verdict.is_secret(), "`hyp env ghost` leaves it on disk");
+        assert!(!verdict.is_positive_config(), "`hyp run` hides it");
+    }
+
+    #[test]
+    fn unconfirmed_values_are_never_handed_back_by_unghost() {
+        let data = tempfile::tempdir().expect("data");
+        let dotenv = data.path().join(".env");
+        let none = Choices::default();
+        let confirmed = |key: &str, value: &str| {
+            crate::plain::record(
+                data.path(),
+                &[Candidate {
+                    file: dotenv.clone(),
+                    key: key.to_owned(),
+                    shape: ValueShape::of(value),
+                }],
+                true,
+            )
+            .expect("record");
+            Choices::load(data.path(), &dotenv).expect("load")
+        };
+
+        for placeholder in ["HYP_GHOST_ADMIN_PIN", "HYP_GHOST_DOOR"] {
+            classify_ghosted_entry("PORT", placeholder, "4821", &none).expect_err(placeholder);
+        }
+        assert_eq!(
+            classify_ghosted_entry("DOOR", "HYP_GHOST_DOOR", "4821", &none),
+            Err(SecretSignal::NotConfirmed)
+        );
+        let choices = confirmed("DOOR", "4821");
+        assert_eq!(
+            classify_ghosted_entry("DOOR", "HYP_GHOST_DOOR", "4821", &choices),
+            Ok(ConfigSignal::Confirmed)
+        );
+        // Confirming one name does not cover another name's vault value.
+        classify_ghosted_entry("DOOR", "HYP_GHOST_ADMIN_PIN", "4821", &choices).expect_err("alias");
+        // A confirmation never outranks a credential shape.
+        let choices = confirmed("HANDLE", "sk_live_abc123");
+        assert_eq!(
+            classify_ghosted_entry("HANDLE", "HYP_GHOST_HANDLE", "sk_live_abc123", &choices),
+            Err(SecretSignal::ValueFormat)
+        );
+    }
+
+    #[test]
+    fn smart_ghost_hides_suggestions_until_confirmed() {
+        let data = tempfile::tempdir().expect("data");
+        let dotenv = data.path().join(".env");
+        let input = "DOOR=4821\nPORT=3000\nHANDLE=hunter2\n";
+        let none = Choices::default();
+
+        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart, &none).expect("plan");
+        assert_eq!(
+            plan.rewritten.as_str(),
+            "DOOR=HYP_GHOST_DOOR\nPORT=3000\nHANDLE=hunter2\n"
+        );
+        let undecided = unanswered(input, &GhostFilter::Smart, &none, &dotenv).expect("unanswered");
+        let names: Vec<&str> = undecided.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(names, ["DOOR"]);
+
+        crate::plain::record(data.path(), &undecided, true).expect("record");
+        let choices = Choices::load(data.path(), &dotenv).expect("load");
+        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart, &choices).expect("plan");
+        assert!(!plan.changed);
+        assert_eq!(plan.actions[0], skipped("DOOR", SkipReason::ConfirmedPlain));
+
+        // The same name with a value of another shape is undecided again.
+        let changed = "DOOR=open-sesame-1\n";
+        let plan = plan_ghost_dotenv(changed, &GhostFilter::Smart, &choices).expect("plan");
+        assert_eq!(plan.rewritten.as_str(), "DOOR=HYP_GHOST_DOOR\n");
+        assert_eq!(
+            unanswered(changed, &GhostFilter::Smart, &choices, &dotenv)
+                .expect("unanswered")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2691,7 +3392,7 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
         ] {
             assert_eq!(
                 classify(key, value),
-                Classification::Config(ConfigSignal::NoSecretSignal),
+                Classification::Unknown,
                 "{key}={value}"
             );
         }
@@ -2734,7 +3435,7 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
         ] {
             assert_eq!(
                 classify("DATABASE_URL", value),
-                Classification::Config(ConfigSignal::NoSecretSignal),
+                Classification::Unknown,
                 "{value}"
             );
         }
@@ -2751,7 +3452,8 @@ NEXT_PUBLIC_APP_NAME=Hyperion
 DATABASE_URL=postgres://user:pass@db.internal/app
 REDIS_URL=redis://localhost:6379
 ";
-        let plan = plan_ghost_dotenv(input, &GhostFilter::Smart).expect("smart plan");
+        let plan =
+            plan_ghost_dotenv(input, &GhostFilter::Smart, &Choices::default()).expect("smart plan");
         assert!(plan.changed);
         assert_eq!(
             plan.rewritten.as_str(),
@@ -2801,7 +3503,8 @@ REDIS_URL=redis://localhost:6379
 
         // A file with only config is left byte-for-byte unchanged and stores nothing.
         let config_only = "PORT=3000\nNODE_ENV=production\n";
-        let plan = plan_ghost_dotenv(config_only, &GhostFilter::Smart).expect("config-only plan");
+        let plan = plan_ghost_dotenv(config_only, &GhostFilter::Smart, &Choices::default())
+            .expect("config-only plan");
         assert!(!plan.changed);
         assert!(plan.secrets_to_store.is_empty());
         assert_eq!(plan.rewritten.as_str(), config_only);
@@ -2818,7 +3521,8 @@ EMPTY=
 
     #[test]
     fn plan_all_ghosts_every_non_empty_plaintext_assignment() {
-        let plan = plan_ghost_dotenv(FILTER_INPUT, &GhostFilter::All).expect("--all plan");
+        let plan = plan_ghost_dotenv(FILTER_INPUT, &GhostFilter::All, &Choices::default())
+            .expect("--all plan");
         assert_eq!(
             plan.rewritten.as_str(),
             "\
@@ -2844,7 +3548,8 @@ EMPTY=
         let filter =
             GhostFilter::from_args(false, &keys(&["DATABASE_URL", "PORT", "ALREADY"]), &[])
                 .expect("--only filter");
-        let plan = plan_ghost_dotenv(FILTER_INPUT, &filter).expect("--only plan");
+        let plan =
+            plan_ghost_dotenv(FILTER_INPUT, &filter, &Choices::default()).expect("--only plan");
         assert_eq!(
             plan.rewritten.as_str(),
             "\
@@ -2874,7 +3579,8 @@ EMPTY=
     #[test]
     fn plan_skip_excludes_named_keys_and_keeps_smart_filtering() {
         let filter = GhostFilter::from_args(false, &[], &keys(&["STRIPE_KEY"])).expect("--skip");
-        let plan = plan_ghost_dotenv(FILTER_INPUT, &filter).expect("--skip plan");
+        let plan =
+            plan_ghost_dotenv(FILTER_INPUT, &filter, &Choices::default()).expect("--skip plan");
         assert_eq!(
             plan.actions,
             vec![
@@ -2902,7 +3608,7 @@ EMPTY=
             GhostFilter::from_args(false, &keys(&["EMPTY"]), &[]),
         ] {
             let filter = filter.expect("filter");
-            let err = plan_ghost_dotenv(FILTER_INPUT, &filter)
+            let err = plan_ghost_dotenv(FILTER_INPUT, &filter, &Choices::default())
                 .err()
                 .expect("missing named key must fail");
             let msg = format!("{err:#}");
@@ -3113,15 +3819,17 @@ EMPTY=
             for value in *values {
                 assert!(!looks_random(value), "{category}: {value}");
                 for (key, expected) in [
-                    ("BUILD_ID", ConfigSignal::NoSecretSignal),
-                    ("HOST", ConfigSignal::KnownSetting),
-                    ("NEXT_PUBLIC_BUILD_ID", ConfigSignal::PublicPrefix),
+                    ("BUILD_ID", Classification::Unknown),
+                    (
+                        "GOOGLE_CLIENT_ID",
+                        Classification::Config(ConfigSignal::KnownSetting),
+                    ),
+                    (
+                        "NEXT_PUBLIC_BUILD_ID",
+                        Classification::Config(ConfigSignal::PublicPrefix),
+                    ),
                 ] {
-                    assert_eq!(
-                        classify(key, value),
-                        Classification::Config(expected),
-                        "{category}: {key}={value}"
-                    );
+                    assert_eq!(classify(key, value), expected, "{category}: {key}={value}");
                 }
             }
         }
@@ -3215,8 +3923,13 @@ UNKNOWN=HYP_GHOST_UNKNOWN
 APP_NAME=hyperion
 EMPTY=
 ";
-        let plan =
-            plan_unghost_dotenv(input, &UnghostSelection::Config, &vault).expect("--config plan");
+        let plan = plan_unghost_dotenv(
+            input,
+            &UnghostSelection::Config,
+            &vault,
+            &Choices::default(),
+        )
+        .expect("--config plan");
         assert!(plan.changed);
         assert_eq!(
             plan.rewritten.as_str(),
@@ -3272,8 +3985,13 @@ EMPTY=
         );
 
         // Nothing left to restore: a second pass changes nothing.
-        let again = plan_unghost_dotenv(&plan.rewritten, &UnghostSelection::Config, &vault)
-            .expect("second --config plan");
+        let again = plan_unghost_dotenv(
+            &plan.rewritten,
+            &UnghostSelection::Config,
+            &vault,
+            &Choices::default(),
+        )
+        .expect("second --config plan");
         assert!(!again.changed);
         assert_eq!(again.rewritten.as_str(), plan.rewritten.as_str());
     }
@@ -3287,14 +4005,20 @@ export LOG_LEVEL='debug'
 OPENAI_API_KEY=sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z
 ";
         // The pre-smart-filter `hyp env ghost` ghosted everything, like `--all` does today.
-        let ghosted = plan_ghost_dotenv(original, &GhostFilter::All).expect("ghost --all");
+        let ghosted = plan_ghost_dotenv(original, &GhostFilter::All, &Choices::default())
+            .expect("ghost --all");
         let vault = InMemoryVault::new();
         for (placeholder, secret) in ghosted.secrets_to_store {
             vault.set(&placeholder, secret).expect("store");
         }
 
-        let restored = plan_unghost_dotenv(&ghosted.rewritten, &UnghostSelection::Config, &vault)
-            .expect("unghost --config");
+        let restored = plan_unghost_dotenv(
+            &ghosted.rewritten,
+            &UnghostSelection::Config,
+            &vault,
+            &Choices::default(),
+        )
+        .expect("unghost --config");
         assert_eq!(
             restored.rewritten.as_str(),
             "\
@@ -3319,9 +4043,14 @@ OPENAI_API_KEY=HYP_GHOST_OPENAI_API_KEY
 STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 ";
 
-        let err = plan_unghost_dotenv(input, &named(&["PORT", "OPENAI_API_KEY"], false), &vault)
-            .err()
-            .expect("secret without --allow-secret must fail");
+        let err = plan_unghost_dotenv(
+            input,
+            &named(&["PORT", "OPENAI_API_KEY"], false),
+            &vault,
+            &Choices::default(),
+        )
+        .err()
+        .expect("secret without --allow-secret must fail");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("refusing to write secret values to disk in plaintext"),
@@ -3333,8 +4062,13 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
         );
         assert!(!msg.contains(OPENAI_REAL), "{msg}");
 
-        let plan = plan_unghost_dotenv(input, &named(&["PORT", "OPENAI_API_KEY"], true), &vault)
-            .expect("--allow-secret plan");
+        let plan = plan_unghost_dotenv(
+            input,
+            &named(&["PORT", "OPENAI_API_KEY"], true),
+            &vault,
+            &Choices::default(),
+        )
+        .expect("--allow-secret plan");
         assert_eq!(
             plan.rewritten.as_str(),
             format!("PORT=3000\nOPENAI_API_KEY={OPENAI_REAL}\nSTRIPE_KEY=HYP_GHOST_STRIPE_KEY\n")
@@ -3367,9 +4101,14 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
         let vault = vault_with(&[("HYP_GHOST_PORT", "3000")]);
         let input = "PORT=HYP_GHOST_PORT\nUNKNOWN=HYP_GHOST_UNKNOWN\nAPP_NAME=hyperion\n";
 
-        let err = plan_unghost_dotenv(input, &named(&["PORT", "UNKNOWN"], false), &vault)
-            .err()
-            .expect("missing vault value must fail");
+        let err = plan_unghost_dotenv(
+            input,
+            &named(&["PORT", "UNKNOWN"], false),
+            &vault,
+            &Choices::default(),
+        )
+        .err()
+        .expect("missing vault value must fail");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("no vault value to restore for: UNKNOWN (HYP_GHOST_UNKNOWN)"),
@@ -3381,6 +4120,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
                 &format!("{input}EMPTY=\n"),
                 &named(&["PORT", key], false),
                 &vault,
+                &Choices::default(),
             )
             .err()
             .expect("unknown key must fail");
@@ -3392,8 +4132,13 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
         }
 
         // A named key that is already plaintext is reported, not an error.
-        let plan = plan_unghost_dotenv(input, &named(&["PORT", "APP_NAME"], false), &vault)
-            .expect("plaintext named key");
+        let plan = plan_unghost_dotenv(
+            input,
+            &named(&["PORT", "APP_NAME"], false),
+            &vault,
+            &Choices::default(),
+        )
+        .expect("plaintext named key");
         assert!(plan.actions.contains(&UnghostLineAction::AlreadyPlaintext {
             key: "APP_NAME".to_owned()
         }));
@@ -3431,7 +4176,8 @@ MULTI=HYP_GHOST_MULTI
             ],
             true,
         );
-        let plan = plan_unghost_dotenv(input, &selection, &vault).expect("plan");
+        let plan =
+            plan_unghost_dotenv(input, &selection, &vault, &Choices::default()).expect("plan");
         assert_eq!(
             plan.rewritten.as_str(),
             "\
@@ -3472,10 +4218,15 @@ MULTI=\"a\\r\\nb\"
     #[test]
     fn unghost_fails_instead_of_writing_a_value_that_reads_back_differently() {
         // An empty value cannot be written so that it reads back as present.
-        let vault = vault_with(&[("HYP_GHOST_PORT", "")]);
-        let err = plan_unghost_dotenv("PORT=HYP_GHOST_PORT\n", &UnghostSelection::Config, &vault)
-            .err()
-            .expect("lossy write must fail");
+        let vault = vault_with(&[("HYP_GHOST_PUBLIC_NAME", "")]);
+        let err = plan_unghost_dotenv(
+            "PUBLIC_NAME=HYP_GHOST_PUBLIC_NAME\n",
+            &UnghostSelection::Config,
+            &vault,
+            &Choices::default(),
+        )
+        .err()
+        .expect("lossy write must fail");
         assert!(
             format!("{err:#}").contains("so that it reads back unchanged"),
             "{err:#}"
@@ -3489,6 +4240,7 @@ MULTI=\"a\\r\\nb\"
             "PORT=HYP_GHOST_DB_PASSWORD\n",
             &UnghostSelection::Config,
             &vault,
+            &Choices::default(),
         )
         .expect("config plan");
         assert!(
@@ -3503,6 +4255,7 @@ MULTI=\"a\\r\\nb\"
                 allow_secret: false,
             },
             &vault,
+            &Choices::default(),
         )
         .err()
         .expect("aliased secret must require --allow-secret");
@@ -3548,7 +4301,7 @@ STRIPE_KEY=HYP_GHOST_STRIPE_KEY
 HOST=Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA
 LANG=sk-SK
 ";
-        let statuses = inspect_dotenv_status(input, &vault).expect("inspect");
+        let statuses = inspect_dotenv_status(input, &vault, &Choices::default()).expect("inspect");
         assert_eq!(
             statuses,
             vec![
