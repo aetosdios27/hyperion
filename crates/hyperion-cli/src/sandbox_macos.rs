@@ -454,7 +454,10 @@ mod launch {
         use rustix::fs::{FileType, fstat};
 
         let (stdin, stdout, stderr) = (stdin(), stdout(), stderr());
-        for fd in [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()] {
+        for (n, fd) in [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()]
+            .into_iter()
+            .enumerate()
+        {
             let stat = match fstat(fd) {
                 Ok(stat) => stat,
                 Err(rustix::io::Errno::BADF) => continue,
@@ -462,12 +465,13 @@ mod launch {
             };
             // An already-open file or socket can confer access that Seatbelt
             // would deny to a new open or connection.
-            if !matches!(
-                FileType::from_raw_mode(stat.st_mode),
-                FileType::CharacterDevice | FileType::Fifo
-            ) {
-                bail!("strict sandbox: use a terminal or pipe for stdio on macOS");
-            }
+            let why = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::CharacterDevice | FileType::Fifo => continue,
+                FileType::Socket => "a socket",
+                FileType::RegularFile => "a file (macOS needs a terminal or pipe)",
+                _ => "neither a terminal nor a pipe",
+            };
+            bail!("{}", crate::sandbox::stdio_refusal_message(n, why));
         }
         Ok(())
     }

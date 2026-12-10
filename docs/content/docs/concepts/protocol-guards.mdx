@@ -10,6 +10,7 @@ For any Postgres DSN stored in your vault or `.env`, `hyp run` binds a per-run l
 - Reads and routine writes pass. Destructive, broad, or unrecognised SQL freezes before it reaches the server.
 - Deny or timeout returns SQLSTATE `42501` — the table stays untouched.
 - The approval card leads with the statement that caused the freeze, with every literal and number shown as `[REDACTED]`.
+- Not available with `--scope` or under `hyp docker run`: `hyp` warns before starting and names each database variable that will not connect.
 
 ### Connecting
 `hyp env ghost` writes a URL such as `postgres://hyp_ghost:HYP_GHOST_DATABASE_URL@127.0.0.1:15432/app?sslmode=disable`. Nothing listens there on its own: each run gets its own port and password, and `hyp` swaps them in both for the environment variable and for that URL anywhere in the command's arguments. Both of these work:
@@ -59,7 +60,7 @@ pg_freeze_writes = true
 ```
 
 ## Ghost Redis
-Same per-run loopback model for `redis://` and `rediss://`.
+Same per-run loopback model for `redis://` and `rediss://`, with the same `--scope` and `hyp docker run` limit as Ghost Postgres.
 - Freezes `FLUSHALL`, `FLUSHDB`, `CONFIG`, `EVAL`, `KEYS`, `MONITOR`, Pub/Sub, `DEL` of more than 16 keys, and unknown commands.
 - `MULTI` transactions are inspected at `EXEC`. Previews show command names and keys only, never values.
 

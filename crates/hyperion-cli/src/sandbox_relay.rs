@@ -13,9 +13,7 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::sandbox_net::{
-    MAX_FORWARD_CONNECTIONS, check_socket_path, dial_addr, forward_socket_path,
-};
+use crate::sandbox_net::{ForwardSocket, MAX_FORWARD_CONNECTIONS, dial_addr};
 
 /// Running relays; dropping it stops them — open connections included — and removes the
 /// socket directory.
@@ -38,9 +36,8 @@ impl StrictRelay {
             tasks: Vec::new(),
         };
         for addr in addrs {
-            let path = forward_socket_path(relay.dir.path(), *addr);
-            check_socket_path(&path)?;
-            let listener = UnixListener::bind(&path)
+            let socket = ForwardSocket::open(relay.dir.path(), *addr)?;
+            let listener = UnixListener::bind(socket.path())
                 .with_context(|| format!("--strict: cannot bind forward socket for {addr}"))?;
             let limit = Arc::clone(&limit);
             let target = dial_addr(*addr);
@@ -90,7 +87,57 @@ impl Drop for StrictRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox_net::{MAX_UNIX_SOCKET_PATH, check_socket_path, forward_socket_path};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn relay_works_when_the_data_dir_is_longer_than_sun_path() {
+        let root = tempfile::tempdir().expect("root");
+        let home = root.path().join("a".repeat(80)).join("b".repeat(80));
+        std::fs::create_dir_all(&home).expect("deep home");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = upstream.local_addr().expect("addr");
+        let relay = StrictRelay::start(&home, &[addr]).expect("relay");
+        let real = forward_socket_path(&relay.dir(), addr);
+        assert!(real.as_os_str().len() > MAX_UNIX_SOCKET_PATH);
+        assert!(
+            check_socket_path(&real).is_err(),
+            "the plain path cannot work"
+        );
+        assert!(real.exists(), "the socket stays inside the data dir");
+
+        let socket = ForwardSocket::open(&relay.dir(), addr).expect("short name");
+        assert!(socket.path().as_os_str().len() <= MAX_UNIX_SOCKET_PATH);
+        let mut client = tokio::net::UnixStream::connect(socket.path())
+            .await
+            .expect("connect");
+        let (mut server, _) = upstream.accept().await.expect("accept");
+        client.write_all(b"ping").await.expect("write");
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_socket_refuses_a_missing_or_substituted_directory() {
+        let root = tempfile::tempdir().expect("root");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 40001));
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(root.path(), &link).expect("symlink");
+        let file = root.path().join("file");
+        std::fs::write(&file, "").expect("file");
+        for bad in [root.path().join("missing"), link, file] {
+            let err = ForwardSocket::open(&bad, addr).err().expect("must refuse");
+            assert!(
+                err.to_string().contains("forward socket directory"),
+                "{err:#}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn relay_dir_is_private_and_drop_cancels_open_connections() {
