@@ -39,5 +39,6 @@ Use **WSL 2** with a Linux 6.7+ kernel and Landlock enabled, **`hyp docker run`*
 </Tabs>
 
 ## Additional strict-mode hardening
+- A socket as stdin, stdout or stderr is refused (`exit 125`), because an open socket bypasses the sandbox. Some agent harnesses pass one as stdin: add `</dev/null`, or pipe the input in.
 - Ambient secret-named environment variables are stripped from the child environment.
 - `defaults.unmatched_action = "allow"` is automatically tightened to **`freeze`**.

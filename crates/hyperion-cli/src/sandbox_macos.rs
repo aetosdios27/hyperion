@@ -454,7 +454,10 @@ mod launch {
         use rustix::fs::{FileType, fstat};
 
         let (stdin, stdout, stderr) = (stdin(), stdout(), stderr());
-        for fd in [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()] {
+        for (n, fd) in [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()]
+            .into_iter()
+            .enumerate()
+        {
             let stat = match fstat(fd) {
                 Ok(stat) => stat,
                 Err(rustix::io::Errno::BADF) => continue,
@@ -462,12 +465,13 @@ mod launch {
             };
             // An already-open file or socket can confer access that Seatbelt
             // would deny to a new open or connection.
-            if !matches!(
-                FileType::from_raw_mode(stat.st_mode),
-                FileType::CharacterDevice | FileType::Fifo
-            ) {
-                bail!("strict sandbox: use a terminal or pipe for stdio on macOS");
-            }
+            let why = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::CharacterDevice | FileType::Fifo => continue,
+                FileType::Socket => "a socket",
+                FileType::RegularFile => "a file (macOS needs a terminal or pipe)",
+                _ => "neither a terminal nor a pipe",
+            };
+            bail!("{}", crate::sandbox::stdio_refusal_message(n, why));
         }
         Ok(())
     }
@@ -593,10 +597,14 @@ mod launch {
         resolve_workspace_read_only_paths(&cwd, &mut read_only_paths)?;
         read_only_paths.push(ca_dir.to_owned());
         if let Some(path) = policy_path {
-            read_only_paths.push(
-                path.canonicalize()
-                    .context("strict sandbox: cannot resolve policy")?,
-            );
+            use std::os::unix::fs::MetadataExt;
+            let policy = path
+                .canonicalize()
+                .context("strict sandbox: cannot resolve policy")?;
+            if policy.metadata()?.nlink() > 1 {
+                bail!("strict sandbox: loaded policy has multiple hard links");
+            }
+            hidden_aliases.push(policy);
         }
         let profile = build_seatbelt_profile(&MacosSeatbeltSpec {
             cwd: &cwd,
@@ -1057,6 +1065,7 @@ mod tests {
         let dotenv = cwd.join(r#"quoted"\private.env"#);
         for path in [
             &dotenv,
+            &cwd.join("hyperion.toml"),
             &data_dir.join("key"),
             &home.join(".ssh/id"),
             &home.join("Library/Application Support/Firefox/key"),
@@ -1079,6 +1088,7 @@ mod tests {
             home: &home,
             data_dir: &data_dir,
             temp_dir: &temp_dir,
+            hidden_aliases: &[cwd.join("hyperion.toml")],
             env_files: std::slice::from_ref(&dotenv),
             listener_addrs: &[allowed_addr, allowed_v6_addr],
             pty_slave_path: Some(&slave),
@@ -1092,7 +1102,7 @@ mod tests {
                 r#"
                 /usr/bin/touch ./workspace-write "$2/temp-write"
                 /bin/echo ok >/dev/null
-                for secret in "$1/.hyperion/key" "$1/.ssh/id" "$1/Library/Application Support/Firefox/key" "$3"; do
+                for secret in ./hyperion.toml "$1/.hyperion/key" "$1/.ssh/id" "$1/Library/Application Support/Firefox/key" "$3"; do
                     if /bin/cat "$secret" || /usr/bin/stat "$secret" || /usr/bin/touch "$secret"; then
                         echo "accessible secret: $secret" >&2
                         exit 1

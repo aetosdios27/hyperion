@@ -34,6 +34,7 @@ use crate::cli::{
     InitArgs, McpArgs, McpCommand, NotifyArgs, NotifyCommand, PromptArgs, RunArgs, SecretArgs,
     SecretCommand, SecretRmArgs, SecretSetArgs, ShellCommand, SystemCommand, UpArgs,
 };
+use crate::dotenv::{LookupFailure, VarProblem, lookup_failure};
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
@@ -42,9 +43,10 @@ use crate::prompt::run_prompt_standalone;
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, STARTER_CONFIG_TOML, acquire_daemon_liveness_lock,
-    acquire_daemon_lock, control_lock_path, ensure_data_dir, load_env_file_vault_with_auto,
-    normalize_secret_name, open_vault, parse_secret_binding, resolve_data_dir, write_control_token,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, EnvSources, LoadedEnvVault, STARTER_CONFIG_TOML,
+    acquire_daemon_liveness_lock, acquire_daemon_lock, control_lock_path, ensure_data_dir,
+    load_env_file_vault_with_auto, normalize_secret_name, open_vault, parse_secret_binding,
+    resolve_data_dir, write_control_token,
 };
 use crate::term::{self, ACCENT, BOLD, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
@@ -1108,32 +1110,65 @@ pub(crate) fn has_operator_terminal() -> bool {
         && std::env::var_os("STY").is_none()
 }
 
-/// Returns `true` when an inherited shell environment variable name looks like an ambient
-/// credential/secret that must be stripped in `--strict` mode unless explicitly bound by Hyperion.
-pub(crate) fn is_ambient_secret_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if crate::storage::is_hyperion_managed_env_var(&upper) || upper.starts_with("HYP_PROBE_") {
-        return false;
-    }
-    if matches!(
-        upper.as_str(),
-        "GITHUB_TOKEN"
-            | "GH_TOKEN"
-            | "OPENAI_API_KEY"
-            | "ANTHROPIC_API_KEY"
-            | "STRIPE_API_KEY"
-            | "AWS_SECRET_ACCESS_KEY"
-            | "AWS_SESSION_TOKEN"
-            | "DATABASE_URL"
-            | "REDIS_URL"
-            | "NPM_TOKEN"
-            | "PYPI_TOKEN"
-    ) {
+/// Filters the inherited shell environment before applying explicit child bindings.
+pub(crate) fn should_strip_inherited_env_var(
+    key: &std::ffi::OsStr,
+    value: &std::ffi::OsStr,
+    strict: bool,
+) -> bool {
+    let key = key.to_string_lossy();
+    if key.eq_ignore_ascii_case(NOTIFY_SIGNING_SECRET_KEY) {
         return true;
     }
-    ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    if !strict {
+        return false;
+    }
+    let name = key.as_ref();
+    // These entries are replaced or removed by both launchers, regardless of their value.
+    if PROXY_ENV_VARS.contains(&name)
+        || NO_PROXY_ENV_VARS.contains(&name)
+        || REPLACEMENT_CA_BUNDLE_ENV_VARS.contains(&name)
+        || ADDITIVE_CA_CERT_ENV_VARS.contains(&name)
+        || STRIPPED_CHILD_ENV_VARS.contains(&name)
+        || matches!(
+            name,
+            NODE_USE_ENV_PROXY_ENV | "HYPERION_ACTIVE" | "SSH_AUTH_SOCK"
+        )
+    {
+        return false;
+    }
+    let system_setting = matches!(
+        name,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TERM"
+            | "LANG"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "TMPDIR"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+    ) || name.starts_with("LC_")
+        || name.starts_with("XDG_");
+    let upper = name.to_ascii_uppercase();
+    // Preserve the strict launcher's existing name-based protection even for empty values.
+    matches!(upper.as_str(), "DATABASE_URL" | "REDIS_URL")
+        || ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
+            .iter()
+            .any(|needle| upper.contains(needle))
+        || match crate::env_cmd::classify(name, &value.to_string_lossy()) {
+            // Paths and desktop session IDs can look random. Still honor credential names
+            // and recognizable secret formats under locale and desktop variable prefixes.
+            crate::env_cmd::Classification::Secret(crate::env_cmd::SecretSignal::HighEntropy)
+                if system_setting =>
+            {
+                crate::env_cmd::classify(name, "").is_secret()
+            }
+            classification => classification.is_secret(),
+        }
 }
 
 fn default_hyperion_config() -> hyperion_core::HyperionConfig {
@@ -1617,13 +1652,9 @@ pub(crate) async fn start_daemon_with_options(
     // Per-run Ghost Postgres listener: ephemeral loopback port, a random per-run password, and
     // only the DSNs this run was granted. Public placeholder names never authenticate. Leased
     // runs get no listener until SQL sessions enforce lease scope/expiry/revocation.
-    let (pg_proxies, session_pg_token) = if params.pg_grants.is_empty() || params.gateway {
-        (Vec::new(), None)
-    } else if params.session_lease_id.is_some() {
-        anstream::eprintln!(
-            "  {} Ghost Postgres is disabled for --scope runs; database URLs will not connect",
-            paint(WARN, "!")
-        );
+    // `warn_unusable_db_ghosts` has already told the user.
+    let no_db_ghosts = params.gateway || params.session_lease_id.is_some();
+    let (pg_proxies, session_pg_token) = if params.pg_grants.is_empty() || no_db_ghosts {
         (Vec::new(), None)
     } else {
         // One listener (own port, own `hyp_ghost_<id>` user) per granted DSN, so routing never
@@ -1664,13 +1695,7 @@ pub(crate) async fn start_daemon_with_options(
     };
 
     // Per-run Ghost Redis listeners, with the same gating as Ghost Postgres.
-    let redis_ghosts = if params.redis_grants.is_empty() || params.gateway {
-        crate::redis_ghost::RedisGhosts::default()
-    } else if params.session_lease_id.is_some() {
-        anstream::eprintln!(
-            "  {} Ghost Redis is disabled for --scope runs; Redis URLs will not connect",
-            paint(WARN, "!")
-        );
+    let redis_ghosts = if params.redis_grants.is_empty() || no_db_ghosts {
         crate::redis_ghost::RedisGhosts::default()
     } else {
         let host_scopes = params
@@ -1751,26 +1776,81 @@ pub(crate) async fn start_daemon_with_options(
     })
 }
 
-pub(crate) fn warn_auto_dotenv(reason: &str) {
-    anstream::eprintln!(
-        "  {} {}",
-        paint(WARN, "!"),
-        paint(
-            DIM,
-            format!(
-                "skipped ./.env ({reason}); pass --env-file .env to require it or --no-env-file to silence"
-            )
-        )
-    );
+/// Says what a launch could not load: a broken auto-detected dotenv file, or `.env.<name>`
+/// files that need `--env-file`.
+pub(crate) fn report_env_load(loaded: &LoadedEnvVault) {
+    if let Some(warning) = &loaded.auto_dotenv_warning {
+        let file = warning.file.display();
+        launch_warning(&format!(
+            "skipped ./{file} ({}); none of its variables were loaded — fix it, pass --env-file {file} to require it, or --no-env-file to silence",
+            warning.reason
+        ));
+    }
+    if let Some(first) = loaded.unloaded_variants.first() {
+        launch_warning(&format!(
+            "no ./.env or ./.env.local, and {} not loaded; pass --env-file {first} to use it",
+            match loaded.unloaded_variants.as_slice() {
+                [only] => format!("{only} is"),
+                many => format!("{} are", many.join(", ")),
+            }
+        ));
+    }
+}
+
+/// Names every binding whose secret will not resolve. The launch continues: the proxy refuses
+/// any request still carrying such a placeholder.
+pub(crate) fn report_unresolved_secrets(
+    vault: &dyn SecretVault,
+    bindings: &[(String, String)],
+    sources: &EnvSources,
+) {
+    for (env_var, placeholder) in bindings {
+        let Some(failure) = lookup_failure(vault, placeholder) else {
+            continue;
+        };
+        let problem = VarProblem {
+            key: env_var.clone(),
+            source: sources.get(env_var).cloned(),
+            placeholder: placeholder.clone(),
+            failure,
+        };
+        launch_warning(&format!("{problem} · fix: {}", problem.remedy()));
+    }
+}
+
+fn launch_warning(message: &str) {
+    anstream::eprintln!("  {} {}", paint(WARN, "!"), paint(DIM, message));
+}
+
+/// The error for an explicit `--secret` whose vault entry cannot be read.
+pub(crate) fn unresolved_secret_flag(spec: &str, name: &str, err: VaultError) -> anyhow::Error {
+    let (message, fix) = match LookupFailure::from(err) {
+        LookupFailure::Missing => (
+            format!("secret {name} is not in the vault (needed by --secret {spec})"),
+            format!("store it first: hyp secret set {name}"),
+        ),
+        LookupFailure::Expired => (
+            format!("secret {name} has expired (needed by --secret {spec})"),
+            format!("re-import the lease, or hyp secret set {name}"),
+        ),
+        LookupFailure::Unreadable(reason) => (
+            format!("could not read secret {name} (needed by --secret {spec}): {reason}"),
+            "check the vault with: hyp doctor".to_owned(),
+        ),
+    };
+    Hint::new(message, fix).into()
 }
 
 async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
     ensure_initialized(data_dir, false)?;
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(warning);
-    }
+    report_env_load(&loaded_env);
+    report_unresolved_secrets(
+        loaded_env.vault.as_ref(),
+        &loaded_env.bindings,
+        &loaded_env.sources,
+    );
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);
     let daemon = start_daemon(DaemonStartParams {
@@ -1941,9 +2021,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(ref warning) = loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(warning);
-    }
+    report_env_load(&loaded_env);
+    let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
     let mut config_env = loaded_env.config_env;
@@ -1953,12 +2032,9 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     for spec in &args.secrets {
         let (env_var, _name, placeholder) = parse_secret_binding(spec)?;
         let name = term::ghost_name(&placeholder).to_owned();
-        vault.get(&placeholder).map_err(|err| {
-            anyhow::Error::new(err).context(Hint::new(
-                format!("secret {name} is not in the vault (needed by --secret {spec})"),
-                format!("store it first: hyp secret set {name}"),
-            ))
-        })?;
+        vault
+            .get(&placeholder)
+            .map_err(|err| unresolved_secret_flag(spec, &name, err))?;
         // An explicit --secret wins over a plaintext config value for the same variable.
         config_env.retain(|(k, _)| k != &env_var);
         if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
@@ -1967,6 +2043,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             secret_env_bindings.push((env_var, placeholder));
         }
     }
+
+    report_unresolved_secrets(vault.as_ref(), &secret_env_bindings, &env_sources);
 
     let supports_pty_overlay =
         !args.no_pty && io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -2002,12 +2080,16 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         })
         .collect();
     let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
-    for (env_var, _, dsn) in &pg_bindings {
-        if let Some(reason) = unsupported_pg_option(dsn) {
-            anstream::eprintln!(
-                "  {} {env_var} will not connect: {reason}",
-                paint(WARN, "!")
-            );
+    if session_lease.is_some() {
+        warn_unusable_db_ghosts(NoDbGhosts::Leased, &secret_env_bindings, &vault);
+    } else {
+        for (env_var, _, dsn) in &pg_bindings {
+            if let Some(reason) = unsupported_pg_option(dsn) {
+                anstream::eprintln!(
+                    "  {} {env_var} will not connect: {reason}",
+                    paint(WARN, "!")
+                );
+            }
         }
     }
     let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
@@ -2198,28 +2280,6 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         }
     };
 
-    let ambient_secret_env_remove: Vec<String> = if args.strict {
-        let managed_keys: HashSet<&str> = secret_env_bindings
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .chain(config_env.iter().map(|(k, _)| k.as_str()))
-            .collect();
-        std::env::vars_os()
-            .filter_map(|(k, _)| {
-                let key = k.into_string().ok()?;
-                if is_ambient_secret_env_var(&key) && !managed_keys.contains(key.as_str()) {
-                    Some(key)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut child_env_remove: Vec<&str> = aws_env_remove.to_vec();
-    child_env_remove.extend(ambient_secret_env_remove.iter().map(String::as_str));
-
     let (ca_cert_path, ca_bundle_path) = (&daemon.ca_cert_path, &daemon.ca_bundle_path);
     #[cfg(target_os = "macos")]
     let (ca_cert_path, ca_bundle_path) = strict_run
@@ -2244,7 +2304,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             ca_bundle_path,
             config_env: &config_env,
             secret_env_bindings: &secret_env_bindings,
-            env_remove: &child_env_remove,
+            env_remove: aws_env_remove,
+            strict: args.strict,
             shared: &daemon.shared,
             dashboard: can_open_dashboard.then_some(&daemon),
             ssh_auth_sock: ssh_auth_sock.as_deref(),
@@ -2275,12 +2336,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             cmd
         };
 
-        command.env_remove(NOTIFY_SIGNING_SECRET_KEY);
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .eq_ignore_ascii_case(NOTIFY_SIGNING_SECRET_KEY)
-            {
+        for (key, value) in std::env::vars_os() {
+            if should_strip_inherited_env_var(&key, &value, args.strict) {
                 command.env_remove(&key);
             }
         }
@@ -2300,7 +2357,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         for var in STRIPPED_CHILD_ENV_VARS {
             command.env_remove(var);
         }
-        for var in &child_env_remove {
+        for var in aws_env_remove {
             command.env_remove(var);
         }
         for var in PROXY_ENV_VARS {
@@ -2711,7 +2768,9 @@ fn strict_spawn_error(err: anyhow::Error, strict: bool) -> anyhow::Error {
 /// leaves the sandbox helper with only its trusted environment.
 fn strict_isolate_env(command: &mut TokioCommand, env_file: &Path) -> Result<()> {
     let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
-        std::env::vars_os().collect();
+        std::env::vars_os()
+            .filter(|(key, value)| !should_strip_inherited_env_var(key, value, true))
+            .collect();
     for (key, value) in command.as_std().get_envs() {
         match value {
             Some(value) => env.insert(key.to_owned(), value.to_owned()),
@@ -2976,6 +3035,54 @@ fn audit_result(ev: &AuditEvent) -> (String, anstyle::Style) {
         (PolicyAction::Allow, _, Some(_)) => ("! upstream error".to_owned(), WARN),
         (PolicyAction::Deny, _, _) => ("✗ denied".to_owned(), ERR),
         (PolicyAction::Freeze, _, _) => ("✗ freeze failed".to_owned(), ERR),
+    }
+}
+
+/// A mode in which no Ghost Postgres / Redis listener is started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NoDbGhosts {
+    /// `hyp run --scope`: SQL / RESP sessions cannot enforce a Capability Lease yet.
+    Leased,
+    /// `hyp docker run`: the container only reaches the HTTP/S gateway.
+    Docker,
+}
+
+/// Preflight: one warning per env binding holding a Postgres or Redis URL that cannot
+/// connect in `mode`. Names the variable only, never the URL.
+fn unusable_db_ghost_warnings(
+    mode: NoDbGhosts,
+    bindings: &[(String, String)],
+    vault: &Arc<dyn SecretVault>,
+) -> Vec<String> {
+    let (mode, remedy) = match mode {
+        NoDbGhosts::Leased => ("with --scope", "run without --scope to use it"),
+        NoDbGhosts::Docker => ("under `hyp docker run`", "use `hyp run` without --scope"),
+    };
+    bindings
+        .iter()
+        .filter_map(|(env_var, placeholder)| {
+            let value = vault.get(placeholder).ok()?;
+            let kind = if parse_postgres_dsn(value.expose()).is_some() {
+                "Postgres"
+            } else if hyperion_core::parse_redis_dsn(value.expose()).is_some() {
+                "Redis"
+            } else {
+                return None;
+            };
+            Some(format!(
+                "{env_var} will not connect: Ghost {kind} does not run {mode} ({remedy})"
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn warn_unusable_db_ghosts(
+    mode: NoDbGhosts,
+    bindings: &[(String, String)],
+    vault: &Arc<dyn SecretVault>,
+) {
+    for warning in unusable_db_ghost_warnings(mode, bindings, vault) {
+        anstream::eprintln!("  {} {warning}", paint(WARN, "!"));
     }
 }
 
@@ -3299,7 +3406,51 @@ fn with_shutdown_cancellation(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_no_proxy, rewrite_argv_pg_dsns, with_shutdown_cancellation};
+    use super::{
+        NoDbGhosts, merge_no_proxy, rewrite_argv_pg_dsns, unusable_db_ghost_warnings,
+        with_shutdown_cancellation,
+    };
+
+    #[test]
+    fn database_bindings_warn_by_name_where_no_ghost_listener_runs() {
+        use hyperion_core::{InMemoryVault, SecretValue, SecretVault};
+        let vault = std::sync::Arc::new(InMemoryVault::new());
+        for (name, value) in [
+            ("HYP_GHOST_DB", "postgres://u:pg-s3cret@db.internal/app"),
+            (
+                "HYP_GHOST_CACHE",
+                "rediss://u:redis-s3cret@cache.internal:6380/4",
+            ),
+            ("HYP_GHOST_KEY", "sk-live-123"),
+        ] {
+            vault
+                .set(name, SecretValue::new(value.to_owned()))
+                .expect("set");
+        }
+        let vault: std::sync::Arc<dyn SecretVault> = vault;
+        let bindings = [
+            ("DATABASE_URL", "HYP_GHOST_DB"),
+            ("REDIS_URL", "HYP_GHOST_CACHE"),
+            ("API_KEY", "HYP_GHOST_KEY"),
+            ("MISSING", "HYP_GHOST_NOPE"),
+        ]
+        .map(|(var, ph)| (var.to_owned(), ph.to_owned()));
+        for (mode, wording) in [
+            (NoDbGhosts::Leased, "with --scope"),
+            (NoDbGhosts::Docker, "under `hyp docker run`"),
+        ] {
+            let warnings = unusable_db_ghost_warnings(mode, &bindings, &vault);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].starts_with("DATABASE_URL will not connect: Ghost Postgres"));
+            assert!(warnings[1].starts_with("REDIS_URL will not connect: Ghost Redis"));
+            let all = warnings.join("\n");
+            assert!(all.contains(wording), "{all}");
+            for secret in ["s3cret", "internal"] {
+                assert!(!all.contains(secret), "{all}");
+            }
+        }
+        assert!(unusable_db_ghost_warnings(NoDbGhosts::Docker, &[], &vault).is_empty());
+    }
 
     #[test]
     fn argv_rewrite_only_ever_writes_the_per_run_dsn() {
@@ -3471,8 +3622,14 @@ mod tests {
     }
 
     #[test]
-    fn is_ambient_secret_env_var_matches_secrets_and_skips_hyperion_managed() {
+    fn strict_inherited_env_scrubs_secrets_and_preserves_settings() {
         for secret in [
+            "PGPASSWORD",
+            "XDG_SESSION_TOKEN",
+            "PGPASS",
+            "MYSQL_PWD",
+            "PASSWD",
+            "DEPLOY_PRIVATE_KEY",
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "OPENAI_API_KEY",
@@ -3493,9 +3650,39 @@ mod tests {
             "my_service_secret",
         ] {
             assert!(
-                super::is_ambient_secret_env_var(secret),
+                super::should_strip_inherited_env_var(secret.as_ref(), "value".as_ref(), true),
                 "expected {secret} to be treated as an ambient secret env var"
             );
+        }
+
+        for (key, value) in [
+            ("DATABASE_URL", "postgres://u:secret@h/db"),
+            ("CUSTOM_ID", "ghp_example"),
+            ("LC_CUSTOM", "ghp_example"),
+            ("CUSTOM_VAR", "sk_live_12345678901234567890"),
+            ("CUSTOM_ENDPOINT", "postgres://u:secret@h/db"),
+            ("CUSTOM_DATA", "-----BEGIN PRIVATE KEY-----"),
+        ] {
+            assert!(super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                true
+            ));
+            assert!(!super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                false
+            ));
+        }
+        for (key, value) in [
+            ("PORT", "3000"),
+            ("NEXT_PUBLIC_APP_URL", "https://app.example"),
+        ] {
+            assert!(!super::should_strip_inherited_env_var(
+                key.as_ref(),
+                value.as_ref(),
+                true
+            ));
         }
 
         for safe in [
@@ -3512,7 +3699,7 @@ mod tests {
             "SSL_CERT_FILE",
         ] {
             assert!(
-                !super::is_ambient_secret_env_var(safe),
+                !super::should_strip_inherited_env_var(safe.as_ref(), "value".as_ref(), true),
                 "expected {safe} NOT to be flagged as an ambient secret env var"
             );
         }

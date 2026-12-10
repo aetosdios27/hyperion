@@ -146,7 +146,7 @@ pub struct StrictPlan {
     /// Private file carrying the agent's environment; applied only at the final exec.
     pub agent_env: Option<PathBuf>,
     /// Files masked with a read-only `/dev/null` bind mount in the sandbox's private mount
-    /// namespace (loaded `.env` files): unreadable, while their directory stays usable.
+    /// namespace (loaded policy and env files): unreadable, while their directory stays usable.
     pub masked: BTreeSet<PathBuf>,
 }
 
@@ -379,8 +379,8 @@ fn check_writable_not_home(writable: &Path, home: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Builds the strict plan for a run: hide the data dir (except the CA certs and the loaded
-/// policy, which stay read-only), make the policy read-only wherever it lives, restrict write
+/// Builds the strict plan for a run: hide the data dir (except the CA certs), hide the
+/// loaded policy wherever it lives, restrict write
 /// access strictly to `cwd`, temp dirs, and safe `/dev/*` nodes (never `$HOME`), hide sensitive
 /// `$HOME` credential files, and allow TCP connect only to this run's listeners.
 pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
@@ -389,12 +389,18 @@ pub fn build_run_plan(inputs: &RunPlanInputs<'_>) -> Result<StrictPlan> {
         plan.add_forward(*addr)?;
     }
     let data_dir = absolutize(inputs.data_dir)?;
-    plan.protect(data_dir, PathAccess::Hidden)?;
+    plan.protect(&data_dir, PathAccess::Hidden)?;
     for ca in inputs.ca_paths {
         plan.protect(absolutize(ca)?, PathAccess::ReadOnly)?;
     }
     if let Some(policy) = inputs.policy_path {
-        plan.protect(absolutize(policy)?, PathAccess::ReadOnly)?;
+        let policy = absolutize(policy)?;
+        if policy.starts_with(&data_dir) {
+            plan.protect(policy, PathAccess::Hidden)?;
+        } else {
+            // A mount mask keeps a repo-local policy private without restricting its siblings.
+            plan.mask(policy)?;
+        }
     }
     if let Some(dir) = inputs.forward_dir {
         let dir = absolutize(dir)?;
@@ -697,7 +703,7 @@ pub fn collect_sensitive_home_paths(home: &Path) -> Vec<PathBuf> {
 /// - Existing sensitive `$HOME` credential/config entries (including `$XDG_CONFIG_HOME` and
 ///   symlinked `~/.config`) receive `FsLevel::Hidden`.
 /// - Hyperion's `protected` paths (`data_dir`, `ca_paths`, `policy_path`, `forward_dir`) apply
-///   last and always take precedence over `writable` (e.g. `cwd/hyperion.toml` stays `ReadOnly`).
+///   last and always take precedence over `writable`.
 pub fn build_fs_rules(
     protected: &BTreeMap<PathBuf, PathAccess>,
     writable: &BTreeSet<PathBuf>,
@@ -1052,6 +1058,22 @@ pub fn stdio_refusal(
             Some(_) => None,
         },
     }
+}
+
+/// The refusal for a stdio descriptor (`fd` 0, 1 or 2) that is `why`, with the way out.
+pub fn stdio_refusal_message(fd: usize, why: &str) -> String {
+    let (name, remedy) = match fd {
+        0 => (
+            "stdin",
+            "If the command needs no input, add `</dev/null`; to feed it input, pipe it in \
+             (`cat | hyp run --strict -- …`)",
+        ),
+        1 => ("stdout", "Pipe the output instead (append `| cat`)"),
+        _ => ("stderr", "Pipe the output instead (append `2>&1 | cat`)"),
+    };
+    format!(
+        "strict sandbox: {name} is {why}; the agent could bypass the sandbox through it. {remedy}"
+    )
 }
 
 /// Test hook: when set to a truthy value, the kernel is treated as unable to enforce
@@ -1729,10 +1751,7 @@ mod imp {
             };
             let path = std::fs::read_link(format!("/proc/self/fd/{n}")).ok();
             if let Some(why) = super::stdio_refusal(kind, path.as_deref(), rules) {
-                bail!(
-                    "strict sandbox: {} is {why}; the agent could bypass the sandbox through it",
-                    ["stdin", "stdout", "stderr"][n]
-                );
+                bail!("{}", super::stdio_refusal_message(n, why));
             }
         }
         Ok(())
@@ -2493,7 +2512,7 @@ mod tests {
         assert_eq!(
             plan.protected
                 .get(Path::new("/home/u/.hyperion/hyperion.toml")),
-            Some(&PathAccess::ReadOnly)
+            Some(&PathAccess::Hidden)
         );
         assert_eq!(plan.protected.len(), 4);
         assert!(plan.writable.contains(Path::new("/home/u/project")));
@@ -2507,7 +2526,7 @@ mod tests {
         rules.insert(PathBuf::from("/h/.hyperion"), FsLevel::Hidden);
         rules.insert(PathBuf::from("/h/.hyperion/ca.pem"), FsLevel::ReadOnly);
         rules.insert(PathBuf::from("/w"), FsLevel::ReadWrite);
-        rules.insert(PathBuf::from("/w/hyperion.toml"), FsLevel::ReadOnly);
+        rules.insert(PathBuf::from("/w/hyperion.toml"), FsLevel::Hidden);
         rules.insert(PathBuf::from("/h/src"), FsLevel::ReadWrite);
 
         assert!(grant_is_safe_for_levels(
@@ -2555,7 +2574,7 @@ mod tests {
             Path::new("/h/.hyperion/ca.pem"),
             Grant::Full
         ));
-        assert!(grant_is_safe_for_levels(
+        assert!(!grant_is_safe_for_levels(
             &rules,
             Path::new("/w"),
             Grant::Read
@@ -2610,8 +2629,8 @@ mod tests {
         plan.protect(&data, PathAccess::Hidden).expect("hide");
         plan.protect(data.join("ca.pem"), PathAccess::ReadOnly)
             .expect("ro");
-        plan.protect(project.join("hyperion.toml"), PathAccess::ReadOnly)
-            .expect("ro");
+        plan.protect(project.join("hyperion.toml"), PathAccess::Hidden)
+            .expect("hide");
         plan.allow_write(&project).expect("cwd writable");
         plan.home_dir = Some(home.clone());
 
@@ -2648,16 +2667,13 @@ mod tests {
         // Non-sensitive ~/.config entries remain readable (never writable).
         assert_eq!(grant_on(&grants, &config_starship), Some(Grant::Read));
 
-        // Project workspace (cwd) is writable except its read-only hyperion.toml.
-        assert_eq!(grant_on(&grants, &project), Some(Grant::Read));
+        // Project workspace (cwd) is writable except its hidden hyperion.toml.
+        assert_eq!(grant_on(&grants, &project), None);
         assert_eq!(
             grant_on(&grants, &project.join("main.rs")),
             Some(Grant::Full)
         );
-        assert_eq!(
-            grant_on(&grants, &project.join("hyperion.toml")),
-            Some(Grant::Read)
-        );
+        assert_eq!(grant_on(&grants, &project.join("hyperion.toml")), None);
 
         // No grant may land on, or contain, the hidden data dir except the CA cert.
         for g in &grants {
@@ -2879,7 +2895,7 @@ mod tests {
 
         let mut rules = BTreeMap::new();
         rules.insert(data.clone(), PathAccess::Hidden);
-        rules.insert(project.join("hyperion.toml"), PathAccess::ReadOnly);
+        rules.insert(project.join("hyperion.toml"), PathAccess::Hidden);
         imp::check_no_hard_links(&rules).expect("no links yet");
 
         // A hard link to the CA key under a fully granted sibling: same inode, other path.
@@ -2888,7 +2904,7 @@ mod tests {
         assert!(format!("{err:#}").contains("hard links"), "{err:#}");
         std::fs::remove_file(project.join("key-copy")).expect("unlink");
 
-        // Nested files and read-only files are covered too.
+        // Nested files and individually protected files are covered too.
         std::fs::hard_link(data.join("nested").join("scope.json"), project.join("s"))
             .expect("link");
         assert!(imp::check_no_hard_links(&rules).is_err());
@@ -2990,12 +3006,12 @@ mod tests {
     }
 
     #[test]
-    fn run_plan_hides_loaded_env_files() {
+    fn run_plan_masks_loaded_env_files_and_repo_policy() {
         let plan = build_run_plan(&RunPlanInputs {
             data_dir: Path::new("/home/u/.hyperion"),
             listener_addrs: &[],
             ca_paths: &[],
-            policy_path: None,
+            policy_path: Some(Path::new("/work/app/hyperion.toml")),
             forward_dir: None,
             env_files: &[
                 PathBuf::from("/work/app/.env"),
@@ -3006,10 +3022,10 @@ mod tests {
             home_dir: Some(Path::new("/home/u")),
         })
         .expect("plan");
-        for env in ["/work/app/.env", "/srv/prod.env"] {
+        for path in ["/work/app/.env", "/srv/prod.env", "/work/app/hyperion.toml"] {
             // Masked by a bind mount, not Landlock: the project root stays fully usable.
-            assert!(plan.masked.contains(Path::new(env)), "{env}");
-            assert!(!plan.protected.contains_key(Path::new(env)), "{env}");
+            assert!(plan.masked.contains(Path::new(path)), "{path}");
+            assert!(!plan.protected.contains_key(Path::new(path)), "{path}");
         }
         assert!(StrictPlan::default().mask("relative/.env").is_err());
         assert_eq!(
