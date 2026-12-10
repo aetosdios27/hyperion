@@ -36,6 +36,7 @@ use hyperion_core::{
 };
 use hyperion_proxy::ProxyShared;
 use hyperion_proxy::escalate::PROTOCOL_HEADER;
+use hyperion_proxy::pg_proxy::SQL_STATEMENT_HEADER;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::Value;
@@ -821,6 +822,17 @@ fn prompt_intent(detail: &EscalationDetail, state: &PromptViewState) -> RequestI
             detail_line: Some(
                 "Approving pins this secret to this host for the rest of the session".to_owned(),
             ),
+        };
+    }
+
+    // Postgres cards lead with the statement itself. Gated on the protocol marker, which the
+    // HTTP proxy strips from agent requests, so a request cannot pose as SQL to hide its host.
+    if detail.headers.get(PROTOCOL_HEADER).map(String::as_str) == Some("postgres")
+        && let Some(statement) = detail.headers.get(SQL_STATEMENT_HEADER)
+    {
+        return RequestIntent {
+            headline: statement.clone(),
+            detail_line: None,
         };
     }
 
@@ -2444,6 +2456,23 @@ mod tests {
             decided_at_ms: None,
             decision_reason: None,
         }
+    }
+
+    #[test]
+    fn only_postgres_escalations_lead_with_the_sql_statement() {
+        let statement = "[2/2] DROP TABLE users".to_owned();
+        let mut detail = github_delete();
+        detail
+            .headers
+            .insert(SQL_STATEMENT_HEADER.to_owned(), statement.clone());
+        // An HTTP request carrying the statement header alone keeps its real destination.
+        let state = PromptViewState::default();
+        assert_ne!(prompt_intent(&detail, &state).headline, statement);
+
+        detail
+            .headers
+            .insert(PROTOCOL_HEADER.to_owned(), "postgres".to_owned());
+        assert_eq!(prompt_intent(&detail, &state).headline, statement);
     }
 
     #[cfg(unix)]

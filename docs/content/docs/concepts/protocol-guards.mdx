@@ -7,8 +7,40 @@ Hyperion inspects more than HTTP. Every guard below runs inside the same static 
 
 ## Ghost Postgres
 For any Postgres DSN stored in your vault or `.env`, `hyp run` binds a per-run loopback Postgres v3 listener with a random password and connects upstream over verified TLS.
-- Destructive SQL (`DROP TABLE`, `TRUNCATE`, `DELETE` without safe constraints, etc.) freezes mid-statement.
+- Reads and routine writes pass. Destructive, broad, or unrecognised SQL freezes before it reaches the server.
 - Deny or timeout returns SQLSTATE `42501` — the table stays untouched.
+- The approval card leads with the statement that caused the freeze, with every literal and number shown as `[REDACTED]`.
+
+### What passes
+| SQL | Audited |
+| :--- | :--- |
+| `SELECT` / `WITH` / `VALUES` / `SHOW` / `EXPLAIN` (without `ANALYZE`) that only calls allowlisted read functions | No |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `DEALLOCATE`, `CLOSE`, `RESET` | No |
+| `SET` of `search_path`, time zone, `statement_timeout`, `lock_timeout`, `application_name` and similar client settings | No |
+| `INSERT`, including `ON CONFLICT`. An upsert (`DO UPDATE`) must list its rows in `VALUES` | Yes |
+| `UPDATE` / `DELETE` whose `WHERE` names rows by key: `<key> = value` or `<key> IN (values)`, optionally `AND` more conditions | Yes |
+| `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW` | Yes |
+| `SELECT ... FOR UPDATE` / `FOR SHARE` | Yes |
+
+A key column is `id` or `uuid`. Foreign-key style columns such as `tenant_id` or `userId` can match many rows, so writes keyed on them still freeze. An `IN` list may hold at most 1000 values. A batch passes only if every statement in it passes.
+
+### What freezes
+- `DROP`, `TRUNCATE`, every `ALTER` (including `ADD COLUMN` and `RENAME`).
+- `UPDATE` / `DELETE` with no `WHERE`, or one that does not name rows by key: `true`, `1=1`, `id > 0`, `status = 'x'`, any top-level `OR`, subqueries, `= ANY(...)`, `UPDATE ... FROM`, `DELETE ... USING`.
+- Data-modifying CTEs (`WITH x AS (DELETE ...)`), `MERGE`, `INSERT ... SELECT ... ON CONFLICT DO UPDATE`.
+- `CREATE OR REPLACE`, `CREATE FUNCTION` / `PROCEDURE` / `TRIGGER` / `RULE` / `ROLE` / `SCHEMA` / `EXTENSION` and every other `CREATE`, plus `INHERITS` and `PARTITION OF`.
+- `GRANT`, `REVOKE`, `SET ROLE`, `SET LOCAL`, any other `SET`, and `standard_conforming_strings` / `client_encoding` set away from `on` / `UTF8`.
+- `DO`, `CALL`, `PREPARE`, `EXECUTE`, `COPY`, calls to functions outside the allowlist (including your own), and server file, program, or backend functions.
+- Writes that mention `pg_*` objects or `information_schema`.
+- Anything Hyperion cannot parse or does not recognise.
+
+### Limits
+This classifies SQL text; it does not know your schema. A keyed write can still be large (`DELETE FROM events WHERE tenant_id = 1`), an agent can delete rows one keyed statement at a time, existing triggers and `ON DELETE CASCADE` run as usual, and a view can rename any column to `id`. Use a least-privilege database role, and if every write should need approval, set:
+
+```toml
+[defaults]
+pg_freeze_writes = true
+```
 
 ## Ghost Redis
 Same per-run loopback model for `redis://` and `rediss://`.

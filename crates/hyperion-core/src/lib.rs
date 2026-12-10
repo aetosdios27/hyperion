@@ -65,11 +65,11 @@ pub use ledger::{AuditLedger, LedgerCounts, LedgerError};
 pub use pg_sql::{
     DEFAULT_PG_PROXY_PORT, GHOST_PG_USER, MAX_PG_FRAME_BYTES, MAX_PG_STARTUP_BYTES,
     PG_CANCEL_REQUEST_CODE, PG_PROTOCOL_V3, PG_SSL_REQUEST_CODE, PgDsn, PgFrontendFrame,
-    PgStartupPacket, PgWireError, SqlIndeterminate, SqlMutationKind, SqlRisk, assess_sql,
+    PgStartupPacket, PgWireError, SqlFocus, SqlIndeterminate, SqlMutationKind, SqlRisk, assess_sql,
     build_error_response, build_ghost_postgres_dsn, build_ghost_postgres_session_dsn,
     build_ready_for_query, build_startup_message, classify_destructive_sql,
     extract_ghost_pg_placeholder, ghost_pg_user_for, is_ghost_postgres_dsn, parse_frontend_frame,
-    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, sql_may_start_copy,
+    parse_postgres_dsn, parse_startup_packet, redact_sql_preview, sql_focus, sql_may_start_copy,
     strip_sql_comments,
 };
 pub use policy::{

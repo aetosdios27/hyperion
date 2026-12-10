@@ -283,6 +283,10 @@ pub struct DefaultsConfig {
     /// on the HTTP requests inside it (e.g. domain fronting).
     #[serde(default)]
     pub splice_unmatched_tls: bool,
+    /// Opt-in: Ghost Postgres also holds routine writes (`INSERT`, keyed `UPDATE`/`DELETE`,
+    /// `CREATE TABLE`/`INDEX`/`VIEW`, locking `SELECT`) for approval.
+    #[serde(default)]
+    pub pg_freeze_writes: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -294,6 +298,7 @@ impl Default for DefaultsConfig {
             max_response_body_bytes: default_max_response_body_bytes(),
             tofu_pin_unscoped_secrets: default_tofu_pin_unscoped_secrets(),
             splice_unmatched_tls: false,
+            pg_freeze_writes: false,
         }
     }
 }

@@ -334,9 +334,8 @@ mod oracle {
             };
             let t = truth(&parsed);
             if t.destructive || t.server_copy {
-                assert_ne!(
-                    risk,
-                    SqlRisk::Safe,
+                assert!(
+                    risk.needs_approval(),
                     "case {case}: Postgres sees a destructive/server statement in {sql:?}"
                 );
             }
@@ -348,16 +347,22 @@ mod oracle {
             }
             if let Ok(pieces) = pg_query::split_with_parser(&sql) {
                 for piece in pieces {
-                    if assess_sql(piece) != SqlRisk::Safe {
+                    let verdict = assess_sql(piece);
+                    if verdict.needs_approval() {
+                        assert!(
+                            risk.needs_approval(),
+                            "case {case}: statement {piece:?} hides inside forwarded {sql:?}"
+                        );
+                    } else if verdict != SqlRisk::Safe {
                         assert_ne!(
                             risk,
                             SqlRisk::Safe,
-                            "case {case}: statement {piece:?} hides inside Safe {sql:?}"
+                            "case {case}: write {piece:?} hides inside Safe {sql:?}"
                         );
                     }
                 }
             }
-            if (t.destructive || t.server_copy) == (risk != SqlRisk::Safe) {
+            if (t.destructive || t.server_copy) == risk.needs_approval() {
                 tally.agree += 1;
             } else {
                 tally.stricter += 1;
