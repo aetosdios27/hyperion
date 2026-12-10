@@ -6,6 +6,7 @@ pub mod cli;
 pub mod commands;
 pub mod docker_cmd;
 pub mod doctor_deep;
+pub mod dotenv;
 pub mod env_cmd;
 pub mod gateway_cmd;
 pub mod hook_cmd;
