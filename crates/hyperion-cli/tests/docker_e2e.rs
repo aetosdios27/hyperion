@@ -107,10 +107,12 @@ exit 0
     );
     write_executable_script(&fake_docker, &script);
 
-    // 3. Execute `hyperion docker run`.
+    // 3. Execute `hyperion docker run` with a credential in the container command.
+    let child_credential = "user:fake-docker-argv-password";
     let output = cli_cmd(&home)
         .args([
             "docker",
+            "-v",
             "run",
             "--lease-scope",
             "github:read",
@@ -130,6 +132,8 @@ exit 0
             "--rm",
             "alpine:3.20",
             "curl",
+            "-u",
+            child_credential,
             "https://api.github.com",
         ])
         .output()
@@ -138,6 +142,9 @@ exit 0
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let argv_raw = fs::read_to_string(&argv_file).expect("read captured argv");
+    assert!(stderr.contains("fake-docker (7 args)"));
+    assert!(!stderr.contains(child_credential));
+    assert!(argv_raw.lines().any(|arg| arg == child_credential));
 
     // CRITICAL: verify zero credential leaks FIRST so no later assertion can ever echo secrets.
     assert!(
