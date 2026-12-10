@@ -6,7 +6,7 @@ RUN bun install --frozen-lockfile
 COPY ui/ ./
 RUN bun run build
 
-FROM rust:1.88-bookworm AS rust-builder
+FROM rust:1.89-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
