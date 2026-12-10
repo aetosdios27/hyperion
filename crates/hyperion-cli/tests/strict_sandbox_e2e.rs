@@ -1420,6 +1420,31 @@ fn background_processes_die_with_the_strict_run() {
 }
 
 #[test]
+fn strict_refuses_malformed_auto_dotenv_before_spawning() {
+    if !strict_or_skip("strict_refuses_malformed_auto_dotenv_before_spawning") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    fs::write(work.path().join(".env"), "missing-equals-sign\n").unwrap();
+    let marker = work.path().join("spawned");
+    let out = cli_cmd(home.path(), work.path())
+        .env_remove(NO_ENV_FILE_ENV)
+        .args(["run", "--no-pty", "--strict", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(SANDBOX_SETUP_FAILED_EXIT.into()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--strict could not load ./.env"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--no-env-file"), "{stderr}");
+    assert!(!marker.exists());
+}
+
+#[test]
 fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
     if !strict_or_skip("strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable")
     {
@@ -1432,9 +1457,17 @@ fn strict_hides_explicit_and_auto_loaded_env_files_but_keeps_the_root_usable() {
     let extra = work.path().join("prod.env");
     fs::write(&extra, "OTHER_MODE=prod-config-value\n").expect("prod.env");
 
-    // Auto-loaded ./.env, then an explicit --env-file.
+    let local = work.path().join(".env.local");
+    fs::write(&local, "APP_MODE=local-value\n").expect(".env.local");
+    std::os::unix::fs::symlink(&local, work.path().join(".env.development")).unwrap();
     let runs: Vec<(Vec<String>, &Path)> = vec![
         (vec![], &dotenv),
+        (vec![], &local),
+        (vec!["--no-env-file".into()], &local),
+        (
+            vec!["--env-file".into(), extra.to_string_lossy().into_owned()],
+            &local,
+        ),
         (
             vec!["--env-file".into(), extra.to_string_lossy().into_owned()],
             &extra,
