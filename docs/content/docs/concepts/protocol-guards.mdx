@@ -22,7 +22,7 @@ For any Postgres DSN stored in your vault or `.env`, `hyp run` binds a per-run l
 | `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW` | Yes |
 | `SELECT ... FOR UPDATE` / `FOR SHARE` | Yes |
 
-A key column is `id`, `uuid`, `*_id`, `*_uuid`, or camelCase `*Id`. An `IN` list may hold at most 1000 values. A batch passes only if every statement in it passes.
+A key column is `id` or `uuid`. Foreign-key style columns such as `tenant_id` or `userId` can match many rows, so writes keyed on them still freeze. An `IN` list may hold at most 1000 values. A batch passes only if every statement in it passes.
 
 ### What freezes
 - `DROP`, `TRUNCATE`, every `ALTER` (including `ADD COLUMN` and `RENAME`).

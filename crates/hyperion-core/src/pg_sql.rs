@@ -1854,23 +1854,15 @@ fn is_routine_insert(statement: &[Lexeme]) -> bool {
     }) && calls_are_safe(statement, &names, &["CONFLICT", "SET", "RETURNING"])
 }
 
-/// `id`, `uuid`, `*_id`, `*_uuid` or camelCase `*Id`. Equality on other columns (`status`,
-/// `role`) can match most of a table.
+/// Only `id` or `uuid`, which are conventionally unique. Foreign-key style columns (`tenant_id`,
+/// `userId`) and other columns (`status`, `role`) can match most of a table, so they freeze.
 fn is_key_column(lexeme: &Lexeme) -> bool {
     let name = match lexeme {
         Lexeme::Word(w) => w.as_str(),
         Lexeme::QuotedIdent(q) => q.trim_matches('"'),
         _ => return false,
     };
-    let lower = name.to_ascii_lowercase();
-    let camel = name
-        .strip_suffix("Id")
-        .or_else(|| name.strip_suffix("ID"))
-        .is_some_and(|head| head.ends_with(|c: char| c.is_ascii_lowercase()));
-    camel
-        || matches!(lower.as_str(), "id" | "uuid")
-        || lower.ends_with("_id")
-        || lower.ends_with("_uuid")
+    name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("uuid")
 }
 
 /// Index just past a constant (`5`, `-5`, `'x'`, `$1`, optionally `::type`) starting at `pos`.
@@ -2551,8 +2543,8 @@ mod tests {
             "UPDATE \"public\".\"User\" SET \"name\" = $1 WHERE (\"public\".\"User\".\"id\" = $2 AND 1=1)",
             "DELETE FROM users WHERE id = 5",
             "DELETE FROM users WHERE id IN (1,2,3)",
-            "DELETE FROM sessions WHERE user_id = '3f2a'::uuid AND kind = 'web'",
-            "DELETE FROM \"Session\" WHERE \"userId\" = $1",
+            "DELETE FROM sessions WHERE id = '3f2a'::uuid AND kind = 'web'",
+            "DELETE FROM \"Session\" WHERE \"id\" = $1",
             "CREATE TABLE t2(x int)",
             "CREATE TABLE IF NOT EXISTS public.orders (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), \
              user_id int REFERENCES users(id) ON DELETE CASCADE ON UPDATE SET NULL, \
@@ -2655,6 +2647,11 @@ mod tests {
             // SETs that change how later SQL is read, and PostgreSQL 14 number junk.
             "SET standard_conforming_strings = off",
             "SET client_encoding = 'GBK'",
+            // Non-unique key-like columns can match most of a table.
+            "DELETE FROM sessions WHERE user_id = '3f2a'::uuid",
+            "DELETE FROM \"Session\" WHERE \"userId\" = $1",
+            "DELETE FROM orders WHERE tenant_id = 1",
+            "UPDATE users SET email = NULL WHERE org_id = 5",
             "UPDATE users SET x = 1 WHERE user_id = 1 AND y = 5OR true",
             "UPDATE users SET x = 1FROM other WHERE other.id = 1",
             // Malformed input fails closed.
