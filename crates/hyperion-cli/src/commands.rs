@@ -1175,21 +1175,52 @@ pub(crate) fn should_strip_inherited_env_var(
     ) || name.starts_with("LC_")
         || name.starts_with("XDG_");
     let upper = name.to_ascii_uppercase();
+    let value = value.to_string_lossy();
+    let path = is_filesystem_path(&value);
     // Preserve the strict launcher's existing name-based protection even for empty values.
     matches!(upper.as_str(), "DATABASE_URL" | "REDIS_URL")
         || ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_CREDENTIAL"]
             .iter()
-            .any(|needle| upper.contains(needle))
-        || match crate::env_cmd::classify(name, &value.to_string_lossy()) {
+            .any(|word| {
+                // Also at the start of a name (`TOKEN_PATH`), but not `TOKENIZERS_…`.
+                upper.contains(word)
+                    || upper
+                        .strip_prefix(&word[1..])
+                        .is_some_and(|rest| rest.starts_with('_'))
+            })
+        // The format rules only see the start of a value, so check inside paths too.
+        || (path && value.split(['/', '\\']).any(is_token_segment))
+        || match crate::env_cmd::classify(name, &value) {
             // Paths and desktop session IDs can look random. Still honor credential names
-            // and recognizable secret formats under locale and desktop variable prefixes.
+            // and recognizable secret formats.
             crate::env_cmd::Classification::Secret(crate::env_cmd::SecretSignal::HighEntropy)
-                if system_setting =>
+                if system_setting || path =>
             {
                 crate::env_cmd::classify(name, "").is_secret()
             }
             classification => classification.is_secret(),
         }
+}
+
+/// An absolute (`/…`, `~/…`) or Windows drive (`C:\…`) path. Base64 can start with `/` too, so
+/// a rooted path also needs a parent directory and no `=` padding.
+fn is_filesystem_path(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix('/') {
+        return rest.contains('/') && !value.ends_with('=');
+    }
+    value.starts_with("~/")
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// A recognizable token used as a file or directory name. The unbroken run keeps directories
+/// such as `hf_datasets_cache` from counting.
+fn is_token_segment(segment: &str) -> bool {
+    matches!(
+        crate::env_cmd::classify("", segment),
+        crate::env_cmd::Classification::Secret(crate::env_cmd::SecretSignal::ValueFormat)
+    ) && segment
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| run.len() >= 16)
 }
 
 fn default_hyperion_config() -> hyperion_core::HyperionConfig {
@@ -3814,6 +3845,76 @@ mod tests {
                 !super::should_strip_inherited_env_var(safe.as_ref(), "value".as_ref(), true),
                 "expected {safe} NOT to be flagged as an ambient secret env var"
             );
+        }
+    }
+
+    #[test]
+    fn strict_inherited_env_keeps_path_values_but_not_secrets_shaped_like_paths() {
+        let strips = |key: &str, value: &str| {
+            super::should_strip_inherited_env_var(key.as_ref(), value.as_ref(), true)
+        };
+        // Random enough for the entropy rule when it stands alone or sits in a rooted path.
+        const RANDOM: &str = "Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA";
+        let random_path = format!("/tmp/{RANDOM}");
+        assert!(strips("BUILD_REF", RANDOM));
+        assert!(crate::env_cmd::classify("BUILD_REF", &random_path).is_secret());
+
+        for (key, value) in [
+            ("MY_CACHE_DIR", random_path.as_str()),
+            ("BUILD_DIR", "/home/u/work/Xa8sd9Kq2Lm4Pz7Rt1Vw"),
+            ("npm_config_cache", "/home/u/.npm/_cacache"),
+            ("MY_CACHE_DIR", "/tmp/tmp.Xa8sd9"),
+            ("CACHE_DIR", "~/.cache/Kj8mP2xQ9vR4tY7wZ3nB6cF1"),
+            ("CACHE_DIR", r"C:\Users\u\AppData\Kj8mP2xQ9vR4tY7wZ3nB6cF1"),
+            ("HF_DATASETS_CACHE", "/data/hf_datasets_cache_dir"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+        ] {
+            assert!(!strips(key, value), "{key}={value}");
+        }
+
+        // Credential names win over the path exemption.
+        for key in [
+            "MY_TOKEN",
+            "MY_SECRET",
+            "DB_PASSWORD",
+            "PGPASSWORD",
+            "MY_API_KEY",
+            "SSH_KEY",
+            "MY_CREDENTIAL",
+            "DATABASE_URL",
+            "REDIS_URL",
+        ] {
+            assert!(strips(key, &random_path), "{key}");
+        }
+        for key in [
+            "TOKEN_PATH",
+            "SECRET_FILE",
+            "API_KEY_FILE",
+            "CREDENTIAL_DIR",
+        ] {
+            assert!(strips(key, "/tmp/x"), "{key}");
+        }
+
+        // So do recognizable secrets, wherever they sit in the path.
+        for value in [
+            "ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA",
+            "/tmp/ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA",
+            "/tmp/ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "/tmp/sk_live_12345678901234567890/config",
+            "~/ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA",
+            r"C:\tmp\ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA",
+            "/tmp/postgres://u:secret@h/db",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            assert!(strips("MY_CACHE_DIR", value), "{value}");
+        }
+
+        // Base64 that happens to start with `/` is not a path.
+        for value in [
+            "/Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA",
+            "/Kj8mP2xQ9vR4tY7w/Z3nB6cF1hL5sD0gA==",
+        ] {
+            assert!(strips("BUILD_REF", value), "{value}");
         }
     }
 
