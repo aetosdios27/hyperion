@@ -186,7 +186,9 @@ impl ResponseMeter {
             .inspector
             .take()
             .map_or((None, false), |inspector| inspector.finish_report(complete));
-        account.close(usage, is_final, self.status.is_client_error())
+        // Any error status means the provider refused before generating; once a success
+        // status is sent, a failure mid-stream still captures the hold.
+        account.close(usage, is_final, !self.status.is_success())
     }
 
     async fn finish(&mut self, complete: bool) -> std::io::Result<()> {

@@ -185,6 +185,12 @@ pub fn classify_request(host: &str, method: &str, path: &str, body: &[u8]) -> Op
     } else {
         None
     };
+    // A generating endpoint whose body we cannot read as a JSON object can't be clamped and
+    // its model can't be priced, while the provider may still accept it (an agent could send
+    // one on purpose), so its cost is unbounded.
+    if field.is_some() && json.is_none() {
+        return Some(RequestClass::Unbounded);
+    }
     let model = match (provider, gemini_method) {
         (Provider::Gemini, Some((Some(model), _))) => Some(model),
         _ => json
@@ -624,6 +630,16 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_generation_bodies_are_unbounded() {
+        for body in [&b"not json"[..], b"[]", b"\x1f\x8b\x08gzip"] {
+            assert_eq!(
+                classify_request(OPENAI, "POST", "/v1/chat/completions", body),
+                Some(RequestClass::Unbounded)
+            );
+        }
+    }
+
+    #[test]
     fn output_limit_is_read_and_rewritten_per_api_shape() {
         for (host, path, body, requested, choices, rewritten) in [
             (
@@ -709,13 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_bodies_and_embeddings_cannot_be_clamped() {
-        let unreadable = generation(OPENAI, "/v1/chat/completions", "not json");
-        let quote = unreadable.quote(&PriceTable::default(), 8);
-        assert!(!quote.clampable && !quote.priced);
-        assert_eq!((quote.input_tokens, quote.requested), (3, None));
-        assert_eq!(unreadable.rewrite(b"not json", 1), None);
-
+    fn embeddings_cannot_be_clamped() {
         let embeddings = generation(OPENAI, "/v1/embeddings", r#"{"model":"x"}"#);
         assert_eq!(embeddings.requested, Some(0));
         assert_eq!(embeddings.field, None);

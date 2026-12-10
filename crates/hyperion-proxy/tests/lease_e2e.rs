@@ -1549,7 +1549,10 @@ async fn upstream_failures_release_only_what_never_reached_the_provider() {
         (true, None, 0),
         (false, None, HUNDRED_HOLD),
         (false, Some(StatusCode::BAD_REQUEST), 0),
-        (false, Some(StatusCode::INTERNAL_SERVER_ERROR), HUNDRED_HOLD),
+        // Provider errors (including Anthropic's 529 overload) generated nothing, so
+        // retry loops don't burn the budget.
+        (false, Some(StatusCode::INTERNAL_SERVER_ERROR), 0),
+        (false, StatusCode::from_u16(529).ok(), 0),
         (false, Some(StatusCode::OK), HUNDRED_HOLD),
     ] {
         let (h, id, token) = capped_harness(token_cap(10_000));

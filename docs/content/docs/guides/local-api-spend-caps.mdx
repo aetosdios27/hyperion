@@ -31,7 +31,7 @@ The cost of a model request is only known once the provider answers. Hyperion tr
 1. **Hold.** Before the request leaves your machine, Hyperion holds its estimated cost: one input token per 3 bytes of the request body, plus the output limit the request asks for (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or `maxOutputTokens`), priced for the model. The request is sent only if `spent + holds in flight + this hold` fits every capped lease on it. Requests run in parallel; none of them waits for another.
 2. **Clamp.** If the request has no output limit, or asks for more than the budget can pay, Hyperion writes a smaller limit into the request and the provider enforces it. The response carries `x-hyperion-output-clamped: <tokens>`. A request without a limit gets at most 16,384 output tokens. If not even 256 output tokens fit, the request is refused.
 3. **Settle.** When the provider reports usage, the hold is replaced by the actual cost. If the actual cost is higher than the hold, it is charged anyway and noted in the audit log.
-4. **Never free.** If a request ends without a final usage report (the agent disconnects mid-stream, the provider fails after the request was sent, or the response has no usage Hyperion can read), the **whole hold** is charged. The hold is released only when nothing was generated: the connection failed, or the provider rejected the request with a `4xx`.
+4. **Never free.** If a request ends without a final usage report (the agent disconnects mid-stream, the stream breaks after the provider accepted the request, or a successful response has no usage Hyperion can read), the **whole hold** is charged. The hold is released only when nothing was generated: the connection failed, or the provider answered with an error status (`4xx` or `5xx`, including overload), so retrying an overloaded provider does not use up the budget.
 
 A hold left behind by a proxy that crashed is charged in full the next time it is noticed, as is any hold older than 15 minutes. Each lease can have at most 64 requests in flight.
 
@@ -49,15 +49,14 @@ Token caps need no prices.
 
 ### What is refused under a cap
 
-Work whose cost cannot be bounded in advance is refused on a capped lease: batches, fine-tuning jobs, Assistants runs, OpenAI realtime sessions, and Anthropic managed agent sessions.
+Work whose cost cannot be bounded in advance is refused on a capped lease: batches, fine-tuning jobs, Assistants runs, OpenAI realtime sessions, Anthropic managed agent sessions, and generation requests whose body Hyperion cannot read as JSON (for example a compressed body), because they can neither be priced nor clamped.
 
 ### Limits of the estimate
 
 A cap is a local guard, not the provider's bill. It can be exceeded, and the excess is then charged and logged:
 
 - Input that is not in the request body costs more than the estimate: image or file references, stored conversation history, and server-side tools. Per-use tool fees (such as web search) are not counted.
-- A body Hyperion cannot parse as JSON (for example a compressed one) is held at 16,384 output tokens and cannot be clamped. A dollar cap refuses it, because it cannot read the model.
-- Endpoints Hyperion does not recognize are held, and charged, the same way.
+- Endpoints Hyperion does not recognize are held at 16,384 output tokens plus input and cannot be clamped. A dollar cap refuses them when they name no priced model.
 - The ledger is a file owned by your user. In the default mode, an agent running as that user can edit it.
 
 ## Step 2: Inspect live usage or revoke instantly
