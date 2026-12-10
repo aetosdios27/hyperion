@@ -58,9 +58,10 @@ Full CLI flags, `hyperion.toml` policy schema, and guides live at **[docs.runhyp
 
 ## Building from source
 
-Requires Rust 1.89+ (2024 edition):
+Requires Rust 1.89+ (2024 edition) and [Bun](https://bun.sh). Build the web dashboard first: the binary embeds `ui/dist` at compile time, and without it you get only a placeholder page.
 
 ```bash
+(cd ui && bun install && bun run build)    # before any cargo install / cargo build --release
 cargo install --path crates/hyperion-cli   # installs both `hyperion` and `hyp`
 ```
 

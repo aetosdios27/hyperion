@@ -49,9 +49,7 @@ use crate::storage::{
     ensure_data_dir, load_env_file_vault_with_auto, normalize_secret_name, open_vault,
     parse_secret_binding, resolve_data_dir, write_control_token,
 };
-use crate::term::{
-    self, ACCENT, BOLD, Cell, DIM, ERR, GHOST, Hint, LINK, OK, SessionStats, WARN, paint,
-};
+use crate::term::{self, ACCENT, BOLD, Cell, DIM, ERR, GHOST, Hint, LINK, OK, WARN, paint};
 use crate::tunnel::{DEFAULT_TUNNEL_STARTUP_TIMEOUT, TunnelHandle};
 use crate::ui::ui_static_router;
 
@@ -457,6 +455,8 @@ fn read_secret_value(
     } else if from_stdin {
         read_stdin_secret(io::stdin().lock())?
     } else {
+        // Before the prompt, so nobody types a secret into a terminal that would show it.
+        term::ensure_hidden_input()?;
         anstream::eprint!(
             "  {} {} {} ",
             paint(ACCENT, "?"),
@@ -880,7 +880,7 @@ impl RunningDaemon {
     }
 
     /// Stops the daemon and returns the session stats once the feed has drained.
-    pub(crate) async fn shutdown(self) -> Result<SessionStats> {
+    pub(crate) async fn shutdown(self) -> Result<hyperion_proxy::SessionStats> {
         if let Some(ref token_path) = self.control_token_path {
             let _ = std::fs::remove_file(token_path);
         }
@@ -909,10 +909,16 @@ impl RunningDaemon {
             .context("daemon background task panicked")?;
         // Dropping the last coordinator handle closes the event channel, letting the feed
         // render any final audit rows (e.g. cancelled escalations) before it exits.
+        let stats = self.shared.coordinator.session_stats();
         drop(self.control_state);
         drop(self.shared);
         drop(liveness_lock);
-        let stats = self.feed.finish(Duration::from_millis(500)).await;
+        self.feed.finish(Duration::from_millis(500)).await;
+        // Read after the drain so events published during shutdown are included.
+        let stats = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         proxy_result.and(server_result).map(|()| stats)
     }
 

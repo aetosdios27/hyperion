@@ -154,10 +154,32 @@ pub(crate) fn controlling_terminal() -> Result<(fs::File, fs::File)> {
         if !input.is_terminal() || !output.is_terminal() {
             bail!("no interactive console");
         }
+        // Discard type-ahead so only what is typed after the prompt counts.
+        discard_type_ahead(
+            || crossterm::event::poll(std::time::Duration::ZERO),
+            || crossterm::event::read().map(drop),
+        )
+        .context("could not flush the console")?;
         Ok((input, output))
     }
     #[cfg(not(any(unix, windows)))]
     bail!("this platform has no supported controlling terminal");
+}
+
+/// Reads and drops queued console events. Fails if the queue cannot be inspected or never
+/// empties.
+#[cfg(any(windows, test))]
+fn discard_type_ahead(
+    mut pending: impl FnMut() -> io::Result<bool>,
+    mut discard: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    for _ in 0..4_096 {
+        if !pending()? {
+            return Ok(());
+        }
+        discard()?;
+    }
+    Err(io::Error::other("console input did not drain"))
 }
 
 #[cfg(test)]
@@ -256,6 +278,25 @@ mod tests {
             err.to_string().contains("interactive controlling terminal"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn type_ahead_must_drain_completely_or_refuse() {
+        let queued = std::cell::Cell::new(3);
+        discard_type_ahead(
+            || Ok(queued.get() > 0),
+            || {
+                queued.set(queued.get() - 1);
+                Ok(())
+            },
+        )
+        .expect("drained");
+        assert_eq!(queued.get(), 0);
+
+        let unreadable = || Err(io::ErrorKind::Unsupported.into());
+        assert!(discard_type_ahead(unreadable, || Ok(())).is_err());
+        assert!(discard_type_ahead(|| Ok(true), || Err(io::ErrorKind::Other.into())).is_err());
+        assert!(discard_type_ahead(|| Ok(true), || Ok(())).is_err());
     }
 
     #[test]

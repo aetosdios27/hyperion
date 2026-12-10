@@ -38,8 +38,12 @@ Installs [`skills/hyperion/SKILL.md`](https://github.com/aetosdios27/hyperion/bl
 </Tab>
 <Tab value="Cargo (from source)">
 
+Requires Rust 1.89+ and [Bun](https://bun.sh). Build the web dashboard before compiling: the binary embeds `ui/dist`, and without it you get only a placeholder page.
+
 ```bash
-git clone https://github.com/aetosdios27/hyperion.git && cd hyperion && cargo install --path crates/hyperion-cli
+git clone https://github.com/aetosdios27/hyperion.git && cd hyperion
+(cd ui && bun install && bun run build)
+cargo install --path crates/hyperion-cli
 ```
 
 </Tab>

@@ -1073,7 +1073,8 @@ fn acquire_dotenv_path_lock(path: &Path) -> Result<fs::File> {
 
 #[cfg(not(unix))]
 fn acquire_dotenv_path_lock(_path: &Path) -> Result<()> {
-    Ok(())
+    // Never rewrite a dotenv file unlocked.
+    anyhow::bail!("atomic cross-process env file locking is only supported on Unix platforms");
 }
 
 /// Ghosts `path` using smart defaults (invoked by both `hyp env ghost` and the Hypi butler).
