@@ -43,7 +43,7 @@ use crate::prompt::run_prompt_standalone;
 use crate::pty::{PtyRunConfig, run_child_in_pty};
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::{
-    AUDIT_DB_FILENAME, CONFIG_FILENAME, EnvSources, LoadedEnvVault, PlainPolicy,
+    AUDIT_DB_FILENAME, CONFIG_FILENAME, EnvSources, FileLock, LoadedEnvVault, PlainPolicy,
     STARTER_CONFIG_TOML, acquire_daemon_liveness_lock, acquire_daemon_lock, control_lock_path,
     ensure_data_dir, load_env_file_vault_with_auto, normalize_secret_name, open_vault,
     parse_secret_binding, resolve_data_dir, write_control_token,
@@ -694,9 +694,9 @@ pub(crate) struct RunningDaemon {
     /// `None` for ephemeral `hyp run` / `hyp docker run` sessions so children cannot read it.
     control_token_path: Option<PathBuf>,
     /// Exclusive liveness lock (`control-<port>.lock`), held for the daemon's lifetime.
-    daemon_lock: std::fs::File,
+    daemon_lock: FileLock,
     /// Shared data-dir liveness lock (`daemon.lock`), held from before CA load until exit.
-    daemon_ca_lock: std::fs::File,
+    daemon_ca_lock: FileLock,
     daemon_lock_path: PathBuf,
 }
 
@@ -2048,12 +2048,6 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     ensure_initialized(data_dir, false)?;
 
-    let env_files = if args.strict {
-        strict_env_files(Path::new("."), &args.env_files)
-            .context(crate::sandbox::StrictSetupError)?
-    } else {
-        Vec::new()
-    };
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(
         &args.env_files,
@@ -2077,6 +2071,13 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         ))
         .context(crate::sandbox::StrictSetupError));
     }
+    // Chosen after loading: a pipe has been drained by then.
+    let env_files = if args.strict {
+        strict_env_files(Path::new("."), &args.env_files)
+            .context(crate::sandbox::StrictSetupError)?
+    } else {
+        Vec::new()
+    };
     report_env_load(&loaded_env);
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
@@ -2569,8 +2570,8 @@ impl StrictRun {
 }
 
 /// Select masks independently of which file was loaded, including with `--no-env-file`.
-fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = explicit.to_vec();
+pub(crate) fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = explicit.iter().filter_map(|p| env_file_mask(p)).collect();
     for entry in fs::read_dir(cwd).context("strict sandbox: cannot scan cwd for dotenv files")? {
         let entry = entry.context("strict sandbox: cannot enumerate dotenv files")?;
         let name = entry.file_name();
@@ -2589,6 +2590,35 @@ fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+/// What to hide for an already-loaded `--env-file`: `None` when there is nothing to hide
+/// (a character device, or a pipe with no name on disk such as `<(cmd)`). A named FIFO is
+/// hidden like a file, since its writer may serve the secrets again to the next reader.
+/// Anything that cannot be inspected is kept, so that masking it refuses the run.
+fn env_file_mask(path: &Path) -> Option<PathBuf> {
+    let keep = Some(path.to_path_buf());
+    let Ok(metadata) = fs::metadata(path) else {
+        return keep;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if metadata.file_type().is_char_device() {
+            return None;
+        }
+        match fs::canonicalize(path) {
+            // `/dev/stdin`, `/dev/fd/N` and `/proc/self/...` name other files in the sandbox
+            // helper, so resolve them here.
+            Ok(real) if path.starts_with("/dev") || path.starts_with("/proc") => Some(real),
+            Err(err) if metadata.file_type().is_fifo() && err.kind() == io::ErrorKind::NotFound => {
+                None
+            }
+            _ => keep,
+        }
+    }
+    #[cfg(not(unix))]
+    keep
 }
 
 /// Verifies that the target executable exists before starting the MITM proxy, so typos and
@@ -3851,6 +3881,30 @@ mod tests {
                 cwd.join(".env.production"),
                 explicit
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_masks_nothing_for_anonymous_pipes_and_character_devices() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let pipe = std::path::PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+        let regular = dir.path().join("secrets");
+        std::fs::write(&regular, "A=1").unwrap();
+        let missing = dir.path().join("missing");
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(super::env_file_mask(&pipe), None);
+        assert_eq!(super::env_file_mask("/dev/null".as_ref()), None);
+        assert_eq!(super::env_file_mask(&regular), Some(regular.clone()));
+        // Unresolvable stays in the plan, where masking it refuses the run.
+        assert_eq!(super::env_file_mask(&missing), Some(missing.clone()));
+        let beneath_a_file = regular.join("x");
+        assert_eq!(
+            super::env_file_mask(&beneath_a_file),
+            Some(beneath_a_file.clone())
         );
     }
 
