@@ -344,8 +344,16 @@ pub fn unsupported_pg_option(dsn: &PgDsn) -> Option<&'static str> {
         let value = value.map(|v| v.to_ascii_lowercase());
         let value = value.as_deref();
         match key.as_str() {
-            "channel_binding" if !matches!(value, Some("prefer" | "disable")) => {
-                Some("channel_binding=require is not supported (SCRAM channel binding); remove it")
+            // Hyperion always verifies the upstream certificate against public roots, which gives
+            // the MITM protection channel binding exists for. Neon adds `require` by default.
+            "channel_binding"
+                if !matches!(value, Some("prefer" | "disable" | "require"))
+                    || dsn
+                        .sslmode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("disable")) =>
+            {
+                Some("channel_binding needs TLS; use sslmode=require or verify-full")
             }
             "sslrootcert" if value != Some("system") => {
                 Some("sslrootcert is not supported; only publicly trusted or system CAs are")
@@ -3337,10 +3345,10 @@ mod tests {
             let url = format!("postgres://svc:s3cret@db.internal/app?{query}");
             unsupported_pg_option(&parse_postgres_dsn(&url).expect("dsn"))
         };
-        let binding = reason("sslmode=require&channel_binding=require").expect("rejected");
-        assert!(binding.contains("channel_binding=require"), "{binding}");
+        let binding = reason("sslmode=disable&channel_binding=require").expect("rejected");
+        assert!(binding.contains("channel_binding needs TLS"), "{binding}");
         for query in [
-            "channel_binding=%72equire",
+            "channel_binding=bogus",
             "sslmode=prefer",
             "sslrootcert=/etc/ca.pem",
             "sslcert=a.pem",
@@ -3354,6 +3362,9 @@ mod tests {
         for query in [
             "sslmode=verify-full&sslrootcert=system",
             "channel_binding=disable&schema=a&pgbouncer=true&connection_limit=1",
+            // Neon's default URL: upstream TLS is always certificate-verified.
+            "sslmode=require&channel_binding=require",
+            "channel_binding=%72equire",
             "supa=base-pooler.x",
         ] {
             assert_eq!(reason(query), None, "{query}");

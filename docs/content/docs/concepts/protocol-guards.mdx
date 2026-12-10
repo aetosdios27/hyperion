@@ -23,7 +23,9 @@ The run must load the `.env` (or `--secret`) that holds the URL. In arguments on
 
 Client options in your stored URL (`schema`, `connection_limit`, `pool_timeout`, `connect_timeout`, `socket_timeout`, `pgbouncer`, `statement_cache_size`, `max_connection_lifetime`, `max_idle_connection_lifetime`, `application_name`) are kept on the environment variable. `psql` rejects the Prisma-only ones, as it would with your real URL. `application_name`, `search_path` and the statement, lock and idle-transaction timeouts a client sends at startup are repeated to the server.
 
-Options Hyperion cannot honour fail with an error naming them instead of being dropped: `sslmode` other than `require`, `verify-full` or `disable`, `channel_binding=require`, custom CA files and client certificates, `options=`, `target_session_attrs`, and host or credentials in the query string. Remove them from the stored URL.
+Options Hyperion cannot honour fail with an error naming them instead of being dropped: `sslmode` other than `require`, `verify-full` or `disable`, `channel_binding` without TLS, custom CA files and client certificates, `options=`, `target_session_attrs`, and host or credentials in the query string. Remove them from the stored URL.
+
+`channel_binding=require` (Neon adds it by default) is accepted: Hyperion always verifies the upstream certificate against public roots, which is the protection channel binding provides.
 
 ### What passes
 | SQL | Audited |
