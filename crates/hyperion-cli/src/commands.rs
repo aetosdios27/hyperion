@@ -2019,8 +2019,27 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     ensure_initialized(data_dir, false)?;
 
+    let env_files = if args.strict {
+        strict_env_files(Path::new("."), &args.env_files)
+            .context(crate::sandbox::StrictSetupError)?
+    } else {
+        Vec::new()
+    };
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
+    if args.strict
+        && let Some(warning) = &loaded_env.auto_dotenv_warning
+    {
+        return Err(anyhow::Error::from(Hint::new(
+            format!(
+                "--strict could not load ./{} ({})",
+                warning.file.display(),
+                warning.reason
+            ),
+            "fix the dotenv file or pass --no-env-file to skip loading it",
+        ))
+        .context(crate::sandbox::StrictSetupError));
+    }
     report_env_load(&loaded_env);
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
@@ -2251,7 +2270,6 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     } else {
         &[]
     };
-    let env_files = loaded_env_files(&args.env_files, auto_env_loaded.as_deref());
     if args.strict && ssh_auth_sock.is_some() {
         // The per-run agent socket lives outside the sandbox's network namespace and Unix
         // sockets are filtered inside it, so the combination cannot work: refuse clearly.
@@ -2513,13 +2531,27 @@ impl StrictRun {
     }
 }
 
-/// The env files loaded for this run (explicit `--env-file`s, plus any auto-loaded dotenv).
-fn loaded_env_files(explicit: &[PathBuf], auto_loaded_dotenv: Option<&Path>) -> Vec<PathBuf> {
+/// Select masks independently of which file was loaded, including with `--no-env-file`.
+fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = explicit.to_vec();
-    if let Some(auto_path) = auto_loaded_dotenv {
-        files.push(auto_path.to_path_buf());
+    for entry in fs::read_dir(cwd).context("strict sandbox: cannot scan cwd for dotenv files")? {
+        let entry = entry.context("strict sandbox: cannot enumerate dotenv files")?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if (name == b".env" || name.starts_with(b".env."))
+            && !matches!(name, b".env.example" | b".env.sample" | b".env.template")
+        {
+            let path = entry.path();
+            let metadata = fs::metadata(&path)
+                .with_context(|| format!("strict sandbox: cannot inspect {}", path.display()))?;
+            if metadata.is_file() {
+                files.push(path);
+            }
+        }
     }
-    files
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Verifies that the target executable exists before starting the MITM proxy, so typos and
@@ -3740,14 +3772,29 @@ mod tests {
     }
 
     #[test]
-    fn strict_hides_explicit_and_auto_loaded_env_files() {
-        let explicit = vec![std::path::PathBuf::from("/srv/prod.env")];
-        assert_eq!(super::loaded_env_files(&explicit, None), explicit);
-        let auto = super::loaded_env_files(&[], Some(std::path::Path::new(".env")));
-        assert_eq!(auto, vec![std::path::PathBuf::from(".env")]);
-        let auto_local = super::loaded_env_files(&[], Some(std::path::Path::new(".env.local")));
-        assert_eq!(auto_local, vec![std::path::PathBuf::from(".env.local")]);
-        assert!(super::loaded_env_files(&[], None).is_empty());
+    fn strict_discovers_all_dotenv_masks_independently_of_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+        ] {
+            std::fs::write(cwd.join(name), "malformed").unwrap();
+        }
+        let explicit = cwd.join("secrets");
+        assert_eq!(
+            super::strict_env_files(cwd, std::slice::from_ref(&explicit)).unwrap(),
+            [
+                cwd.join(".env"),
+                cwd.join(".env.local"),
+                cwd.join(".env.production"),
+                explicit
+            ]
+        );
     }
 
     #[test]
