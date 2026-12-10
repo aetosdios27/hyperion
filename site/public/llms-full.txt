@@ -118,7 +118,7 @@ The `.hyp-lease` TTL controls how long Hyperion accepts imports and can use the 
 
 ## 5. `--strict`
 
-- **Linux 6.7+ (Landlock ABI 4+, unprivileged user namespaces):** private user, network, PID and mount namespaces (only `lo`); Hyperion listeners re-exposed on the same loopback ports. Landlock hides `~/.hyperion` and credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, …); `$HOME` and the policy are read-only; writes limited to the workspace and `/tmp`; loaded `.env` files masked; seccomp blocks keyrings, `io_uring` and non-IP sockets. Refuses as root or with `CAP_SYS_ADMIN`.
+- **Linux 6.7+ (Landlock ABI 4+, unprivileged user namespaces):** private user, network, PID and mount namespaces (only `lo`); Hyperion listeners re-exposed on the same loopback ports. Landlock hides `~/.hyperion` and credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, …); the loaded policy is hidden and the rest of `$HOME` is read-only; writes limited to the workspace and `/tmp`; loaded `.env` files masked; seccomp blocks keyrings, `io_uring` and non-IP sockets. Refuses as root or with `CAP_SYS_ADMIN`.
 - **macOS:** `/usr/bin/sandbox-exec` deny-by-default Seatbelt profile, live-tested in CI. Hides the data dir, env files, credential paths and Keychains; `.git/config`, `.git/hooks` and submodule metadata read-only; writes limited to the workspace and temp dirs; TCP only to this run's listener ports; Unix sockets blocked.
 - **Windows:** fails closed. Use WSL 2 (6.7+ kernel with Landlock), `hyp docker run`, or a VM behind `hyp gateway`.
 - Strict also strips ambient secret-named environment variables and tightens `unmatched_action = "allow"` to freeze.
