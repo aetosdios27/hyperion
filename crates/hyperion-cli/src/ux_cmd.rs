@@ -8,7 +8,7 @@
 //!   URLs (path/query/userinfo stripped to `scheme://host[:port]`), or raw lease tokens.
 //! - Versioned machine output: every `--json` payload includes `"schema_version": 1`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener as StdTcpListener;
@@ -20,7 +20,8 @@ use anyhow::{Result, bail};
 use clap::CommandFactory;
 use hyperion_core::{
     AuditLedger, DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR, GHOST_PLACEHOLDER_PREFIX, LedgerError,
-    NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, parse_config_toml,
+    NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, SecretExpiryStore, is_secret_expired,
+    parse_config_toml,
 };
 use hyperion_proxy::{CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
 use serde::Serialize;
@@ -28,8 +29,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::cli::{Cli, CompletionArgs, DoctorArgs, HookArgs, StatusArgs, VersionArgs};
-use crate::env_cmd::{DotenvLineStatus, inspect_dotenv_lines};
+use crate::dotenv::{
+    LookupFailure, SourceLine, VarProblem, auto_dotenv, lookup_failure, scan_assignments,
+    variant_dotenvs,
+};
+use crate::env_cmd::DotenvLineKind;
 use crate::hook_cmd::{HookShell, render_hook_script};
+use crate::hydrate_cmd::SECRET_EXPIRIES_FILENAME;
 use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
 use crate::storage::{
     AUDIT_DB_FILENAME, CONFIG_FILENAME, DEFAULT_DOTENV_FILENAME, DISABLE_KEYRING_ENV,
@@ -1074,7 +1080,6 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     let broad_control_token = list_control_token_paths(data_dir)
         .into_iter()
         .find(|p| matches!(unix_is_owner_only(p), Some(false)));
-    let mut vault_keys_set: Option<HashSet<String>> = None;
     let mut has_webhook_signing_secret = false;
 
     if !data_dir.is_dir() {
@@ -1126,7 +1131,6 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
                     .filter(|k| k.starts_with(GHOST_PLACEHOLDER_PREFIX))
                     .collect();
                 let ghost_count = ghost_keys.len();
-                vault_keys_set = Some(ghost_keys);
                 checks.push(DoctorCheck {
                     id: "vault".to_owned(),
                     status: CheckStatus::Ok,
@@ -1254,105 +1258,11 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     // 6. Conflicting caller proxy/TLS env vars & git config http.proxy
     checks.push(check_proxy_and_tls_env());
 
-    // 7. Optional ./.env (or ./.env.local) exposure AND Ghost-vs-vault drift check in cwd
+    // 7. Env files in cwd: syntax, exposed secrets, and Ghost references the vault cannot serve
     if let Some(dir) = cwd {
-        let dotenv_candidate = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
-            .into_iter()
-            .map(|name| (name, dir.join(name)))
-            .find(|(_, path)| path.is_file());
-        if let Some((dotenv_name, dotenv_path)) = dotenv_candidate {
-            let dotenv_label = format!("./{dotenv_name}");
-            match read_bounded_zeroizing_string(&dotenv_path, MAX_DOTENV_READ_BYTES) {
-                Ok(raw) => match inspect_dotenv_lines(&raw) {
-                    Ok(entries) => {
-                        let mut exposed_keys = Vec::new();
-                        let mut missing_ghosts = Vec::new();
-                        for entry in entries {
-                            match entry {
-                                DotenvLineStatus::Plaintext {
-                                    key,
-                                    classification,
-                                } if classification.is_secret() => {
-                                    exposed_keys.push(key);
-                                }
-                                DotenvLineStatus::Ghosted { placeholder, .. }
-                                    if vault_keys_set
-                                        .as_ref()
-                                        .is_some_and(|keys| !keys.contains(&placeholder)) =>
-                                {
-                                    missing_ghosts.push(placeholder);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        let exposed = exposed_keys.len();
-                        if exposed > 0 {
-                            let preview = exposed_keys
-                                .iter()
-                                .take(3)
-                                .map(String::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let message = format!(
-                                "{dotenv_label} contains {exposed} plaintext secret{} not yet ghosted ({preview})",
-                                if exposed == 1 { "" } else { "s" }
-                            );
-                            checks.push(DoctorCheck {
-                                id: "dotenv".to_owned(),
-                                status: CheckStatus::Warn,
-                                message,
-                                remediation: Some("hyp env ghost".to_owned()),
-                            });
-                        } else if !missing_ghosts.is_empty() {
-                            let first = term::ghost_name(&missing_ghosts[0]);
-                            checks.push(DoctorCheck {
-                                id: "dotenv".to_owned(),
-                                status: CheckStatus::Warn,
-                                message: format!(
-                                    "{dotenv_label} references {} HYP_GHOST_* key{} missing from the vault ({})",
-                                    missing_ghosts.len(),
-                                    if missing_ghosts.len() == 1 { "" } else { "s" },
-                                    missing_ghosts
-                                        .iter()
-                                        .take(3)
-                                        .map(|k| term::ghost_name(k))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ),
-                                remediation: Some(format!("hyp secret set {first}")),
-                            });
-                        } else {
-                            checks.push(DoctorCheck {
-                                id: "dotenv".to_owned(),
-                                status: CheckStatus::Ok,
-                                message: format!(
-                                    "{dotenv_label} has no exposed secrets or missing vault keys"
-                                ),
-                                remediation: None,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        checks.push(DoctorCheck {
-                            id: "dotenv".to_owned(),
-                            status: CheckStatus::Warn,
-                            message: format!("could not parse {dotenv_label}: {err}"),
-                            remediation: None,
-                        });
-                    }
-                },
-                Err(err) => {
-                    checks.push(DoctorCheck {
-                        id: "dotenv".to_owned(),
-                        status: CheckStatus::Warn,
-                        message: format!("could not read {dotenv_label}: {err}"),
-                        remediation: None,
-                    });
-                }
-            }
-        }
+        checks.extend(check_dotenv_files(data_dir, dir));
     }
+    checks.extend(check_expired_secrets(data_dir));
 
     // 8. Default ports 8787 (proxy) & 8788 (control plane)
     checks.push(check_default_ports());
@@ -1434,6 +1344,276 @@ pub fn run_doctor(data_dir: &Path, cwd: Option<&Path>) -> DoctorReport {
     });
 
     summarize_doctor_report(checks, Vec::new())
+}
+
+/// Variables named in one doctor message before the rest are counted.
+const MAX_LISTED_VARIABLES: usize = 8;
+const VAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What doctor found in one env file.
+struct ScannedDotenv {
+    name: String,
+    /// `KEY (file:line)` of every plaintext secret.
+    exposed: Vec<String>,
+    /// Every `HYP_GHOST_*` reference: `(key, line, placeholder)`.
+    refs: Vec<(String, usize, String)>,
+}
+
+/// Checks the auto-loaded file, `.env.local` and every `.env.<name>` variant in `dir`.
+fn check_dotenv_files(data_dir: &Path, dir: &Path) -> Vec<DoctorCheck> {
+    let mut names: Vec<String> = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
+        .into_iter()
+        .filter(|name| dir.join(name).is_file())
+        .map(str::to_owned)
+        .collect();
+    names.extend(variant_dotenvs(dir));
+
+    let mut checks = Vec::new();
+    let mut scanned = Vec::new();
+    for name in names {
+        match scan_dotenv(dir, &name) {
+            Ok(file) => scanned.push(file),
+            Err(message) => checks.push(dotenv_check(CheckStatus::Warn, message, None)),
+        }
+    }
+
+    let placeholders: HashSet<String> = scanned
+        .iter()
+        .flat_map(|file| file.refs.iter().map(|(_, _, ph)| ph.clone()))
+        .collect();
+    let failures = lookup_failures_with_timeout(data_dir, placeholders);
+
+    for file in scanned {
+        let before = checks.len();
+        let label = format!("./{}", file.name);
+        if !file.exposed.is_empty() {
+            let count = file.exposed.len();
+            let fix = if auto_dotenv(dir) == Some(file.name.as_str()) {
+                "hyp env ghost".to_owned()
+            } else {
+                format!("hyp env ghost {}", file.name)
+            };
+            checks.push(dotenv_check(
+                CheckStatus::Warn,
+                format!(
+                    "{label} contains {count} plaintext secret{} not yet ghosted: {}",
+                    plural(count),
+                    list_variables(&file.exposed)
+                ),
+                Some(fix),
+            ));
+        }
+        match &failures {
+            Ok(failures) => {
+                let problems: Vec<VarProblem> = file
+                    .refs
+                    .iter()
+                    .filter_map(|(key, line, placeholder)| {
+                        Some(VarProblem {
+                            key: key.clone(),
+                            source: Some(SourceLine {
+                                file: PathBuf::from(&file.name),
+                                line: *line,
+                            }),
+                            placeholder: placeholder.clone(),
+                            failure: failures.get(placeholder)?.clone(),
+                        })
+                    })
+                    .collect();
+                checks.extend(vault_problem_checks(&label, &problems));
+            }
+            Err(reason) if !file.refs.is_empty() => checks.push(dotenv_check(
+                CheckStatus::Warn,
+                format!("{label}: could not check its HYP_GHOST_* keys: {reason}"),
+                None,
+            )),
+            Err(_) => {}
+        }
+        if checks.len() == before {
+            checks.push(dotenv_check(
+                CheckStatus::Ok,
+                format!("{label} has no exposed secrets or missing vault keys"),
+                None,
+            ));
+        }
+    }
+    checks
+}
+
+fn scan_dotenv(dir: &Path, name: &str) -> Result<ScannedDotenv, String> {
+    let raw = read_bounded_zeroizing_string(&dir.join(name), MAX_DOTENV_READ_BYTES)
+        .map_err(|err| format!("could not read ./{name}: {err}"))?;
+    let entries = scan_assignments(Path::new(name), &raw)
+        .map_err(|reason| format!("could not parse ./{name}: {reason}"))?;
+    let mut file = ScannedDotenv {
+        name: name.to_owned(),
+        exposed: Vec::new(),
+        refs: Vec::new(),
+    };
+    for entry in entries {
+        match entry.kind {
+            DotenvLineKind::Ghosted(placeholder) if !entry.overridden => {
+                file.refs.push((entry.key, entry.line, placeholder));
+            }
+            DotenvLineKind::Plaintext(class) if class.is_secret() => {
+                file.exposed
+                    .push(format!("{} ({name}:{})", entry.key, entry.line));
+            }
+            DotenvLineKind::Ghosted(_) | DotenvLineKind::Plaintext(_) => {}
+        }
+    }
+    Ok(file)
+}
+
+/// Why each of `placeholders` will not resolve (resolvable ones are absent). Values are read
+/// and dropped on a helper thread so a hung keyring cannot stall doctor.
+fn lookup_failures_with_timeout(
+    data_dir: &Path,
+    placeholders: HashSet<String>,
+) -> Result<HashMap<String, LookupFailure>, String> {
+    if placeholders.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let dir = data_dir.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = open_vault_readonly(&dir)
+            .map(|vault| {
+                placeholders
+                    .into_iter()
+                    .filter_map(|ph| {
+                        let failure = lookup_failure(vault.as_ref(), &ph)?;
+                        Some((ph, failure))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .map_err(|err| format!("{err:#}"));
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(VAULT_LOOKUP_TIMEOUT).unwrap_or_else(|_| {
+        Err("vault/keyring lookup timed out (try setting HYPERION_NO_KEYRING=1)".to_owned())
+    })
+}
+
+/// One check per kind of failure in `label`, naming each variable and its line.
+fn vault_problem_checks(label: &str, problems: &[VarProblem]) -> Vec<DoctorCheck> {
+    let group = |matches: fn(&LookupFailure) -> bool| -> Vec<&VarProblem> {
+        problems.iter().filter(|p| matches(&p.failure)).collect()
+    };
+    let list = |group: &[&VarProblem]| {
+        let rows: Vec<String> = group
+            .iter()
+            .map(|p| {
+                let at = p
+                    .source
+                    .as_ref()
+                    .map(|source| format!(" ({source})"))
+                    .unwrap_or_default();
+                format!("{}{at} → {}", p.key, term::ghost_name(&p.placeholder))
+            })
+            .collect();
+        list_variables(&rows)
+    };
+
+    let mut checks = Vec::new();
+    let missing = group(|f| matches!(f, LookupFailure::Missing));
+    if let Some(first) = missing.first() {
+        checks.push(dotenv_check(
+            CheckStatus::Warn,
+            format!(
+                "{label} references {} HYP_GHOST_* key{} missing from the vault: {}",
+                missing.len(),
+                plural(missing.len()),
+                list(&missing)
+            ),
+            Some(first.remedy()),
+        ));
+    }
+    let expired = group(|f| matches!(f, LookupFailure::Expired));
+    if let Some(first) = expired.first() {
+        checks.push(dotenv_check(
+            CheckStatus::Warn,
+            format!(
+                "{label} references {} expired secret{}: {}",
+                expired.len(),
+                plural(expired.len()),
+                list(&expired)
+            ),
+            Some(first.remedy()),
+        ));
+    }
+    let unreadable = group(|f| matches!(f, LookupFailure::Unreadable(_)));
+    if let Some(first) = unreadable.first() {
+        checks.push(dotenv_check(
+            CheckStatus::Warn,
+            format!("{label}: vault lookup failed: {first}"),
+            None,
+        ));
+    }
+    checks
+}
+
+/// Leased secrets past their TTL, whether or not an env file here refers to them.
+fn check_expired_secrets(data_dir: &Path) -> Option<DoctorCheck> {
+    let store = SecretExpiryStore::new(data_dir.join(SECRET_EXPIRIES_FILENAME));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(i64::MAX);
+    let (message, remediation) = match store.load() {
+        Ok(expiries) => {
+            let expired: Vec<String> = expiries
+                .iter()
+                .filter(|(_, at_ms)| is_secret_expired(**at_ms, now_ms))
+                .map(|(placeholder, _)| term::ghost_name(placeholder).to_owned())
+                .collect();
+            if expired.is_empty() {
+                return None;
+            }
+            (
+                format!(
+                    "{} leased secret{} expired: {}",
+                    expired.len(),
+                    plural(expired.len()),
+                    list_variables(&expired)
+                ),
+                Some("hyp env import <file.hyp-lease>".to_owned()),
+            )
+        }
+        Err(err) => (
+            format!("could not read secret expiry metadata: {err}"),
+            None,
+        ),
+    };
+    Some(DoctorCheck {
+        id: "secret_expiry".to_owned(),
+        status: CheckStatus::Warn,
+        message,
+        remediation,
+    })
+}
+
+fn dotenv_check(status: CheckStatus, message: String, remediation: Option<String>) -> DoctorCheck {
+    DoctorCheck {
+        id: "dotenv".to_owned(),
+        status,
+        message,
+        remediation,
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn list_variables(rows: &[String]) -> String {
+    let shown = rows.len().min(MAX_LISTED_VARIABLES);
+    let mut text = rows[..shown].join(", ");
+    if rows.len() > shown {
+        text.push_str(&format!(" +{} more", rows.len() - shown));
+    }
+    text
 }
 
 fn summarize_doctor_report(checks: Vec<DoctorCheck>, fixes_applied: Vec<String>) -> DoctorReport {

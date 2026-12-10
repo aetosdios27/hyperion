@@ -7,13 +7,14 @@ use anyhow::{Context, Result, bail};
 use hyperion_core::{
     DEFAULT_PG_PROXY_PORT, EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretValue, SecretVault,
     VaultError, build_ghost_postgres_dsn, env_key_to_ghost_placeholder, is_valid_placeholder,
-    parse_postgres_dsn, parse_redis_dsn,
+    parse_postgres_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
+use crate::dotenv::ghost_reference;
 use crate::reveal::{confirm_reveal, controlling_terminal};
 use crate::storage::open_vault;
 use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint};
@@ -24,12 +25,18 @@ use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, WARN_BOLD, paint}
 
 /// Smart-filter verdict for one plaintext `.env` assignment, carrying the one rule that
 /// decided it.
+///
+/// The two consumers treat [`Classification::Unknown`] differently on purpose: `hyp env ghost`
+/// rewrites files only on a positive secret signal, while a launch (`hyp run`) hides anything
+/// that is not positively config, so an unrecognized value never reaches the child in plaintext.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
     /// Looks like a credential: ghosted by default.
     Secret(SecretSignal),
-    /// Looks like ordinary configuration: left as plaintext by default.
+    /// Positive evidence of ordinary configuration: plaintext on disk and in the child.
     Config(ConfigSignal),
+    /// No rule matched: left alone on disk, ghosted at launch (fail closed).
+    Unknown,
 }
 
 impl Classification {
@@ -37,13 +44,9 @@ impl Classification {
         matches!(self, Self::Secret(_))
     }
 
-    /// True only when the assignment has positive evidence of being non-secret configuration
-    /// (`KnownSetting` or `PublicPrefix`), NOT merely `NoSecretSignal`.
+    /// True only when the assignment has positive evidence of being non-secret configuration.
     pub fn is_positive_config(self) -> bool {
-        matches!(
-            self,
-            Self::Config(ConfigSignal::KnownSetting | ConfigSignal::PublicPrefix)
-        )
+        matches!(self, Self::Config(_))
     }
 }
 
@@ -81,8 +84,8 @@ pub enum ConfigSignal {
     KnownSetting,
     /// A client-bundled public prefix (`NEXT_PUBLIC_*`, `VITE_*`, `PUBLIC_*`).
     PublicPrefix,
-    /// Neither the key name nor the value carries a secret signal.
-    NoSecretSignal,
+    /// A boolean or small integer under a key name that hints at no credential.
+    PlainLiteral,
 }
 
 impl ConfigSignal {
@@ -90,7 +93,7 @@ impl ConfigSignal {
         match self {
             Self::KnownSetting => "known runtime setting",
             Self::PublicPrefix => "public client variable",
-            Self::NoSecretSignal => "no secret signal in key or value",
+            Self::PlainLiteral => "boolean or small number",
         }
     }
 }
@@ -103,6 +106,9 @@ enum Matcher {
     ValuePrefixWithTail(&'static [(&'static str, usize)]),
     ValueUrlWithPassword,
     ValueLooksRandom,
+    /// A boolean or small integer whose key name hints at no credential (see
+    /// [`is_plain_literal`] and [`key_hints_at_credential`]).
+    PlainLiteralValue,
     KeyExact(&'static [&'static str]),
     KeyPrefix(&'static [&'static str]),
     KeySuffix(&'static [&'static str]),
@@ -120,6 +126,9 @@ impl Matcher {
             }),
             Self::ValueUrlWithPassword => url_has_password(value),
             Self::ValueLooksRandom => looks_random(value),
+            Self::PlainLiteralValue => {
+                is_plain_literal(value) && !key_hints_at_credential(upper_key)
+            }
             Self::KeyExact(keys) => keys.contains(&upper_key),
             Self::KeyPrefix(prefixes) => prefixes.iter().any(|p| upper_key.starts_with(p)),
             Self::KeySuffix(suffixes) => suffixes.iter().any(|s| upper_key.ends_with(s)),
@@ -129,7 +138,7 @@ impl Matcher {
 }
 
 /// Smart classification rules, evaluated top to bottom: the first match decides, and an
-/// assignment no rule matches is [`ConfigSignal::NoSecretSignal`]. Value rules run first so a
+/// assignment no rule matches is [`Classification::Unknown`]. Value rules run first so a
 /// credential pasted into a public or config key (`NEXT_PUBLIC_FOO=sk_live_...`,
 /// `HOST=<random token>`) is still ghosted.
 const RULES: &[(Matcher, Classification)] = &[
@@ -223,12 +232,33 @@ const RULES: &[(Matcher, Classification)] = &[
             "DEBUG",
             "TZ",
             "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "HOSTNAME",
+            "ENVIRONMENT",
+            "RAILS_ENV",
+            "RACK_ENV",
+            "FLASK_ENV",
+            "FLASK_DEBUG",
+            "DJANGO_DEBUG",
+            "DJANGO_SETTINGS_MODULE",
+            "RUST_BACKTRACE",
+            "LOGLEVEL",
+            "LOG_FORMAT",
+            "CI",
+            "NO_COLOR",
+            "FORCE_COLOR",
         ]),
         Classification::Config(ConfigSignal::KnownSetting),
     ),
     (
         Matcher::KeyPrefix(&["NEXT_PUBLIC_", "VITE_", "PUBLIC_"]),
         Classification::Config(ConfigSignal::PublicPrefix),
+    ),
+    (
+        // Last, so every credential rule above has already had its say.
+        Matcher::PlainLiteralValue,
+        Classification::Config(ConfigSignal::PlainLiteral),
     ),
 ];
 
@@ -241,10 +271,45 @@ pub fn classify(key: &str, value: &str) -> Classification {
     RULES
         .iter()
         .find(|(matcher, _)| matcher.matches(&upper_key, value))
-        .map_or(
-            Classification::Config(ConfigSignal::NoSecretSignal),
-            |(_, verdict)| *verdict,
-        )
+        .map_or(Classification::Unknown, |(_, verdict)| *verdict)
+}
+
+/// Most digits a [`is_plain_literal`] integer may have (covers every TCP port).
+const PLAIN_INTEGER_MAX_DIGITS: usize = 5;
+
+/// `true`/`false`/`yes`/`no`/`on`/`off` in any case, or an integer of at most
+/// [`PLAIN_INTEGER_MAX_DIGITS`] digits. A leading zero (`0042`) reads as a code, not a number.
+fn is_plain_literal(value: &str) -> bool {
+    if ["true", "false", "yes", "no", "on", "off"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        return true;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty()
+        && digits.len() <= PLAIN_INTEGER_MAX_DIGITS
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+}
+
+/// Words that, anywhere in a key, keep even a boolean or small number hidden.
+const CREDENTIAL_WORDS: &[&str] = &[
+    "ACCOUNT", "AUTH", "CARD", "CERT", "CODE", "COOKIE", "CRED", "DSN", "KEY", "LOGIN", "PASS",
+    "PRIVATE", "PWD", "SALT", "SECRET", "SEED", "SESSION", "SIGN", "TOKEN", "TOTP", "WEBHOOK",
+];
+/// Short words that count only at the end of a `_`-separated part (`ADMIN_PIN`, not `PING`).
+const CREDENTIAL_PART_SUFFIXES: &[&str] = &[
+    "2FA", "CVC", "CVV", "IBAN", "MFA", "OTP", "PIN", "PSK", "PW", "SSN",
+];
+
+/// Deliberately wider than the secret key-name [`RULES`]: it only decides whether a literal
+/// may be passed through, so a false hit costs nothing but staying ghosted.
+fn key_hints_at_credential(upper_key: &str) -> bool {
+    CREDENTIAL_WORDS.iter().any(|word| upper_key.contains(word))
+        || upper_key
+            .split('_')
+            .any(|part| CREDENTIAL_PART_SUFFIXES.iter().any(|s| part.ends_with(s)))
 }
 
 /// True if `value` is a URL whose authority embeds credentials: either a non-empty password
@@ -669,10 +734,14 @@ pub enum EnvKeyStatus {
     },
     /// Value is `HYP_GHOST_*` but the secret is missing from the vault.
     GhostedMissing { key: String, placeholder: String },
+    /// Value is `HYP_GHOST_*` but the leased secret's TTL has passed.
+    GhostedExpired { key: String, placeholder: String },
     /// Plaintext value that [`classify`] flags as a secret.
     PlaintextExposed { key: String, signal: SecretSignal },
     /// Plaintext value that [`classify`] treats as non-secret configuration.
     Config { key: String, signal: ConfigSignal },
+    /// Plaintext value no rule recognizes; `hyp run` hides it from the command.
+    Unknown { key: String },
 }
 
 impl EnvKeyStatus {
@@ -681,8 +750,10 @@ impl EnvKeyStatus {
             Self::GhostedReady { key, .. }
             | Self::GhostedConfig { key, .. }
             | Self::GhostedMissing { key, .. }
+            | Self::GhostedExpired { key, .. }
             | Self::PlaintextExposed { key, .. }
-            | Self::Config { key, .. } => key,
+            | Self::Config { key, .. }
+            | Self::Unknown { key } => key,
         }
     }
 
@@ -691,8 +762,10 @@ impl EnvKeyStatus {
             Self::GhostedReady { .. } => "ghosted (ready)",
             Self::GhostedConfig { .. } => "ghosted (non-secret)",
             Self::GhostedMissing { .. } => "missing in vault",
+            Self::GhostedExpired { .. } => "expired in vault",
             Self::PlaintextExposed { .. } => "plaintext (secret — exposed)",
             Self::Config { .. } => "config (non-secret)",
+            Self::Unknown { .. } => "unrecognized",
         }
     }
 }
@@ -755,40 +828,26 @@ fn reject_symlink(path: &Path, command: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
-/// Extracts only validated placeholders, including passwords embedded in supported DSNs.
-pub(crate) fn dotenv_ghost_placeholder(value: &str) -> Option<String> {
-    if is_valid_placeholder(value) {
-        return Some(value.to_owned());
-    }
-    if let Some(dsn) = parse_postgres_dsn(value) {
-        return is_valid_placeholder(&dsn.password).then(|| dsn.password.to_string());
-    }
-    let password = parse_redis_dsn(value)?.password?;
-    is_valid_placeholder(&password).then(|| password.to_string())
-}
-
 /// Shared classification for a ghosted `.env` entry (`KEY=HYP_GHOST_...`) used by both
 /// `plan_unghost_dotenv` and `inspect_dotenv_status`.
 ///
-/// Requires positive config evidence (`KnownSetting` or `PublicPrefix`) for BOTH the destination
+/// Requires positive config evidence ([`Classification::Config`]) for BOTH the destination
 /// key AND the vault placeholder's implied key so aliases like `PORT=HYP_GHOST_DB_PASSWORD` or
 /// `PORT=HYP_GHOST_SESSION` can never bypass `--allow-secret`.
-fn classify_ghosted_entry(key: &str, placeholder: &str, real_value: &str) -> Classification {
+fn classify_ghosted_entry(
+    key: &str,
+    placeholder: &str,
+    real_value: &str,
+) -> Result<ConfigSignal, SecretSignal> {
     let placeholder_key = placeholder
         .strip_prefix(hyperion_core::GHOST_PLACEHOLDER_PREFIX)
         .unwrap_or(placeholder);
     let key_class = classify(key, real_value);
     let placeholder_class = classify(placeholder_key, real_value);
     match (key_class, placeholder_class) {
-        (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => {
-            Classification::Secret(signal)
-        }
-        (Classification::Config(signal), _)
-            if key_class.is_positive_config() && placeholder_class.is_positive_config() =>
-        {
-            Classification::Config(signal)
-        }
-        _ => Classification::Secret(SecretSignal::KeyName),
+        (Classification::Secret(signal), _) | (_, Classification::Secret(signal)) => Err(signal),
+        (Classification::Config(signal), Classification::Config(_)) => Ok(signal),
+        _ => Err(SecretSignal::KeyName),
     }
 }
 
@@ -1189,7 +1248,7 @@ pub fn plan_ghost_dotenv(content: &str, filter: &GhostFilter) -> Result<GhostPla
          }| {
             present_keys.insert(key);
 
-            if let Some(placeholder) = dotenv_ghost_placeholder(value.expose()) {
+            if let Some(placeholder) = ghost_reference(value.expose()) {
                 actions.push(GhostLineAction::AlreadyGhosted {
                     key: key.to_owned(),
                     placeholder,
@@ -1269,7 +1328,7 @@ pub fn plan_unghost_dotenv(
             UnghostSelection::Keys { keys, .. } => Some(keys.contains(key)),
         };
 
-        let Some(placeholder) = dotenv_ghost_placeholder(value.expose()) else {
+        let Some(placeholder) = ghost_reference(value.expose()) else {
             if named == Some(true) {
                 actions.push(UnghostLineAction::AlreadyPlaintext {
                     key: key.to_owned(),
@@ -1309,7 +1368,7 @@ pub fn plan_unghost_dotenv(
         let effective_class = classify_ghosted_entry(key, &placeholder, real.expose());
 
         match (effective_class, selection) {
-            (Classification::Config(signal), _) => {
+            (Ok(signal), _) => {
                 actions.push(UnghostLineAction::Restored {
                     key: key.to_owned(),
                     placeholder,
@@ -1317,7 +1376,7 @@ pub fn plan_unghost_dotenv(
                 });
                 Ok(Some(real))
             }
-            (Classification::Secret(signal), UnghostSelection::Config) => {
+            (Err(signal), UnghostSelection::Config) => {
                 actions.push(UnghostLineAction::Kept {
                     key: key.to_owned(),
                     placeholder,
@@ -1326,7 +1385,7 @@ pub fn plan_unghost_dotenv(
                 Ok(None)
             }
             (
-                Classification::Secret(signal),
+                Err(signal),
                 UnghostSelection::Keys {
                     allow_secret: true, ..
                 },
@@ -1339,7 +1398,7 @@ pub fn plan_unghost_dotenv(
                 Ok(Some(real))
             }
             (
-                Classification::Secret(signal),
+                Err(signal),
                 UnghostSelection::Keys {
                     allow_secret: false,
                     ..
@@ -1412,61 +1471,73 @@ fn ensure_named_keys_present(
     .into())
 }
 
-/// The classification of one physical assignment, without any vault access or raw values.
-pub(crate) enum DotenvLineStatus {
-    Ghosted {
-        key: String,
-        placeholder: String,
-    },
-    Plaintext {
-        key: String,
-        classification: Classification,
-    },
+/// One physical assignment, without any vault access or raw value.
+pub(crate) struct DotenvLine {
+    pub key: String,
+    pub line: usize,
+    /// A later assignment to the same key wins (set by [`crate::dotenv::scan_assignments`]).
+    pub overridden: bool,
+    pub kind: DotenvLineKind,
+}
+
+pub(crate) enum DotenvLineKind {
+    /// Refers to a validated placeholder.
+    Ghosted(String),
+    Plaintext(Classification),
 }
 
 /// Inspects every non-empty assignment, including earlier assignments to duplicate keys.
-pub(crate) fn inspect_dotenv_lines(content: &str) -> Result<Vec<DotenvLineStatus>> {
-    let mut statuses = Vec::new();
-    rewrite_assignments(content, |Assignment { key, value, .. }| {
-        let key = key.to_owned();
-        let value = value.expose();
-        let status = if let Some(placeholder) = dotenv_ghost_placeholder(value) {
-            DotenvLineStatus::Ghosted { key, placeholder }
-        } else {
-            let classification = classify(&key, value);
-            DotenvLineStatus::Plaintext {
-                key,
-                classification,
+pub(crate) fn inspect_dotenv_lines(content: &str) -> Result<Vec<DotenvLine>> {
+    let mut lines = Vec::new();
+    rewrite_assignments(
+        content,
+        |Assignment {
+             line_no,
+             key,
+             value,
+         }| {
+            let value = value.expose().trim();
+            if !value.is_empty() {
+                lines.push(DotenvLine {
+                    key: key.to_owned(),
+                    line: line_no,
+                    overridden: false,
+                    kind: match ghost_reference(value) {
+                        Some(placeholder) => DotenvLineKind::Ghosted(placeholder),
+                        None => DotenvLineKind::Plaintext(classify(key, value)),
+                    },
+                });
             }
-        };
-        statuses.push(status);
-        Ok(None)
-    })?;
-    Ok(statuses)
+            Ok(None)
+        },
+    )?;
+    Ok(lines)
 }
 
 /// Inspects every non-empty assignment line in a `.env` file against `vault`.
 ///
-/// Reads each referenced vault value to flag ghosted config. The results contain key names,
-/// validated placeholders and classification signals.
+/// Reports every line (including overridden duplicate assignments) so plaintext secrets earlier
+/// in the file are never hidden by a later ghosted line. Reads each ghosted value from the vault
+/// to flag ghosted config (`GhostedConfig`); values are never returned or printed.
 pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<Vec<EnvKeyStatus>> {
     inspect_dotenv_lines(content)?
         .into_iter()
-        .map(|line| {
-            let status = match line {
-                DotenvLineStatus::Ghosted { key, placeholder } => match vault.get(&placeholder) {
+        .map(|DotenvLine { key, kind, .. }| {
+            Ok(match kind {
+                DotenvLineKind::Ghosted(placeholder) => match vault.get(&placeholder) {
                     Ok(real) => match classify_ghosted_entry(&key, &placeholder, real.expose()) {
-                        Classification::Config(signal) => EnvKeyStatus::GhostedConfig {
+                        Ok(signal) => EnvKeyStatus::GhostedConfig {
                             key,
                             placeholder,
                             signal,
                         },
-                        Classification::Secret(_) => {
-                            EnvKeyStatus::GhostedReady { key, placeholder }
-                        }
+                        Err(_) => EnvKeyStatus::GhostedReady { key, placeholder },
                     },
-                    Err(VaultError::NotFound { .. } | VaultError::Expired { .. }) => {
+                    Err(VaultError::NotFound { .. }) => {
                         EnvKeyStatus::GhostedMissing { key, placeholder }
+                    }
+                    Err(VaultError::Expired { .. }) => {
+                        EnvKeyStatus::GhostedExpired { key, placeholder }
                     }
                     Err(err) => {
                         return Err(err).with_context(|| {
@@ -1474,17 +1545,14 @@ pub fn inspect_dotenv_status(content: &str, vault: &dyn SecretVault) -> Result<V
                         });
                     }
                 },
-                DotenvLineStatus::Plaintext {
-                    key,
-                    classification,
-                } => match classification {
-                    Classification::Secret(signal) => {
-                        EnvKeyStatus::PlaintextExposed { key, signal }
-                    }
-                    Classification::Config(signal) => EnvKeyStatus::Config { key, signal },
-                },
-            };
-            Ok(status)
+                DotenvLineKind::Plaintext(Classification::Secret(signal)) => {
+                    EnvKeyStatus::PlaintextExposed { key, signal }
+                }
+                DotenvLineKind::Plaintext(Classification::Config(signal)) => {
+                    EnvKeyStatus::Config { key, signal }
+                }
+                DotenvLineKind::Plaintext(Classification::Unknown) => EnvKeyStatus::Unknown { key },
+            })
         })
         .collect()
 }
@@ -1841,11 +1909,14 @@ fn print_ghost_report(
                 )
             )
         );
+        let prefix = crate::dotenv::run_prefix("hyp", Path::new("."), path);
         anstream::println!(
             "  {}",
             paint(
                 DIM,
-                "next: prefix commands with `hyp` (e.g. `hyp npm run dev`), or run `hyp shell init zsh` to auto-route"
+                format!(
+                    "next: prefix commands with `{prefix}` (e.g. `{prefix} npm run dev`), or run `hyp shell init zsh` to auto-route"
+                )
             )
         );
     }
@@ -2048,12 +2119,31 @@ fn print_status_table(path: &Path, entries: &[EnvKeyStatus]) {
                     format!("hint: hyp secret set {}", term::ghost_name(placeholder)),
                 ),
             ),
+            EnvKeyStatus::GhostedExpired { placeholder, .. } => (
+                BOLD,
+                WARN,
+                paint(
+                    DIM,
+                    format!(
+                        "hint: re-import the lease, or hyp secret set {}",
+                        term::ghost_name(placeholder)
+                    ),
+                ),
+            ),
             EnvKeyStatus::PlaintextExposed { signal, .. } => (
                 BOLD,
                 ERR,
                 paint(DIM, format!("{} · hint: run hyp env ghost", signal.label())),
             ),
             EnvKeyStatus::Config { signal, .. } => (DIM, DIM, paint(DIM, signal.label())),
+            EnvKeyStatus::Unknown { .. } => (
+                DIM,
+                DIM,
+                paint(
+                    DIM,
+                    "stays in the file · `hyp run` hides it from the command",
+                ),
+            ),
         };
         anstream::println!(
             "  {}  {}  {}",
@@ -2115,7 +2205,7 @@ fn parse_assignment_line(line: &str, line_no: usize) -> Result<ParsedAssignmentL
         bail!("{}", EnvFileError::InvalidKey { line: line_no });
     }
 
-    let (value, rel_span, quoting) = parse_value_with_span(raw_value, line_no)?;
+    let (value, rel_span, quoting) = parse_value_with_span(raw_value, key, line_no)?;
     Ok(ParsedAssignmentLine {
         key,
         value,
@@ -2149,6 +2239,7 @@ fn is_valid_env_key(key: &str) -> bool {
 
 fn parse_value_with_span(
     raw_value: &str,
+    key: &str,
     line_no: usize,
 ) -> Result<(Option<SecretValue>, std::ops::Range<usize>, Quoting)> {
     let ws_prefix = raw_value.len() - raw_value.trim_start().len();
@@ -2164,6 +2255,7 @@ fn parse_value_with_span(
                 EnvFileError::UnterminatedQuote {
                     line: line_no,
                     quote: '\'',
+                    key: key.to_owned(),
                 }
             );
         };
@@ -2173,7 +2265,10 @@ fn parse_value_with_span(
         if !trailing.is_empty() && !trailing.starts_with('#') {
             bail!(
                 "{}",
-                EnvFileError::TrailingCharactersAfterQuote { line: line_no }
+                EnvFileError::TrailingCharactersAfterQuote {
+                    line: line_no,
+                    key: key.to_owned(),
+                }
             );
         }
         let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
@@ -2206,6 +2301,7 @@ fn parse_value_with_span(
                             EnvFileError::UnterminatedQuote {
                                 line: line_no,
                                 quote: '"',
+                                key: key.to_owned(),
                             }
                         );
                     }
@@ -2224,6 +2320,7 @@ fn parse_value_with_span(
                 EnvFileError::UnterminatedQuote {
                     line: line_no,
                     quote: '"',
+                    key: key.to_owned(),
                 }
             );
         };
@@ -2233,7 +2330,10 @@ fn parse_value_with_span(
         if !trailing.is_empty() && !trailing.starts_with('#') {
             bail!(
                 "{}",
-                EnvFileError::TrailingCharactersAfterQuote { line: line_no }
+                EnvFileError::TrailingCharactersAfterQuote {
+                    line: line_no,
+                    key: key.to_owned(),
+                }
             );
         }
         let span = (ws_prefix + 1)..(ws_prefix + 1 + close_idx);
@@ -2414,9 +2514,8 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
                     key: "NEXT_PUBLIC_APP_NAME".to_owned(),
                     signal: ConfigSignal::PublicPrefix,
                 },
-                EnvKeyStatus::Config {
+                EnvKeyStatus::Unknown {
                     key: "DATABASE_URL".to_owned(),
-                    signal: ConfigSignal::NoSecretSignal,
                 },
                 EnvKeyStatus::PlaintextExposed {
                     key: "NEXT_PUBLIC_LEAK".to_owned(),
@@ -2434,6 +2533,123 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
             .expect("should fail on unterminated quote");
         let msg = format!("{err:#}");
         assert!(!msg.contains("super_secret_unterminated_value"));
+    }
+
+    /// What a launch passes to the child in plaintext.
+    #[test]
+    fn launch_keeps_obvious_non_secrets_plain() {
+        use ConfigSignal::{KnownSetting, PlainLiteral, PublicPrefix};
+        for (key, value, signal) in [
+            ("FEATURE_FLAG", "false", PlainLiteral),
+            ("ENABLE_CACHE", "TRUE", PlainLiteral),
+            ("DARK_MODE", "off", PlainLiteral),
+            ("USE_SSL", "Yes", PlainLiteral),
+            ("WORKERS", "4", PlainLiteral),
+            ("RETRIES", "0", PlainLiteral),
+            ("OFFSET", "-1", PlainLiteral),
+            ("DB_PORT", "5432", PlainLiteral),
+            ("PING_INTERVAL", "30", PlainLiteral),
+            ("MAX_UPLOAD_MB", "65535", PlainLiteral),
+            ("PORT", "3000", KnownSetting),
+            ("NODE_ENV", "development", KnownSetting),
+            ("DEBUG", "1", KnownSetting),
+            ("log_level", "info", KnownSetting),
+            ("RAILS_ENV", "production", KnownSetting),
+            ("RUST_BACKTRACE", "full", KnownSetting),
+            ("NEXT_PUBLIC_SITE_NAME", "Acme", PublicPrefix),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Config(signal),
+                "{key}={value}"
+            );
+        }
+    }
+
+    /// Everything a launch hides: credentials by name or value, and anything unsure.
+    #[test]
+    fn launch_ghosts_secrets_and_anything_unsure() {
+        // Named like a credential: no value makes it plain.
+        for (key, value) in [
+            ("PASSWORD", "false"),
+            ("PASSWORD", "1"),
+            ("PGPASSWORD", "true"),
+            ("DB_PASS", "0"),
+            ("API_KEY", "123"),
+            ("STRIPE_SECRET", "off"),
+            ("GITHUB_TOKEN", "42"),
+            ("SECRET", "yes"),
+            ("BASIC_AUTH", "1"),
+            ("SENTRY_DSN", "7"),
+        ] {
+            assert!(classify(key, value).is_secret(), "{key}={value}");
+        }
+        // Wider hints that only stop the boolean / small-number pass-through.
+        for (key, value) in [
+            ("PASS", "false"),
+            ("PWD", "1234"),
+            ("DBPW", "1234"),
+            ("PIN", "4821"),
+            ("ADMINPIN", "4821"),
+            ("CARD_CVV", "123"),
+            ("OTP", "99999"),
+            ("PASSCODE", "1234"),
+            ("RECOVERY_CODE", "12345"),
+            ("AUTHTOKEN", "12345"),
+            ("SECRETKEY", "true"),
+            ("SESSION", "12345"),
+            ("HASH_SALT", "7"),
+            ("WALLET_SEED", "1"),
+            ("PRIVATEKEY", "no"),
+            ("MASTERKEY", "10000"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Unknown,
+                "{key}={value}"
+            );
+        }
+        // Not a boolean or small number, under a name nothing recognizes.
+        for (key, value) in [
+            ("FEATURE_FLAG", "maybe"),
+            ("BUILD_NUMBER", "100000"),
+            ("LUCKY", "0042"),
+            ("LIMIT", "-"),
+            ("RATIO", "1.5"),
+            ("SIZE", "1234567890"),
+            ("FLAG", " true"),
+            ("HANDLE", "hunter2"),
+            ("SOMETHING", "correct horse battery staple"),
+            ("DIGEST", "9f86d081884c7d659a2feaa0c55ad015"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Unknown,
+                "{key}={value}"
+            );
+        }
+        // Credential-shaped values win over a harmless or well-known name.
+        for (key, value) in [
+            ("FEATURE_FLAG", "sk_live_abc123"),
+            ("PORT", "ghp_Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA"),
+            ("NODE_ENV", "AKIAIOSFODNN7EXAMPLE"),
+            ("DEBUG", "postgres://u:pw@db/app"),
+            ("DATABASE_URL", "postgresql://app:hunter2@db.internal/app"),
+            ("CACHE", "redis://:hunter2@127.0.0.1:6379"),
+            ("ENABLE_THING", "Kj8mP2xQ9vR4tY7wZ3nB6cF1hL5sD0gA"),
+        ] {
+            assert!(classify(key, value).is_secret(), "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn unknown_values_stay_in_the_file_but_not_in_the_child() {
+        let verdict = classify("HANDLE", "hunter2");
+        assert!(!verdict.is_secret(), "`hyp env ghost` leaves it on disk");
+        assert!(!verdict.is_positive_config(), "`hyp run` hides it");
+        // A ghosted PIN-like value is never handed back by `unghost --config`.
+        assert!(classify_ghosted_entry("PORT", "HYP_GHOST_ADMIN_PIN", "4821").is_err());
+        assert!(classify_ghosted_entry("FEATURE_FLAG", "HYP_GHOST_FEATURE_FLAG", "false").is_ok());
     }
 
     #[test]
@@ -2571,7 +2787,7 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
         ] {
             assert_eq!(
                 classify(key, value),
-                Classification::Config(ConfigSignal::NoSecretSignal),
+                Classification::Unknown,
                 "{key}={value}"
             );
         }
@@ -2614,7 +2830,7 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
         ] {
             assert_eq!(
                 classify("DATABASE_URL", value),
-                Classification::Config(ConfigSignal::NoSecretSignal),
+                Classification::Unknown,
                 "{value}"
             );
         }
@@ -2993,15 +3209,14 @@ EMPTY=
             for value in *values {
                 assert!(!looks_random(value), "{category}: {value}");
                 for (key, expected) in [
-                    ("BUILD_ID", ConfigSignal::NoSecretSignal),
-                    ("HOST", ConfigSignal::KnownSetting),
-                    ("NEXT_PUBLIC_BUILD_ID", ConfigSignal::PublicPrefix),
+                    ("BUILD_ID", Classification::Unknown),
+                    ("HOST", Classification::Config(ConfigSignal::KnownSetting)),
+                    (
+                        "NEXT_PUBLIC_BUILD_ID",
+                        Classification::Config(ConfigSignal::PublicPrefix),
+                    ),
                 ] {
-                    assert_eq!(
-                        classify(key, value),
-                        Classification::Config(expected),
-                        "{category}: {key}={value}"
-                    );
+                    assert_eq!(classify(key, value), expected, "{category}: {key}={value}");
                 }
             }
         }

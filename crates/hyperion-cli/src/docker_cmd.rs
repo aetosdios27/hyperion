@@ -31,8 +31,9 @@ use zeroize::Zeroizing;
 use crate::cli::{DockerArgs, DockerCommand, DockerRunArgs};
 use crate::commands::{
     DaemonStartOptions, DaemonStartParams, EXTRA_CA_BUNDLE_ENV_VARS, NO_PROXY_ENV_VARS, NoDbGhosts,
-    display_command, ensure_initialized, exit_code_from_status, start_daemon_with_options,
-    warn_auto_dotenv, warn_unusable_db_ghosts,
+    display_command, ensure_initialized, exit_code_from_status, report_env_load,
+    report_unresolved_secrets, start_daemon_with_options, unresolved_secret_flag,
+    warn_unusable_db_ghosts,
 };
 use crate::gateway_cmd::validate_public_url;
 use crate::lease_cmd::SessionLease;
@@ -275,9 +276,8 @@ pub async fn cmd_docker_run(
 
     let base_vault = open_vault(data_dir)?;
     let loaded_env = load_env_file_vault_with_auto(&args.env_files, args.no_env_file, base_vault)?;
-    if let Some(reason) = &loaded_env.auto_dotenv_warning {
-        warn_auto_dotenv(reason);
-    }
+    report_env_load(&loaded_env);
+    let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
     let mut config_env = loaded_env.config_env;
@@ -288,12 +288,9 @@ pub async fn cmd_docker_run(
     for spec in &args.secrets {
         let (env_var, _name, placeholder) = parse_secret_binding(spec)?;
         let name = term::ghost_name(&placeholder).to_owned();
-        vault.get(&placeholder).map_err(|err| {
-            anyhow::Error::new(err).context(Hint::new(
-                format!("secret {name} is not in the vault (needed by --secret {spec})"),
-                format!("store it first: hyp secret set {name}"),
-            ))
-        })?;
+        vault
+            .get(&placeholder)
+            .map_err(|err| unresolved_secret_flag(spec, &name, err))?;
         // An explicit --secret wins over a plaintext config value for the same variable.
         config_env.retain(|(k, _)| k != &env_var);
         if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
@@ -303,6 +300,7 @@ pub async fn cmd_docker_run(
         }
     }
 
+    report_unresolved_secrets(vault.as_ref(), &secret_env_bindings, &env_sources);
     warn_unusable_db_ghosts(NoDbGhosts::Docker, &secret_env_bindings, &vault);
 
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);

@@ -888,18 +888,18 @@ fn doctor_inspects_each_dotenv_assignment_without_disclosing_values() {
                 "NEON_URL=postgres://app:HYP_GHOST_NEON_URL@db.example.test/db\n",
                 "REDIS_URL=redis://:HYP_GHOST_REDIS_URL@127.0.0.1:6379/0\n",
             ),
-            "missing from the vault (DATABASE_URL, NEON_URL, REDIS_URL)",
+            "missing from the vault: DATABASE_URL (.env:1) → DATABASE_URL, NEON_URL (.env:2) → NEON_URL, REDIS_URL (.env:3) → REDIS_URL",
         ),
         (
             "API_KEY=real_secret\nAPI_KEY=HYP_GHOST_API_KEY\n",
-            "1 plaintext secret not yet ghosted (API_KEY)",
+            "1 plaintext secret not yet ghosted: API_KEY (.env:1)",
         ),
         (
             concat!(
                 "FOO=HYP_GHOST_FOO secret_tail\n",
                 "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL%20secret_tail@127.0.0.1:5432/db\n",
             ),
-            "2 plaintext secrets not yet ghosted (FOO, DATABASE_URL)",
+            "2 plaintext secrets not yet ghosted: FOO (.env:1), DATABASE_URL (.env:2)",
         ),
     ] {
         fs::write(work.join(".env"), dotenv).expect("write .env");

@@ -5,16 +5,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    CompositeVault, DefaultsConfig, EncryptedFileVault, ExpiryCheckingVault, FallbackVault,
-    GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault, PolicyEngine,
-    PolicyPreset, SecretExpiryStore, SecretValue, SecretVault, env_key_to_ghost_placeholder,
-    is_valid_placeholder, parse_config_toml, parse_dotenv,
+    CompositeVault, DefaultsConfig, DotenvEntry, EncryptedFileVault, ExpiryCheckingVault,
+    FallbackVault, GHOST_PLACEHOLDER_PREFIX, HyperionConfig, InMemoryVault, KeyringVault,
+    PolicyEngine, PolicyPreset, SecretExpiryStore, SecretValue, SecretVault,
+    env_key_to_ghost_placeholder, is_valid_placeholder, parse_config_toml, parse_dotenv_entries,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
-use crate::env_cmd::{classify, dotenv_ghost_placeholder};
+use crate::dotenv::{SourceLine, describe_parse_error, ghost_reference};
+use crate::env_cmd::classify;
 
 pub const CONFIG_FILENAME: &str = "hyperion.toml";
 pub const AUDIT_DB_FILENAME: &str = "audit.db";
@@ -591,7 +592,22 @@ pub struct LoadedEnvVault {
     /// Path of the auto-loaded dotenv file (`./.env` or `./.env.local`) when loaded without `--env-file`.
     pub auto_loaded_dotenv: Option<PathBuf>,
     /// Non-fatal single-line warning when an auto-detected dotenv file could not be loaded.
-    pub auto_dotenv_warning: Option<String>,
+    pub auto_dotenv_warning: Option<AutoDotenvWarning>,
+    /// Where each binding that came from a dotenv file was assigned, by env var name.
+    pub sources: EnvSources,
+    /// `.env.<name>` files left out because there was nothing to auto-load and no `--env-file`.
+    pub unloaded_variants: Vec<String>,
+}
+
+/// Env var name to the dotenv line that bound it.
+pub type EnvSources = std::collections::HashMap<String, SourceLine>;
+
+/// Why an auto-detected dotenv file was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDotenvWarning {
+    pub file: PathBuf,
+    /// `file:line: ...` where known; never a value or raw line.
+    pub reason: String,
 }
 
 /// Loads `.env` file(s) into an ephemeral in-memory overlay wrapped around `base_vault`.
@@ -612,9 +628,13 @@ pub fn load_env_file_vault(
         return Ok((std::sync::Arc::from(base_vault), Vec::new(), Vec::new()));
     }
 
-    let (ephemeral, bindings, config_env) = stage_env_files(env_files)?;
-    let composite = CompositeVault::new(ephemeral, base_vault);
-    Ok((std::sync::Arc::new(composite), bindings, config_env))
+    let staged = stage_env_files(env_files)?;
+    let composite = CompositeVault::new(staged.vault, base_vault);
+    Ok((
+        std::sync::Arc::new(composite),
+        staged.bindings,
+        staged.config_env,
+    ))
 }
 
 /// Like [`load_env_file_vault`], but when `env_files` is empty and `no_env_file` is `false`,
@@ -628,59 +648,61 @@ pub fn load_env_file_vault_with_auto(
     no_env_file: bool,
     base_vault: Box<dyn SecretVault>,
 ) -> Result<LoadedEnvVault> {
-    if !env_files.is_empty() {
-        let (vault, bindings, config_env) = load_env_file_vault(env_files, base_vault)?;
-        return Ok(LoadedEnvVault {
-            vault,
-            bindings,
-            config_env,
-            auto_loaded_dotenv: None,
-            auto_dotenv_warning: None,
-        });
-    }
-
-    if !no_env_file {
-        let candidate = [DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|path| path.is_file());
-        if let Some(auto_path) = candidate {
-            match stage_env_files(std::slice::from_ref(&auto_path)) {
-                Ok((ephemeral, bindings, config_env)) => {
-                    if !bindings.is_empty() || !config_env.is_empty() {
-                        let composite = CompositeVault::new(ephemeral, base_vault);
-                        return Ok(LoadedEnvVault {
-                            vault: std::sync::Arc::new(composite),
-                            bindings,
-                            config_env,
-                            auto_loaded_dotenv: Some(auto_path),
-                            auto_dotenv_warning: None,
-                        });
-                    }
-                }
-                Err(err) => {
-                    // Use the root cause (e.g. EnvFileError or io::Error), which never contains
-                    // secret values or raw line contents.
-                    let reason = err.root_cause().to_string().replace(['\r', '\n'], " ");
-                    return Ok(LoadedEnvVault {
-                        vault: std::sync::Arc::from(base_vault),
-                        bindings: Vec::new(),
-                        config_env: Vec::new(),
-                        auto_loaded_dotenv: None,
-                        auto_dotenv_warning: Some(reason),
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(LoadedEnvVault {
+    let nothing_loaded = |base_vault: Box<dyn SecretVault>| LoadedEnvVault {
         vault: std::sync::Arc::from(base_vault),
         bindings: Vec::new(),
         config_env: Vec::new(),
         auto_loaded_dotenv: None,
         auto_dotenv_warning: None,
-    })
+        sources: EnvSources::new(),
+        unloaded_variants: Vec::new(),
+    };
+    let loaded = |staged: StagedEnv, base_vault: Box<dyn SecretVault>, auto: Option<PathBuf>| {
+        LoadedEnvVault {
+            vault: std::sync::Arc::new(CompositeVault::new(staged.vault, base_vault)),
+            bindings: staged.bindings,
+            config_env: staged.config_env,
+            auto_loaded_dotenv: auto,
+            auto_dotenv_warning: None,
+            sources: staged.sources,
+            unloaded_variants: Vec::new(),
+        }
+    };
+
+    if !env_files.is_empty() {
+        let staged = stage_env_files(env_files)?;
+        return Ok(loaded(staged, base_vault, None));
+    }
+    if no_env_file {
+        return Ok(nothing_loaded(base_vault));
+    }
+
+    let cwd = Path::new(".");
+    let Some(auto_path) = crate::dotenv::auto_dotenv(cwd).map(PathBuf::from) else {
+        // Never guess an environment; say which files were left out instead.
+        return Ok(LoadedEnvVault {
+            unloaded_variants: crate::dotenv::variant_dotenvs(cwd),
+            ..nothing_loaded(base_vault)
+        });
+    };
+    match stage_env_files(std::slice::from_ref(&auto_path)) {
+        Ok(staged) if staged.bindings.is_empty() && staged.config_env.is_empty() => {
+            Ok(nothing_loaded(base_vault))
+        }
+        Ok(staged) => Ok(loaded(staged, base_vault, Some(auto_path))),
+        Err(err) => {
+            // The root cause is an io::Error or a located message from `stage_env_files`,
+            // neither of which contains secret values or raw line contents.
+            let reason = err.root_cause().to_string().replace(['\r', '\n'], " ");
+            Ok(LoadedEnvVault {
+                auto_dotenv_warning: Some(AutoDotenvWarning {
+                    file: auto_path,
+                    reason,
+                }),
+                ..nothing_loaded(base_vault)
+            })
+        }
+    }
 }
 
 /// Returns `true` for environment variables managed by Hyperion itself to enforce proxy
@@ -706,9 +728,14 @@ pub fn is_hyperion_managed_env_var(name: &str) -> bool {
     ) || upper.starts_with("HYPERION_")
 }
 
-fn stage_env_files(
-    env_files: &[PathBuf],
-) -> Result<(InMemoryVault, GhostEnvBindings, ConfigEnvVars)> {
+struct StagedEnv {
+    vault: InMemoryVault,
+    bindings: GhostEnvBindings,
+    config_env: ConfigEnvVars,
+    sources: EnvSources,
+}
+
+fn stage_env_files(env_files: &[PathBuf]) -> Result<StagedEnv> {
     enum StagedEntry {
         Ghost(String),
         Plaintext {
@@ -721,33 +748,44 @@ fn stage_env_files(
     let mut ordered_keys: Vec<String> = Vec::new();
     let mut final_entries: std::collections::HashMap<String, StagedEntry> =
         std::collections::HashMap::new();
+    let mut sources = EnvSources::new();
 
     for path in env_files {
         let raw = Zeroizing::new(
             fs::read_to_string(path)
                 .with_context(|| format!("failed to read --env-file {}", path.display()))?,
         );
-        let parsed = parse_dotenv(&raw)
-            .with_context(|| format!("failed to parse --env-file {}", path.display()))?;
+        let parsed = parse_dotenv_entries(&raw).map_err(|err| {
+            anyhow::anyhow!(describe_parse_error(path, &err))
+                .context(format!("failed to parse --env-file {}", path.display()))
+        })?;
 
-        for (env_key, secret) in parsed {
+        for DotenvEntry {
+            key: env_key,
+            value: secret,
+            line,
+        } in parsed
+        {
             if is_hyperion_managed_env_var(&env_key) {
                 // Never allow `.env` to override Hyperion's proxy, NO_PROXY, or CA trust vars.
                 continue;
             }
-            let entry = if let Some(placeholder) = dotenv_ghost_placeholder(secret.expose()) {
+            let source = SourceLine {
+                file: path.clone(),
+                line,
+            };
+            let entry = if let Some(placeholder) = ghost_reference(secret.expose()) {
                 StagedEntry::Ghost(placeholder)
             } else if classify(&env_key, secret.expose()).is_positive_config() {
                 // Only pass values through as plaintext config when we have positive evidence
-                // (known non-secret setting or safe public prefix without credential signals).
-                // Unrecognized keys stay ghosted (fail-closed) so credentials like `SESSION=<hex>`
+                // (known setting, public prefix, or a boolean / small number under a harmless
+                // name). Unrecognized keys stay ghosted (fail-closed) so credentials like `SESSION=<hex>`
                 // are never handed to the child in plaintext.
                 StagedEntry::Config(secret)
             } else {
-                let placeholder = env_key_to_ghost_placeholder(&env_key).with_context(|| {
-                    format!(
-                        "cannot map env key '{env_key}' from {} to a valid HYP_GHOST_* placeholder",
-                        path.display()
+                let placeholder = env_key_to_ghost_placeholder(&env_key).map_err(|_| {
+                    anyhow::anyhow!(
+                        "{source}: cannot map env key '{env_key}' to a valid HYP_GHOST_* placeholder"
                     )
                 })?;
                 StagedEntry::Plaintext {
@@ -758,6 +796,7 @@ fn stage_env_files(
             if !final_entries.contains_key(&env_key) {
                 ordered_keys.push(env_key.clone());
             }
+            sources.insert(env_key.clone(), source);
             final_entries.insert(env_key, entry);
         }
     }
@@ -792,15 +831,19 @@ fn stage_env_files(
                 placeholder,
                 secret,
             } => {
+                let at = sources
+                    .get(&env_key)
+                    .map(|source| format!("{source}: {env_key}: "))
+                    .unwrap_or_default();
                 if ghost_placeholders.contains(&placeholder) {
                     bail!(
-                        "placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"
+                        "{at}placeholder conflict for {placeholder}: both a plaintext assignment and a ghost reference target {placeholder}"
                     );
                 }
                 match ephemeral.get(&placeholder) {
                     Ok(existing) if existing != secret => {
                         bail!(
-                            "placeholder conflict for {placeholder}: multiple env keys map to {placeholder} with different values"
+                            "{at}placeholder conflict for {placeholder}: multiple env keys map to {placeholder} with different values"
                         );
                     }
                     Ok(_) | Err(hyperion_core::VaultError::NotFound { .. }) => {}
@@ -818,7 +861,12 @@ fn stage_env_files(
         }
     }
 
-    Ok((ephemeral, bindings, config_env))
+    Ok(StagedEnv {
+        vault: ephemeral,
+        bindings,
+        config_env,
+        sources,
+    })
 }
 
 /// Loaded policy engine plus metadata about the source config and active presets.
