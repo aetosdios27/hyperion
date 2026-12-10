@@ -290,6 +290,162 @@ pub fn build_ghost_postgres_session_dsn(
     )
 }
 
+/// Client-side DSN options copied from the stored DSN into the child's per-run DSN. The client
+/// reads these itself (Prisma, node-postgres, libpq); none changes where or how Hyperion connects.
+const PG_CLIENT_OPTIONS: &[&str] = &[
+    "schema",
+    "connection_limit",
+    "pool_timeout",
+    "connect_timeout",
+    "socket_timeout",
+    "pgbouncer",
+    "statement_cache_size",
+    "max_connection_lifetime",
+    "max_idle_connection_lifetime",
+    "application_name",
+];
+
+/// Decoded, lowercased option names of `dsn`'s query with their decoded values (`None` when the
+/// value is not valid percent-encoding) and the raw `key=value` pair.
+fn pg_query_options(dsn: &PgDsn) -> impl Iterator<Item = (String, Option<String>, &str)> {
+    dsn.query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode(key)?.to_ascii_lowercase();
+            Some((key, percent_decode(value), pair))
+        })
+}
+
+/// `&key=value` pairs, as written, for the stored DSN's client-side options. Appended to
+/// [`build_ghost_postgres_session_dsn`]; no other option reaches the child.
+#[must_use]
+pub fn pg_client_options(dsn: &PgDsn) -> String {
+    pg_query_options(dsn)
+        .filter(|(key, _, _)| PG_CLIENT_OPTIONS.contains(&key.as_str()))
+        .map(|(_, _, pair)| format!("&{pair}"))
+        .collect()
+}
+
+/// Why Hyperion cannot honour an option of a stored upstream DSN, if it cannot. The reasons are
+/// fixed strings, so no part of the DSN is ever echoed.
+#[must_use]
+pub fn unsupported_pg_option(dsn: &PgDsn) -> Option<&'static str> {
+    if let Some(mode) = dsn.sslmode.as_deref()
+        && !["require", "verify-full", "disable"]
+            .iter()
+            .any(|ok| mode.eq_ignore_ascii_case(ok))
+    {
+        return Some("sslmode must be require, verify-full or disable");
+    }
+    pg_query_options(dsn).find_map(|(key, value, _)| {
+        let value = value.map(|v| v.to_ascii_lowercase());
+        let value = value.as_deref();
+        match key.as_str() {
+            // Hyperion always verifies the upstream certificate against public roots, which gives
+            // the MITM protection channel binding exists for. Neon adds `require` by default.
+            "channel_binding"
+                if !matches!(value, Some("prefer" | "disable" | "require"))
+                    || dsn
+                        .sslmode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("disable")) =>
+            {
+                Some("channel_binding needs TLS; use sslmode=require or verify-full")
+            }
+            "sslrootcert" if value != Some("system") => {
+                Some("sslrootcert is not supported; only publicly trusted or system CAs are")
+            }
+            "sslcert" | "sslkey" | "sslpassword" | "sslidentity" => {
+                Some("TLS client certificates are not supported")
+            }
+            "sslcrl" | "sslcrldir" => Some("TLS revocation lists are not supported"),
+            "sslnegotiation" if value != Some("postgres") => {
+                Some("sslnegotiation=direct is not supported")
+            }
+            "sslcertmode" if value == Some("require") => {
+                Some("sslcertmode=require is not supported")
+            }
+            "ssl_min_protocol_version" if value == Some("tlsv1.3") => {
+                Some("ssl_min_protocol_version=TLSv1.3 cannot be enforced")
+            }
+            "gssencmode" if value == Some("require") => Some("GSSAPI encryption is not supported"),
+            "require_auth" | "requirepeer" => {
+                Some("require_auth and requirepeer cannot be enforced")
+            }
+            "target_session_attrs" if !matches!(value, Some("any" | "prefer-standby")) => {
+                Some("target_session_attrs cannot be enforced; remove it")
+            }
+            "options" => Some("options= is not forwarded to the server; remove it"),
+            "host" | "hostaddr" | "port" | "user" | "password" | "dbname" | "service"
+            | "passfile" => Some(
+                "connection settings in the query string are not supported; put them in the URL",
+            ),
+            _ => None,
+        }
+    })
+}
+
+/// Rewrites every Ghost Postgres DSN found anywhere in `arg` to this run's listener.
+///
+/// `session_dsn` maps a placeholder to its per-run DSN ([`build_ghost_postgres_session_dsn`]),
+/// or `None` to leave that DSN alone. Only the scheme, user, password, host and port are
+/// replaced (plus the database when the DSN names none): the rest of `arg` stays as written.
+pub fn rewrite_ghost_pg_dsns(
+    arg: &str,
+    mut session_dsn: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut copied = 0;
+    for (separator, _) in arg.match_indices("://") {
+        let Some(start) = ["postgresql", "postgres"].iter().find_map(|scheme| {
+            let start = separator.checked_sub(scheme.len())?;
+            arg.get(start..separator)?
+                .eq_ignore_ascii_case(scheme)
+                .then_some(start)
+        }) else {
+            continue;
+        };
+        let after = &arg[separator + 3..];
+        let authority_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "_.:@-".contains(c)))
+            .unwrap_or(after.len());
+        let ghost = format!("postgres://{}", &after[..authority_len]);
+        let Some(session) = extract_ghost_pg_placeholder(&ghost).and_then(|ph| session_dsn(&ph))
+        else {
+            continue;
+        };
+        // `postgres://user:token@127.0.0.1:port` | `/database?sslmode=disable`.
+        let Some((authority, path)) = session
+            .find("://")
+            .and_then(|i| Some(i + 3 + session[i + 3..].find('/')?))
+            .map(|slash| session.split_at(slash))
+        else {
+            continue;
+        };
+        if start < copied {
+            continue;
+        }
+        out.push_str(&arg[copied..start]);
+        out.push_str(authority);
+        copied = separator + 3 + authority_len;
+        let tail = &arg[copied..];
+        let database = tail.strip_prefix('/').unwrap_or(tail);
+        if database
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "?#\"'".contains(c))
+        {
+            out.push_str(path.split('?').next().unwrap_or(path));
+            copied += usize::from(tail.starts_with('/'));
+        }
+    }
+    out.push_str(&arg[copied..]);
+    out
+}
+
 /// Errors produced by bounded PostgreSQL v3 wire framing parsers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PgWireError {
@@ -529,6 +685,25 @@ pub fn build_ready_for_query(tx_status: u8) -> Vec<u8> {
 
 /// Encodes a PostgreSQL v3 `StartupMessage` for connecting upstream.
 pub fn build_startup_message(user: &str, database: &str) -> Vec<u8> {
+    build_startup_message_with(user, database, &[])
+}
+
+/// Client startup settings the proxy repeats upstream (Prisma sends `search_path` for
+/// `schema=`). Each is one a session may already `SET` without approval.
+const PG_FORWARDED_STARTUP_PARAMS: &[&str] = &[
+    "application_name",
+    "search_path",
+    "statement_timeout",
+    "lock_timeout",
+    "idle_in_transaction_session_timeout",
+];
+
+/// [`build_startup_message`] plus the allowlisted settings found in `client_params`.
+pub fn build_startup_message_with(
+    user: &str,
+    database: &str,
+    client_params: &[(String, String)],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + user.len() + database.len());
     // Placeholder for 4-byte BE length.
     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -550,6 +725,15 @@ pub fn build_startup_message(user: &str, database: &str) -> Vec<u8> {
             }
         }
         out.push(0);
+    }
+
+    for (key, value) in client_params {
+        if PG_FORWARDED_STARTUP_PARAMS.contains(&key.as_str()) && !value.contains('\0') {
+            for part in [key, value] {
+                out.extend_from_slice(part.as_bytes());
+                out.push(0);
+            }
+        }
     }
 
     out.push(0);
@@ -3067,5 +3251,153 @@ mod tests {
         // Pathological paren nesting fails closed
         let deeply_nested = format!("{}SELECT 1{}", "(".repeat(40), ")".repeat(40));
         assert!(classify_destructive_sql(&deeply_nested).is_some());
+    }
+
+    const SESSION: &str = "postgres://hyp_ghost_ab12:tok@127.0.0.1:40111/app?sslmode=disable";
+    const GHOST: &str = "postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1:15432/app?sslmode=disable";
+
+    fn rewrite(arg: &str) -> String {
+        rewrite_ghost_pg_dsns(arg, |ph| match ph {
+            "HYP_GHOST_DB" => Some(SESSION.to_owned()),
+            "HYP_GHOST_OTHER" => {
+                Some("postgres://hyp_ghost_cd34:tok@127.0.0.1:40222/o?sslmode=disable".to_owned())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn ghost_dsns_are_rewritten_wherever_they_appear_in_an_argument() {
+        assert_eq!(rewrite(GHOST), SESSION);
+        assert_eq!(
+            rewrite(&format!("--url={GHOST}")),
+            format!("--url={SESSION}")
+        );
+        let other = "POSTGRESQL://hyp_ghost:HYP_GHOST_OTHER@localhost:15432/o";
+        assert_eq!(
+            rewrite(&format!("psql '{GHOST}' && psql \"{other}\"&&true")),
+            format!(
+                "psql '{SESSION}' && psql \"postgres://hyp_ghost_cd34:tok@127.0.0.1:40222/o\"&&true"
+            )
+        );
+        // The caller's own query and database stay as typed; a missing database is filled in.
+        assert_eq!(
+            rewrite("postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1:15432/x?application_name=é"),
+            "postgres://hyp_ghost_ab12:tok@127.0.0.1:40111/x?application_name=é"
+        );
+        for (typed, rest) in [
+            ("", "/app"),
+            ("/", "/app"),
+            ("/?a=1", "/app?a=1"),
+            (" -c x", "/app -c x"),
+        ] {
+            assert_eq!(
+                rewrite(&format!(
+                    "postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1:15432{typed}"
+                )),
+                format!("postgres://hyp_ghost_ab12:tok@127.0.0.1:40111{rest}")
+            );
+        }
+    }
+
+    #[test]
+    fn everything_that_is_not_a_granted_ghost_dsn_is_left_alone() {
+        for arg in [
+            "HYP_GHOST_DB",
+            "grep HYP_GHOST_ .env",
+            "Authorization: Bearer HYP_GHOST_DB",
+            "https://hyp_ghost:HYP_GHOST_DB@127.0.0.1:15432/app",
+            // unknown placeholder
+            "postgres://hyp_ghost:HYP_GHOST_NOPE@127.0.0.1:15432/app",
+            // not loopback, not the ghost user, not a placeholder password
+            "postgres://hyp_ghost:HYP_GHOST_DB@db.internal:5432/app",
+            "postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1.evil.test:5432/app",
+            "postgres://admin:HYP_GHOST_DB@127.0.0.1:15432/app",
+            "postgres://hyp_ghost:hunter2@127.0.0.1:15432/app",
+            // malformed
+            "postgres://hyp_ghost:HYP_GHOST_DB@127.0.0.1:99999/app",
+            "postgres://hyp_ghost:HYP_GHOST_DB@",
+            "postgres://",
+            "é://é",
+        ] {
+            assert_eq!(rewrite(arg), arg);
+        }
+    }
+
+    #[test]
+    fn client_options_are_kept_and_nothing_else() {
+        let dsn = parse_postgres_dsn(
+            "postgres://u:s3cret@db/app?sslmode=require&schema=tenant&connection_limit=5\
+             &pool_timeout=10&application_name=my%20app&channel_binding=prefer&sslpassword=x&zzz=1",
+        )
+        .expect("dsn");
+        assert_eq!(
+            pg_client_options(&dsn),
+            "&schema=tenant&connection_limit=5&pool_timeout=10&application_name=my%20app"
+        );
+        let bare = parse_postgres_dsn("postgres://u:p@db/app").expect("dsn");
+        assert_eq!(pg_client_options(&bare), "");
+    }
+
+    #[test]
+    fn options_that_cannot_be_honoured_are_rejected_without_echoing_the_dsn() {
+        let reason = |query: &str| {
+            let url = format!("postgres://svc:s3cret@db.internal/app?{query}");
+            unsupported_pg_option(&parse_postgres_dsn(&url).expect("dsn"))
+        };
+        let binding = reason("sslmode=disable&channel_binding=require").expect("rejected");
+        assert!(binding.contains("channel_binding needs TLS"), "{binding}");
+        for query in [
+            "channel_binding=bogus",
+            "sslmode=prefer",
+            "sslrootcert=/etc/ca.pem",
+            "sslcert=a.pem",
+            "options=-c%20search_path%3Dx",
+            "host=/run/postgresql",
+            "target_session_attrs=read-write",
+        ] {
+            let message = reason(query).unwrap_or_else(|| panic!("{query} accepted"));
+            assert!(!message.contains("s3cret") && !message.contains("db.internal"));
+        }
+        for query in [
+            "sslmode=verify-full&sslrootcert=system",
+            "channel_binding=disable&schema=a&pgbouncer=true&connection_limit=1",
+            // Neon's default URL: upstream TLS is always certificate-verified.
+            "sslmode=require&channel_binding=require",
+            "channel_binding=%72equire",
+            "supa=base-pooler.x",
+        ] {
+            assert_eq!(reason(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn only_allowlisted_client_settings_are_repeated_upstream() {
+        let params = [
+            ("user", "hyp_ghost_ab12"),
+            ("search_path", "\"tenant\""),
+            ("application_name", "api"),
+            ("client_encoding", "SQL_ASCII"),
+            ("options", "-c role=admin"),
+            ("session_replication_role", "replica"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let message = build_startup_message_with("real", "app", &params);
+        let (packet, _) = parse_startup_packet(&message)
+            .expect("parse")
+            .expect("complete");
+        let expected = [
+            ("user", "real"),
+            ("database", "app"),
+            ("search_path", "\"tenant\""),
+            ("application_name", "api"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(
+            packet,
+            PgStartupPacket::Startup {
+                params: expected.to_vec()
+            }
+        );
     }
 }
