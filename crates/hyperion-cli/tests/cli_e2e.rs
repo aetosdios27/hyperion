@@ -1775,6 +1775,119 @@ fn e2e_tty_dashboard_launch_keeps_code_and_operator_token_out_of_session_output(
     assert!(hyperion_cli::storage::list_control_token_paths(&tmp.path().join("data")).is_empty());
 }
 
+/// `hyp up` and `hyp gateway` read keys in raw mode; the live feed must still render, and
+/// Ctrl+C must still reach the key handler.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_interactive_up_and_gateway_render_the_live_feed() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::BufRead as _;
+
+    // The unleased gateway answers 407 and redacts the target it refused.
+    for (mode, listen_flag, expected_row) in [
+        ("up", "--proxy-addr", "blocked.invalid/feed-probe"),
+        ("gateway", "--listen", "407"),
+    ] {
+        let tmp = tempdir().expect("tempdir");
+        // A policy in the data dir needs no `hyp policy trust`.
+        let data = tmp.path().join("data");
+        fs::create_dir(&data).expect("data dir");
+        let policy = data.join("policy.toml");
+        fs::write(
+            &policy,
+            "version = 1\n[defaults]\nunmatched_action = \"deny\"\n",
+        )
+        .expect("policy");
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                cols: 105,
+                ..PtySize::default()
+            })
+            .expect("test PTY");
+        let mut command = CommandBuilder::new(hyperion_bin());
+        command.env_clear();
+        command.env("HOME", tmp.path());
+        command.env("HYPERION_HOME", &data);
+        command.env(DISABLE_KEYRING_ENV, "1");
+        command.env(NO_POPUP_ENV, "1");
+        command.env(NO_ENV_FILE_ENV, "1");
+        command.env("NO_COLOR", "1");
+        command.cwd(tmp.path());
+        command.args([mode, "--config"]);
+        command.arg(&policy);
+        command.args([listen_flag, "127.0.0.1:0", "--control-addr", "127.0.0.1:0"]);
+
+        let reader = pair.master.try_clone_reader().expect("PTY reader");
+        let mut writer = pair.master.take_writer().expect("PTY writer");
+        let mut child = pair.slave.spawn_command(command).expect("spawn hyp");
+        drop(pair.slave);
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(reader)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let next_line_with = |needle: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let line = lines
+                    .recv_timeout(left)
+                    .unwrap_or_else(|e| panic!("{mode}: no line with {needle:?}: {e}"));
+                if line.contains(needle) {
+                    return line;
+                }
+            }
+        };
+
+        let banner = next_line_with("o: dashboard");
+        let address = banner
+            .split_once("http://")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .expect("proxy address in banner");
+        // Only a request made after raw mode is on exercises the feed's screen check.
+        wait_for_raw_mode(child.process_id().expect("hyp pid"));
+
+        let mut stream = std::net::TcpStream::connect(address).expect("connect proxy");
+        write!(
+            stream,
+            "GET http://blocked.invalid/feed-probe HTTP/1.1\r\nHost: blocked.invalid\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let row = next_line_with(expected_row);
+        assert!(row.contains('✗'), "{mode}: {row}");
+
+        writer.write_all(b"\x03").expect("Ctrl+C");
+        writer.flush().expect("flush");
+        next_line_with("1 request");
+        assert!(child.wait().expect("wait for hyp").success(), "{mode}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_raw_mode(pid: u32) {
+    use rustix::termios::{LocalModes, tcgetattr};
+    let tty = fs::File::open(format!("/proc/{pid}/fd/0")).expect("child stdin");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tcgetattr(&tty)
+        .expect("termios")
+        .local_modes
+        .contains(LocalModes::ICANON)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "raw mode never enabled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn e2e_run_auto_initializes_fresh_dir_and_applies_default_preset() {
