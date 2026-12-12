@@ -117,6 +117,8 @@ pub enum SuggestSignal {
 /// Whether a value is one a named setting can take.
 type ValueCheck = fn(&str) -> bool;
 
+const STRIPE_PUBLISHABLE_PREFIXES: &[&str] = &["pk_live_", "pk_test_"];
+
 /// What a classification rule inspects. Key matchers see the key uppercased; value matchers
 /// see the parsed value exactly (case-sensitive).
 enum Matcher {
@@ -125,6 +127,8 @@ enum Matcher {
     ValuePrefixWithTail(&'static [(&'static str, usize)]),
     ValueUrlWithPassword,
     ValueLooksRandom,
+    /// A Stripe `pk_live_` / `pk_test_` value under a key that marks it public or publishable.
+    StripePublishableKey,
     /// A boolean or small integer whose key name hints at no credential (see
     /// [`is_plain_literal`] and [`key_hints_at_credential`]).
     PlainLiteralValue,
@@ -146,6 +150,15 @@ impl Matcher {
                     .is_some_and(|tail| tail.chars().count() >= *min_tail)
             }),
             Self::ValueUrlWithPassword => url_has_password(value),
+            Self::StripePublishableKey => {
+                STRIPE_PUBLISHABLE_PREFIXES
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+                    && (upper_key.ends_with("_PUBLISHABLE_KEY")
+                        || ["NEXT_PUBLIC_", "VITE_", "REACT_APP_", "PUBLIC_"]
+                            .iter()
+                            .any(|prefix| upper_key.starts_with(prefix)))
+            }
             Self::ValueLooksRandom => looks_random(value),
             Self::PlainLiteralValue => {
                 is_plain_literal(value) && !key_hints_at_credential(upper_key)
@@ -172,7 +185,6 @@ const RULES: &[(Matcher, Classification)] = &[
             "sk_test_",
             "rk_live_",
             "rk_test_",
-            "pk_live_",
             "ghp_",
             "gho_",
             "ghs_",
@@ -205,6 +217,15 @@ const RULES: &[(Matcher, Classification)] = &[
     (
         Matcher::ValueUrlWithPassword,
         Classification::Secret(SecretSignal::UrlCredentials),
+    ),
+    (
+        // Exempt browser publishable keys before inspecting entropy or credential-like names.
+        Matcher::StripePublishableKey,
+        Classification::Config(ConfigSignal::PublicPrefix),
+    ),
+    (
+        Matcher::ValuePrefix(STRIPE_PUBLISHABLE_PREFIXES),
+        Classification::Secret(SecretSignal::ValueFormat),
     ),
     (
         // Public OAuth client identifiers (e.g. `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID`) are sent
@@ -3163,6 +3184,46 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
     }
 
     #[test]
+    fn classify_stripe_keys_in_public_variables() {
+        for key in [
+            "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY",
+            "STRIPE_PUBLISHABLE_KEY",
+            "VITE_STRIPE_KEY",
+            "REACT_APP_STRIPE_KEY",
+            "PUBLIC_STRIPE_KEY",
+        ] {
+            for value in ["pk_live_51AbcDef1234567890", "pk_test_51AbcDef1234567890"] {
+                assert_eq!(
+                    classify(key, value),
+                    Classification::Config(ConfigSignal::PublicPrefix),
+                    "{key}={value}"
+                );
+            }
+        }
+
+        for value in ["pk_live_51AbcDef1234567890", "pk_test_51AbcDef1234567890"] {
+            assert_eq!(
+                classify("STRIPE_KEY", value),
+                Classification::Secret(SecretSignal::ValueFormat)
+            );
+        }
+
+        for (key, value) in [
+            ("NEXT_PUBLIC_STRIPE_SECRET", "sk_live_51AbcDef1234567890"),
+            (
+                "NEXT_PUBLIC_STRIPE_RESTRICTED",
+                "rk_live_51AbcDef1234567890",
+            ),
+            ("STRIPE_PUBLISHABLE_KEY", "whsec_123456"),
+        ] {
+            assert_eq!(
+                classify(key, value),
+                Classification::Secret(SecretSignal::ValueFormat)
+            );
+        }
+    }
+
+    #[test]
     fn classify_value_prefix_wins_over_config_and_public_keys() {
         for value in [
             "sk-proj-abc123def456ghi789",
@@ -3172,7 +3233,6 @@ NEXT_PUBLIC_LEAK=sk_live_leaked_123
             "sk_test_123456",
             "rk_live_123456",
             "rk_test_123456",
-            "pk_live_123456",
             "ghp_123456",
             "gho_123456",
             "ghs_123456",
