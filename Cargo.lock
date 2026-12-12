@@ -1783,6 +1783,7 @@ dependencies = [
  "linux-keyutils",
  "mime_guess",
  "nix",
+ "percent-encoding",
  "portable-pty",
  "proptest",
  "rand 0.8.8",

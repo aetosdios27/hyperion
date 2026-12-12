@@ -17,6 +17,7 @@ pub mod notify;
 pub mod pg_proxy;
 pub mod proxy;
 pub mod redis_proxy;
+mod self_target;
 mod session;
 mod spend;
 pub mod ssh_agent;

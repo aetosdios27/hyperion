@@ -43,7 +43,8 @@ breaks Hyperion's fail-closed rule.
    Hyper reads failed upgrade responses to completion under the handshake timeout and the
    response byte cap. `HttpHandler::handle_websocket_rejection` processes these responses
    before forwarding. `HttpHandler::handle_websocket_status` audits successful upgrades
-   and transport or protocol errors.
+   and protocol errors. Upstream connection errors go to `HttpHandler::handle_error` so
+   a denied destination keeps its HTTP status and audit decision.
    `WebSocketHandler::with_upgrade_extensions` receives connection-local state for message
    redaction. The frame relay declines WebSocket extensions, including payload compression.
    The upstream handshake and frame I/O suppress tracing because Tungstenite can log raw

@@ -372,7 +372,8 @@ impl Feed {
         base_url: String,
         auto_popup: bool,
     ) -> Self {
-        let surface = if auto_popup {
+        let data_dir = crate::storage::resolve_data_dir(None).ok();
+        let surface = if auto_popup && data_dir.is_some() {
             crate::popup::ResolvedSurface::Browser
         } else {
             crate::popup::ResolvedSurface::None
@@ -382,7 +383,7 @@ impl Feed {
             base_url.clone(),
             base_url,
             surface,
-            std::env::temp_dir(),
+            data_dir.unwrap_or_default(),
             false,
         )
     }
