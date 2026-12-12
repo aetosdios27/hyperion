@@ -801,6 +801,34 @@ fn env_ghost_filter_errors_fail_closed_without_touching_file_or_vault() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn env_ghost_refuses_hard_linked_dotenv_without_touching_files_or_vault() {
+    let home_dir = tempdir().expect("create temp home");
+    let project_dir = tempdir().expect("create temp project");
+    let path = project_dir.path().join(".env");
+    let alias = project_dir.path().join(".env.alias");
+    let secret = "example-credential";
+    let input = format!("API_TOKEN={secret}\n");
+    fs::write(&path, &input).expect("write .env");
+    fs::hard_link(&path, &alias).expect("hard link .env");
+
+    let out = cli_cmd(home_dir.path(), project_dir.path())
+        .args(["env", "ghost", "--all"])
+        .output()
+        .expect("run env ghost");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("hard-linked env file"), "{stderr}");
+    assert!(stderr.contains("leave a plaintext copy behind"), "{stderr}");
+    assert_no_leak(&out, &[secret], "hard-linked .env");
+    assert_eq!(fs::read_to_string(&path).expect("read .env"), input);
+    assert_eq!(fs::read_to_string(&alias).expect("read alias"), input);
+    assert!(!home_dir.path().join("vault.enc").exists());
+    assert!(!home_dir.path().join("vault.key").exists());
+}
+
 /// Asserts none of `secrets` appears in the command's stdout or stderr.
 fn assert_no_leak(out: &std::process::Output, secrets: &[&str], what: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);

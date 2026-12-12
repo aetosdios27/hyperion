@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
@@ -1140,7 +1141,7 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     // cannot race or publish stale snapshots.
     let _vault_lock = crate::storage::acquire_vault_lock(data_dir)?;
     let _env_lock = acquire_dotenv_path_lock(&args.path)?;
-    let raw = read_env_file(
+    let (raw, fingerprint) = read_ghost_snapshot(
         &args.path,
         "pass a path (e.g. `hyp env ghost .env.local`) or run from a directory with a .env file",
     )?;
@@ -1160,6 +1161,7 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     let counts = GhostCounts::tally(&plan.actions);
 
     if !plan.secrets_to_store.is_empty() {
+        fingerprint.verify(&args.path)?;
         // Silently initialize ~/.hyperion only when there are real secrets to store.
         ensure_initialized(data_dir, false)?;
         let vault = open_vault(data_dir)?;
@@ -1197,7 +1199,12 @@ fn cmd_env_ghost(data_dir: &Path, args: EnvGhostArgs) -> Result<()> {
     }
 
     if plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), false)?;
+        atomic_write_preserving_perms(
+            &args.path,
+            plan.rewritten.as_bytes(),
+            false,
+            Some(fingerprint),
+        )?;
     }
 
     print_ghost_report(&args.path, &plan.actions, counts, false);
@@ -1289,7 +1296,12 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     }
 
     if plan.changed {
-        atomic_write_preserving_perms(&args.path, plan.rewritten.as_bytes(), restores_secret)?;
+        atomic_write_preserving_perms(
+            &args.path,
+            plan.rewritten.as_bytes(),
+            restores_secret,
+            None,
+        )?;
     }
 
     print_unghost_report(&args.path, &plan.actions, false);
@@ -1474,9 +1486,85 @@ fn missing_env_file_hint(subcmd: &str, fallback: &str) -> String {
     }
 }
 
-fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
+#[derive(PartialEq, Eq)]
+struct DotenvFingerprint {
     #[cfg(unix)]
-    let file = {
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl DotenvFingerprint {
+    fn from_metadata(path: &Path, meta: &fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        #[cfg(unix)]
+        if meta.nlink() > 1 {
+            return Err(Hint::new(
+                format!("refusing to ghost hard-linked env file: {}", path.display()),
+                "ghosting would leave a plaintext copy behind. Remove the other hard links before retrying",
+            )
+            .into());
+        }
+
+        Ok(Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().with_context(|| {
+                format!("failed to read modification time for {}", path.display())
+            })?,
+        })
+    }
+
+    fn verify(&self, path: &Path) -> Result<()> {
+        let conflict = || {
+            Hint::new(
+                format!(
+                    "env file changed on disk during ghosting: {}",
+                    path.display()
+                ),
+                "review the current file and retry `hyp env ghost`",
+            )
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(conflict().into());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to verify {}", path.display()));
+            }
+        };
+        if !meta.is_file() || Self::from_metadata(path, &meta)? != *self {
+            return Err(conflict().into());
+        }
+        Ok(())
+    }
+}
+
+fn read_ghost_snapshot(path: &Path, hint: &str) -> Result<(Zeroizing<String>, DotenvFingerprint)> {
+    let file = open_env_file(path, hint)?;
+    // Taken before the read, so a save during it is seen as a change.
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    let content = read_dotenv_file(file, path, DotenvSource::RegularFile)?;
+    Ok((content, DotenvFingerprint::from_metadata(path, &meta)?))
+}
+
+fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
+    read_dotenv_file(open_env_file(path, hint)?, path, DotenvSource::RegularFile)
+}
+
+fn open_env_file(path: &Path, hint: &str) -> Result<fs::File> {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         match fs::OpenOptions::new()
             .read(true)
@@ -1485,35 +1573,28 @@ fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
             )
             .open(path)
         {
-            Ok(f) => f,
+            Ok(f) => Ok(f),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(
-                    Hint::new(format!("env file not found: {}", path.display()), hint).into(),
-                );
+                Err(Hint::new(format!("env file not found: {}", path.display()), hint).into())
             }
             Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-                return Err(Hint::new(
+                Err(Hint::new(
                     format!("refusing to follow symlink: {}", path.display()),
                     "resolve the symlink target and pass the real file path",
                 )
-                .into());
+                .into())
             }
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to open {}", path.display()));
-            }
+            Err(err) => Err(err).with_context(|| format!("failed to open {}", path.display())),
         }
-    };
+    }
     #[cfg(not(unix))]
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
+    match fs::File::open(path) {
+        Ok(f) => Ok(f),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Hint::new(format!("env file not found: {}", path.display()), hint).into());
+            Err(Hint::new(format!("env file not found: {}", path.display()), hint).into())
         }
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to open {}", path.display()));
-        }
-    };
-    read_dotenv_file(file, path, DotenvSource::RegularFile)
+        Err(err) => Err(err).with_context(|| format!("failed to open {}", path.display())),
+    }
 }
 
 /// The placeholder a value already refers to, bare or inside a ghost Postgres DSN.
@@ -2027,7 +2108,12 @@ fn escape_double_quoted(raw: &str, with_quotes: bool) -> Zeroizing<String> {
     out
 }
 
-fn atomic_write_preserving_perms(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
+fn atomic_write_preserving_perms(
+    path: &Path,
+    bytes: &[u8],
+    owner_only: bool,
+    fingerprint: Option<DotenvFingerprint>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2067,20 +2153,23 @@ fn atomic_write_preserving_perms(path: &Path, bytes: &[u8], owner_only: bool) ->
         .sync_all()
         .with_context(|| format!("failed to sync temporary file for {}", path.display()))?;
 
-    // Revalidate that the destination still exists and was not swapped for a symlink before
-    // publishing, failing closed if metadata lookup fails.
-    let meta = fs::symlink_metadata(path).with_context(|| {
-        format!(
-            "failed to verify destination {} before replace",
-            path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(Hint::new(
-            format!("refusing to replace symlink: {}", path.display()),
-            "resolve the symlink target and pass the real file path",
-        )
-        .into());
+    // Check after syncing the temp file so editor saves during the write can be detected.
+    if let Some(fingerprint) = fingerprint {
+        fingerprint.verify(path)?;
+    } else {
+        let meta = fs::symlink_metadata(path).with_context(|| {
+            format!(
+                "failed to verify destination {} before replace",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(Hint::new(
+                format!("refusing to replace symlink: {}", path.display()),
+                "resolve the symlink target and pass the real file path",
+            )
+            .into());
+        }
     }
 
     tmp.persist(path)
@@ -2735,6 +2824,59 @@ mod tests {
     use hyperion_core::InMemoryVault;
 
     use super::*;
+
+    #[test]
+    fn ghost_publish_refuses_an_edit_after_the_snapshot() {
+        let dir = tempfile::tempdir().expect("create project directory");
+        let path = dir.path().join(".env");
+        fs::write(&path, "API_TOKEN=original\n").expect("write original .env");
+        let (raw, fingerprint) = read_ghost_snapshot(&path, "pass the env file").expect("snapshot");
+        let plan =
+            plan_ghost_dotenv(&raw, &GhostFilter::All, &Choices::default()).expect("plan ghosting");
+        let edited = "API_TOKEN=updated-by-editor\n";
+        fs::write(&path, edited).expect("save editor changes");
+
+        let err = atomic_write_preserving_perms(
+            &path,
+            plan.rewritten.as_bytes(),
+            false,
+            Some(fingerprint),
+        )
+        .expect_err("stale snapshot must not be published");
+
+        assert!(err.to_string().contains("changed on disk during ghosting"));
+        assert_eq!(fs::read_to_string(&path).expect("read edited .env"), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ghost_publish_refuses_an_editor_replacement_with_matching_size_and_mtime() {
+        let dir = tempfile::tempdir().expect("create project directory");
+        let path = dir.path().join(".env");
+        fs::write(&path, "API_TOKEN=original\n").expect("write original .env");
+        let (_, fingerprint) = read_ghost_snapshot(&path, "pass the env file").expect("snapshot");
+        let mut replacement = NamedTempFile::new_in(dir.path()).expect("create editor temp file");
+        let edited = "API_TOKEN=modified\n";
+        replacement
+            .write_all(edited.as_bytes())
+            .expect("write edit");
+        replacement
+            .as_file()
+            .set_modified(fingerprint.modified)
+            .expect("match original modification time");
+        replacement.persist(&path).expect("publish editor changes");
+
+        let err = atomic_write_preserving_perms(
+            &path,
+            b"API_TOKEN=HYP_GHOST_API_TOKEN\n",
+            false,
+            Some(fingerprint),
+        )
+        .expect_err("replaced file must not be overwritten");
+
+        assert!(err.to_string().contains("changed on disk during ghosting"));
+        assert_eq!(fs::read_to_string(&path).expect("read edited .env"), edited);
+    }
 
     #[test]
     fn read_env_file_enforces_four_mib_limit() {
