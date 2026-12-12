@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::cli::GatewayArgs;
 use crate::commands::{
-    DaemonStartParams, ensure_initialized, has_operator_terminal, report_env_load,
+    AddressRow, DaemonStartParams, ensure_initialized, has_operator_terminal, report_env_load,
     report_unresolved_secrets, start_daemon,
 };
 use crate::popup::{SurfaceContext, resolve_surface};
@@ -137,17 +137,12 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
 
     let can_open_dashboard = has_operator_terminal();
     if verbose {
-        let data_plane = format!(
-            "http://{} {}",
-            daemon.proxy_addr,
-            paint(DIM, "· lease-authenticated proxy only")
-        );
-        let control = format!(
-            "{} {}",
-            paint(LINK, daemon.dashboard_url()),
-            paint(DIM, "· host loopback only")
-        );
-        let ca_cert = term::tilde(&daemon.ca_cert_path);
+        let data_plane = AddressRow::new("data plane", format!("http://{}", daemon.proxy_addr))
+            .note("lease-authenticated proxy only");
+        let control = AddressRow::new("control", daemon.dashboard_url())
+            .style(LINK)
+            .note("host loopback only");
+        let ca_cert = AddressRow::new("ca cert", term::tilde(&daemon.ca_cert_path));
         daemon.print_banner_with(
             &paint(
                 OK,
@@ -157,11 +152,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
                     "gateway ready"
                 },
             ),
-            &[
-                ("data plane", data_plane),
-                ("control", control),
-                ("ca cert", ca_cert),
-            ],
+            &[data_plane, control, ca_cert],
             &loaded_env.bindings,
             &[],
             loaded_env.auto_loaded_dotenv.as_deref(),
