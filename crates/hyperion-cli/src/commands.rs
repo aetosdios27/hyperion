@@ -1801,7 +1801,14 @@ pub(crate) async fn start_daemon_with_options(
     // listen. Connections arriving earlier wait in the bound listener's accept backlog.
     let mut proxy_rx = shutdown_tx.subscribe();
     let policy_engine = Arc::clone(&shared.policy);
-    let handler = HyperionProxyHandler::new(Arc::clone(&shared));
+    // Dashboard routes share the control listener. Use actual bound addresses,
+    // including ephemeral ports, before the proxy accepts its first request.
+    let handler = HyperionProxyHandler::new(Arc::clone(&shared)).with_own_listeners(
+        std::iter::once(bound_control_addr)
+            .chain(bound_relay_addr)
+            .chain(pg_proxies.iter().map(|(_, _, handle)| handle.local_addr))
+            .chain(redis_ghosts.listener_addrs()),
+    );
     let proxy_task = tokio::spawn(async move {
         start_proxy(
             proxy_listener,

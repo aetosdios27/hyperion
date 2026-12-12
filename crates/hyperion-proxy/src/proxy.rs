@@ -47,6 +47,7 @@ use crate::gateway::{
 };
 use crate::lease::{LEASE_AUDIT_RULE_ID, LEASE_HEADER, LeaseGate, LeaseRejection, PresentedLease};
 use crate::notify::EscalationNotifier;
+use crate::self_target::{self, OwnListeners};
 use crate::spend::{LeaseAccount, ResponseMeter, enable_openai_stream_usage};
 
 /// Synthetic audit rule ID recorded when a previously frozen request is auto-allowed
@@ -306,6 +307,8 @@ pub struct HyperionProxyHandler {
     /// Host extracted from the `CONNECT` request authority so `should_intercept_tls`
     /// can verify that the TLS ClientHello SNI agrees with the CONNECT target before splicing.
     connect_authority_host: Option<String>,
+    connect_port: Option<u16>,
+    own_listeners: OwnListeners,
 }
 
 /// Why gateway ingress refused a request before it reached lease scopes or policy.
@@ -327,7 +330,57 @@ impl HyperionProxyHandler {
             in_flight: None,
             tunnel_lease_id: None,
             connect_authority_host: None,
+            connect_port: None,
+            own_listeners: OwnListeners::default(),
         }
+    }
+
+    /// Register the daemon's other bound listeners before accepting any traffic.
+    /// The proxy listener itself is registered by the startup functions.
+    pub fn with_own_listeners(mut self, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.own_listeners.extend(addrs);
+        self
+    }
+
+    async fn self_target_denial(
+        &self,
+        uri: &http::Uri,
+        method: &http::Method,
+        lease_id: Option<&str>,
+    ) -> Option<Response<Body>> {
+        if self
+            .own_listeners
+            .checked_addrs(uri, self.shared.is_gateway())
+            .await
+            .is_ok()
+        {
+            return None;
+        }
+        // No path, query, headers or body from a control-plane request belong in the ledger.
+        let scrubber = self.shared.load_approval_scrubber().await;
+        self.record_and_publish(AuditEvent {
+            id: generate_id("req"),
+            ts_ms: current_time_ms(),
+            method: method.to_string(),
+            host: scrub_audit_host(
+                scrubber.as_ref(),
+                uri.authority().map_or("", |a| a.as_str()),
+            ),
+            path: String::new(),
+            action: PolicyAction::Deny,
+            rule_id: Some("self-target".to_owned()),
+            ghost_placeholders: Vec::new(),
+            status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+            escalation_id: None,
+            escalation_status: None,
+            latency_ms: None,
+            error: Some(self_target::MESSAGE.to_owned()),
+            lease_id: lease_id.map(ToOwned::to_owned),
+        });
+        Some(plain_error_response(
+            StatusCode::FORBIDDEN,
+            self_target::MESSAGE,
+        ))
     }
 
     /// Gateway ingress for a `CONNECT` or an absolute-form request outside any tunnel:
@@ -432,6 +485,12 @@ impl HyperionProxyHandler {
         let host = extract_request_host(req.uri(), req.headers());
         match self.admit_gateway_request(req.uri().authority().is_some(), &host, credentials) {
             Ok(lease_id) => {
+                if let Some(res) = self
+                    .self_target_denial(req.uri(), req.method(), Some(&lease_id))
+                    .await
+                {
+                    return res.into();
+                }
                 let scrubber = self.shared.load_approval_scrubber().await;
                 self.record_and_publish(connect_audit_event(
                     &req,
@@ -468,6 +527,7 @@ impl HyperionProxyHandler {
     }
 
     fn record_connect_authority(&mut self, req: &Request<Body>) {
+        self.connect_port = req.uri().port_u16();
         self.connect_authority_host = req
             .uri()
             .authority()
@@ -668,8 +728,12 @@ impl HttpHandler for HyperionProxyHandler {
             decision = ?decision,
             "SNI-selective TLS routing"
         );
-        // `Reject` was already handled by `should_reject_tls`; never splice it.
+        // A raw splice re-resolves the authority outside the guarded connector.
+        // Keep listener ports on the inspected path even when splicing is enabled.
         decision != SniDecision::Splice
+            || self
+                .connect_port
+                .is_none_or(|port| self.own_listeners.owns_port(port))
     }
 
     /// Fail closed: a CONNECT tunnel that is neither TLS nor HTTP/1 cannot be inspected
@@ -700,6 +764,11 @@ impl HttpHandler for HyperionProxyHandler {
         _ctx: &HttpContext,
         err: hudsucker::hyper_util::client::legacy::Error,
     ) -> Response<Body> {
+        if std::error::Error::source(&err).is_some_and(|e| e.is::<self_target::SelfTarget>()) {
+            return self
+                .finish_upstream_error(true, self_target::MESSAGE, StatusCode::FORBIDDEN)
+                .await;
+        }
         let msg = format!("upstream request failed: {err}");
         error!(error = %err, "failed to forward upstream request");
         self.process_upstream_error(err.is_connect(), &msg).await
@@ -811,6 +880,12 @@ impl HyperionProxyHandler {
             if self.shared.is_gateway() {
                 return self.open_gateway_tunnel(req, credentials).await;
             }
+            if let Some(res) = self
+                .self_target_denial(req.uri(), req.method(), self.shared.session_lease_id())
+                .await
+            {
+                return res.into();
+            }
             let scrubber = self.shared.load_approval_scrubber().await;
             self.record_and_publish(connect_audit_event(
                 &req,
@@ -891,6 +966,16 @@ impl HyperionProxyHandler {
             drop(credentials);
             None
         };
+        if let Some(res) = self
+            .self_target_denial(
+                &parts.uri,
+                &parts.method,
+                bound_lease_id.as_deref().or(self.shared.session_lease_id()),
+            )
+            .await
+        {
+            return res.into();
+        }
         // Audit rows keep query keys only; the approval card keeps ordinary query values
         // (a human decides from what is on the wire) and hides credential-looking ones.
         let (audit_path, card_path, audit_host) = {
@@ -1889,6 +1974,16 @@ impl HyperionProxyHandler {
     /// Answers a request whose upstream exchange failed. A connect error means the
     /// provider never saw it, so its hold is released; any other failure is charged.
     pub async fn process_upstream_error(&mut self, connect: bool, msg: &str) -> Response<Body> {
+        self.finish_upstream_error(connect, msg, StatusCode::BAD_GATEWAY)
+            .await
+    }
+
+    async fn finish_upstream_error(
+        &mut self,
+        connect: bool,
+        msg: &str,
+        status: StatusCode,
+    ) -> Response<Body> {
         if let Some(mut in_flight) = self.take_in_flight() {
             if let Some(account) = in_flight.account.take()
                 && let Some(write) = account.close(None, false, connect)
@@ -1896,12 +1991,15 @@ impl HyperionProxyHandler {
                 // A failed write is logged by the gate and the hold stays in place.
                 let _ = write.await;
             }
-            self.record_and_publish(
-                in_flight.into_audit(StatusCode::BAD_GATEWAY, Some(msg.to_owned())),
-            );
+            if status == StatusCode::FORBIDDEN {
+                in_flight.action = PolicyAction::Deny;
+                in_flight.rule_id = Some("self-target".to_owned());
+                in_flight.path.clear();
+            }
+            self.record_and_publish(in_flight.into_audit(status, Some(msg.to_owned())));
         }
 
-        plain_error_response(StatusCode::BAD_GATEWAY, msg)
+        plain_error_response(status, msg)
     }
 
     async fn process_response_inner(
@@ -2491,32 +2589,28 @@ where
         .https_or_http()
         .enable_http1();
 
-    if handler.shared.is_gateway() {
-        // Leased sessions disallow protocol upgrades. Keep using the hardened resolver.
-        let mut http_connector =
-            hudsucker::hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
-                crate::gateway::GatewayDnsResolver::new(),
-            );
-        http_connector.enforce_http(false);
-        let connector = connector.enable_http2().wrap_connector(http_connector);
-        start_proxy_with_connector(listener, ca, cache_size, handler, connector, shutdown).await
-    } else {
-        let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
-            .https_or_http()
-            .enable_http1()
-            .build();
-        start_proxy_with_connectors(
-            listener,
-            ca,
-            cache_size,
-            handler,
-            connector.enable_http2().build(),
-            Some(websocket_connector),
-            shutdown,
-        )
-        .await
-    }
+    let handler = handler.with_own_listeners([listener.local_addr()?]);
+    let listeners = handler.own_listeners.clone();
+    let gateway = handler.shared.is_gateway();
+    let http = tower::service_fn(move |uri| {
+        let listeners = listeners.clone();
+        async move { listeners.connect(uri, gateway).await }
+    });
+    let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http.clone());
+    start_proxy_with_connectors(
+        listener,
+        ca,
+        cache_size,
+        handler,
+        connector.enable_http2().wrap_connector(http),
+        Some(websocket_connector),
+        shutdown,
+    )
+    .await
 }
 
 /// Starts the Hudsucker MITM proxy on an already-bound `TcpListener` with a caller-supplied
@@ -2533,6 +2627,7 @@ where
     C: hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    let handler = handler.with_own_listeners([listener.local_addr()?]);
     start_proxy_with_connectors(listener, ca, cache_size, handler, connector, None, shutdown).await
 }
 
@@ -2709,10 +2804,13 @@ impl HyperionDaemon {
             let _ = shutdown_tx_trigger.send(());
         });
 
-        let mut control_state = ControlState::new(Arc::clone(&self.shared.coordinator));
-        if let Ok(addr) = control_listener.local_addr() {
-            control_state = control_state.with_allowed_port(addr.port());
-        }
+        let control_addr = control_listener.local_addr()?;
+        let relay_addr = relay_listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()?;
+        let control_state = ControlState::new(Arc::clone(&self.shared.coordinator))
+            .with_allowed_port(control_addr.port());
         let local_app = local_router(control_state.clone(), self.static_fallback.clone());
 
         let control_fut = async move {
@@ -2724,7 +2822,8 @@ impl HyperionDaemon {
                 .map_err(ProxyError::ControlServer)
         };
 
-        let handler = HyperionProxyHandler::new(Arc::clone(&self.shared));
+        let handler = HyperionProxyHandler::new(Arc::clone(&self.shared))
+            .with_own_listeners(std::iter::once(control_addr).chain(relay_addr));
         let cache_size = if self.config.ca_cache_size == 0 {
             DEFAULT_CA_CACHE_SIZE
         } else {

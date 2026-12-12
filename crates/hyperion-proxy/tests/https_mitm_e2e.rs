@@ -332,6 +332,7 @@ async fn start_https_upstream() -> UpstreamServer {
 
 struct RunningDaemon {
     proxy_addr: SocketAddr,
+    control_addr: SocketAddr,
     relay_addr: SocketAddr,
     ca_cert_pem_path: std::path::PathBuf,
     shared: Arc<ProxyShared>,
@@ -417,6 +418,7 @@ impl RunningDaemon {
 
         Self {
             proxy_addr,
+            control_addr,
             relay_addr,
             ca_cert_pem_path,
             shared,
@@ -436,6 +438,82 @@ impl RunningDaemon {
             .expect("daemon task panicked");
         res.expect("daemon exited with error");
     }
+}
+
+#[tokio::test]
+async fn proxy_never_forwards_to_own_listeners() {
+    let (_, tls) = generate_localhost_tls_configs();
+    let daemon =
+        RunningDaemon::start("version = 1\n[defaults]\nunmatched_action = 'allow'", tls).await;
+    let port = daemon.control_addr.port();
+    let mut targets = Vec::new();
+    targets.extend(
+        [
+            "127.0.0.1",
+            "localhost",
+            "127.1",
+            "2130706433",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0",
+            "[::]",
+        ]
+        .map(|host| format!("{host}:{port}")),
+    );
+    targets.extend([daemon.proxy_addr.to_string(), daemon.relay_addr.to_string()]);
+    let send = |req| {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_plain_http_request(daemon.proxy_addr, req),
+        )
+    };
+    for target in &targets {
+        for method in [Method::GET, Method::CONNECT] {
+            let uri = if method == Method::CONNECT {
+                target.clone()
+            } else {
+                format!("http://{target}/api/health?token=sentinel")
+            };
+            let req = Request::builder()
+                .method(&method)
+                .uri(uri)
+                .header(header::HOST, target)
+                .body(Full::new(Bytes::new()))
+                .expect("request");
+            let (status, body) = send(req).await.expect("bounded denial");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {target}");
+            assert!(String::from_utf8_lossy(&body).contains("self-target"));
+        }
+    }
+    let events = daemon.shared.ledger.list_audit_events(100).expect("audit");
+    assert_eq!(events.len(), 2 * targets.len());
+    for event in events {
+        assert_eq!(event.action, PolicyAction::Deny);
+        assert_eq!(event.status_code, Some(403));
+        assert_eq!(event.rule_id.as_deref(), Some("self-target"));
+        assert!(
+            !serde_json::to_string(&event)
+                .expect("serialize")
+                .contains("sentinel")
+        );
+    }
+
+    let upstream = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let addr = upstream.local_addr().expect("upstream address");
+    let task = tokio::spawn(async move {
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "local dev" }));
+        axum::serve(upstream, app).await.expect("serve");
+    });
+    let req = Request::get(format!("http://{addr}/"))
+        .header(header::HOST, addr.to_string())
+        .body(Full::new(Bytes::new()))
+        .expect("request");
+    let (status, body) = send(req).await.expect("bounded upstream");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "local dev");
+    task.abort();
+    daemon.shutdown().await;
 }
 
 /// Sends `CONNECT <target>` to the proxy and returns the raw tunnel stream once the proxy
