@@ -7,6 +7,7 @@
 use std::fmt::{self, Display};
 use std::io::{self, BufRead, IsTerminal as _, Write};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Style};
@@ -216,14 +217,61 @@ pub(crate) fn term_width() -> usize {
     100
 }
 
+/// Width the startup banner must fit in. Unlimited when stderr is not a terminal, so logs
+/// and pipes keep one line per row.
+pub(crate) fn banner_width() -> usize {
+    if io::stderr().is_terminal() {
+        term_width()
+    } else {
+        usize::MAX
+    }
+}
+
 fn rule_width() -> usize {
     term_width().saturating_sub(4).clamp(20, 72)
+}
+
+/// Set while Hyperion itself holds the keyboard in raw mode (see [`OperatorKeys`]).
+static OPERATOR_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Raw keyboard input for the `o` shortcut of `hyp up` and `hyp gateway`, which have no
+/// child that could own the screen. Output processing stays on, so everything written
+/// meanwhile (feed rows, warnings, logs) still ends its lines with `\r\n`.
+pub(crate) struct OperatorKeys(Option<crate::pty::RawModeGuard>);
+
+impl OperatorKeys {
+    pub(crate) fn enter() -> anyhow::Result<Self> {
+        // Marked first so the feed never mistakes our raw mode for an agent's.
+        OPERATOR_KEYS.store(true, Ordering::SeqCst);
+        let mut keys = Self(None);
+        keys.0 = Some(crate::pty::RawModeGuard::enter()?);
+        #[cfg(unix)]
+        {
+            use rustix::termios::{OptionalActions, OutputModes, tcgetattr, tcsetattr};
+            let stdin = io::stdin();
+            let mut modes = tcgetattr(&stdin)?;
+            modes.output_modes |= OutputModes::OPOST | OutputModes::ONLCR;
+            tcsetattr(&stdin, OptionalActions::Now, &modes)?;
+        }
+        Ok(keys)
+    }
+}
+
+impl Drop for OperatorKeys {
+    fn drop(&mut self) {
+        // Restore the terminal before clearing the mark.
+        self.0.take();
+        OPERATOR_KEYS.store(false, Ordering::SeqCst);
+    }
 }
 
 /// True when the wrapped agent has taken over the terminal (raw / non-canonical mode, as
 /// full-screen TUIs like Claude Code do). Hyperion then stays silent so it never garbles
 /// the agent's screen.
 pub fn agent_owns_terminal() -> bool {
+    if OPERATOR_KEYS.load(Ordering::SeqCst) {
+        return false;
+    }
     #[cfg(unix)]
     {
         use rustix::termios::{LocalModes, isatty, tcgetattr};
@@ -506,26 +554,35 @@ pub(crate) fn middle_truncate(text: &str, width: usize) -> String {
 
 /// A styled column after the target. `lead` joins it to the previous column and is dropped
 /// when the cell starts a continuation line.
-struct Cell {
+pub(crate) struct Cell {
     lead: &'static str,
+    /// Style of `lead` when it differs from the cell's.
+    lead_style: Option<Style>,
     text: String,
     style: Style,
     droppable: bool,
 }
 
 impl Cell {
-    fn new(style: Style, text: impl Into<String>) -> Self {
+    pub(crate) fn new(style: Style, text: impl Into<String>) -> Self {
         Self {
             lead: "  ",
+            lead_style: None,
             text: text.into(),
             style,
             droppable: false,
         }
     }
 
-    fn lead(mut self, lead: &'static str) -> Self {
+    pub(crate) fn lead(mut self, lead: &'static str) -> Self {
         self.lead = lead;
         self
+    }
+
+    /// Joins the previous cell with the banner's dim ` · `.
+    pub(crate) fn dotted(mut self) -> Self {
+        self.lead_style = Some(DIM);
+        self.lead(" · ")
     }
 
     fn droppable(mut self) -> Self {
@@ -612,7 +669,13 @@ fn wrap_cells(cells: &[Cell], indent: usize, cols: usize) -> Vec<String> {
     for cell in cells {
         let width = cell.lead.width() + cell.text.width();
         if used > 0 && used + width <= room {
-            line.push_str(&paint(cell.style, format!("{}{}", cell.lead, cell.text)));
+            match cell.lead_style {
+                Some(style) => {
+                    line.push_str(&paint(style, cell.lead));
+                    line.push_str(&paint(cell.style, &cell.text));
+                }
+                None => line.push_str(&paint(cell.style, format!("{}{}", cell.lead, cell.text))),
+            }
             used += width;
             continue;
         }
@@ -648,6 +711,58 @@ fn wrap_cells(cells: &[Cell], indent: usize, cols: usize) -> Vec<String> {
     }
     let indent = " ".repeat(indent);
     lines.into_iter().map(|l| format!("{indent}{l}")).collect()
+}
+
+/// Column where `kv` values start.
+const KV_VALUE_COL: usize = 16;
+
+/// The one-line startup banner, continued on indented lines when it exceeds `cols`.
+pub(crate) fn compact_banner(parts: &[String], cols: usize) -> String {
+    let cells: Vec<Cell> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let style = if i == 0 { BOLD } else { Style::new() };
+            Cell::new(style, part.as_str()).lead(" · ")
+        })
+        .collect();
+    let mut lines = wrap_cells(&cells, 2, cols);
+    if let Some(first) = lines.first_mut() {
+        *first = first.trim_start().to_owned();
+    }
+    lines.join("\n")
+}
+
+/// A `kv` banner row that continues under its value column when it exceeds `cols`.
+pub(crate) fn kv_cells(key: &str, cells: &[Cell], cols: usize) -> String {
+    let mut lines = wrap_cells(cells, KV_VALUE_COL, cols);
+    if let Some(first) = lines.first_mut() {
+        *first = kv(key, first.trim_start());
+    }
+    lines.join("\n")
+}
+
+/// An address or path row with an optional note. The value is never split, so it stays
+/// copyable; a note that does not fit moves underneath it.
+pub(crate) fn kv_note(
+    key: &str,
+    value: &str,
+    style: Style,
+    note: Option<&str>,
+    cols: usize,
+) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+
+    let row = kv(key, paint(style, value));
+    let Some(note) = note else {
+        return row;
+    };
+    if KV_VALUE_COL + value.width() + 3 + note.width() <= cols {
+        return format!("{row} {}", paint(DIM, format!("· {note}")));
+    }
+    let mut lines = vec![row];
+    lines.extend(wrap_cells(&[Cell::new(DIM, note)], KV_VALUE_COL, cols));
+    lines.join("\n")
 }
 
 fn status_cell(code: Option<u16>) -> Cell {
@@ -1002,6 +1117,90 @@ mod tests {
         assert!(shortened.width() <= 40);
         assert_eq!(middle_truncate("short", 40), "short");
         assert_eq!(middle_truncate("漢漢漢", 5), "漢…漢");
+    }
+
+    /// Display width of each rendered line, ANSI styling removed.
+    fn rendered_widths(text: &str) -> Vec<usize> {
+        use unicode_width::UnicodeWidthStr as _;
+        anstream::adapter::strip_str(text)
+            .to_string()
+            .lines()
+            .map(|line| line.width())
+            .collect()
+    }
+
+    #[test]
+    fn compact_banner_never_exceeds_the_terminal() {
+        let banners: [&[&str]; 3] = [
+            &[
+                "◆ hyperion",
+                "default preset",
+                "2 ghosts (OPENAI_API_KEY, ANTHROPIC_API_KEY)",
+                "Ctrl+]: dashboard",
+            ],
+            &[
+                "◆ hyperion",
+                "gateway http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:1234]:65535",
+                "preset: github, stripe, openai, anthropic",
+                "o: dashboard",
+            ],
+            &[
+                "◆ hyperion",
+                "5 ghosts (A_VERY_LONG_ENVIRONMENT_VARIABLE_NAME_THAT_CANNOT_FIT_ON_ONE_NARROW_LINE, B, +3 more)",
+                "Ctrl+]: dashboard",
+            ],
+        ];
+        for parts in banners {
+            let parts: Vec<String> = parts.iter().map(|p| (*p).to_owned()).collect();
+            for cols in [60, 105] {
+                let banner = compact_banner(&parts, cols);
+                let widths = rendered_widths(&banner);
+                assert!(widths.iter().all(|w| *w <= cols), "{cols}: {banner}");
+                assert!(banner.contains("dashboard"), "{banner}");
+            }
+            let unlimited = compact_banner(&parts, usize::MAX);
+            assert_eq!(unlimited.lines().count(), 1, "pipes keep one line");
+        }
+    }
+
+    #[test]
+    fn compact_banner_keeps_the_shortcut_whole() {
+        let parts = [
+            "◆ hyperion",
+            "2 ghosts (OPENAI_API_KEY, ANTHROPIC_API_KEY)",
+            "Ctrl+]: dashboard",
+        ]
+        .map(str::to_owned);
+        let plain = anstream::adapter::strip_str(&compact_banner(&parts, 60)).to_string();
+        assert_eq!(
+            plain,
+            "◆ hyperion · 2 ghosts (OPENAI_API_KEY, ANTHROPIC_API_KEY)\n  Ctrl+]: dashboard"
+        );
+    }
+
+    #[test]
+    fn verbose_banner_rows_never_exceed_the_terminal() {
+        let policy = [
+            Cell::new(Style::new(), middle_truncate(&"~/deep/".repeat(30), 44)),
+            Cell::new(Style::new(), "default preset").dotted(),
+            Cell::new(Style::new(), "12 rules").dotted(),
+            Cell::new(WARN, "unmatched → freeze").dotted(),
+        ];
+        for cols in [60, 105] {
+            for row in [
+                kv_cells("policy", &policy, cols),
+                kv_note(
+                    "data plane",
+                    "http://127.0.0.1:8787",
+                    Style::new(),
+                    Some("lease-authenticated proxy only"),
+                    cols,
+                ),
+            ] {
+                let widths = rendered_widths(&row);
+                assert!(widths.iter().all(|w| *w <= cols), "{cols}: {row}");
+            }
+        }
     }
 
     #[test]

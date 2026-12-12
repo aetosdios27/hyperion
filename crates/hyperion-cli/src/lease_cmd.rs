@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anstyle::Style;
 use anyhow::{Context, Result};
 use hyperion_core::{
     Amount, AuditLedger, CapabilityScope, Lease, LeaseBudget, LeaseStatus, MAX_SUBJECT_LEN,
@@ -19,7 +20,7 @@ use crate::cli::{
     LeaseArgs, LeaseCommand, LeaseInspectArgs, LeaseListArgs, LeaseMintArgs, LeaseRevokeArgs,
 };
 use crate::storage::{AUDIT_DB_FILENAME, ensure_data_dir};
-use crate::term::{self, BOLD, DIM, ERR, GHOST, Hint, OK, WARN, paint};
+use crate::term::{self, BOLD, Cell, DIM, ERR, GHOST, Hint, OK, WARN, paint};
 
 /// Lease lifetime used when `hyp lease mint --ttl` is not given.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -618,25 +619,19 @@ impl SessionLease {
     }
 
     /// One-line banner description: `<id> · <scopes> · expires in <dur>`.
-    pub fn banner(&self) -> String {
-        let sep = paint(DIM, "·");
-        format!(
-            "{} {sep} {} {sep} {}",
-            self.lease.id,
-            paint(GHOST, scope_strings(&self.lease.scopes).join(", ")),
-            paint(
-                DIM,
-                format!(
-                    "expires in {}",
-                    compact_duration(
-                        self.lease
-                            .expires_at_ms
-                            .saturating_sub(self.lease.created_at_ms)
-                            / 1_000
-                    )
-                )
-            )
-        )
+    pub(crate) fn banner_cells(&self) -> Vec<Cell> {
+        let ttl = compact_duration(
+            self.lease
+                .expires_at_ms
+                .saturating_sub(self.lease.created_at_ms)
+                / 1_000,
+        );
+        let scopes = scope_strings(&self.lease.scopes).join(", ");
+        vec![
+            Cell::new(Style::new(), self.lease.id.as_str()),
+            Cell::new(GHOST, scopes).dotted(),
+            Cell::new(DIM, format!("expires in {ttl}")).dotted(),
+        ]
     }
 
     /// Revokes the lease now. On failure, `Drop` retries once.
