@@ -558,12 +558,28 @@ mod launch {
         let config = home.join(".config");
         let mut loaded_env_paths = Vec::new();
         for path in env_files {
+            use std::os::unix::fs::MetadataExt;
             let resolved = path.canonicalize().with_context(|| {
                 format!(
-                    "strict sandbox: cannot resolve loaded env file {}",
+                    "strict sandbox: cannot resolve masked file {}",
                     path.display()
                 )
             })?;
+            let meta = resolved
+                .metadata()
+                .context("strict sandbox: cannot inspect masked file")?;
+            if !meta.is_file() {
+                bail!(
+                    "strict sandbox: masked path {} is not a regular file",
+                    path.display()
+                );
+            }
+            if meta.nlink() > 1 {
+                bail!(
+                    "strict sandbox: masked file {} has multiple hard links (remove the extra links)",
+                    path.display()
+                );
+            }
             loaded_env_paths.push(resolved);
             // Include the original filename for lstat of a symlink to an env file.
             if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {

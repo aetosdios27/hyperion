@@ -2104,7 +2104,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     ensure_initialized(data_dir, false)?;
 
     let env_files = if args.strict {
-        strict_env_files(Path::new("."), &args.env_files)
+        strict_env_files(Path::new("."), data_dir, &args.env_files)
             .context(crate::sandbox::StrictSetupError)?
     } else {
         Vec::new()
@@ -2619,27 +2619,93 @@ impl StrictRun {
     }
 }
 
+const MAX_DOTENV_DEPTH: usize = 12;
+const MAX_DOTENV_ENTRIES: usize = 100_000;
+
+fn is_strict_dotenv(name: &[u8]) -> bool {
+    match name {
+        b".env" | b".envrc" => true,
+        b".env.example" | b".env.sample" | b".env.template" | b".env.dist" | b".env.defaults" => {
+            false
+        }
+        _ => name.starts_with(b".env."),
+    }
+}
+
 /// Select masks independently of which file was loaded, including with `--no-env-file`.
-fn strict_env_files(cwd: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = explicit.to_vec();
-    for entry in fs::read_dir(cwd).context("strict sandbox: cannot scan cwd for dotenv files")? {
+fn strict_env_files(cwd: &Path, data_dir: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let cwd = cwd
+        .canonicalize()
+        .context("strict sandbox: cannot resolve workspace")?;
+    let data_dir = data_dir
+        .canonicalize()
+        .context("strict sandbox: cannot resolve data directory")?;
+    // Use the same deduplication and mask limit on both platforms, including explicit files.
+    let mut plan = crate::sandbox::StrictPlan::default();
+    for path in explicit {
+        plan.mask(cwd.join(path))?;
+    }
+    let mut visited = 0;
+    scan_strict_dotenv(&cwd, &data_dir, 0, &mut visited, &mut plan)?;
+    Ok(plan.masked.into_iter().collect())
+}
+
+fn scan_strict_dotenv(
+    dir: &Path,
+    data_dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    plan: &mut crate::sandbox::StrictPlan,
+) -> Result<()> {
+    if dir == data_dir {
+        return Ok(());
+    }
+    if depth > MAX_DOTENV_DEPTH {
+        bail!(
+            "strict sandbox: dotenv scan exceeds directory depth {MAX_DOTENV_DEPTH} at {}. \
+             Run from a smaller project directory",
+            dir.display()
+        );
+    }
+    // Skip subdirectories the child cannot traverse either. A search-only directory
+    // still allows reads by name, so a failure to list one must abort the scan.
+    #[cfg(unix)]
+    if depth > 0
+        && rustix::fs::access(dir, rustix::fs::Access::EXEC_OK) == Err(rustix::io::Errno::ACCESS)
+    {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).with_context(|| {
+        format!(
+            "strict sandbox: cannot scan {} for dotenv files",
+            dir.display()
+        )
+    })?;
+    for entry in entries {
+        *visited += 1;
+        if *visited > MAX_DOTENV_ENTRIES {
+            bail!(
+                "strict sandbox: dotenv scan exceeds {MAX_DOTENV_ENTRIES} directory entries. \
+                 Run from a smaller project directory"
+            );
+        }
         let entry = entry.context("strict sandbox: cannot enumerate dotenv files")?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if (name == b".env" || name.starts_with(b".env."))
-            && !matches!(name, b".env.example" | b".env.sample" | b".env.template")
+        if is_strict_dotenv(name) && entry.path() != data_dir {
+            // Both launchers resolve file symlinks and refuse non-regular or hard-linked targets.
+            plan.mask(entry.path())?;
+        } else if !matches!(name, b".git" | b"node_modules" | b"target")
+            && entry
+                .file_type()
+                .context("strict sandbox: cannot inspect workspace entry")?
+                .is_dir()
         {
-            let path = entry.path();
-            let metadata = fs::metadata(&path)
-                .with_context(|| format!("strict sandbox: cannot inspect {}", path.display()))?;
-            if metadata.is_file() {
-                files.push(path);
-            }
+            // DirEntry::file_type does not follow directory symlinks.
+            scan_strict_dotenv(&entry.path(), data_dir, depth + 1, visited, plan)?;
         }
     }
-    files.sort();
-    files.dedup();
-    Ok(files)
+    Ok(())
 }
 
 /// Verifies that the target executable exists before starting the MITM proxy, so typos and
@@ -3880,28 +3946,101 @@ mod tests {
     }
 
     #[test]
+    fn strict_dotenv_names_exclude_only_exact_templates() {
+        for name in [
+            ".env",
+            ".envrc",
+            ".env.development.local",
+            ".env.example.local",
+            ".env.production",
+        ] {
+            assert!(super::is_strict_dotenv(name.as_bytes()), "{name}");
+        }
+        for name in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dist",
+            ".env.defaults",
+            ".environment",
+            ".envrc.local",
+            "prod.env",
+        ] {
+            assert!(!super::is_strict_dotenv(name.as_bytes()), "{name}");
+        }
+    }
+
+    #[test]
     fn strict_discovers_all_dotenv_masks_independently_of_parsing() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path();
+        let cwd = dir.path().canonicalize().unwrap();
         for name in [
             ".env",
             ".env.local",
             ".env.production",
-            ".env.example",
-            ".env.sample",
-            ".env.template",
+            "pkg/.env",
+            ".git/.env",
+            "pkg/node_modules/.env",
+            "target/.env",
+            "data/.env",
         ] {
-            std::fs::write(cwd.join(name), "malformed").unwrap();
+            let path = cwd.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "malformed").unwrap();
         }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cwd, cwd.join("cycle")).unwrap();
         let explicit = cwd.join("secrets");
         assert_eq!(
-            super::strict_env_files(cwd, std::slice::from_ref(&explicit)).unwrap(),
+            super::strict_env_files(&cwd, &cwd.join("data"), std::slice::from_ref(&explicit))
+                .unwrap(),
             [
                 cwd.join(".env"),
                 cwd.join(".env.local"),
                 cwd.join(".env.production"),
+                cwd.join("pkg/.env"),
                 explicit
             ]
+        );
+    }
+
+    #[test]
+    fn strict_dotenv_scan_refuses_partial_results_at_each_limit() {
+        use super::{MAX_DOTENV_DEPTH, MAX_DOTENV_ENTRIES, scan_strict_dotenv, strict_env_files};
+        use crate::sandbox::{MAX_PROTECTED_PATHS, StrictPlan};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let deepest = cwd.join("d/".repeat(MAX_DOTENV_DEPTH));
+        std::fs::create_dir_all(&deepest).unwrap();
+        std::fs::write(deepest.join(".env"), "").unwrap();
+        let scan = |explicit: &[std::path::PathBuf]| strict_env_files(&cwd, data.path(), explicit);
+        assert_eq!(scan(&[]).unwrap(), [deepest.join(".env")]);
+
+        let mut visited = MAX_DOTENV_ENTRIES - 1;
+        let err = scan_strict_dotenv(
+            &cwd,
+            data.path(),
+            0,
+            &mut visited,
+            &mut StrictPlan::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("directory entries"), "{err}");
+
+        let explicit: Vec<_> = (0..MAX_PROTECTED_PATHS)
+            .map(|i| cwd.join(i.to_string()))
+            .collect();
+        let err = scan(&explicit).unwrap_err();
+        assert!(err.to_string().contains("masked files"), "{err}");
+
+        std::fs::create_dir(deepest.join("too-deep")).unwrap();
+        let err = scan(&[]).unwrap_err();
+        assert!(err.to_string().contains("directory depth"), "{err}");
+        assert!(
+            err.to_string().contains("smaller project directory"),
+            "{err}"
         );
     }
 
