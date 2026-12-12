@@ -18,7 +18,11 @@ use std::process::{Command, Stdio};
 
 use clap::ValueEnum;
 
-use crate::prompt::write_ephemeral_token_file;
+use crate::prompt::{EPHEMERAL_TMP_DIR, write_ephemeral_token_file};
+
+static BROWSER_HANDOFFS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(hyperion_core::MAX_PENDING_ESCALATIONS);
+const HANDOFF_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Environment variable that disables automatic permission card popups.
 pub const NO_POPUP_ENV: &str = "HYPERION_NO_POPUP";
@@ -206,8 +210,8 @@ pub struct SurfaceCommandInput<'a> {
     pub hyperion_bin: &'a str,
     pub escalation_id: &'a str,
     pub control_url: &'a str,
-    pub token_file: Option<&'a Path>,
-    pub browser_url: &'a str,
+    /// A private prompt token file or browser redirect page. Never a capability URL.
+    pub handoff_file: &'a Path,
     /// Width of the invoking terminal; tmux refuses a popup wider than its client.
     pub columns: usize,
 }
@@ -215,8 +219,7 @@ pub struct SurfaceCommandInput<'a> {
 /// Resolves the external program + arguments to spawn for `surface`, or `None` if no external
 /// process should be spawned (for `Terminal`, `None`, or unavailable tools).
 ///
-/// SECURITY: Never embeds raw capability tokens in `argv` for `tmux` or `floating` surfaces;
-/// instead passes `--token-file <0600-path>` which `hyperion prompt` unlinks immediately on read.
+/// SECURITY: Only a private file path can reach the launcher, regardless of surface.
 pub fn resolve_surface_command(
     surface: ResolvedSurface,
     input: &SurfaceCommandInput<'_>,
@@ -245,7 +248,7 @@ where
     match surface {
         ResolvedSurface::None | ResolvedSurface::Terminal => None,
         ResolvedSurface::Tmux => {
-            let token_file = input.token_file?;
+            let token_file = input.handoff_file;
             let token_file_str = token_file.to_string_lossy().into_owned();
             Some((
                 "tmux".to_owned(),
@@ -269,7 +272,7 @@ where
             ))
         }
         ResolvedSurface::Floating => {
-            let token_file = input.token_file?;
+            let token_file = input.handoff_file;
             let terminal = FLOATING_TERMINAL_BINS
                 .iter()
                 .copied()
@@ -291,7 +294,7 @@ where
             ))
         }
         ResolvedSurface::Browser => {
-            resolve_popup_command_with(input.browser_url, env_var, find_in_path, target_os)
+            resolve_popup_command_with(input.handoff_file, env_var, find_in_path, target_os)
         }
     }
 }
@@ -328,10 +331,13 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Best-effort, fail-safe dispatcher for external approval surfaces (`tmux`, `floating`,
-/// `browser`). Writes a `0600` ephemeral token file in `<data_dir>/tmp/` when spawning
-/// `hyperion prompt` so tokens never appear on process `argv`. Returns whether a launcher
-/// process was started (not whether the operator can see it).
+fn approval_handoff(data_dir: &Path, url: &str) -> std::io::Result<tempfile::TempPath> {
+    let dir = std::path::absolute(data_dir)?.join(EPHEMERAL_TMP_DIR);
+    crate::commands::create_private_runtime_dir(&dir)?;
+    Ok(crate::commands::write_browser_handoff(&dir, "approval-", url)?.into_temp_path())
+}
+
+/// Only private files cross the process boundary. A failed handoff suppresses the popup.
 pub fn dispatch_external_surface(
     surface: ResolvedSurface,
     data_dir: &Path,
@@ -340,66 +346,70 @@ pub fn dispatch_external_surface(
     capability_token: Option<&str>,
     browser_url: &str,
 ) -> bool {
-    if matches!(surface, ResolvedSurface::None | ResolvedSurface::Terminal) {
-        return false;
-    }
+    let launch = |handoff_file: &Path| {
+        let hyperion_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "hyperion".to_owned());
+        let input = SurfaceCommandInput {
+            hyperion_bin: &hyperion_bin,
+            escalation_id,
+            control_url,
+            handoff_file,
+            columns: crate::term::term_width(),
+        };
+        resolve_surface_command(surface, &input)
+            .is_some_and(|(program, args)| spawn_popup_command(&program, &args))
+    };
 
-    let token_file = match surface {
+    match surface {
+        ResolvedSurface::None | ResolvedSurface::Terminal => false,
         ResolvedSurface::Tmux | ResolvedSurface::Floating => {
             let Some(token) = capability_token else {
                 return false;
             };
-            match write_ephemeral_token_file(data_dir, token) {
-                Ok(path) => Some(path),
-                Err(_) => return false,
+            let Ok(path) = write_ephemeral_token_file(data_dir, token) else {
+                return false;
+            };
+            let spawned = launch(&path);
+            if !spawned {
+                let _ = std::fs::remove_file(path);
             }
+            spawned
         }
-        ResolvedSurface::Browser | ResolvedSurface::Terminal | ResolvedSurface::None => None,
-    };
-
-    let hyperion_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "hyperion".to_owned());
-
-    let input = SurfaceCommandInput {
-        hyperion_bin: &hyperion_bin,
-        escalation_id,
-        control_url,
-        token_file: token_file.as_deref(),
-        browser_url,
-        columns: crate::term::term_width(),
-    };
-
-    let spawned = resolve_surface_command(surface, &input)
-        .is_some_and(|(program, args)| spawn_popup_command(&program, &args));
-    if !spawned && let Some(path) = token_file {
-        let _ = std::fs::remove_file(path);
+        ResolvedSurface::Browser => {
+            let (Ok(runtime), Ok(slot)) = (
+                tokio::runtime::Handle::try_current(),
+                BROWSER_HANDOFFS.try_acquire(),
+            ) else {
+                return false;
+            };
+            let Ok(path) = approval_handoff(data_dir, browser_url) else {
+                return false;
+            };
+            if !launch(&path) {
+                return false;
+            }
+            // An opener can exit before the browser reads the page. TempPath also
+            // unlinks on task cancellation when the CLI runtime shuts down.
+            runtime.spawn(async move {
+                tokio::time::sleep(HANDOFF_LIFETIME).await;
+                drop((path, slot));
+            });
+            true
+        }
     }
-    spawned
 }
 
-/// Resolves the command and arguments to launch the desktop browser permission card for `url`, or
-/// returns `None` when popups are disabled or no graphical desktop session is available.
-pub fn resolve_popup_command(url: &str) -> Option<(String, Vec<String>)> {
-    let path_var = std::env::var_os("PATH");
-    resolve_popup_command_with(
-        url,
-        |key| std::env::var(key).ok(),
-        |bin| find_executable_in_path(bin, path_var.as_deref()),
-        std::env::consts::OS,
-    )
-}
-
-/// Best-effort, fail-safe launcher for the desktop browser permission card popup.
+/// Best-effort launcher for a browser permission card using the configured data directory.
 pub fn open_permission_card(url: &str) {
-    if let Some((program, args)) = resolve_popup_command(url) {
-        let _ = spawn_popup_command(&program, &args);
+    if let Ok(dir) = crate::storage::resolve_data_dir(None) {
+        dispatch_external_surface(ResolvedSurface::Browser, &dir, "", "", None, url);
     }
 }
 
 fn resolve_popup_command_with<E, P>(
-    url: &str,
+    handoff: &Path,
     env_var: E,
     mut find_in_path: P,
     target_os: &str,
@@ -408,7 +418,7 @@ where
     E: Fn(&str) -> Option<String>,
     P: FnMut(&str) -> bool,
 {
-    if url.is_empty() {
+    if !handoff.is_absolute() {
         return None;
     }
 
@@ -426,13 +436,14 @@ where
         }
     }
 
+    let path = handoff.to_str()?;
     if let Some(custom_bin) = env_var(POPUP_BIN_ENV) {
         let bin = custom_bin.trim();
         if !bin.is_empty() {
             let args = if is_chromium_like(bin) {
-                chromium_app_args(url)
+                chromium_app_args(path)
             } else {
-                vec![url.to_owned()]
+                vec![path.to_owned()]
             };
             return Some((bin.to_owned(), args));
         }
@@ -442,12 +453,12 @@ where
         "linux" => {
             for candidate in LINUX_CHROMIUM_BINS {
                 if find_in_path(candidate) {
-                    return Some(((*candidate).to_owned(), chromium_app_args(url)));
+                    return Some(((*candidate).to_owned(), chromium_app_args(path)));
                 }
             }
-            Some(("xdg-open".to_owned(), vec![url.to_owned()]))
+            Some(("xdg-open".to_owned(), vec![path.to_owned()]))
         }
-        "macos" => Some(("open".to_owned(), vec![url.to_owned()])),
+        "macos" => Some(("open".to_owned(), vec![path.to_owned()])),
         _ => None,
     }
 }
@@ -468,9 +479,16 @@ fn is_chromium_like(bin: &str) -> bool {
     basename.contains("chrom") || basename.contains("brave")
 }
 
-fn chromium_app_args(url: &str) -> Vec<String> {
+fn chromium_app_args(path: &str) -> Vec<String> {
+    const ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'.')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'~');
+    let path = percent_encoding::utf8_percent_encode(path, ENCODE);
     vec![
-        format!("--app={url}"),
+        format!("--app=file://{path}"),
         POPUP_WINDOW_SIZE_ARG.to_owned(),
         POPUP_NEW_WINDOW_ARG.to_owned(),
     ]
@@ -538,6 +556,7 @@ mod tests {
 
     use super::*;
 
+    const SAMPLE_FILE: &str = "/home/user/.hyperion/tmp/approval-42.html";
     const SAMPLE_URL: &str = "http://127.0.0.1:43120/escalate/esc_42?token=abc123";
 
     fn env_from<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -652,8 +671,7 @@ mod tests {
             hyperion_bin: "/usr/local/bin/hyperion",
             escalation_id: "esc_42",
             control_url: "http://127.0.0.1:8788",
-            token_file: Some(&token_path),
-            browser_url: SAMPLE_URL,
+            handoff_file: &token_path,
             columns: 60,
         };
 
@@ -705,10 +723,80 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn browser_commands_never_expose_capabilities_in_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().expect("home");
+        let file = approval_handoff(home.path(), SAMPLE_URL).expect("handoff");
+        let dir = home.path().join("tmp");
+        assert_eq!(file.parent(), Some(dir.as_path()));
+        for (path, mode) in [(&*file, 0o600), (dir.as_path(), 0o700)] {
+            assert_eq!(
+                path.metadata().expect("metadata").permissions().mode() & 0o777,
+                mode
+            );
+        }
+        let html = std::fs::read_to_string(&file).expect("read handoff");
+        assert!(html.contains(&format!(r#"location.replace("{SAMPLE_URL}")"#)));
+        assert!(html.contains(r#"<meta name="referrer" content="no-referrer">"#));
+        for (os, launcher) in [
+            ("linux", "chromium"),
+            ("linux", "xdg-open"),
+            ("macos", "open"),
+        ] {
+            let (program, args) = resolve_popup_command_with(
+                &file,
+                env_from(&[("DISPLAY", ":0")]),
+                |bin| bin == launcher,
+                os,
+            )
+            .expect("browser command");
+            assert_eq!(program, launcher);
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.contains("token=") || arg.contains("abc123"))
+            );
+            assert!(
+                args[0].ends_with(file.file_name().expect("file name").to_str().expect("utf8"))
+            );
+        }
+        let path = file.to_path_buf();
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn approval_handoff_keeps_configured_urls_inside_the_script_string() {
+        let home = tempfile::tempdir().expect("home");
+        let file =
+            approval_handoff(home.path(), r#"https://example.org/"></script>"#).expect("handoff");
+        let html = std::fs::read_to_string(file).expect("read handoff");
+        assert!(html.contains(r#"location.replace("https://example.org/\">\u003c/script>")"#));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_skips_untrusted_handoff_directory() {
+        let home = tempfile::tempdir().expect("home");
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), home.path().join("tmp")).expect("symlink");
+        assert!(!dispatch_external_surface(
+            ResolvedSurface::Browser,
+            home.path(),
+            "esc_42",
+            "",
+            None,
+            SAMPLE_URL
+        ));
+        assert_eq!(outside.path().read_dir().expect("outside").count(), 0);
+    }
+
     #[test]
     fn disabled_when_no_popup_env_is_set() {
         let cmd = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[(NO_POPUP_ENV, "1"), ("DISPLAY", ":0")]),
             |_| true,
             "linux",
@@ -716,7 +804,7 @@ mod tests {
         assert!(cmd.is_none());
 
         let cmd_macos = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[(NO_POPUP_ENV, "true")]),
             |_| true,
             "macos",
@@ -726,11 +814,12 @@ mod tests {
 
     #[test]
     fn disabled_on_headless_linux_without_display_or_wayland() {
-        let cmd = resolve_popup_command_with(SAMPLE_URL, env_from(&[]), |_| true, "linux");
+        let cmd =
+            resolve_popup_command_with(Path::new(SAMPLE_FILE), env_from(&[]), |_| true, "linux");
         assert!(cmd.is_none());
 
         let empty = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")]),
             |_| true,
             "linux",
@@ -741,7 +830,7 @@ mod tests {
     #[test]
     fn linux_picks_chromium_family_in_app_mode_or_falls_back_to_xdg_open() {
         let chromium = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[("DISPLAY", ":0")]),
             |bin| bin == "chromium",
             "linux",
@@ -751,7 +840,7 @@ mod tests {
             Some((
                 "chromium".to_owned(),
                 vec![
-                    format!("--app={SAMPLE_URL}"),
+                    format!("--app=file://{SAMPLE_FILE}"),
                     "--window-size=480,680".to_owned(),
                     "--new-window".to_owned(),
                 ]
@@ -759,27 +848,28 @@ mod tests {
         );
 
         let fallback = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[("DISPLAY", ":1")]),
             |_| false,
             "linux",
         );
         assert_eq!(
             fallback,
-            Some(("xdg-open".to_owned(), vec![SAMPLE_URL.to_owned()]))
+            Some(("xdg-open".to_owned(), vec![SAMPLE_FILE.to_owned()]))
         );
     }
 
     #[test]
     fn macos_uses_open() {
-        let cmd = resolve_popup_command_with(SAMPLE_URL, env_from(&[]), |_| false, "macos");
-        assert_eq!(cmd, Some(("open".to_owned(), vec![SAMPLE_URL.to_owned()])));
+        let cmd =
+            resolve_popup_command_with(Path::new(SAMPLE_FILE), env_from(&[]), |_| false, "macos");
+        assert_eq!(cmd, Some(("open".to_owned(), vec![SAMPLE_FILE.to_owned()])));
     }
 
     #[test]
-    fn custom_popup_bin_passes_url_or_chromium_app_flags() {
+    fn custom_popup_bin_passes_path_or_chromium_app_flags() {
         let plain = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[("DISPLAY", ":0"), (POPUP_BIN_ENV, "/usr/local/bin/firefox")]),
             |_| false,
             "linux",
@@ -788,12 +878,12 @@ mod tests {
             plain,
             Some((
                 "/usr/local/bin/firefox".to_owned(),
-                vec![SAMPLE_URL.to_owned()]
+                vec![SAMPLE_FILE.to_owned()]
             ))
         );
 
         let custom_chrome = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[
                 ("DISPLAY", ":0"),
                 (POPUP_BIN_ENV, "/opt/custom/google-chrome-canary"),
@@ -806,7 +896,7 @@ mod tests {
             Some((
                 "/opt/custom/google-chrome-canary".to_owned(),
                 vec![
-                    format!("--app={SAMPLE_URL}"),
+                    format!("--app=file://{SAMPLE_FILE}"),
                     "--window-size=480,680".to_owned(),
                     "--new-window".to_owned(),
                 ]
@@ -832,7 +922,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn spawn_popup_invokes_fake_bin_with_url_and_reaps_process() {
+    async fn spawn_popup_invokes_fake_bin_with_path_and_reaps_process() {
         let temp = tempfile::tempdir().expect("tempdir");
         let args_file = temp.path().join("args.txt");
         let pid_file = temp.path().join("pid.txt");
@@ -851,7 +941,7 @@ mod tests {
 
         let bin_str = fake_bin.to_string_lossy().into_owned();
         let (program, args) = resolve_popup_command_with(
-            SAMPLE_URL,
+            Path::new(SAMPLE_FILE),
             env_from(&[("DISPLAY", ":0"), (POPUP_BIN_ENV, &bin_str)]),
             |_| false,
             "linux",
@@ -867,7 +957,7 @@ mod tests {
         assert!(args_file.exists(), "fake popup script did not write args");
 
         let recorded_args = std::fs::read_to_string(&args_file).expect("read args");
-        assert_eq!(recorded_args.trim(), SAMPLE_URL);
+        assert_eq!(recorded_args.trim(), SAMPLE_FILE);
 
         let pid = std::fs::read_to_string(&pid_file)
             .expect("read pid")

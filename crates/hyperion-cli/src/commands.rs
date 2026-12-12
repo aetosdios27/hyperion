@@ -725,7 +725,7 @@ fn dashboard_runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn create_private_runtime_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_runtime_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -759,18 +759,20 @@ fn check_private_runtime_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_dashboard_handoff(
+pub(crate) fn write_browser_handoff(
     dir: &Path,
-    addr: SocketAddr,
-    code: &str,
+    prefix: &str,
+    url: &str,
 ) -> io::Result<tempfile::NamedTempFile> {
+    // The approval base URL can be configured. Quote it for JS and prevent </script> injection.
+    let target = serde_json::to_string(url)?.replace('<', r"\u003c");
     let mut file = tempfile::Builder::new()
-        .prefix("dashboard-")
+        .prefix(prefix)
         .suffix(".html")
         .tempfile_in(dir)?;
     write!(
         file,
-        r#"<!doctype html><meta name="referrer" content="no-referrer"><title>Hyperion</title><script>location.replace("http://{addr}/#code={code}")</script>"#
+        r#"<!doctype html><meta name="referrer" content="no-referrer"><title>Hyperion</title><script>location.replace({target})</script>"#
     )?;
     file.flush()?;
     Ok(file)
@@ -826,7 +828,11 @@ impl RunningDaemon {
         };
         let opened = (|| -> Result<()> {
             let dir = dashboard_runtime_dir()?;
-            let file = write_dashboard_handoff(&dir, self.control_addr, &code)?;
+            let file = write_browser_handoff(
+                &dir,
+                "dashboard-",
+                &format!("{}/#code={}", self.dashboard_url(), code.as_str()),
+            )?;
             let path = file.path().to_owned();
             if !self.control_state.register_dashboard_handoff(&code, file) {
                 bail!("dashboard handoff expired");

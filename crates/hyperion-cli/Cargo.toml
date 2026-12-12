@@ -35,6 +35,7 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 hyperion-core = { path = "../hyperion-core" }
 hyperion-proxy = { path = "../hyperion-proxy" }
 mime_guess.workspace = true
+percent-encoding = "2"
 portable-pty.workspace = true
 rand.workspace = true
 rust-embed.workspace = true
