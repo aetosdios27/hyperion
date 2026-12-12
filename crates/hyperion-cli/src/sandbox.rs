@@ -1436,6 +1436,7 @@ mod imp {
         ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
         Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
     };
+    use rustix::thread::{CapabilitySet, CapabilitySets};
 
     use super::{Grant, Resolver, StrictPlan, StrictSupport};
 
@@ -2097,14 +2098,40 @@ mod imp {
         Ok(())
     }
 
+    /// Clearing permitted and inheritable capabilities also clears the ambient set.
+    fn set_setup_capabilities(caps: CapabilitySet) -> Result<()> {
+        rustix::thread::set_capabilities(
+            None,
+            CapabilitySets {
+                effective: caps,
+                permitted: caps,
+                inheritable: caps,
+            },
+        )
+        .map_err(|e| anyhow!("strict sandbox: cannot set procfs mount capabilities: {e}"))
+    }
+
     /// `__sandbox-forward`: PID 1 (init) of the sandbox PID namespace. Binds the forwarded
     /// addresses, reaps orphans, and exits once the supervisor closes its stdin — at which
     /// point the kernel kills every process left in the namespace.
     pub(super) fn run_forwarder(fwd: &super::ForwardArgs) -> Result<()> {
+        use nix::mount::{MsFlags, mount};
         use std::io::{Read, Write};
         if rustix::process::getpid().as_raw_nonzero().get() != 1 {
             bail!("strict sandbox: the forwarder must be PID 1 of the sandbox namespace");
         }
+        // procfs follows the mounting process's PID namespace. The supervisor is still
+        // outside it, so mount here before signalling readiness to start the inner sandbox.
+        let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+        let mount_proc = |flags| mount(Some("proc"), "/proc", Some("proc"), flags, None::<&str>);
+        // A read-only host procfs (common in containers) only admits a read-only mount.
+        mount_proc(flags)
+            .or_else(|e| match e {
+                nix::errno::Errno::EPERM => mount_proc(flags | MsFlags::MS_RDONLY),
+                other => Err(other),
+            })
+            .map_err(|e| anyhow!("strict sandbox: cannot mount private procfs on /proc: {e}"))?;
+        set_setup_capabilities(CapabilitySet::empty())?;
         crate::sandbox_net::start_forwarders(fwd.dir.as_deref(), &fwd.forwards)?;
         std::thread::spawn(|| {
             loop {
@@ -2239,6 +2266,11 @@ mod imp {
             dir: plan.forward_dir.clone(),
             forwards: plan.forwards.clone(),
         };
+        // Our non-root UID loses capabilities on exec. Carry only the private user
+        // namespace's mount capability across the forwarder exec, never the agent's.
+        set_setup_capabilities(CapabilitySet::SYS_ADMIN)?;
+        rustix::thread::configure_capability_in_ambient_set(CapabilitySet::SYS_ADMIN, true)
+            .map_err(|e| anyhow!("strict sandbox: cannot retain procfs mount capability: {e}"))?;
         let mut child = helper_command(exe, super::SANDBOX_FORWARD_SUBCOMMAND)
             .args(args.to_args()?)
             .stdin(Stdio::piped())
@@ -2250,6 +2282,7 @@ mod imp {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let forwarder = Forwarder { child, stdin };
+        set_setup_capabilities(CapabilitySet::empty())?;
         let Some(mut stdout) = stdout else {
             bail!("strict sandbox: the forwarder has no output pipe");
         };

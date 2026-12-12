@@ -278,6 +278,33 @@ fn zz_strict_probe_child() {
     if let Ok(path) = std::env::var("XDG_HYP_PROBE_LIST_DIR") {
         report("list_home", fs::read_dir(path).is_ok());
     }
+    if let Ok(pid) = std::env::var("XDG_HYP_PROBE_HOST_PID") {
+        let listed = fs::read_dir("/proc")
+            .expect("list /proc")
+            .any(|entry| entry.expect("proc entry").file_name() == pid.as_str());
+        report("host_pid", listed);
+        report(
+            "host_cmdline",
+            fs::read(format!("/proc/{pid}/cmdline")).is_ok(),
+        );
+        let own_pid = std::process::id().to_string();
+        report(
+            "proc_self",
+            fs::read_link("/proc/self").expect("resolve self") == Path::new(&own_pid)
+                && fs::read_link("/proc/self/fd/1").is_ok(),
+        );
+        // Every capability set must be empty: effective, permitted, inheritable, ambient.
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let no_caps = ["CapEff:", "CapPrm:", "CapInh:", "CapAmb:"]
+            .iter()
+            .all(|key| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .is_some_and(|value| value.trim().chars().all(|c| c == '0'))
+            });
+        report("unprivileged", no_caps);
+    }
     if let Ok(fd) = std::env::var("XDG_HYP_PROBE_INHERITED_FD") {
         // Present in /proc/self/fd only if the descriptor survived the exec.
         report(
@@ -830,6 +857,50 @@ fn strict_child_cannot_use_kernel_keyrings() {
     );
     assert_eq!(probe_result(&strict, "read_keyring"), "denied");
     assert_eq!(probe_result(&strict, "add_keyring"), "denied");
+}
+
+#[test]
+fn strict_child_sees_no_host_processes() {
+    if !strict_or_skip("strict_child_sees_no_host_processes") {
+        return;
+    }
+    let home = tempdir().expect("home");
+    let work = tempdir().expect("work");
+    // Keep the host process alive until wait() closes its stdin.
+    let mut host = Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn host process");
+    let pid = host.id().to_string();
+    let open = probe_cmd()
+        .env("XDG_HYP_PROBE_HOST_PID", &pid)
+        .output()
+        .expect("probe");
+    let strict = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("XDG_HYP_PROBE_HOST_PID", &pid)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --strict");
+    assert!(host.wait().expect("reap host process").success());
+
+    let visibility = |out: &Output| {
+        [
+            probe_result(out, "host_pid"),
+            probe_result(out, "host_cmdline"),
+        ]
+    };
+    assert_eq!(visibility(&open), ["ok", "ok"]);
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert_eq!(visibility(&strict), ["denied", "denied"]);
+    assert_eq!(probe_result(&strict, "proc_self"), "ok");
+    assert_eq!(probe_result(&strict, "unprivileged"), "ok");
 }
 
 #[test]
