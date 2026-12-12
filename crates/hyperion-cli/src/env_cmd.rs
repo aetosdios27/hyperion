@@ -1,19 +1,23 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use hyperion_core::{
-    DEFAULT_PG_PROXY_PORT, EnvFileError, SecretValue, SecretVault, VaultError,
-    build_ghost_postgres_dsn, env_key_to_ghost_placeholder, extract_ghost_pg_placeholder,
-    is_ghost_postgres_dsn, is_valid_placeholder, parse_dotenv_entries, parse_postgres_dsn,
+    DEFAULT_PG_PROXY_PORT, EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretScopeConfig, SecretValue,
+    SecretVault, VaultError, build_ghost_postgres_dsn, env_key_to_ghost_placeholder,
+    is_valid_placeholder, parse_dotenv_entries, parse_postgres_dsn,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::cli::{EnvArgs, EnvCommand, EnvGhostArgs, EnvPlainArgs, EnvStatusArgs, EnvUnghostArgs};
 use crate::commands::ensure_initialized;
+use crate::dotenv::{
+    expand_reference, ghost_reference, is_malformed_reference, unpinned_url_error,
+    url_host_is_pinned,
+};
 use crate::plain::{Candidate, Choices, ValueShape};
 use crate::reveal::{ask_yes_no, confirm_reveal, controlling_terminal};
 use crate::storage::{DotenvSource, open_vault, read_dotenv_file};
@@ -57,6 +61,8 @@ impl Classification {
 /// Why an assignment was classified as a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretSignal {
+    /// A value beginning with the ghost prefix that fails placeholder validation.
+    MalformedPlaceholder,
     /// The value starts with a known credential format (`sk_live_`, `ghp_`, `AKIA`, a PEM header).
     ValueFormat,
     /// The value is a URL with an embedded password (`scheme://user:pass@host`).
@@ -73,6 +79,7 @@ pub enum SecretSignal {
 impl SecretSignal {
     pub fn label(self) -> &'static str {
         match self {
+            Self::MalformedPlaceholder => "malformed ghost placeholder",
             Self::ValueFormat => "known credential format",
             Self::UrlCredentials => "URL with password",
             Self::HighEntropy => "random-looking value",
@@ -334,6 +341,9 @@ fn is_locale_or_zone(value: &str) -> bool {
 
 /// Classifies one plaintext `key=value` assignment with the smart default [`RULES`].
 pub fn classify(key: &str, value: &str) -> Classification {
+    if value.trim_start().starts_with(GHOST_PLACEHOLDER_PREFIX) && !is_valid_placeholder(value) {
+        return Classification::Secret(SecretSignal::MalformedPlaceholder);
+    }
     let upper_key = key.to_ascii_uppercase();
     RULES
         .iter()
@@ -729,6 +739,10 @@ pub enum KeepReason {
     Secret(SecretSignal),
     /// `--config`: the placeholder has no vault value to classify or restore.
     MissingInVault,
+    /// `--config`: the vault value is neither this URL nor its password.
+    NotAUrl,
+    /// `--config`: the vault value is the password, and no host scope covers the URL's host.
+    UnpinnedHost,
     /// `KEY ...`: not one of the named keys.
     NotNamed,
 }
@@ -739,6 +753,8 @@ impl KeepReason {
             Self::Secret(SecretSignal::NotConfirmed) => SecretSignal::NotConfirmed.label().into(),
             Self::Secret(signal) => format!("secret, {}", signal.label()),
             Self::MissingInVault => "missing in vault".to_owned(),
+            Self::NotAUrl => "vault value is not a matching URL".to_owned(),
+            Self::UnpinnedHost => "no host scope covers this URL".to_owned(),
             Self::NotNamed => "not named".to_owned(),
         }
     }
@@ -1232,6 +1248,11 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
 
     let selection = UnghostSelection::from_args(&args.keys, args.config, args.allow_secret)?;
 
+    let host_scopes = || {
+        let (policy, _) = crate::storage::load_policy_engine(None, data_dir)?;
+        Ok(policy.secret_scopes().clone())
+    };
+
     if args.dry_run {
         let raw = read_env_file(
             &args.path,
@@ -1241,12 +1262,13 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
         let vault = crate::storage::open_vault_readonly(data_dir)?;
         let choices = Choices::load_or_warn(data_dir, &args.path);
         let plan =
-            plan_unghost_dotenv(&raw, &selection, vault.as_ref(), &choices).with_context(|| {
-                format!(
-                    "cannot unghost {} (no files were modified)",
-                    args.path.display()
-                )
-            })?;
+            plan_unghost_dotenv_scoped(&raw, &selection, vault.as_ref(), &choices, &host_scopes)
+                .with_context(|| {
+                    format!(
+                        "cannot unghost {} (no files were modified)",
+                        args.path.display()
+                    )
+                })?;
         print_unghost_report(&args.path, &plan.actions, true);
         return Ok(());
     }
@@ -1263,8 +1285,8 @@ fn cmd_env_unghost(data_dir: &Path, args: EnvUnghostArgs) -> Result<()> {
     // Unghost only reads the vault; the vault keeps every value it restores.
     let vault = crate::storage::open_vault_readonly(data_dir)?;
     let choices = Choices::load_or_warn(data_dir, &args.path);
-    let plan =
-        plan_unghost_dotenv(&raw, &selection, vault.as_ref(), &choices).with_context(|| {
+    let plan = plan_unghost_dotenv_scoped(&raw, &selection, vault.as_ref(), &choices, &host_scopes)
+        .with_context(|| {
             format!(
                 "cannot unghost {} (no files were modified)",
                 args.path.display()
@@ -1342,7 +1364,7 @@ fn cmd_env_plain(data_dir: &Path, args: EnvPlainArgs) -> Result<()> {
     let mut ghosted = Vec::new();
     for entry in entries.iter().filter(|e| names.contains(&e.key)) {
         let key = entry.key.as_str();
-        let (value, class) = match ghost_placeholder(entry.value.expose()) {
+        let (value, class) = match ghost_reference(entry.value.expose()) {
             Some(placeholder) => {
                 if vault.is_none() {
                     vault = Some(crate::storage::open_vault_readonly(data_dir)?);
@@ -1351,10 +1373,19 @@ fn cmd_env_plain(data_dir: &Path, args: EnvPlainArgs) -> Result<()> {
                 let real = vault.get(&placeholder).with_context(|| {
                     format!("cannot read the value behind {key} ({placeholder})")
                 })?;
+                // Judge what `env unghost` would write: inside a hand-written URL the vault
+                // value may be only the password.
+                let Some(restored) = expand_reference(entry.value.expose(), &real) else {
+                    return Err(Hint::new(
+                        format!("the vault value cannot replace the URL for {key} ({placeholder})"),
+                        "nothing was changed",
+                    )
+                    .into());
+                };
                 let class = match classify_ghosted_entry(
                     key,
                     &placeholder,
-                    real.expose(),
+                    restored.expose(),
                     &Choices::default(),
                 ) {
                     Ok(signal) => Classification::Config(signal),
@@ -1362,7 +1393,7 @@ fn cmd_env_plain(data_dir: &Path, args: EnvPlainArgs) -> Result<()> {
                     Err(signal) => Classification::Secret(signal),
                 };
                 ghosted.push(key);
-                (real, class)
+                (restored, class)
             }
             None => (entry.value.clone(), classify(key, entry.value.expose())),
         };
@@ -1516,15 +1547,6 @@ fn read_env_file(path: &Path, hint: &str) -> Result<Zeroizing<String>> {
     read_dotenv_file(file, path, DotenvSource::RegularFile)
 }
 
-/// The placeholder a value already refers to, bare or inside a ghost Postgres DSN.
-fn ghost_placeholder(value: &str) -> Option<String> {
-    if is_valid_placeholder(value) {
-        Some(value.to_owned())
-    } else {
-        extract_ghost_pg_placeholder(value)
-    }
-}
-
 /// Assignments `filter` cannot decide without asking, one per key.
 fn unanswered(
     content: &str,
@@ -1534,7 +1556,7 @@ fn unanswered(
 ) -> Result<Vec<Candidate>> {
     let mut undecided: Vec<Candidate> = Vec::new();
     rewrite_assignments(content, |Assignment { key, value, .. }| {
-        if ghost_placeholder(value.expose()).is_none()
+        if ghost_reference(value.expose()).is_none()
             && filter.needs_answer(key, value.expose(), choices)
         {
             undecided.retain(|c| c.key != key);
@@ -1572,18 +1594,10 @@ pub fn plan_ghost_dotenv(
          }| {
             present_keys.insert(key);
 
-            if is_valid_placeholder(value.expose()) {
+            if let Some(placeholder) = ghost_reference(value.expose()) {
                 actions.push(GhostLineAction::AlreadyGhosted {
                     key: key.to_owned(),
-                    placeholder: value.expose().to_owned(),
-                });
-                return Ok(None);
-            }
-
-            if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
-                actions.push(GhostLineAction::AlreadyGhosted {
-                    key: key.to_owned(),
-                    placeholder: pg_placeholder,
+                    placeholder,
                 });
                 return Ok(None);
             }
@@ -1594,6 +1608,17 @@ pub fn plan_ghost_dotenv(
                     reason,
                 });
                 return Ok(None);
+            }
+
+            // Storing it would hide the typo behind a valid placeholder that holds the typo.
+            if is_malformed_reference(value.expose()) {
+                return Err(Hint::new(
+                    format!(
+                        "{key} at line {line_no} looks like a HYP_GHOST_* placeholder but is not a valid one"
+                    ),
+                    format!("fix the placeholder name, or leave the line alone with --skip {key}"),
+                )
+                .into());
             }
 
             let placeholder = env_key_to_ghost_placeholder(key).with_context(|| {
@@ -1611,9 +1636,7 @@ pub fn plan_ghost_dotenv(
             } else {
                 secrets_to_store.push((placeholder.clone(), value.clone()));
             }
-            let rewritten_val = if let Some(pg_dsn) = parse_postgres_dsn(value.expose())
-                && !is_ghost_postgres_dsn(value.expose())
-            {
+            let rewritten_val = if let Some(pg_dsn) = parse_postgres_dsn(value.expose()) {
                 build_ghost_postgres_dsn(&placeholder, DEFAULT_PG_PROXY_PORT, &pg_dsn.database)
             } else {
                 placeholder.clone()
@@ -1651,10 +1674,24 @@ pub fn plan_unghost_dotenv(
     vault: &dyn SecretVault,
     choices: &Choices,
 ) -> Result<UnghostPlan> {
+    plan_unghost_dotenv_scoped(content, selection, vault, choices, &|| Ok(BTreeMap::new()))
+}
+
+/// [`plan_unghost_dotenv`] with the policy's host scopes, which a password-only vault value needs
+/// before it goes into a URL written in the file. `host_scopes` is only called for such a line.
+pub fn plan_unghost_dotenv_scoped(
+    content: &str,
+    selection: &UnghostSelection,
+    vault: &dyn SecretVault,
+    choices: &Choices,
+    host_scopes: &dyn Fn() -> Result<BTreeMap<String, SecretScopeConfig>>,
+) -> Result<UnghostPlan> {
     let mut actions: Vec<UnghostLineAction> = Vec::new();
     let mut present_keys: HashSet<&str> = HashSet::new();
     let mut missing: Vec<(String, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut unusable: Vec<String> = Vec::new();
+    let mut unpinned: Vec<(String, String)> = Vec::new();
 
     let rewrite = rewrite_assignments(content, |Assignment { key, value, .. }| {
         present_keys.insert(key);
@@ -1663,11 +1700,7 @@ pub fn plan_unghost_dotenv(
             UnghostSelection::Keys { keys, .. } => Some(keys.contains(key)),
         };
 
-        let placeholder = if is_valid_placeholder(value.expose()) {
-            value.expose().to_owned()
-        } else if let Some(pg_placeholder) = extract_ghost_pg_placeholder(value.expose()) {
-            pg_placeholder
-        } else {
+        let Some(placeholder) = ghost_reference(value.expose()) else {
             if named == Some(true) {
                 actions.push(UnghostLineAction::AlreadyPlaintext {
                     key: key.to_owned(),
@@ -1704,7 +1737,32 @@ pub fn plan_unghost_dotenv(
             }
         };
 
-        let effective_class = classify_ghosted_entry(key, &placeholder, real.expose(), choices);
+        let Some(restored) = expand_reference(value.expose(), &real) else {
+            if named.is_some() {
+                unusable.push(format!("{key} ({placeholder})"));
+            } else {
+                actions.push(UnghostLineAction::Kept {
+                    key: key.to_owned(),
+                    placeholder,
+                    reason: KeepReason::NotAUrl,
+                });
+            }
+            return Ok(None);
+        };
+        let fills_password = !is_valid_placeholder(value.expose()) && restored != real;
+        if fills_password && !url_host_is_pinned(&placeholder, value.expose(), &host_scopes()?) {
+            if named.is_some() {
+                unpinned.push((key.to_owned(), placeholder));
+            } else {
+                actions.push(UnghostLineAction::Kept {
+                    key: key.to_owned(),
+                    placeholder,
+                    reason: KeepReason::UnpinnedHost,
+                });
+            }
+            return Ok(None);
+        }
+        let effective_class = classify_ghosted_entry(key, &placeholder, restored.expose(), choices);
 
         match (effective_class, selection) {
             (Ok(signal), _) => {
@@ -1713,7 +1771,7 @@ pub fn plan_unghost_dotenv(
                     placeholder,
                     signal,
                 });
-                Ok(Some(real))
+                Ok(Some(restored))
             }
             (Err(signal), UnghostSelection::Config) => {
                 actions.push(UnghostLineAction::Kept {
@@ -1734,7 +1792,7 @@ pub fn plan_unghost_dotenv(
                     placeholder,
                     signal,
                 });
-                Ok(Some(real))
+                Ok(Some(restored))
             }
             (
                 Err(signal),
@@ -1766,6 +1824,19 @@ pub fn plan_unghost_dotenv(
             format!("store the real value first with {}", commands.join(", ")),
         )
         .into());
+    }
+    if !unusable.is_empty() {
+        return Err(Hint::new(
+            format!(
+                "the vault value cannot replace the URL for: {}",
+                unusable.join(", ")
+            ),
+            "store the whole connection URL with `hyp secret set`, or edit the line by hand",
+        )
+        .into());
+    }
+    if !unpinned.is_empty() {
+        return Err(unpinned_url_error(&unpinned).into());
     }
     if !refused.is_empty() {
         return Err(Hint::new(
@@ -1810,6 +1881,55 @@ fn ensure_named_keys_present(
     .into())
 }
 
+/// One physical assignment, without any vault access or raw value.
+pub(crate) struct DotenvLine {
+    pub key: String,
+    pub line: usize,
+    /// A later assignment to the same key wins (set by [`crate::dotenv::scan_assignments`]).
+    pub overridden: bool,
+    pub kind: DotenvLineKind,
+}
+
+pub(crate) enum DotenvLineKind {
+    /// Refers to a validated placeholder.
+    Ghosted(String),
+    Plaintext(Classification),
+}
+
+/// Inspects every non-empty assignment, including earlier assignments to duplicate keys.
+/// `choices` only turns suggested or unrecognized values into confirmed config.
+pub(crate) fn inspect_dotenv_lines(content: &str, choices: &Choices) -> Result<Vec<DotenvLine>> {
+    let mut lines = Vec::new();
+    rewrite_assignments(
+        content,
+        |Assignment {
+             line_no,
+             key,
+             value,
+         }| {
+            let raw = value.expose();
+            let value = raw.trim();
+            if !value.is_empty() {
+                lines.push(DotenvLine {
+                    key: key.to_owned(),
+                    line: line_no,
+                    overridden: false,
+                    kind: match ghost_reference(value) {
+                        Some(placeholder) => DotenvLineKind::Ghosted(placeholder),
+                        // A secret verdict on the trimmed value is never overridden.
+                        None => DotenvLineKind::Plaintext(match classify(key, value) {
+                            class @ Classification::Secret(_) => class,
+                            _ => classify_confirmed(key, raw, choices),
+                        }),
+                    },
+                });
+            }
+            Ok(None)
+        },
+    )?;
+    Ok(lines)
+}
+
 /// Inspects every non-empty assignment line in a `.env` file against `vault`.
 ///
 /// Reports every line (including overridden duplicate assignments) so plaintext secrets earlier
@@ -1820,64 +1940,46 @@ pub fn inspect_dotenv_status(
     vault: &dyn SecretVault,
     choices: &Choices,
 ) -> Result<Vec<EnvKeyStatus>> {
-    let mut statuses: Vec<EnvKeyStatus> = Vec::new();
-
-    rewrite_assignments(content, |Assignment { key, value, .. }| {
-        let ghost_placeholder = if is_valid_placeholder(value.expose()) {
-            Some(value.expose().to_owned())
-        } else {
-            extract_ghost_pg_placeholder(value.expose())
-        };
-        let status = if let Some(placeholder) = ghost_placeholder {
-            match vault.get(&placeholder) {
-                Ok(real) => match classify_ghosted_entry(key, &placeholder, real.expose(), choices)
-                {
-                    Ok(signal) => EnvKeyStatus::GhostedConfig {
-                        key: key.to_owned(),
-                        placeholder,
-                        signal,
-                    },
-                    Err(_) => EnvKeyStatus::GhostedReady {
-                        key: key.to_owned(),
-                        placeholder,
-                    },
+    inspect_dotenv_lines(content, choices)?
+        .into_iter()
+        .map(|DotenvLine { key, kind, .. }| {
+            Ok(match kind {
+                DotenvLineKind::Ghosted(placeholder) => match vault.get(&placeholder) {
+                    Ok(real) => {
+                        match classify_ghosted_entry(&key, &placeholder, real.expose(), choices) {
+                            Ok(signal) => EnvKeyStatus::GhostedConfig {
+                                key,
+                                placeholder,
+                                signal,
+                            },
+                            Err(_) => EnvKeyStatus::GhostedReady { key, placeholder },
+                        }
+                    }
+                    Err(VaultError::NotFound { .. }) => {
+                        EnvKeyStatus::GhostedMissing { key, placeholder }
+                    }
+                    Err(VaultError::Expired { .. }) => {
+                        EnvKeyStatus::GhostedExpired { key, placeholder }
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("failed to read {placeholder} from the vault")
+                        });
+                    }
                 },
-                Err(VaultError::NotFound { .. }) => EnvKeyStatus::GhostedMissing {
-                    key: key.to_owned(),
-                    placeholder,
-                },
-                Err(VaultError::Expired { .. }) => EnvKeyStatus::GhostedExpired {
-                    key: key.to_owned(),
-                    placeholder,
-                },
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed to read {placeholder} from the vault"));
+                DotenvLineKind::Plaintext(Classification::Secret(signal)) => {
+                    EnvKeyStatus::PlaintextExposed { key, signal }
                 }
-            }
-        } else {
-            match classify_confirmed(key, value.expose(), choices) {
-                Classification::Suggested(_) => EnvKeyStatus::Suggested {
-                    key: key.to_owned(),
-                },
-                Classification::Secret(signal) => EnvKeyStatus::PlaintextExposed {
-                    key: key.to_owned(),
-                    signal,
-                },
-                Classification::Config(signal) => EnvKeyStatus::Config {
-                    key: key.to_owned(),
-                    signal,
-                },
-                Classification::Unknown => EnvKeyStatus::Unknown {
-                    key: key.to_owned(),
-                },
-            }
-        };
-        statuses.push(status);
-        Ok(None)
-    })?;
-
-    Ok(statuses)
+                DotenvLineKind::Plaintext(Classification::Config(signal)) => {
+                    EnvKeyStatus::Config { key, signal }
+                }
+                DotenvLineKind::Plaintext(Classification::Suggested(_)) => {
+                    EnvKeyStatus::Suggested { key }
+                }
+                DotenvLineKind::Plaintext(Classification::Unknown) => EnvKeyStatus::Unknown { key },
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------

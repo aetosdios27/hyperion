@@ -3,14 +3,22 @@
 //! Everything printed from here is a variable name, a `HYP_GHOST_*` name or `file:line`,
 //! never a value.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hyperion_core::{
-    EnvFileError, SecretVault, VaultError, extract_ghost_pg_placeholder, is_valid_placeholder,
+    EnvFileError, GHOST_PLACEHOLDER_PREFIX, SecretScopeConfig, SecretValue, SecretVault,
+    VaultError, extract_ghost_pg_placeholder, host_matches_pattern, is_valid_placeholder,
+    parse_dotenv_entries, parse_postgres_dsn, parse_redis_dsn,
 };
+use zeroize::Zeroizing;
 
+use crate::env_cmd::{DotenvLine, inspect_dotenv_lines};
+use crate::plain::Choices;
 use crate::storage::{DEFAULT_DOTENV_FILENAME, LOCAL_DOTENV_FILENAME};
 use crate::term;
 
@@ -84,13 +92,272 @@ fn shell_word(path: &Path) -> String {
     }
 }
 
-/// The placeholder a `.env` value refers to: a bare `HYP_GHOST_*` or a ghost Postgres DSN.
+/// The placeholder a `.env` value refers to: a bare `HYP_GHOST_*`, or one used as the password
+/// of a Postgres or Redis URL. Only validated names are returned, so a malformed value is never
+/// echoed back.
 pub fn ghost_reference(value: &str) -> Option<String> {
     if is_valid_placeholder(value) {
-        Some(value.to_owned())
-    } else {
-        extract_ghost_pg_placeholder(value)
+        return Some(value.to_owned());
     }
+    if let Some(dsn) = parse_postgres_dsn(value) {
+        return is_valid_placeholder(&dsn.password).then(|| dsn.password.to_string());
+    }
+    let password = parse_redis_dsn(value)?.password?;
+    is_valid_placeholder(&password).then(|| password.to_string())
+}
+
+/// True when `value` was meant to refer to a secret (bare, or as a database URL password) but
+/// is not a valid placeholder.
+pub(crate) fn is_malformed_reference(value: &str) -> bool {
+    let malformed = |text: &str| {
+        text.trim_start().starts_with(GHOST_PLACEHOLDER_PREFIX) && !is_valid_placeholder(text)
+    };
+    if malformed(value) {
+        return true;
+    }
+    if let Some(dsn) = parse_postgres_dsn(value) {
+        return malformed(&dsn.password);
+    }
+    parse_redis_dsn(value)
+        .and_then(|dsn| dsn.password)
+        .is_some_and(|password| malformed(&password))
+}
+
+/// Env var name to the database URL a user wrote around a placeholder, such as
+/// `redis://:HYP_GHOST_REDIS@cache.internal`. Hyperion's own loopback DSN is not one: it stands
+/// for a whole stored URL.
+pub(crate) type UrlTemplates = BTreeMap<String, String>;
+
+pub(crate) fn is_url_template(value: &str) -> bool {
+    !is_valid_placeholder(value)
+        && extract_ghost_pg_placeholder(value).is_none()
+        && ghost_reference(value).is_some()
+}
+
+/// The value the `.env` text `reference` stands for, given what the vault holds for its
+/// placeholder.
+///
+/// A bare placeholder, or a URL whose vault value is a URL of the same kind, stands for the
+/// vault value. In a hand-written URL any other value is the password, and only the password is
+/// replaced. `None` when neither reading is safe: a URL is never replaced by a bare password,
+/// and a URL of another kind is never sent as one.
+pub(crate) fn expand_reference(reference: &str, secret: &SecretValue) -> Option<SecretValue> {
+    if is_valid_placeholder(reference) {
+        return Some(secret.clone());
+    }
+    let same_kind = if parse_postgres_dsn(reference).is_some() {
+        parse_postgres_dsn(secret.expose()).is_some()
+    } else {
+        parse_redis_dsn(secret.expose()).is_some()
+    };
+    if same_kind {
+        return Some(secret.clone());
+    }
+    if !is_url_template(reference) || has_url_scheme(secret.expose()) {
+        return None;
+    }
+    fill_password(reference, secret.expose())
+}
+
+fn has_url_scheme(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    })
+}
+
+/// `url` with its password component replaced by `password`, percent-encoded.
+fn fill_password(url: &str, password: &str) -> Option<SecretValue> {
+    let start = url.find("://")? + 3;
+    let end = url[start..]
+        .find(['/', '?'])
+        .map_or(url.len(), |len| start + len);
+    let at = url[start..end].rfind('@')?;
+    let colon = url[start..start + at].find(':')?;
+    // Sized up front so growing never leaves an unwiped copy behind.
+    let mut filled = Zeroizing::new(String::with_capacity(url.len() + 3 * password.len()));
+    filled.push_str(&url[..=start + colon]);
+    for byte in password.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            filled.push(char::from(byte));
+        } else {
+            filled.push('%');
+            for nibble in [byte >> 4, byte & 0x0f] {
+                filled.extend(
+                    char::from_digit(u32::from(nibble), 16).map(|c| c.to_ascii_uppercase()),
+                );
+            }
+        }
+    }
+    filled.push_str(&url[start + at..]);
+    Some(SecretValue::new(std::mem::take(&mut *filled)))
+}
+
+/// Query parameters that never change where a client connects. libpq lets `host`, `hostaddr`,
+/// `port` and `service` override the URL, so anything not listed here is refused.
+const SAME_DESTINATION_PARAMS: &[&str] = &[
+    "application_name",
+    "connect_timeout",
+    "connection_limit",
+    "db",
+    "family",
+    "max_connection_lifetime",
+    "max_idle_connection_lifetime",
+    "pgbouncer",
+    "pool_timeout",
+    "schema",
+    "socket_timeout",
+    "sslmode",
+    "statement_cache_size",
+];
+
+/// Whether `[secrets.<NAME>] hosts` covers the destination of `template`, a hand-written database
+/// URL about to receive a password from the vault. The `.env` file picks that destination, so an
+/// unscoped secret, or a URL a client could read as pointing elsewhere (a host list, `?host=`),
+/// is refused.
+pub(crate) fn url_host_is_pinned(
+    placeholder: &str,
+    template: &str,
+    scopes: &BTreeMap<String, SecretScopeConfig>,
+) -> bool {
+    let Some(scope) = scopes.get(placeholder) else {
+        return false;
+    };
+    let Some(host) = parse_postgres_dsn(template)
+        .map(|dsn| dsn.host)
+        .or_else(|| parse_redis_dsn(template).map(|dsn| dsn.host))
+    else {
+        return false;
+    };
+    let single_host = host.parse::<Ipv6Addr>().is_ok()
+        || host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    let same_destination = template.split_once('?').is_none_or(|(_, query)| {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .all(|pair| {
+                let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+                SAME_DESTINATION_PARAMS.contains(&key)
+            })
+    });
+    single_host
+        && same_destination
+        && scope
+            .hosts
+            .iter()
+            .any(|pattern| host_matches_pattern(&host, pattern))
+}
+
+/// The refusal for password-only secrets whose URL is not pinned; `refused` holds
+/// `(env var, placeholder)` pairs.
+pub(crate) fn unpinned_url_error(refused: &[(String, String)]) -> term::Hint {
+    let listed: Vec<String> = refused
+        .iter()
+        .map(|(var, placeholder)| format!("{var} ({placeholder})"))
+        .collect();
+    let fixes: Vec<String> = refused
+        .iter()
+        .map(|(var, placeholder)| {
+            let name = term::ghost_name(placeholder);
+            format!(
+                "for {var}, store the whole URL with `hyp secret set {name}` and write \
+                 {var}={placeholder}, or add `[secrets.{name}] hosts = [\"<host>\"]` for its \
+                 host to hyperion.toml"
+            )
+        })
+        .collect();
+    term::Hint::new(
+        format!(
+            "refusing to put a vault password into a URL from .env: {}. The vault holds only the \
+             password, and no host scope covers where that URL points",
+            listed.join(", ")
+        ),
+        fixes.join("; "),
+    )
+}
+
+/// One Ghost database listener: its placeholder, and the URL to fill when the vault holds only
+/// that URL's password.
+pub(crate) type DbGrant = (String, Option<String>);
+
+/// The database URL an env binding connects to, and the listener it needs.
+pub(crate) fn db_url(
+    env_var: &str,
+    placeholder: &str,
+    vault: &dyn SecretVault,
+    templates: &UrlTemplates,
+) -> Option<(DbGrant, SecretValue)> {
+    let secret = vault.get(placeholder).ok()?;
+    let template = templates.get(env_var);
+    let url = match template {
+        Some(template) => expand_reference(template, &secret)?,
+        None => secret.clone(),
+    };
+    let template = template.filter(|_| url != secret).cloned();
+    Some(((placeholder.to_owned(), template), url))
+}
+
+/// The vault as the listener for `grant` sees it. Every read goes to the real vault, so expiry
+/// and removal still apply, and the placeholder keeps its name and so its host scope.
+pub(crate) fn grant_vault(vault: &Arc<dyn SecretVault>, grant: &DbGrant) -> Arc<dyn SecretVault> {
+    match grant {
+        (placeholder, Some(template)) => Arc::new(UrlTemplateVault {
+            inner: Arc::clone(vault),
+            placeholder: placeholder.clone(),
+            template: template.clone(),
+        }),
+        (_, None) => Arc::clone(vault),
+    }
+}
+
+struct UrlTemplateVault {
+    inner: Arc<dyn SecretVault>,
+    placeholder: String,
+    template: String,
+}
+
+impl SecretVault for UrlTemplateVault {
+    fn get(&self, placeholder: &str) -> Result<SecretValue, VaultError> {
+        let secret = self.inner.get(placeholder)?;
+        if placeholder != self.placeholder {
+            return Ok(secret);
+        }
+        expand_reference(&self.template, &secret)
+            .ok_or_else(|| VaultError::NotFound(placeholder.to_owned()))
+    }
+
+    fn set(&self, placeholder: &str, value: SecretValue) -> Result<(), VaultError> {
+        self.inner.set(placeholder, value)
+    }
+
+    fn remove(&self, placeholder: &str) -> Result<bool, VaultError> {
+        self.inner.remove(placeholder)
+    }
+
+    fn list(&self) -> Result<Vec<String>, VaultError> {
+        self.inner.list()
+    }
+}
+
+/// Every assignment in `file`, including ones a later line overrides, or `file:line: reason`
+/// for the first parse error.
+pub(crate) fn scan_assignments(file: &Path, content: &str) -> Result<Vec<DotenvLine>, String> {
+    let effective: HashSet<usize> = parse_dotenv_entries(content)
+        .map_err(|err| describe_parse_error(file, &err))?
+        .iter()
+        .map(|entry| entry.line)
+        .collect();
+    // Hypi and doctor only act on secret verdicts, which no confirmation changes.
+    let mut lines = inspect_dotenv_lines(content, &Choices::default())
+        .map_err(|err| format!("{}: {err}", file.display()))?;
+    for line in &mut lines {
+        line.overridden = !effective.contains(&line.line);
+    }
+    Ok(lines)
 }
 
 /// A line in a `.env` file.

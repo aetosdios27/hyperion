@@ -130,6 +130,7 @@ pub async fn cmd_gateway(data_dir: &Path, args: GatewayArgs, verbose: bool) -> R
         gateway: true,
         pg_grants: std::collections::BTreeSet::new(),
         redis_grants: std::collections::BTreeSet::new(),
+        url_fills: Vec::new(),
         aws: None,
     })
     .await?;

@@ -18,14 +18,14 @@ use anstyle::{Color, RgbColor, Style};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use hyperion_core::{GHOST_PLACEHOLDER_PREFIX, parse_dotenv_entries};
+use hyperion_core::GHOST_PLACEHOLDER_PREFIX;
 use zeroize::Zeroizing;
 
 use crate::dotenv::{
-    LookupFailure, SourceLine, VarProblem, auto_dotenv, describe_parse_error, ghost_reference,
-    lookup_failure, run_prefix, variant_dotenvs,
+    LookupFailure, SourceLine, VarProblem, auto_dotenv, lookup_failure, run_prefix,
+    scan_assignments, variant_dotenvs,
 };
-use crate::env_cmd::classify;
+use crate::env_cmd::DotenvLineKind;
 use crate::storage::{open_vault_readonly, resolve_data_dir};
 use crate::term::{BOLD, DIM, GHOST, WARN_BOLD, paint};
 
@@ -659,9 +659,7 @@ pub fn inspect_folder_state(cwd: &Path, data_dir: &Path) -> FolderState {
 
     let entries = read_bounded_zeroizing(&cwd.join(&file), MAX_DOTENV_SCAN_BYTES)
         .map_err(|err| format!("{}: {err}", file.display()))
-        .and_then(|raw| {
-            parse_dotenv_entries(&raw).map_err(|err| describe_parse_error(&file, &err))
-        });
+        .and_then(|raw| scan_assignments(&file, &raw));
     let entries = match entries {
         Ok(entries) => entries,
         Err(reason) => return FolderState::BrokenDotenv { file, reason },
@@ -671,30 +669,34 @@ pub fn inspect_folder_state(cwd: &Path, data_dir: &Path) -> FolderState {
     let mut problems = Vec::new();
     let mut present_count = 0usize;
 
-    for entry in &entries {
-        let v = entry.value.expose().trim();
-        if v.is_empty() {
-            continue;
-        }
-        if let Some(placeholder) = ghost_reference(v) {
-            let failure = match &vault {
-                Ok(vault) => lookup_failure(vault.as_ref(), &placeholder),
-                Err(reason) => Some(LookupFailure::Unreadable(reason.clone())),
-            };
-            match failure {
-                None => present_count += 1,
-                Some(failure) => problems.push(VarProblem {
-                    key: entry.key.clone(),
-                    source: Some(SourceLine {
-                        file: file.clone(),
-                        line: entry.line,
+    for entry in entries {
+        match entry.kind {
+            // Only the assignment that wins at launch needs its secret to resolve.
+            DotenvLineKind::Ghosted(_) if entry.overridden => {}
+            DotenvLineKind::Ghosted(placeholder) => {
+                let failure = match &vault {
+                    Ok(vault) => lookup_failure(vault.as_ref(), &placeholder),
+                    Err(reason) => Some(LookupFailure::Unreadable(reason.clone())),
+                };
+                match failure {
+                    None => present_count += 1,
+                    Some(failure) => problems.push(VarProblem {
+                        key: entry.key,
+                        source: Some(SourceLine {
+                            file: file.clone(),
+                            line: entry.line,
+                        }),
+                        placeholder,
+                        failure,
                     }),
-                    placeholder,
-                    failure,
-                }),
+                }
             }
-        } else if classify(&entry.key, v).is_secret() {
-            exposed_keys.push(entry.key.clone());
+            DotenvLineKind::Plaintext(class) if class.is_secret() => {
+                if !exposed_keys.contains(&entry.key) {
+                    exposed_keys.push(entry.key);
+                }
+            }
+            DotenvLineKind::Plaintext(_) => {}
         }
     }
 
@@ -1043,6 +1045,64 @@ mod tests {
                     .to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn detects_postgres_and_redis_uri_placeholders() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            concat!(
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL@127.0.0.1:5432/db\n",
+                "REDIS_URL=redis://:HYP_GHOST_REDIS_URL@127.0.0.1:6379/0\n",
+            ),
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(
+                state,
+                FolderState::UnresolvedSecrets { .. } | FolderState::Protected { .. }
+            ),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn reports_plaintext_duplicate_even_when_last_assignment_is_ghosted() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            "API_KEY=real_secret\nAPI_KEY=HYP_GHOST_API_KEY\n",
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(&state, FolderState::ExposedSecrets { exposed_keys, .. } if exposed_keys == &["API_KEY"]),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn reports_only_env_key_for_malformed_placeholders() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(".env"),
+            concat!(
+                "FOO=HYP_GHOST_FOO secret_tail\n",
+                "DATABASE_URL=postgres://hyp:HYP_GHOST_DATABASE_URL%20secret_tail@127.0.0.1:5432/db\n",
+            ),
+        )
+        .expect("write .env");
+
+        let state = inspect_folder_state(tmp.path(), &tmp.path().join("home"));
+        assert!(
+            matches!(&state, FolderState::ExposedSecrets { exposed_keys, .. } if exposed_keys == &["FOO", "DATABASE_URL"]),
+            "{state:?}"
+        );
+        assert!(!format!("{state:?}").contains("secret_tail"));
     }
 
     #[test]

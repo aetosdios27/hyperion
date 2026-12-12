@@ -21,7 +21,7 @@ use clap::CommandFactory;
 use hyperion_core::{
     AuditLedger, DEFAULT_CONTROL_ADDR, DEFAULT_PROXY_ADDR, GHOST_PLACEHOLDER_PREFIX, LedgerError,
     NOTIFY_SIGNING_SECRET_KEY, PolicyEngine, PolicyError, SecretExpiryStore, is_secret_expired,
-    parse_config_toml, parse_dotenv_entries,
+    parse_config_toml,
 };
 use hyperion_proxy::{CA_BUNDLE_FILENAME, CA_CERT_FILENAME, CA_KEY_FILENAME, LocalCa};
 use serde::Serialize;
@@ -30,10 +30,10 @@ use zeroize::Zeroizing;
 
 use crate::cli::{Cli, CompletionArgs, DoctorArgs, HookArgs, StatusArgs, VersionArgs};
 use crate::dotenv::{
-    LookupFailure, SourceLine, VarProblem, auto_dotenv, describe_parse_error, ghost_reference,
-    lookup_failure, variant_dotenvs,
+    LookupFailure, SourceLine, VarProblem, auto_dotenv, lookup_failure, scan_assignments,
+    variant_dotenvs,
 };
-use crate::env_cmd::classify;
+use crate::env_cmd::DotenvLineKind;
 use crate::hook_cmd::{HookShell, render_hook_script};
 use crate::hydrate_cmd::SECRET_EXPIRIES_FILENAME;
 use crate::popup::{ApprovalSurface, ResolvedSurface, SurfaceContext, resolve_surface};
@@ -1443,24 +1443,23 @@ fn check_dotenv_files(data_dir: &Path, dir: &Path) -> Vec<DoctorCheck> {
 fn scan_dotenv(dir: &Path, name: &str) -> Result<ScannedDotenv, String> {
     let raw = read_bounded_zeroizing_string(&dir.join(name), MAX_DOTENV_READ_BYTES)
         .map_err(|err| format!("could not read ./{name}: {err}"))?;
-    let entries = parse_dotenv_entries(&raw).map_err(|err| {
-        format!(
-            "could not parse ./{name}: {}",
-            describe_parse_error(Path::new(name), &err)
-        )
-    })?;
+    let entries = scan_assignments(Path::new(name), &raw)
+        .map_err(|reason| format!("could not parse ./{name}: {reason}"))?;
     let mut file = ScannedDotenv {
         name: name.to_owned(),
         exposed: Vec::new(),
         refs: Vec::new(),
     };
     for entry in entries {
-        let value = entry.value.expose().trim();
-        if let Some(placeholder) = ghost_reference(value) {
-            file.refs.push((entry.key, entry.line, placeholder));
-        } else if !value.is_empty() && classify(&entry.key, value).is_secret() {
-            file.exposed
-                .push(format!("{} ({name}:{})", entry.key, entry.line));
+        match entry.kind {
+            DotenvLineKind::Ghosted(placeholder) if !entry.overridden => {
+                file.refs.push((entry.key, entry.line, placeholder));
+            }
+            DotenvLineKind::Plaintext(class) if class.is_secret() => {
+                file.exposed
+                    .push(format!("{} ({name}:{})", entry.key, entry.line));
+            }
+            DotenvLineKind::Ghosted(_) | DotenvLineKind::Plaintext(_) => {}
         }
     }
     Ok(file)

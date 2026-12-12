@@ -20,6 +20,17 @@ hyp psql "$(grep -o 'postgres://[^ ]*' .env)"
 hyp sh -c 'exec psql "$DATABASE_URL"'
 ```
 
+You can also write the URL yourself with a placeholder as the password (`postgres://app:HYP_GHOST_DB_PASS@db.example.com/app`, or the same for Redis). If the vault holds a whole URL under that name, it is used and the host in `.env` is ignored.
+
+If the vault holds only the password, the host comes from `.env`, which anything that can edit the file can change. `hyp run` and `hyp env unghost` refuse to fill the password in unless your policy pins that secret to the host:
+
+```toml
+[secrets.DB_PASS]
+hosts = ["db.example.com"]
+```
+
+A URL with a host list or a query parameter that can redirect the client (`host`, `hostaddr`, `port`, `service`, or any other unlisted one) is refused too. A scope pins the host only, not the port or TLS: on a host where others can listen, such as `localhost` or a broad wildcard, store the whole URL instead (`hyp secret set DB_PASS`, then `DATABASE_URL=HYP_GHOST_DB_PASS`).
+
 The run must load the `.env` (or `--secret`) that holds the URL. In arguments only the user, password, host and port change. Other local users can read process arguments, so on a shared machine prefer the environment variable.
 
 Client options in your stored URL (`schema`, `connection_limit`, `pool_timeout`, `connect_timeout`, `socket_timeout`, `pgbouncer`, `statement_cache_size`, `max_connection_lifetime`, `max_idle_connection_lifetime`, `application_name`) are kept on the environment variable. `psql` rejects the Prisma-only ones, as it would with your real URL. `application_name`, `search_path` and the statement, lock and idle-transaction timeouts a client sends at startup are repeated to the server.

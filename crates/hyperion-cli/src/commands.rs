@@ -35,7 +35,10 @@ use crate::cli::{
     InitArgs, McpArgs, McpCommand, NotifyArgs, NotifyCommand, PromptArgs, RunArgs, SecretArgs,
     SecretCommand, SecretRmArgs, SecretSetArgs, ShellCommand, SystemCommand, UpArgs,
 };
-use crate::dotenv::{LookupFailure, VarProblem, lookup_failure};
+use crate::dotenv::{
+    DbGrant, LookupFailure, UrlTemplates, VarProblem, db_url, grant_vault, lookup_failure,
+    unpinned_url_error, url_host_is_pinned,
+};
 use crate::env_cmd::cmd_env;
 use crate::lease_cmd::{DEFAULT_SESSION_LEASE_TTL, SessionLease, cmd_lease};
 use crate::mcp::run_stdio_mcp_server;
@@ -680,7 +683,7 @@ pub(crate) struct RunningDaemon {
     /// MITM proxy (or gateway data plane), spawned after the notifier.
     proxy_task: JoinHandle<Result<()>>,
     /// One Ghost Postgres listener per granted DSN: (placeholder, ghost user, handle).
-    pg_proxies: Vec<(String, String, PgProxyHandle)>,
+    pg_proxies: Vec<(DbGrant, String, PgProxyHandle)>,
     /// v0.4: policy snapshot used to start the per-run ssh-agent proxy.
     pub(crate) policy_engine: Arc<hyperion_core::PolicyEngine>,
     session_pg_token: Option<Zeroizing<String>>,
@@ -798,12 +801,9 @@ fn dashboard_launcher(path: &Path) -> TokioCommand {
 impl RunningDaemon {
     /// The child-facing DSN for a granted Ghost Postgres placeholder: this run's listener and
     /// per-run password. `None` when no listener runs (no grants, gateway, or leased run).
-    fn ghost_pg_child_dsn(&self, placeholder: &str, database: &str) -> Option<String> {
+    fn ghost_pg_child_dsn(&self, grant: &DbGrant, database: &str) -> Option<String> {
         let token = self.session_pg_token.as_ref()?;
-        let (_, user, handle) = self
-            .pg_proxies
-            .iter()
-            .find(|(ph, _, _)| ph == placeholder)?;
+        let (_, user, handle) = self.pg_proxies.iter().find(|(g, _, _)| g == grant)?;
         Some(build_ghost_postgres_session_dsn(
             user,
             token.as_str(),
@@ -1145,10 +1145,13 @@ pub(crate) struct DaemonStartParams<'a> {
     pub(crate) gateway: bool,
     /// Ghost Postgres placeholders this run's child was granted (env bindings that resolve to a
     /// Postgres DSN). Non-empty starts a per-run loopback listener scoped to exactly these.
-    pub(crate) pg_grants: BTreeSet<String>,
+    pub(crate) pg_grants: BTreeSet<DbGrant>,
     /// Ghost Redis placeholders this run's child was granted (env bindings resolving to a
     /// `redis://` / `rediss://` DSN). Non-empty starts one loopback listener per DSN.
-    pub(crate) redis_grants: BTreeSet<String>,
+    pub(crate) redis_grants: BTreeSet<DbGrant>,
+    /// `(env var, grant)` for each grant that fills a vault password into a URL from `.env`.
+    /// The policy must pin that URL's host, or the daemon does not start.
+    pub(crate) url_fills: Vec<(String, DbGrant)>,
     /// v0.4 AWS credential broker. `None`: not offered (no child env to inject). `Some(force)`:
     /// start it when `force` (`hyp run --aws`) or `[aws] enabled = true`.
     pub(crate) aws: Option<bool>,
@@ -1460,6 +1463,23 @@ pub(crate) async fn start_daemon_with_options(
         params.no_default_preset,
         options.strict_unmatched_freeze,
     )?;
+    // Checked against the same policy snapshot the listeners enforce. Gateway and leased runs
+    // start no database listener, so nothing is filled for them.
+    if !params.gateway && params.session_lease_id.is_none() {
+        let scopes = loaded_policy.engine.secret_scopes();
+        let refused: Vec<(String, String)> = params
+            .url_fills
+            .iter()
+            .filter_map(|(env_var, (placeholder, template))| {
+                let template = template.as_deref()?;
+                (!url_host_is_pinned(placeholder, template, scopes))
+                    .then(|| (env_var.clone(), placeholder.clone()))
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(unpinned_url_error(&refused).into());
+        }
+    }
     let policy_info = PolicyInfo {
         path: loaded_policy.config_path,
         rule_count: loaded_policy.engine.rule_count(),
@@ -1724,11 +1744,12 @@ pub(crate) async fn start_daemon_with_options(
         // depends on the database name a client asks for.
         let token = generate_operator_token();
         let mut listeners = Vec::with_capacity(params.pg_grants.len());
-        for placeholder in &params.pg_grants {
+        for grant in &params.pg_grants {
+            let placeholder = &grant.0;
             let ghost_user = ghost_pg_user_for(placeholder);
             let pg_cfg = PgProxyConfig {
                 bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-                vault: Arc::clone(&shared.vault),
+                vault: grant_vault(&shared.vault, grant),
                 coordinator: Arc::clone(&coordinator),
                 ledger: Arc::clone(&shared.ledger),
                 escalation_timeout_secs: shared.policy.defaults().escalation_timeout_secs,
@@ -1744,7 +1765,7 @@ pub(crate) async fn start_daemon_with_options(
                 freeze_writes: shared.policy.defaults().pg_freeze_writes,
             };
             match start_pg_proxy(pg_cfg).await {
-                Ok(handle) => listeners.push((placeholder.clone(), ghost_user, handle)),
+                Ok(handle) => listeners.push((grant.clone(), ghost_user, handle)),
                 Err(err) => {
                     for (_, _, handle) in listeners {
                         handle.shutdown().await;
@@ -1764,7 +1785,7 @@ pub(crate) async fn start_daemon_with_options(
         let host_scopes = params
             .redis_grants
             .iter()
-            .filter_map(|ph| {
+            .filter_map(|(ph, _)| {
                 let scope = shared.policy.secret_scopes().get(ph)?;
                 Some((ph.clone(), scope.hosts.clone()))
             })
@@ -1944,6 +1965,7 @@ async fn cmd_up(data_dir: &Path, args: UpArgs, verbose: bool) -> Result<()> {
         gateway: false,
         pg_grants: BTreeSet::new(),
         redis_grants: BTreeSet::new(),
+        url_fills: Vec::new(),
         aws: None,
     })
     .await?;
@@ -2123,6 +2145,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
+    let mut url_templates = loaded_env.url_templates;
     let mut config_env = loaded_env.config_env;
     let auto_env_loaded = loaded_env.auto_loaded_dotenv;
 
@@ -2135,6 +2158,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             .map_err(|err| unresolved_secret_flag(spec, &name, err))?;
         // An explicit --secret wins over a plaintext config value for the same variable.
         config_env.retain(|(k, _)| k != &env_var);
+        url_templates.remove(&env_var);
         if let Some(existing) = secret_env_bindings.iter_mut().find(|(k, _)| k == &env_var) {
             existing.1 = placeholder;
         } else {
@@ -2169,17 +2193,31 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
 
     // Env bindings whose placeholder resolves to a Postgres DSN become explicit grants for this
     // run's Ghost Postgres listener; the child gets a working loopback DSN, never the real one.
-    let pg_bindings: Vec<(String, String, PgDsn)> = secret_env_bindings
+    let pg_bindings: Vec<(String, DbGrant, PgDsn)> = secret_env_bindings
         .iter()
         .filter_map(|(env_var, placeholder)| {
-            let value = vault.get(placeholder).ok()?;
-            let dsn = parse_postgres_dsn(value.expose())?;
-            Some((env_var.clone(), placeholder.clone(), dsn))
+            let (grant, url) = db_url(env_var, placeholder, vault.as_ref(), &url_templates)?;
+            let dsn = parse_postgres_dsn(url.expose())?;
+            Some((env_var.clone(), grant, dsn))
         })
         .collect();
-    let pg_grants: BTreeSet<String> = pg_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+    let pg_grants: BTreeSet<DbGrant> = pg_bindings
+        .iter()
+        .map(|(_, grant, _)| grant.clone())
+        .collect();
+    // Ghost DSNs on the command line stand for a whole stored URL, never a filled template.
+    let argv_pg_bindings: Vec<(String, String, PgDsn)> = pg_bindings
+        .iter()
+        .filter(|(_, (_, template), _)| template.is_none())
+        .map(|(env_var, (ph, _), dsn)| (env_var.clone(), ph.clone(), dsn.clone()))
+        .collect();
     if session_lease.is_some() {
-        warn_unusable_db_ghosts(NoDbGhosts::Leased, &secret_env_bindings, &vault);
+        warn_unusable_db_ghosts(
+            NoDbGhosts::Leased,
+            &secret_env_bindings,
+            &url_templates,
+            &vault,
+        );
     } else {
         for (env_var, _, dsn) in &pg_bindings {
             if let Some(reason) = unsupported_pg_option(dsn) {
@@ -2190,9 +2228,24 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             }
         }
     }
-    let redis_bindings = crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault);
-    let redis_grants: BTreeSet<String> =
-        redis_bindings.iter().map(|(_, ph, _)| ph.clone()).collect();
+    let redis_bindings =
+        crate::redis_ghost::redis_bindings(&secret_env_bindings, &vault, &url_templates);
+    let redis_grants: BTreeSet<DbGrant> = redis_bindings
+        .iter()
+        .map(|(_, grant, _)| grant.clone())
+        .collect();
+
+    let url_fills: Vec<(String, DbGrant)> = pg_bindings
+        .iter()
+        .map(|(env_var, grant, _)| (env_var, grant))
+        .chain(
+            redis_bindings
+                .iter()
+                .map(|(env_var, grant, _)| (env_var, grant)),
+        )
+        .filter(|(_, (_, template))| template.is_some())
+        .map(|(env_var, grant)| (env_var.clone(), grant.clone()))
+        .collect();
 
     let daemon = start_daemon_with_options(
         DaemonStartParams {
@@ -2215,6 +2268,7 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
             gateway: false,
             pg_grants,
             redis_grants,
+            url_fills,
             aws: Some(args.aws),
         },
         DaemonStartOptions {
@@ -2284,16 +2338,16 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
         .map(|(env_var, placeholder)| {
             let child_dsn = pg_bindings
                 .iter()
-                .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                .and_then(|(_, ph, dsn)| {
-                    let child = daemon.ghost_pg_child_dsn(ph, dsn.effective_database())?;
+                .find(|(e, (ph, _), _)| *e == env_var && *ph == placeholder)
+                .and_then(|(_, grant, dsn)| {
+                    let child = daemon.ghost_pg_child_dsn(grant, dsn.effective_database())?;
                     Some(child + &pg_client_options(dsn))
                 })
                 .or_else(|| {
                     redis_bindings
                         .iter()
-                        .find(|(e, ph, _)| *e == env_var && *ph == placeholder)
-                        .and_then(|(_, ph, db)| daemon.redis_ghosts.child_dsn(ph, *db))
+                        .find(|(e, (ph, _), _)| *e == env_var && *ph == placeholder)
+                        .and_then(|(_, grant, db)| daemon.redis_ghosts.child_dsn(grant, *db))
                 });
             (env_var, child_dsn.unwrap_or(placeholder))
         })
@@ -2304,8 +2358,8 @@ async fn cmd_run(data_dir: &Path, mut args: RunArgs, verbose: bool) -> Result<Ex
     let first_arg = usize::from(!args.sandbox_agent);
     rewrite_argv_pg_dsns(
         args.cmd.iter_mut().skip(first_arg),
-        &pg_bindings,
-        |ph, db| daemon.ghost_pg_child_dsn(ph, db),
+        &argv_pg_bindings,
+        |ph, db| daemon.ghost_pg_child_dsn(&(ph.to_owned(), None), db),
     );
 
     // v0.4 AWS credential broker: ghost credentials only, empty per-run AWS files, and no
@@ -3167,6 +3221,7 @@ pub(crate) enum NoDbGhosts {
 fn unusable_db_ghost_warnings(
     mode: NoDbGhosts,
     bindings: &[(String, String)],
+    templates: &UrlTemplates,
     vault: &Arc<dyn SecretVault>,
 ) -> Vec<String> {
     let (mode, remedy) = match mode {
@@ -3176,7 +3231,7 @@ fn unusable_db_ghost_warnings(
     bindings
         .iter()
         .filter_map(|(env_var, placeholder)| {
-            let value = vault.get(placeholder).ok()?;
+            let (_, value) = db_url(env_var, placeholder, vault.as_ref(), templates)?;
             let kind = if parse_postgres_dsn(value.expose()).is_some() {
                 "Postgres"
             } else if hyperion_core::parse_redis_dsn(value.expose()).is_some() {
@@ -3194,9 +3249,10 @@ fn unusable_db_ghost_warnings(
 pub(crate) fn warn_unusable_db_ghosts(
     mode: NoDbGhosts,
     bindings: &[(String, String)],
+    templates: &UrlTemplates,
     vault: &Arc<dyn SecretVault>,
 ) {
-    for warning in unusable_db_ghost_warnings(mode, bindings, vault) {
+    for warning in unusable_db_ghost_warnings(mode, bindings, templates, vault) {
         anstream::eprintln!("  {} {warning}", paint(WARN, "!"));
     }
 }
@@ -3547,7 +3603,7 @@ mod tests {
             (NoDbGhosts::Leased, "with --scope"),
             (NoDbGhosts::Docker, "under `hyp docker run`"),
         ] {
-            let warnings = unusable_db_ghost_warnings(mode, &bindings, &vault);
+            let warnings = unusable_db_ghost_warnings(mode, &bindings, &Default::default(), &vault);
             assert_eq!(warnings.len(), 2, "{warnings:?}");
             assert!(warnings[0].starts_with("DATABASE_URL will not connect: Ghost Postgres"));
             assert!(warnings[1].starts_with("REDIS_URL will not connect: Ghost Redis"));
@@ -3557,7 +3613,10 @@ mod tests {
                 assert!(!all.contains(secret), "{all}");
             }
         }
-        assert!(unusable_db_ghost_warnings(NoDbGhosts::Docker, &[], &vault).is_empty());
+        assert!(
+            unusable_db_ghost_warnings(NoDbGhosts::Docker, &[], &Default::default(), &vault)
+                .is_empty()
+        );
     }
 
     #[test]

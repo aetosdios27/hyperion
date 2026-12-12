@@ -289,6 +289,7 @@ pub async fn cmd_docker_run(
     let env_sources = loaded_env.sources;
     let vault = loaded_env.vault;
     let mut secret_env_bindings = loaded_env.bindings;
+    let url_templates = loaded_env.url_templates;
     let mut config_env = loaded_env.config_env;
     let auto_env_loaded = loaded_env.auto_loaded_dotenv;
 
@@ -310,7 +311,12 @@ pub async fn cmd_docker_run(
     }
 
     report_unresolved_secrets(vault.as_ref(), &secret_env_bindings, &env_sources);
-    warn_unusable_db_ghosts(NoDbGhosts::Docker, &secret_env_bindings, &vault);
+    warn_unusable_db_ghosts(
+        NoDbGhosts::Docker,
+        &secret_env_bindings,
+        &url_templates,
+        &vault,
+    );
 
     let surface_ctx = SurfaceContext::detect(args.no_popup, false);
     let surface = resolve_surface(args.surface, &surface_ctx);
@@ -357,6 +363,7 @@ pub async fn cmd_docker_run(
             gateway: true,
             pg_grants: std::collections::BTreeSet::new(),
             redis_grants: std::collections::BTreeSet::new(),
+            url_fills: Vec::new(),
             aws: None,
         },
         DaemonStartOptions {
