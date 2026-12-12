@@ -2122,14 +2122,15 @@ mod imp {
         }
         // procfs follows the mounting process's PID namespace. The supervisor is still
         // outside it, so mount here before signalling readiness to start the inner sandbox.
-        mount(
-            Some("proc"),
-            "/proc",
-            Some("proc"),
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-            None::<&str>,
-        )
-        .map_err(|e| anyhow!("strict sandbox: cannot mount private procfs on /proc: {e}"))?;
+        let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+        let mount_proc = |flags| mount(Some("proc"), "/proc", Some("proc"), flags, None::<&str>);
+        // A read-only host procfs (common in containers) only admits a read-only mount.
+        mount_proc(flags)
+            .or_else(|e| match e {
+                nix::errno::Errno::EPERM => mount_proc(flags | MsFlags::MS_RDONLY),
+                other => Err(other),
+            })
+            .map_err(|e| anyhow!("strict sandbox: cannot mount private procfs on /proc: {e}"))?;
         set_setup_capabilities(CapabilitySet::empty())?;
         crate::sandbox_net::start_forwarders(fwd.dir.as_deref(), &fwd.forwards)?;
         std::thread::spawn(|| {

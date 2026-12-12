@@ -293,11 +293,17 @@ fn zz_strict_probe_child() {
             fs::read_link("/proc/self").expect("resolve self") == Path::new(&own_pid)
                 && fs::read_link("/proc/self/fd/1").is_ok(),
         );
-        // Reads /proc/self/status and rejects an effective CAP_SYS_ADMIN.
-        report(
-            "unprivileged",
-            hyperion_cli::sandbox::check_unprivileged().is_ok(),
-        );
+        // Every capability set must be empty: effective, permitted, inheritable, ambient.
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let no_caps = ["CapEff:", "CapPrm:", "CapInh:", "CapAmb:"]
+            .iter()
+            .all(|key| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .is_some_and(|value| value.trim().chars().all(|c| c == '0'))
+            });
+        report("unprivileged", no_caps);
     }
     if let Ok(fd) = std::env::var("XDG_HYP_PROBE_INHERITED_FD") {
         // Present in /proc/self/fd only if the descriptor survived the exec.
