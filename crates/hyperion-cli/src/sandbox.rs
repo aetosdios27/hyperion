@@ -228,7 +228,10 @@ impl StrictPlan {
         }
         self.masked.insert(path);
         if self.masked.len() > MAX_PROTECTED_PATHS {
-            bail!("strict sandbox: more than {MAX_PROTECTED_PATHS} masked files");
+            bail!(
+                "strict sandbox: more than {MAX_PROTECTED_PATHS} masked files. \
+                 Run from a smaller project directory or pass fewer --env-file paths"
+            );
         }
         Ok(())
     }

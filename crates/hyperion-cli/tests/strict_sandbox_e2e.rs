@@ -26,6 +26,16 @@ use tempfile::tempdir;
 /// Probe parameters are named `XDG_HYP_PROBE_*` because `--strict` strips other inherited
 /// variables whose value looks random, as a temp-directory path sometimes does.
 const PROBE_ENV: &str = "HYP_STRICT_PROBE";
+const MASKED_DOTENV: [&str; 6] = [
+    "sub/.env.production",
+    "apps/web/.env.local",
+    ".envrc",
+    "sub/.ENV",
+    "docker/prod.env",
+    ".env/lib/.env.local",
+];
+const READABLE_DOTENV: [&str; 2] = ["sub/.env.example", "node_modules/pkg/.env"];
+const DOTENV_CONTENT: &[u8] = b"APP_MODE=fixture\n";
 
 fn hyperion_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hyperion")
@@ -343,6 +353,23 @@ fn zz_strict_probe_child() {
             .output()
             .is_ok_and(|o| o.status.success());
         report("unshare", ok);
+    }
+    if std::env::var_os("XDG_HYP_PROBE_DOTENV").is_some() {
+        for path in MASKED_DOTENV {
+            let verdict = match fs::read(path) {
+                Ok(bytes) if bytes.is_empty() => "empty",
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+                Ok(_) => "leaked",
+                Err(_) => "unexpected error",
+            };
+            println!("PROBE {path}={verdict}");
+        }
+        for path in READABLE_DOTENV {
+            report(
+                path,
+                fs::read(path).is_ok_and(|bytes| bytes == DOTENV_CONTENT),
+            );
+        }
     }
     if let Ok(path) = std::env::var("XDG_HYP_PROBE_MASKED_FILE") {
         let verdict = match fs::read(&path) {
@@ -1525,6 +1552,43 @@ fn strict_refuses_malformed_auto_dotenv_before_spawning() {
     );
     assert!(stderr.contains("--no-env-file"), "{stderr}");
     assert!(!marker.exists());
+}
+
+#[test]
+fn strict_masks_nested_dotenv_files() {
+    if !strict_or_skip("strict_masks_nested_dotenv_files") {
+        return;
+    }
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    for name in MASKED_DOTENV.into_iter().chain(READABLE_DOTENV) {
+        let path = work.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, DOTENV_CONTENT).unwrap();
+    }
+    let out = cli_cmd(home.path(), work.path())
+        .args(["run", "--no-pty", "--strict", "--"])
+        .args(probe_argv())
+        .env(PROBE_ENV, "1")
+        .env("XDG_HYP_PROBE_DOTENV", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for path in MASKED_DOTENV {
+        let read = probe_result(&out, path);
+        assert!(
+            matches!(read.as_str(), "empty" | "denied"),
+            "{path}: {read}"
+        );
+    }
+    for path in READABLE_DOTENV {
+        assert_eq!(probe_result(&out, path), "ok", "{path}");
+    }
 }
 
 #[test]
