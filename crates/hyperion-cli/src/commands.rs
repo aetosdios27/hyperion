@@ -2619,16 +2619,19 @@ impl StrictRun {
     }
 }
 
-const MAX_DOTENV_DEPTH: usize = 12;
+const MAX_DOTENV_DEPTH: usize = 32;
 const MAX_DOTENV_ENTRIES: usize = 100_000;
 
+/// Case-insensitive: on case-insensitive filesystems (APFS) `.ENV` is the `.env` a loader opens.
 fn is_strict_dotenv(name: &[u8]) -> bool {
-    match name {
+    let name = name.to_ascii_lowercase();
+    match name.as_slice() {
         b".env" | b".envrc" => true,
         b".env.example" | b".env.sample" | b".env.template" | b".env.dist" | b".env.defaults" => {
             false
         }
-        _ => name.starts_with(b".env."),
+        // `prod.env`-style files, as used with `docker --env-file`.
+        name => name.starts_with(b".env.") || (name.len() > 4 && name.ends_with(b".env")),
     }
 }
 
@@ -2667,14 +2670,8 @@ fn scan_strict_dotenv(
             dir.display()
         );
     }
-    // Skip subdirectories the child cannot traverse either. A search-only directory
-    // still allows reads by name, so a failure to list one must abort the scan.
-    #[cfg(unix)]
-    if depth > 0
-        && rustix::fs::access(dir, rustix::fs::Access::EXEC_OK) == Err(rustix::io::Errno::ACCESS)
-    {
-        return Ok(());
-    }
+    // An unreadable directory aborts the scan: the child owns its workspace and could
+    // restore permissions after launch, exposing whatever was not scanned.
     let entries = fs::read_dir(dir).with_context(|| {
         format!(
             "strict sandbox: cannot scan {} for dotenv files",
@@ -2692,17 +2689,19 @@ fn scan_strict_dotenv(
         let entry = entry.context("strict sandbox: cannot enumerate dotenv files")?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if is_strict_dotenv(name) && entry.path() != data_dir {
+        // DirEntry::file_type does not follow directory symlinks.
+        let is_dir = entry
+            .file_type()
+            .context("strict sandbox: cannot inspect workspace entry")?
+            .is_dir();
+        if is_dir {
+            // A real directory named `.env` (a Python virtualenv) is scanned, not masked.
+            if !matches!(name, b".git" | b"node_modules" | b"target") {
+                scan_strict_dotenv(&entry.path(), data_dir, depth + 1, visited, plan)?;
+            }
+        } else if is_strict_dotenv(name) && entry.path() != data_dir {
             // Both launchers resolve file symlinks and refuse non-regular or hard-linked targets.
             plan.mask(entry.path())?;
-        } else if !matches!(name, b".git" | b"node_modules" | b"target")
-            && entry
-                .file_type()
-                .context("strict sandbox: cannot inspect workspace entry")?
-                .is_dir()
-        {
-            // DirEntry::file_type does not follow directory symlinks.
-            scan_strict_dotenv(&entry.path(), data_dir, depth + 1, visited, plan)?;
         }
     }
     Ok(())
@@ -3953,6 +3952,9 @@ mod tests {
             ".env.development.local",
             ".env.example.local",
             ".env.production",
+            ".ENV",
+            ".Env.Local",
+            "prod.env",
         ] {
             assert!(super::is_strict_dotenv(name.as_bytes()), "{name}");
         }
@@ -3964,7 +3966,8 @@ mod tests {
             ".env.defaults",
             ".environment",
             ".envrc.local",
-            "prod.env",
+            ".env.EXAMPLE",
+            "env",
         ] {
             assert!(!super::is_strict_dotenv(name.as_bytes()), "{name}");
         }

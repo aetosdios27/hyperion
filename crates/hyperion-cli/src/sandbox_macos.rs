@@ -568,7 +568,8 @@ mod launch {
             let meta = resolved
                 .metadata()
                 .context("strict sandbox: cannot inspect masked file")?;
-            if !meta.is_file() {
+            // An explicit named FIFO stays maskable: Seatbelt denies it by path.
+            if !(meta.is_file() || std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type())) {
                 bail!(
                     "strict sandbox: masked path {} is not a regular file",
                     path.display()

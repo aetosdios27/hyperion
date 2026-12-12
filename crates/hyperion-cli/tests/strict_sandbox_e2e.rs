@@ -26,7 +26,14 @@ use tempfile::tempdir;
 /// Probe parameters are named `XDG_HYP_PROBE_*` because `--strict` strips other inherited
 /// variables whose value looks random, as a temp-directory path sometimes does.
 const PROBE_ENV: &str = "HYP_STRICT_PROBE";
-const MASKED_DOTENV: [&str; 3] = ["sub/.env.production", "apps/web/.env.local", ".envrc"];
+const MASKED_DOTENV: [&str; 6] = [
+    "sub/.env.production",
+    "apps/web/.env.local",
+    ".envrc",
+    "sub/.ENV",
+    "docker/prod.env",
+    ".env/lib/.env.local",
+];
 const READABLE_DOTENV: [&str; 2] = ["sub/.env.example", "node_modules/pkg/.env"];
 const DOTENV_CONTENT: &[u8] = b"APP_MODE=fixture\n";
 
