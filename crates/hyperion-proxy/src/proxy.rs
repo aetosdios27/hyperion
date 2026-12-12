@@ -2615,6 +2615,8 @@ where
 
 /// Starts the Hudsucker MITM proxy on an already-bound `TcpListener` with a caller-supplied
 /// upstream connector (for example, one with a custom DNS resolver or TLS roots).
+/// Since its resolution cannot be checked at dial time, daemon ports are reserved
+/// for all destinations in this mode. The built-in connectors check address and port.
 pub async fn start_proxy_with_connector<C, F>(
     listener: TcpListener,
     ca: &LocalCa,
@@ -2627,7 +2629,8 @@ where
     C: hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    let handler = handler.with_own_listeners([listener.local_addr()?]);
+    let mut handler = handler.with_own_listeners([listener.local_addr()?]);
+    handler.own_listeners.opaque_connector = true;
     start_proxy_with_connectors(listener, ca, cache_size, handler, connector, None, shutdown).await
 }
 
@@ -3716,6 +3719,69 @@ mod tests {
         let coordinator = Arc::new(EscalationCoordinator::new(Arc::clone(&ledger), tokens));
         let shared = Arc::new(ProxyShared::new(policy, vault, coordinator, ledger));
         HyperionProxyHandler::new(shared)
+    }
+
+    #[tokio::test]
+    async fn dial_time_self_target_is_denied_and_audited_for_http_and_websocket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca = LocalCa::load_or_generate(dir.path()).expect("ca");
+        let handler = make_sni_test_handler(
+            "version = 1\n[defaults]\nunmatched_action = 'allow'",
+            Arc::new(hyperion_core::InMemoryVault::new()),
+        );
+        let ledger = Arc::clone(&handler.shared.ledger);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy");
+        let proxy = listener.local_addr().expect("addr");
+        // Simulate a name whose address only becomes forbidden at dial time.
+        let mut guarded = OwnListeners::default();
+        guarded.extend([proxy]);
+        let connector = tower::service_fn(move |_| {
+            let guarded = guarded.clone();
+            Box::pin(async move {
+                guarded
+                    .connect(
+                        format!("http://localhost:{}/", proxy.port())
+                            .parse()
+                            .expect("uri"),
+                        false,
+                    )
+                    .await
+            })
+        });
+        let task = tokio::spawn(async move {
+            start_proxy_with_connector(listener, &ca, 4, handler, connector, std::future::pending())
+                .await
+        });
+        for headers in [
+            "",
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        ] {
+            let mut stream = TcpStream::connect(proxy).await.expect("proxy");
+            let request =
+                format!("GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n{headers}\r\n");
+            stream.write_all(request.as_bytes()).await.expect("request");
+            let mut prefix = [0; 12];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_exact(&mut prefix),
+            )
+            .await
+            .expect("timeout")
+            .expect("status");
+            assert_eq!(&prefix, b"HTTP/1.1 403");
+        }
+        let events = ledger.list_audit_events(10).expect("audit");
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|e| e.action == PolicyAction::Deny
+                    && e.rule_id.as_deref() == Some("self-target"))
+        );
+        task.abort();
     }
 
     #[test]

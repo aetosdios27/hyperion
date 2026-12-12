@@ -22,20 +22,23 @@ pub(crate) const MESSAGE: &str = "self-target: Hyperion refuses to proxy to its 
 pub(crate) struct SelfTarget;
 
 #[derive(Clone, Default)]
-pub(crate) struct OwnListeners(Arc<Vec<SocketAddr>>);
+pub(crate) struct OwnListeners {
+    addresses: Arc<Vec<SocketAddr>>,
+    pub opaque_connector: bool,
+}
 
 impl OwnListeners {
     pub fn extend(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
-        Arc::make_mut(&mut self.0).extend(addrs);
+        Arc::make_mut(&mut self.addresses).extend(addrs);
     }
 
     pub fn owns_port(&self, port: u16) -> bool {
-        self.0.iter().any(|addr| addr.port() == port)
+        self.addresses.iter().any(|addr| addr.port() == port)
     }
 
     fn matches(&self, target: SocketAddr) -> bool {
         let ip = target.ip().to_canonical();
-        self.0.iter().any(|listener| {
+        self.addresses.iter().any(|listener| {
             if listener.port() != target.port() {
                 return false;
             }
@@ -66,6 +69,11 @@ impl OwnListeners {
         });
         if !self.owns_port(port) {
             return Ok(None);
+        }
+        // A caller-supplied connector can use a different resolver. It cannot
+        // be trusted to dial only the addresses returned by this lookup.
+        if self.opaque_connector {
+            return Err(SelfTarget);
         }
         let host = uri.host().ok_or(SelfTarget)?;
         let host = host
@@ -126,5 +134,36 @@ impl OwnListeners {
             http.enforce_http(false);
             Ok(http.oneshot(uri).await?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn match_bound_interfaces_and_default_ports_without_blocking_remote_hosts() {
+        let mut listeners = OwnListeners::default();
+        listeners.extend([SocketAddr::from(([192, 0, 2, 1], 443))]);
+        for uri in [
+            "https://192.0.2.1/",
+            "wss://[::ffff:192.0.2.1]/",
+            "http://[::1]:443/",
+        ] {
+            assert!(
+                listeners
+                    .checked_addrs(&Uri::from_static(uri), false)
+                    .await
+                    .is_err()
+            );
+        }
+        let other = Uri::from_static("https://192.0.2.2/");
+        let checked = listeners
+            .checked_addrs(&other, false)
+            .await
+            .expect("remote");
+        assert_eq!(checked, Some(vec![SocketAddr::from(([192, 0, 2, 2], 443))]));
+        listeners.opaque_connector = true;
+        assert!(listeners.checked_addrs(&other, false).await.is_err());
     }
 }

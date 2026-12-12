@@ -42,6 +42,7 @@ const WEBSOCKET_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 65 * 1024 * 1024;
 
 enum WebSocketHandshake {
+    UpstreamError(hyper_util::client::legacy::Error),
     Rejected(Response<Body>),
     Finished(Response<Body>),
 }
@@ -292,6 +293,9 @@ where
             .with_subscriber(Dispatch::none())
             .await;
             let response = match handshake {
+                Ok(WebSocketHandshake::UpstreamError(err)) => {
+                    return Ok(self.http_handler.handle_error(&ctx, err).await);
+                }
                 Ok(WebSocketHandshake::Rejected(response)) => {
                     return Ok(self
                         .http_handler
@@ -620,8 +624,10 @@ where
         // close-delimited error bodies are read to completion. Tungstenite exposes only
         // the bytes co-read with the response head when the upgrade fails.
         let client = self.websocket_client.as_ref().unwrap_or(&self.client);
-        let Ok(mut upstream) = client.request(req.map(|()| Body::empty())).await else {
-            return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
+        // Hyperion patch: preserve connector denials and their audit status.
+        let mut upstream = match client.request(req.map(|()| Body::empty())).await {
+            Ok(response) => response,
+            Err(err) => return WebSocketHandshake::UpstreamError(err),
         };
         if upstream.status() != StatusCode::SWITCHING_PROTOCOLS {
             let max = handler

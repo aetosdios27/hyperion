@@ -356,7 +356,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
  };
  use hyper_util::{
      client::legacy::{Client, connect::Connect},
-@@ -31,17 +24,134 @@
+@@ -31,17 +24,135 @@
  use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
  use tokio_rustls::{LazyConfigAcceptor, StartHandshake};
  use tokio_tungstenite::{
@@ -381,6 +381,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 +const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 65 * 1024 * 1024;
 +
 +enum WebSocketHandshake {
++    UpstreamError(hyper_util::client::legacy::Error),
 +    Rejected(Response<Body>),
 +    Finished(Response<Body>),
 +}
@@ -498,7 +499,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
  }
 
  fn error_chain_contains<E: StdError + 'static>(
-@@ -73,14 +183,44 @@
+@@ -73,14 +184,44 @@
      tokio::spawn(fut.instrument(span))
  }
 
@@ -544,7 +545,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
  }
 
  impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
-@@ -96,8 +236,9 @@
+@@ -96,8 +237,9 @@
              server: self.server.clone(),
              http_handler: self.http_handler.clone(),
              websocket_handler: self.websocket_handler.clone(),
@@ -555,7 +556,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
          }
      }
  }
-@@ -120,7 +261,6 @@
+@@ -120,7 +262,6 @@
          fields(
              version = ?req.version(),
              method = %req.method(),
@@ -563,7 +564,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
              client_addr = %self.client_addr,
          )
      )]
-@@ -129,6 +269,7 @@
+@@ -129,6 +270,7 @@
          req: Request<Incoming>,
      ) -> Result<Response<Body>, Infallible> {
          let ctx = self.context();
@@ -571,7 +572,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 
          let req = match self
              .http_handler
-@@ -143,7 +284,27 @@
+@@ -143,7 +285,30 @@
          if req.method() == Method::CONNECT {
              Ok(self.process_connect(req))
          } else if hyper_tungstenite::is_upgrade_request(&req) {
@@ -584,6 +585,9 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 +            .with_subscriber(Dispatch::none())
 +            .await;
 +            let response = match handshake {
++                Ok(WebSocketHandshake::UpstreamError(err)) => {
++                    return Ok(self.http_handler.handle_error(&ctx, err).await);
++                }
 +                Ok(WebSocketHandshake::Rejected(response)) => {
 +                    return Ok(self
 +                        .http_handler
@@ -600,7 +604,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
          } else {
              let res = self
                  .client
-@@ -170,12 +331,18 @@
+@@ -170,12 +335,18 @@
          match req.uri().authority().cloned() {
              Some(authority) => {
                  let span = info_span!("process_connect");
@@ -620,7 +624,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                  Ok(bytes_read) => bytes_read,
                                  Err(e) => {
                                      error!(
-@@ -194,7 +361,11 @@
+@@ -194,7 +365,11 @@
                                  .should_intercept_connect(&self.context(), &req)
                                  .await
                              {
@@ -633,7 +637,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                      if let Err(e) = self
                                          .serve_stream(
                                              TokioIo::new(upgraded),
-@@ -203,11 +374,11 @@
+@@ -203,11 +378,11 @@
                                          )
                                          .await
                                      {
@@ -647,7 +651,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                      let upgraded = Tee::new(upgraded);
 
                                      let start = match LazyConfigAcceptor::new(
-@@ -226,6 +397,16 @@
+@@ -226,6 +401,16 @@
                                          }
                                      };
 
@@ -664,7 +668,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                      if !self
                                          .http_handler
                                          .should_intercept_tls(&self.context(), start.client_hello())
-@@ -304,6 +485,18 @@
+@@ -304,6 +489,18 @@
                                          "Unknown protocol, read '{:02X?}' from upgraded connection",
                                          &buffer[..bytes_read]
                                      );
@@ -683,7 +687,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                                  }
                              }
 
-@@ -331,112 +524,196 @@
+@@ -331,112 +528,198 @@
                      };
                  };
 
@@ -830,8 +834,10 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 +        // close-delimited error bodies are read to completion. Tungstenite exposes only
 +        // the bytes co-read with the response head when the upgrade fails.
 +        let client = self.websocket_client.as_ref().unwrap_or(&self.client);
-+        let Ok(mut upstream) = client.request(req.map(|()| Body::empty())).await else {
-+            return WebSocketHandshake::Finished(empty_response(StatusCode::BAD_GATEWAY));
++        // Hyperion patch: preserve connector denials and their audit status.
++        let mut upstream = match client.request(req.map(|()| Body::empty())).await {
++            Ok(response) => response,
++            Err(err) => return WebSocketHandshake::UpstreamError(err),
 +        };
 +        if upstream.status() != StatusCode::SWITCHING_PROTOCOLS {
 +            let max = handler
@@ -971,7 +977,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
      }
 
      #[instrument(skip_all)]
-@@ -449,22 +726,49 @@
+@@ -449,22 +732,49 @@
      where
          I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
      {
@@ -1030,7 +1036,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
          });
 
          self.server
-@@ -473,15 +777,26 @@
+@@ -473,15 +783,26 @@
      }
  }
 
@@ -1065,7 +1071,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
  }
 
  #[instrument(skip_all)]
-@@ -520,8 +835,9 @@
+@@ -520,8 +841,9 @@
              server: ServerBuilder::new(TokioExecutor::new()),
              http_handler: crate::NoopHandler::new(),
              websocket_handler: crate::NoopHandler::new(),
@@ -1076,7 +1082,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
          }
      }
 
-@@ -595,8 +911,8 @@
+@@ -595,8 +917,8 @@
      mod upgrade_websocket {
          use super::*;
 
@@ -1087,7 +1093,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
              let proxy = build_proxy();
 
              let req = Request::builder()
-@@ -604,13 +920,14 @@
+@@ -604,13 +926,14 @@
                  .body(Body::empty())
                  .unwrap();
 
@@ -1105,7 +1111,7 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
              let proxy = build_proxy();
 
              let req = Request::builder()
-@@ -618,7 +935,8 @@
+@@ -618,7 +941,8 @@
                  .body(Body::empty())
                  .unwrap();
 
